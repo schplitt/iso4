@@ -81,6 +81,7 @@ jobs:
           /usr/lib/llvm-21/bin/clang++ --version
           echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
       - run: |
+          ISO4_VERSION=$(node -p "require('./packages/iso4-sandbox/package.json').version") \
           cargo build --release \
             --manifest-path crates/Cargo.toml --package iso4-server
       - if: runner.os == 'macOS'

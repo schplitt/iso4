@@ -5,12 +5,13 @@ import {
 
   FrameReader,
   HelloStatus,
-  PROTOCOL_VERSION,
+  VERSION,
   PeerRole,
 
   RustToTsMessageTypes,
   TsToRustMessageTypes,
   decodeBridgeCallPayload,
+  decodeHelloFront,
   decodeHelloPayload,
   decodeStatsPayload,
   bridgeErrorPayloadFromUnknown,
@@ -143,18 +144,20 @@ const HELLO_TIMEOUT_MS = 5_000
 function NOOP(): void {}
 
 /**
- * Thrown out of `createSandbox()` when the connection handshake fails.
- *
- * The common cause is a V8 serialization format-version mismatch between this
- * Node and the `@iso4/v8-*` binary: values cross the boundary as V8
- * serialization blobs, so the two V8s must agree on the format. Internal —
- * `@iso4/sandbox` does not export this type; it reaches callers as a plain
- * `Error` with `name = 'Iso4HandshakeError'`.
+ * Thrown out of `createSandbox()` when the connection handshake fails:
+ * another runtime version (`code` `ERR_VERSION_MISMATCH`) or a V8
+ * serialization format this Node cannot read. Internal — `@iso4/sandbox`
+ * does not export this type; it reaches callers as a plain `Error` with
+ * `name = 'Iso4HandshakeError'`.
  */
 export class HandshakeError extends Error {
-  constructor(message: string) {
+  readonly code?: 'ERR_VERSION_MISMATCH'
+
+  constructor(message: string, code?: 'ERR_VERSION_MISMATCH') {
     super(`[@iso4/sandbox] ${message}`)
     this.name = 'Iso4HandshakeError'
+    if (code !== undefined)
+      this.code = code
   }
 }
 
@@ -399,7 +402,7 @@ export class RuntimeIpcClient {
         encodeTsToRustFrame(
           TsToRustMessageTypes.Authenticate,
           encodeAuthenticatePayload({
-            protocolVersion: PROTOCOL_VERSION,
+            version: VERSION,
             role: PeerRole.Node,
             probe: serializationProbe(),
             descriptorToken: options.descriptorToken,
@@ -449,6 +452,21 @@ export class RuntimeIpcClient {
         `expected a Hello frame from the V8 runtime, got message type 0x${
           frame.messageType.toString(16).padStart(2, '0')
         }`,
+      )
+    }
+
+    // The front never moves, so another version is named even if the rest differs.
+    let front: { status: number, version: string } | undefined
+    try {
+      front = decodeHelloFront(frame.payload)
+    } catch {
+      // The full decode below reports a short payload.
+    }
+    if (front?.status === HelloStatus.VersionMismatch) {
+      throw new HandshakeError(
+        `version mismatch: @iso4/sandbox is ${VERSION}, the iso4-v8 binary is ${front.version}. `
+        + `Install @iso4/sandbox and @iso4/v8-* at the same version.`,
+        'ERR_VERSION_MISMATCH',
       )
     }
 

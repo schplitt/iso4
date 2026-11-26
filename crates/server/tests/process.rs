@@ -1,6 +1,8 @@
 //! The pid and crash files next to the socket, `--node-pid` and `--cores`,
 //! observed on the real binary.
 
+mod common;
+use common::VERSION;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -105,11 +107,13 @@ fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
     body
 }
 
-/// The handshake from `closed_stderr.rs`: protocol 1, role node, a format-15
-/// null probe, a 16-byte token. Returns the `Hello` frame body.
+/// The handshake from `closed_stderr.rs`: the version, role node, no
+/// incarnation, a format-15 null probe, a 16-byte token. Returns the `Hello` frame body.
 fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let mut auth = 1u16.to_be_bytes().to_vec();
+    let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
+    auth.extend_from_slice(VERSION.as_bytes());
+    auth.push(0);
     auth.push(0);
     auth.extend_from_slice(&3u32.to_be_bytes());
     auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
@@ -246,7 +250,9 @@ fn hello_reports_the_id_kind_and_key_flags() {
     for (kind, byte) in [("prefix", 1u8), ("oneoff", 2), ("quarantine", 3)] {
         let (_spawned, mut stream) = spawn(&["--id", "7", "--kind", kind, "--key", "k"]);
         let hello = authenticate(&mut stream);
-        // Type, status, then u64 childId, u8 kind, key present, u32 len, key.
+        // Type, status, version, then u64 childId, u8 kind, key present, u32 len, key.
+        assert_eq!(hello[2..6], (VERSION.len() as u32).to_be_bytes(), "{kind}");
+        let hello = &hello[4 + VERSION.len()..];
         assert_eq!(hello[2..10], 7u64.to_be_bytes(), "{kind}");
         assert_eq!(hello[10], byte, "{kind}");
         assert_eq!(hello[11], 1, "{kind}: key present");

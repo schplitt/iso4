@@ -25,7 +25,7 @@ This is the only crate that knows the wire.
 
 The layout of every frame and payload is in `docs/protocol.md`. The
 TypeScript side is `packages/iso4-sandbox/src/ipc.ts`; the two must stay
-byte-for-byte compatible, and both carry the protocol version in the
+byte-for-byte compatible, and both carry the npm package version in the
 handshake.
 
 ## What it does not do
@@ -44,6 +44,9 @@ copies it into the platform package the TypeScript tests spawn. Directly:
 cargo build --manifest-path crates/Cargo.toml --package iso4-server
 crates/target/debug/iso4-v8 --socket /path/in/a/private/dir.sock --id 1
 ```
+
+Without `ISO4_VERSION` (the build script sets it) the binary carries
+`0.0.0-dev`, and `@iso4/sandbox` refuses it on the handshake.
 
 The host hands the binary a fresh socket path inside a directory only it
 can read; access control is that directory, not a token.

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
@@ -25,10 +25,16 @@ if (release)
 if (target)
   cargoArgs.push('--target', target)
 
-console.log(`[iso4] cargo ${cargoArgs.join(' ')}`)
+// The handshake compares this with the host's own package version.
+const version: string = JSON.parse(
+  readFileSync(join(repoRoot, 'packages', 'iso4-sandbox', 'package.json'), 'utf8'),
+).version
+
+console.log(`[iso4] ISO4_VERSION=${version} cargo ${cargoArgs.join(' ')}`)
 const cargo = spawnSync('cargo', cargoArgs, {
   cwd: repoRoot,
   stdio: 'inherit',
+  env: { ...process.env, ISO4_VERSION: version },
 })
 
 if (cargo.status !== 0) {

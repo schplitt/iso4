@@ -1,5 +1,7 @@
 //! The child keeps serving after the reader of its stderr pipe is gone.
 
+mod common;
+use common::VERSION;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -77,9 +79,11 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
 
     let mut stream = UnixStream::connect(&socket).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-    // Wire constants from `src/ipc.rs`: protocol 1, role node, a format-15
-    // serialized null as the probe, a 16-byte token.
-    let mut auth = 1u16.to_be_bytes().to_vec();
+    // Wire constants from `src/ipc.rs`: the version, role node, no incarnation,
+    // a format-15 serialized null as the probe, a 16-byte token.
+    let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
+    auth.extend_from_slice(VERSION.as_bytes());
+    auth.push(0);
     auth.push(0);
     auth.extend_from_slice(&3u32.to_be_bytes());
     auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
