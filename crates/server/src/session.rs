@@ -265,8 +265,90 @@ fn check_key(
     ))
 }
 
+/// Every open connection of this child, shared by all sessions.
+#[derive(Default)]
+pub struct Connections(Mutex<ConnTable>);
+
+#[derive(Default)]
+struct ConnTable {
+    next_id: u64,
+    open: HashMap<u64, OpenConn>,
+    /// The highest incarnation accepted from a supervisor.
+    highest_incarnation: Option<u64>,
+}
+
+struct OpenConn {
+    role: ipc::PeerRole,
+    incarnation: Option<u64>,
+    /// A clone of the socket, kept only where the fence may shut it down.
+    socket: Option<UnixStream>,
+}
+
+/// A connection's entry in [`Connections`], removed when the session ends.
+struct Registered {
+    conns: Arc<Connections>,
+    id: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let mut table = self.conns.0.lock().unwrap_or_else(|p| p.into_inner());
+        table.open.remove(&self.id);
+    }
+}
+
+impl Connections {
+    /// Add an authenticated connection. A supervisor below the highest
+    /// incarnation is refused (`Err` holds the highest); one above it closes the older ones.
+    fn admit(
+        self: &Arc<Self>,
+        role: ipc::PeerRole,
+        incarnation: Option<u64>,
+        socket: Option<UnixStream>,
+    ) -> Result<Registered, u64> {
+        let mut table = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let (ipc::PeerRole::Supervisor, Some(n)) = (role, incarnation) {
+            match table.highest_incarnation {
+                Some(highest) if n < highest => return Err(highest),
+                Some(highest) if n == highest => {}
+                _ => {
+                    table.highest_incarnation = Some(n);
+                    for conn in table.open.values() {
+                        if let (ipc::PeerRole::Supervisor, Some(socket), Some(m)) =
+                            (conn.role, &conn.socket, conn.incarnation)
+                        {
+                            if m < n {
+                                let _ = socket.shutdown(std::net::Shutdown::Both);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id = table.next_id;
+        table.next_id += 1;
+        table.open.insert(
+            id,
+            OpenConn {
+                role,
+                incarnation,
+                socket,
+            },
+        );
+        Ok(Registered {
+            conns: Arc::clone(self),
+            id,
+        })
+    }
+}
+
 /// `child` is this child's flags; every `Run` and `Precompile` must carry its key.
-pub fn handle_client(mut stream: UnixStream, engine: Arc<Engine>, child: Arc<ipc::ChildFacts>) {
+pub fn handle_client(
+    mut stream: UnixStream,
+    engine: Arc<Engine>,
+    child: Arc<ipc::ChildFacts>,
+    conns: Arc<Connections>,
+) {
     // ── Step 1 & 2: authenticate ──────────────────────────────────────────
 
     // The first frame comes from a peer that has shown nothing yet, so it is
@@ -303,6 +385,31 @@ pub fn handle_client(mut stream: UnixStream, engine: Arc<Engine>, child: Arc<ipc
         return;
     }
 
+    // The version comes first and is read alone: past it, another version's
+    // layout may differ.
+    let version = match ipc::parse_authenticate_version(&auth_frame.payload) {
+        Ok(v) => v,
+        Err(e) => {
+            iso4_core::log!("[iso4-v8] bad Authenticate payload: {e}");
+            return;
+        }
+    };
+    if version != ipc::VERSION {
+        let message = format!(
+            "iso4 version mismatch: the peer is {version}, this iso4-v8 binary is {}. \
+             Install @iso4/sandbox and @iso4/v8-* at the same version.",
+            ipc::VERSION
+        );
+        iso4_core::log!("[iso4-v8] {message} — closing");
+        send_hello(
+            &mut stream,
+            ipc::HelloStatus::VersionMismatch,
+            &child,
+            &message,
+        );
+        return;
+    }
+
     let auth = match ipc::parse_authenticate_payload(&auth_frame.payload) {
         Ok(a) => a,
         Err(e) => {
@@ -312,23 +419,6 @@ pub fn handle_client(mut stream: UnixStream, engine: Arc<Engine>, child: Arc<ipc
             return;
         }
     };
-
-    if auth.protocol_version != ipc::PROTOCOL_VERSION {
-        let message = format!(
-            "iso4 protocol version mismatch: host speaks v{}, this iso4-v8 binary speaks v{}. \
-             Update @iso4/sandbox and @iso4/v8-* together — they are released in lockstep.",
-            auth.protocol_version,
-            ipc::PROTOCOL_VERSION
-        );
-        iso4_core::log!("[iso4-v8] {message} — closing");
-        send_hello(
-            &mut stream,
-            ipc::HelloStatus::ProtocolVersionMismatch,
-            &child,
-            &message,
-        );
-        return;
-    }
 
     // ── V8 serialization format check ────────────────────────────────────────
     // Values cross this socket as V8 serialization blobs, so both V8s must
@@ -368,6 +458,35 @@ pub fn handle_client(mut stream: UnixStream, engine: Arc<Engine>, child: Arc<ipc
             return;
         }
     }
+
+    // Only a fenced supervisor can be shut down from elsewhere.
+    let socket = match (auth.role, auth.incarnation) {
+        (ipc::PeerRole::Supervisor, Some(_)) => match stream.try_clone() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                iso4_core::log!("[iso4-v8] failed to clone the connection socket: {e} — closing");
+                return;
+            }
+        },
+        _ => None,
+    };
+    let _registered = match conns.admit(auth.role, auth.incarnation, socket) {
+        Ok(r) => r,
+        Err(highest) => {
+            let message = format!(
+                "supervisor incarnation {} is stale: this child already accepted {highest}",
+                auth.incarnation.unwrap_or_default()
+            );
+            iso4_core::log!("[iso4-v8] {message} — closing");
+            send_hello(
+                &mut stream,
+                ipc::HelloStatus::StaleIncarnation,
+                &child,
+                &message,
+            );
+            return;
+        }
+    };
 
     if let Err(e) = ipc::write_rust_to_ts_frame(
         &mut stream,
@@ -795,7 +914,8 @@ mod tests {
     fn handshake_as(payload: Vec<u8>, child: Arc<ipc::ChildFacts>) -> Option<ipc::RustToTsFrame> {
         let (mut host, runtime) = UnixStream::pair().unwrap();
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
-        let server = std::thread::spawn(move || handle_client(runtime, engine, child));
+        let server =
+            std::thread::spawn(move || handle_client(runtime, engine, child, Arc::default()));
 
         ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Authenticate, &payload)
             .unwrap();
@@ -816,12 +936,20 @@ mod tests {
 
     /// [`spawn_session`] for a child started with `--key <key>`.
     fn spawn_keyed_session(key: Option<&str>) -> (UnixStream, crossbeam_channel::Receiver<()>) {
+        spawn_session_on(key, Arc::default())
+    }
+
+    /// [`spawn_keyed_session`] sharing `conns` with other sessions of one child.
+    fn spawn_session_on(
+        key: Option<&str>,
+        conns: Arc<Connections>,
+    ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
         let (host, runtime) = UnixStream::pair().unwrap();
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let child = facts(key);
         std::thread::spawn(move || {
-            handle_client(runtime, engine, child);
+            handle_client(runtime, engine, child, conns);
             let _ = done_tx.send(());
         });
         (host, done_rx)
@@ -841,7 +969,7 @@ mod tests {
 
     #[test]
     fn a_first_frame_over_the_handshake_ceiling_is_refused() {
-        // Valid probe bytes up front, right protocol version — the frame is
+        // Valid probe bytes up front, right version — the frame is
         // refused purely for its size, which is what the pre-handshake ceiling
         // is for: how much an unproven peer can make the runtime buffer. A
         // real probe is a few bytes, so nothing legitimate comes near 4 KiB.
@@ -870,12 +998,28 @@ mod tests {
     }
 
     fn authenticate_as(role: ipc::PeerRole, probe: Vec<u8>) -> Vec<u8> {
+        authenticate_full(ipc::VERSION, role, None, probe)
+    }
+
+    fn authenticate_full(
+        version: &str,
+        role: ipc::PeerRole,
+        incarnation: Option<u64>,
+        probe: Vec<u8>,
+    ) -> Vec<u8> {
         ipc::encode_authenticate_payload(&ipc::AuthenticatePayload {
-            protocol_version: ipc::PROTOCOL_VERSION,
+            version: version.to_string(),
             role,
+            incarnation,
             probe,
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
         })
+    }
+
+    /// The version a `Hello` reports, right behind its status.
+    fn hello_version(payload: &[u8]) -> String {
+        let len = u32::from_be_bytes(payload[1..5].try_into().unwrap()) as usize;
+        String::from_utf8(payload[5..5 + len].to_vec()).unwrap()
     }
 
     /// `status`, `probe`, `message` out of a `Hello` payload.
@@ -893,6 +1037,9 @@ mod tests {
 
     /// `status`, the child facts, and the bytes from the probe on.
     fn split_hello(payload: &[u8]) -> (u8, ipc::ChildFacts, &[u8]) {
+        let status = payload[0];
+        // Shift so childId sits at index 1, where it sat before the version.
+        let payload = &payload[4 + hello_version(payload).len()..];
         let id = u64::from_be_bytes(payload[1..9].try_into().unwrap());
         let kind = match payload[9] {
             0 => ipc::ChildKind::None,
@@ -910,7 +1057,7 @@ mod tests {
             }
             other => panic!("key presence {other}"),
         };
-        (payload[0], ipc::ChildFacts { id, kind, key }, rest)
+        (status, ipc::ChildFacts { id, kind, key }, rest)
     }
 
     #[test]
@@ -973,17 +1120,33 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_mismatch_is_refused_loudly() {
-        let payload = ipc::encode_authenticate_payload(&ipc::AuthenticatePayload {
-            protocol_version: ipc::PROTOCOL_VERSION + 1,
-            role: ipc::PeerRole::Node,
-            probe: iso4_core::wire::probe().to_vec(),
-            descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
-        });
+    fn version_mismatch_is_refused_loudly() {
+        let payload = authenticate_full(
+            "9.9.9",
+            ipc::PeerRole::Node,
+            None,
+            iso4_core::wire::probe().to_vec(),
+        );
         let frame = handshake(payload).expect("expected a Hello frame");
         let (status, _, message) = parse_hello(&frame.payload);
-        assert_eq!(status, ipc::HelloStatus::ProtocolVersionMismatch as u8);
-        assert!(message.contains("protocol version mismatch"), "{message}");
+        assert_eq!(status, ipc::HelloStatus::VersionMismatch as u8);
+        assert_eq!(hello_version(&frame.payload), ipc::VERSION);
+        assert!(
+            message.contains("9.9.9") && message.contains(ipc::VERSION),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn another_version_is_answered_whatever_follows_its_version() {
+        // Past the version, another version's layout may differ.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&5u32.to_be_bytes());
+        payload.extend_from_slice(b"9.9.9");
+        payload.extend_from_slice(&[0xee; 3]);
+        let frame = handshake(payload).expect("expected a Hello frame");
+        assert_eq!(frame.payload[0], ipc::HelloStatus::VersionMismatch as u8);
+        assert_eq!(hello_version(&frame.payload), ipc::VERSION);
     }
 
     #[test]
@@ -998,15 +1161,17 @@ mod tests {
 
     #[test]
     fn a_supervisor_still_gets_the_version_check() {
-        let payload = ipc::encode_authenticate_payload(&ipc::AuthenticatePayload {
-            protocol_version: ipc::PROTOCOL_VERSION + 1,
-            role: ipc::PeerRole::Supervisor,
-            probe: iso4_core::wire::probe().to_vec(),
-            descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
-        });
+        let payload = authenticate_full(
+            "9.9.9",
+            ipc::PeerRole::Supervisor,
+            Some(1),
+            iso4_core::wire::probe().to_vec(),
+        );
         let frame = handshake(payload).expect("expected a Hello frame");
-        let (status, _, _) = parse_hello(&frame.payload);
-        assert_eq!(status, ipc::HelloStatus::ProtocolVersionMismatch as u8);
+        let (status, _, message) = parse_hello(&frame.payload);
+        assert_eq!(status, ipc::HelloStatus::VersionMismatch as u8);
+        assert_eq!(hello_version(&frame.payload), ipc::VERSION);
+        assert!(message.contains("9.9.9"), "{message}");
     }
 
     #[test]
@@ -1020,7 +1185,7 @@ mod tests {
     #[test]
     fn an_unknown_role_closes_without_a_hello() {
         let mut payload = authenticate(iso4_core::wire::probe().to_vec());
-        payload[2] = 2;
+        payload[4 + ipc::VERSION.len()] = 2;
         assert!(handshake(payload).is_none());
     }
 
@@ -1061,21 +1226,107 @@ mod tests {
             key: Some("k".to_string()),
         });
         let wrong_probe = authenticate(vec![0x01, 0x02]);
-        let wrong_version = ipc::encode_authenticate_payload(&ipc::AuthenticatePayload {
-            protocol_version: ipc::PROTOCOL_VERSION + 1,
-            role: ipc::PeerRole::Node,
-            probe: iso4_core::wire::probe().to_vec(),
-            descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
-        });
+        let wrong_version = authenticate_full(
+            "9.9.9",
+            ipc::PeerRole::Node,
+            None,
+            iso4_core::wire::probe().to_vec(),
+        );
         for (payload, want) in [
             (wrong_probe, ipc::HelloStatus::V8FormatMismatch),
-            (wrong_version, ipc::HelloStatus::ProtocolVersionMismatch),
+            (wrong_version, ipc::HelloStatus::VersionMismatch),
         ] {
             let frame = handshake_as(payload, Arc::clone(&child)).expect("expected a Hello frame");
             let (status, got, _) = split_hello(&frame.payload);
             assert_eq!(status, want as u8);
             assert_eq!(got, *child);
         }
+    }
+
+    // ── The supervisor incarnation fence ──────────────────────────────────
+
+    /// Authenticate a supervisor with `incarnation` on a session sharing
+    /// `conns`; returns the host end, the Hello status, and the done signal.
+    fn supervisor_on(
+        conns: &Arc<Connections>,
+        incarnation: Option<u64>,
+    ) -> (UnixStream, u8, crossbeam_channel::Receiver<()>) {
+        let (mut host, done) = spawn_session_on(None, Arc::clone(conns));
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate_full(
+                ipc::VERSION,
+                ipc::PeerRole::Supervisor,
+                incarnation,
+                iso4_core::wire::probe().to_vec(),
+            ),
+        )
+        .unwrap();
+        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("expected a Hello frame");
+        (host, frame.payload[0], done)
+    }
+
+    #[test]
+    fn a_lower_incarnation_is_refused_as_stale() {
+        let conns = Arc::new(Connections::default());
+        let (_newer, status, _) = supervisor_on(&conns, Some(5));
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+
+        let (_older, status, done) = supervisor_on(&conns, Some(4));
+        assert_eq!(status, ipc::HelloStatus::StaleIncarnation as u8);
+        done.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a stale supervisor's session ends");
+    }
+
+    #[test]
+    fn an_equal_incarnation_is_accepted_and_keeps_the_other_open() {
+        let conns = Arc::new(Connections::default());
+        let (_first, status, first_done) = supervisor_on(&conns, Some(5));
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        let (_second, status, _) = supervisor_on(&conns, Some(5));
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        assert!(
+            first_done
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "an equal incarnation must not close the first"
+        );
+    }
+
+    #[test]
+    fn a_higher_incarnation_closes_older_supervisors_only() {
+        let conns = Arc::new(Connections::default());
+        let (mut older, status, older_done) = supervisor_on(&conns, Some(1));
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        let (_unfenced, status, unfenced_done) = supervisor_on(&conns, None);
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+
+        let (_newer, status, _) = supervisor_on(&conns, Some(2));
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+
+        older_done
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the older supervisor's session ends");
+        assert!(
+            ipc::read_rust_to_ts_frame(&mut older).is_err(),
+            "the older supervisor's socket is closed"
+        );
+        assert!(
+            unfenced_done
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "a supervisor without an incarnation takes no part in the fence"
+        );
+    }
+
+    #[test]
+    fn a_supervisor_without_an_incarnation_is_accepted_after_the_fence_rose() {
+        let conns = Arc::new(Connections::default());
+        let (_newer, status, _) = supervisor_on(&conns, Some(7));
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        let (_unfenced, status, _) = supervisor_on(&conns, None);
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
     }
 
     // ── The demux: several runs on one connection ─────────────────────────
@@ -1994,8 +2245,9 @@ mod tests {
         // this protocol, so the connection closes with no Hello — same policy
         // as any other malformed Authenticate.
         let payload = ipc::encode_authenticate_payload(&ipc::AuthenticatePayload {
-            protocol_version: ipc::PROTOCOL_VERSION,
+            version: ipc::VERSION.to_string(),
             role: ipc::PeerRole::Node,
+            incarnation: None,
             probe: iso4_core::wire::probe().to_vec(),
             descriptor_token: vec![0xab; 8],
         });

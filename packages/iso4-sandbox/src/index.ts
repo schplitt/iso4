@@ -244,7 +244,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // Dedicated control connection for `stats()`: it never enters the
     // pool, so a capacity snapshot answers even while every run slot is busy —
     // exactly when it is most wanted. Opened eagerly, it is also the one
-    // handshake `createSandbox` performs — a protocol or V8-format mismatch
+    // handshake `createSandbox` performs — a version or V8-format mismatch
     // still fails here, at creation, instead of at the first run.
     const statsClient = await connect()
 

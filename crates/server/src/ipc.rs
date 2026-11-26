@@ -39,11 +39,12 @@ use iso4_types::{
     STREAM_CHUNK_MAX_BYTES,
 };
 
-/// Current wire protocol version.
-///
-/// This must stay in sync with `docs/protocol.md` and the TypeScript codec in
-/// `packages/iso4-sandbox/src/ipc.ts`.
-pub const PROTOCOL_VERSION: u16 = 1;
+/// The npm package version, baked in by `scripts/build-native.ts`; both
+/// handshake sides must carry the same one.
+pub const VERSION: &str = match option_env!("ISO4_VERSION") {
+    Some(v) => v,
+    None => "0.0.0-dev",
+};
 
 /// Default maximum frame length in bytes, including the 1-byte message type.
 pub const DEFAULT_MAX_FRAME_LENGTH: u32 = 64 * 1024 * 1024;
@@ -51,13 +52,8 @@ pub const DEFAULT_MAX_FRAME_LENGTH: u32 = 64 * 1024 * 1024;
 /// Maximum frame length accepted for the `Authenticate` frame — the one frame
 /// read from a peer that has not yet completed the handshake.
 ///
-/// An `AuthenticatePayload` is a `u16` and a probe of a few bytes, so a few
-/// dozen bytes in practice. The default ceiling is sized for run payloads
-/// carrying prefix source and serialized values, and it is a poor fit here: a
-/// frame body is buffered to its declared length, so applying the run ceiling
-/// to the handshake lets an unproven peer name a size six orders of magnitude
-/// past anything the handshake needs. 4 KiB keeps that buffer to a size the
-/// peer could plausibly deliver.
+/// An `AuthenticatePayload` is a few dozen bytes; the run ceiling would let an
+/// unproven peer make the child buffer far more.
 pub const AUTH_MAX_FRAME_LENGTH: u32 = 4 * 1024;
 
 /// Message types sent from the TypeScript host to Rust.
@@ -153,10 +149,12 @@ pub enum RustToTsMessageType {
 pub enum HelloStatus {
     /// Handshake accepted; the connection is live.
     Ok = 0,
-    /// The host speaks a different `PROTOCOL_VERSION`.
-    ProtocolVersionMismatch = 1,
+    /// The peer carries a different [`VERSION`].
+    VersionMismatch = 1,
     /// The host writes a V8 serialization format this binary cannot read.
     V8FormatMismatch = 2,
+    /// A supervisor sent an incarnation below one this child already accepted.
+    StaleIncarnation = 3,
 }
 
 /// Who `Authenticate` says is connecting; believed as claimed.
@@ -214,14 +212,17 @@ pub type RustToTsFrame = TypedFrame<RustToTsMessageType>;
 /// Parsed contents of an `Authenticate` payload.
 ///
 /// Payload layout:
-/// - `u16` protocol version (big-endian)
+/// - `String` version (frozen front: never moves)
 /// - `u8` role (0 node, 1 supervisor)
+/// - `Optional<u64>` incarnation (supervisor only)
 /// - `u32` probe length + probe bytes
 /// - `u32` token length + token bytes (exactly 16)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatePayload {
-    pub protocol_version: u16,
+    pub version: String,
     pub role: PeerRole,
+    /// A supervisor's incarnation, for the fence; absent opts out of it.
+    pub incarnation: Option<u64>,
     /// The host's V8 serialization probe — a serialized `null` whose second
     /// byte is the format version Node writes. Compared against this binary's
     /// own write version during the handshake.
@@ -861,17 +862,33 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
     }
 }
 
+/// Read only the version at the front of an `Authenticate` payload, so a peer
+/// of another version is answered even when the rest of its layout differs.
+pub fn parse_authenticate_version(payload: &[u8]) -> io::Result<String> {
+    PayloadReader::new(payload)
+        .read_string()
+        .map_err(|e| invalid_unless_utf8(e, "payload too short for Authenticate"))
+}
+
+fn invalid_unless_utf8(e: io::Error, message: &str) -> io::Error {
+    if e.kind() == io::ErrorKind::InvalidData {
+        e
+    } else {
+        io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+    }
+}
+
 /// Parse the payload bytes of an `Authenticate` frame per
 /// `docs/protocol.md` §5.1.
 pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayload> {
-    if payload.len() < 7 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "payload too short for Authenticate",
-        ));
+    fn truncated(what: &'static str) -> impl Fn(io::Error) -> io::Error {
+        move |e| invalid_unless_utf8(e, &format!("Authenticate payload truncated ({what})"))
     }
-    let protocol_version = u16::from_be_bytes([payload[0], payload[1]]);
-    let role = match payload[2] {
+    let mut r = PayloadReader::new(payload);
+    let version = r
+        .read_string()
+        .map_err(|e| invalid_unless_utf8(e, "payload too short for Authenticate"))?;
+    let role = match r.read_u8().map_err(truncated("role"))? {
         0 => PeerRole::Node,
         1 => PeerRole::Supervisor,
         other => {
@@ -881,23 +898,15 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
             ))
         }
     };
-    let probe_len = u32::from_be_bytes([payload[3], payload[4], payload[5], payload[6]]) as usize;
-    let probe_end = 7usize
-        .checked_add(probe_len)
-        .filter(|end| *end + 4 <= payload.len())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Authenticate payload truncated (probe)",
-            )
-        })?;
-    let probe = payload[7..probe_end].to_vec();
+    let incarnation = r.read_optional_u64().map_err(truncated("incarnation"))?;
+    let probe_len = r.read_u32().map_err(truncated("probe"))? as usize;
+    // The token's length must follow the probe.
+    if probe_len.checked_add(4).is_none_or(|n| n > r.remaining()) {
+        return Err(truncated("probe")(io::ErrorKind::UnexpectedEof.into()));
+    }
+    let probe = r.read_bytes(probe_len)?;
 
-    let token_len = u32::from_be_bytes(
-        payload[probe_end..probe_end + 4]
-            .try_into()
-            .expect("bounds checked above"),
-    ) as usize;
+    let token_len = r.read_u32()? as usize;
     if token_len != iso4_core::wire::DESCRIPTOR_TOKEN_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -907,24 +916,21 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
             ),
         ));
     }
-    let token_end = probe_end + 4 + token_len;
-    if token_end > payload.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Authenticate payload truncated (descriptor token)",
-        ));
-    }
-    if token_end != payload.len() {
+    let descriptor_token = r
+        .read_bytes(token_len)
+        .map_err(truncated("descriptor token"))?;
+    if r.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Authenticate payload has trailing bytes",
         ));
     }
     Ok(AuthenticatePayload {
-        protocol_version,
+        version,
         role,
+        incarnation,
         probe,
-        descriptor_token: payload[probe_end + 4..token_end].to_vec(),
+        descriptor_token,
     })
 }
 
@@ -932,9 +938,17 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
 /// `parse_authenticate_payload`, used by tests.
 #[cfg(test)]
 pub fn encode_authenticate_payload(auth: &AuthenticatePayload) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(7 + auth.probe.len() + 4 + auth.descriptor_token.len());
-    payload.extend_from_slice(&auth.protocol_version.to_be_bytes());
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(auth.version.len() as u32).to_be_bytes());
+    payload.extend_from_slice(auth.version.as_bytes());
     payload.push(auth.role as u8);
+    match auth.incarnation {
+        Some(n) => {
+            payload.push(1);
+            payload.extend_from_slice(&n.to_be_bytes());
+        }
+        None => payload.push(0),
+    }
     payload.extend_from_slice(&(auth.probe.len() as u32).to_be_bytes());
     payload.extend_from_slice(&auth.probe);
     payload.extend_from_slice(&(auth.descriptor_token.len() as u32).to_be_bytes());
@@ -944,9 +958,9 @@ pub fn encode_authenticate_payload(auth: &AuthenticatePayload) -> Vec<u8> {
 
 /// Encode a `Hello` payload — the handshake acknowledgement.
 ///
-/// Layout: `u8 status`, `u64 childId`, `u8 kind`, `Optional<String> key`,
-/// `u32 probeLength + probe bytes`, `String message` (empty when
-/// `status = Ok`). See `docs/protocol.md` §5.1.
+/// Layout: `u8 status`, `String version` (frozen front), `u64 childId`,
+/// `u8 kind`, `Optional<String> key`, `u32 probeLength + probe bytes`,
+/// `String message` (empty when `status = Ok`). See `docs/protocol.md` §5.1.
 pub fn encode_hello_payload(
     status: HelloStatus,
     child: &ChildFacts,
@@ -954,9 +968,12 @@ pub fn encode_hello_payload(
     message: &str,
 ) -> Vec<u8> {
     let key_len = child.key.as_ref().map_or(0, |k| 4 + k.len());
-    let mut payload =
-        Vec::with_capacity(1 + 8 + 1 + 1 + key_len + 4 + probe.len() + 4 + message.len());
+    let mut payload = Vec::with_capacity(
+        1 + 4 + VERSION.len() + 8 + 1 + 1 + key_len + 4 + probe.len() + 4 + message.len(),
+    );
     payload.push(status as u8);
+    payload.extend_from_slice(&(VERSION.len() as u32).to_be_bytes());
+    payload.extend_from_slice(VERSION.as_bytes());
     payload.extend_from_slice(&child.id.to_be_bytes());
     payload.push(child.kind as u8);
     match &child.key {
@@ -1128,6 +1145,20 @@ impl<'a> PayloadReader<'a> {
         match self.read_u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.read_u32()?)),
+            b => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid optional presence byte: {b:#04x}"),
+            )),
+        }
+    }
+
+    fn read_optional_u64(&mut self) -> io::Result<Option<u64>> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => {
+                let bytes = self.read_bytes(8)?;
+                Ok(Some(u64::from_be_bytes(bytes.try_into().expect("8 bytes"))))
+            }
             b => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid optional presence byte: {b:#04x}"),
@@ -1756,8 +1787,9 @@ mod tests {
     #[test]
     fn authenticate_payload_roundtrip_preserves_version_probe_and_token() {
         let auth = AuthenticatePayload {
-            protocol_version: PROTOCOL_VERSION,
+            version: VERSION.to_string(),
             role: PeerRole::Node,
+            incarnation: None,
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
         };
@@ -1771,8 +1803,9 @@ mod tests {
     #[test]
     fn authenticate_payload_rejects_trailing_bytes() {
         let auth = AuthenticatePayload {
-            protocol_version: PROTOCOL_VERSION,
+            version: VERSION.to_string(),
             role: PeerRole::Node,
+            incarnation: None,
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
         };
@@ -1786,10 +1819,11 @@ mod tests {
 
     #[test]
     fn authenticate_payload_rejects_truncated_probe() {
-        // protocolVersion, role + a probe length that runs past the payload end.
+        // version, role, incarnation + a probe length that runs past the payload end.
         let mut v = Vec::new();
-        v.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        push_string(&mut v, VERSION);
         v.push(PeerRole::Node as u8);
+        v.push(0);
         push_u32(&mut v, 99);
         v.extend_from_slice(&[0xff, 0x0f]);
 
@@ -1860,8 +1894,9 @@ mod tests {
     fn authenticate_payload_rejects_a_wrong_size_descriptor_token() {
         for wrong_len in [0usize, 8, 15, 17, 32] {
             let auth = AuthenticatePayload {
-                protocol_version: PROTOCOL_VERSION,
+                version: VERSION.to_string(),
                 role: PeerRole::Node,
+                incarnation: None,
                 probe: vec![0xff, 0x0f, 0x30],
                 descriptor_token: vec![0xab; wrong_len],
             };
@@ -1876,11 +1911,11 @@ mod tests {
 
     #[test]
     fn authenticate_payload_rejects_a_missing_descriptor_token() {
-        // The pre-token layout: version, role + probe, nothing after. The token is
-        // required; both halves release in lockstep, so absence is malformed.
+        // version, role, incarnation + probe, nothing after: the token is required.
         let mut v = Vec::new();
-        v.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        push_string(&mut v, VERSION);
         v.push(PeerRole::Node as u8);
+        v.push(0);
         push_u32(&mut v, 3);
         v.extend_from_slice(&[0xff, 0x0f, 0x30]);
 
@@ -1892,25 +1927,71 @@ mod tests {
     #[test]
     fn authenticate_payload_roundtrips_the_supervisor_role() {
         let auth = AuthenticatePayload {
-            protocol_version: PROTOCOL_VERSION,
+            version: VERSION.to_string(),
             role: PeerRole::Supervisor,
+            incarnation: None,
             probe: vec![0x01],
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
         };
         let payload = encode_authenticate_payload(&auth);
-        assert_eq!(payload[2], 1, "role sits right after the version");
+        let role_at = 4 + VERSION.len();
+        assert_eq!(payload[role_at], 1, "role sits right after the version");
+        assert_eq!(payload[role_at + 1], 0, "incarnation absent");
         assert_eq!(parse_authenticate_payload(&payload).unwrap(), auth);
+    }
+
+    #[test]
+    fn authenticate_payload_roundtrips_an_incarnation_behind_the_role() {
+        let auth = AuthenticatePayload {
+            version: "1.2.3-next.4".to_string(),
+            role: PeerRole::Supervisor,
+            incarnation: Some(0x0102_0304_0506_0708),
+            probe: vec![0x01],
+            descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
+        };
+        let payload = encode_authenticate_payload(&auth);
+        assert_eq!(&payload[0..4], &12u32.to_be_bytes());
+        assert_eq!(&payload[4..16], b"1.2.3-next.4");
+        assert_eq!(payload[16], 1, "role");
+        assert_eq!(payload[17], 1, "incarnation present");
+        assert_eq!(&payload[18..26], &0x0102_0304_0506_0708u64.to_be_bytes());
+        assert_eq!(parse_authenticate_payload(&payload).unwrap(), auth);
+        assert_eq!(
+            parse_authenticate_version(&payload).unwrap(),
+            "1.2.3-next.4"
+        );
+    }
+
+    #[test]
+    fn authenticate_payload_rejects_a_bad_incarnation_presence_byte() {
+        let mut v = Vec::new();
+        push_string(&mut v, VERSION);
+        v.push(PeerRole::Supervisor as u8);
+        v.push(2);
+        let err = parse_authenticate_payload(&v).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("presence byte"), "{err}");
+    }
+
+    #[test]
+    fn authenticate_version_reads_only_the_front() {
+        let mut v = Vec::new();
+        push_string(&mut v, "9.9.9");
+        v.extend_from_slice(&[0xee; 3]);
+        assert_eq!(parse_authenticate_version(&v).unwrap(), "9.9.9");
+        assert!(parse_authenticate_payload(&v).is_err());
     }
 
     #[test]
     fn authenticate_payload_rejects_an_unknown_role() {
         let mut v = encode_authenticate_payload(&AuthenticatePayload {
-            protocol_version: PROTOCOL_VERSION,
+            version: VERSION.to_string(),
             role: PeerRole::Node,
+            incarnation: None,
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
         });
-        v[2] = 2;
+        v[4 + VERSION.len()] = 2;
         let err = parse_authenticate_payload(&v).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "unknown peer role 2");
@@ -1930,6 +2011,9 @@ mod tests {
             "no",
         );
         assert_eq!(payload[0], HelloStatus::V8FormatMismatch as u8);
+        assert_eq!(&payload[1..5], &(VERSION.len() as u32).to_be_bytes());
+        assert_eq!(&payload[5..5 + VERSION.len()], VERSION.as_bytes());
+        let payload = &payload[4 + VERSION.len()..];
         assert_eq!(&payload[1..9], &0x0102_0304_0506_0708u64.to_be_bytes());
         assert_eq!(payload[9], 3);
         assert_eq!(payload[10], 1);
@@ -1950,6 +2034,7 @@ mod tests {
         };
         let payload = encode_hello_payload(HelloStatus::Ok, &child, &[0xff], "");
         assert_eq!(payload[0], 0);
+        let payload = &payload[4 + VERSION.len()..];
         assert_eq!(&payload[1..9], &7u64.to_be_bytes());
         assert_eq!(&payload[9..11], &[0, 0], "kind none, key absent");
         assert_eq!(&payload[11..15], &1u32.to_be_bytes());
