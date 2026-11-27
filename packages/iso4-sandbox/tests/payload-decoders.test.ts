@@ -119,7 +119,7 @@ interface SuccessSpec {
   wallTimeMs?: number
   cpuTimeMs?: number
   bridgeCalls?: readonly TestBridgeRecord[]
-  heapUsedBytes?: number
+  memoryBytes?: number
 }
 
 interface FailureSpec {
@@ -151,7 +151,7 @@ interface FailureSpec {
   wallTimeMs?: number
   cpuTimeMs?: number
   bridgeCalls?: readonly TestBridgeRecord[]
-  heapUsedBytes?: number
+  memoryBytes?: number
 }
 
 function encodeCompletionPayload(runId: number, spec: SuccessSpec | FailureSpec): Buffer {
@@ -162,7 +162,7 @@ function encodeCompletionPayload(runId: number, spec: SuccessSpec | FailureSpec)
     f64(spec.wallTimeMs ?? 0),
     f64(spec.cpuTimeMs ?? 0),
     bridgeRecords(spec.bridgeCalls ?? []),
-    optionalU64(spec.heapUsedBytes), // Optional<u64> heapUsedBytes
+    optionalU64(spec.memoryBytes), // Optional<u64> memoryBytes
   ])
 
   if (spec.ok) {
@@ -941,7 +941,7 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
     warmBusy: number
     warmRuns: number
     warmIdle: number
-    idleHeapBytes: number
+    idleMemoryBytes: number
     warmBudgetBytes: number
     rssBytes: number
     usageBytes: number
@@ -954,7 +954,7 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       u32(stats.warmBusy),
       u32(stats.warmRuns),
       u32(stats.warmIdle),
-      u64(stats.idleHeapBytes),
+      u64(stats.idleMemoryBytes),
       u64(stats.warmBudgetBytes),
       u64(stats.rssBytes),
       u64(stats.usageBytes),
@@ -971,7 +971,7 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       warmBusy: 2,
       warmRuns: 2,
       warmIdle: 3,
-      idleHeapBytes: 5_000_000_000, // above u32 — exercises the u64 read
+      idleMemoryBytes: 5_000_000_000, // above u32 — exercises the u64 read
       warmBudgetBytes: 7_000_000_000, // also above u32
       rssBytes: 6_000_000_000, // also above u32
       usageBytes: 8_000_000_000,
@@ -991,7 +991,7 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       warmBusy: 0,
       warmRuns: 0,
       warmIdle: 0,
-      idleHeapBytes: 0,
+      idleMemoryBytes: 0,
       warmBudgetBytes: 0,
       rssBytes: 0,
       usageBytes: 0,
@@ -1008,7 +1008,7 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       warmBusy: 0,
       warmRuns: 0,
       warmIdle: 1,
-      idleHeapBytes: 42,
+      idleMemoryBytes: 42,
       warmBudgetBytes: 42,
       rssBytes: 42,
       usageBytes: 42,
@@ -1028,7 +1028,7 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       warmBusy: 0,
       warmRuns: 0,
       warmIdle: 0,
-      idleHeapBytes: 0,
+      idleMemoryBytes: 0,
       warmBudgetBytes: 0,
       rssBytes: 0,
       usageBytes: 0,

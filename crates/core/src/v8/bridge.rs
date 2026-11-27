@@ -2767,6 +2767,7 @@ mod tests {
             Arc::new(crate::link::NoopObserver),
             None,
         )
+        .0
         .unwrap_err();
         assert!(matches!(failure.error, RunError::ExportTooLarge));
     }
@@ -2846,6 +2847,7 @@ mod tests {
             Arc::new(crate::link::NoopObserver),
             None,
         )
+        .0
         .unwrap_err();
         assert!(matches!(failure.error, RunError::CpuTimeout));
     }

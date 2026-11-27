@@ -63,10 +63,10 @@ pub struct InstanceLoad {
     /// Windows close only between turns, so a long turn would otherwise
     /// read as idle and attract more joins.
     turn_open_since_ms: std::sync::atomic::AtomicU64,
-    /// Heap measured after the idle settle GC; 0 = none since the last
+    /// Objects plus buffers measured after the idle settle GC; 0 = none since the last
     /// release. Fresher than the release-time reading, which still counts
     /// the last run's garbage.
-    settled_heap_bytes: std::sync::atomic::AtomicU64,
+    settled_memory_bytes: std::sync::atomic::AtomicU64,
     /// The owner thread retired itself while idle; the registry evicts it.
     retired: std::sync::atomic::AtomicBool,
 }
@@ -91,19 +91,19 @@ impl InstanceLoad {
             util_permille: std::sync::atomic::AtomicU32::new(0),
             closed_at_ms: std::sync::atomic::AtomicU64::new(0),
             turn_open_since_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
-            settled_heap_bytes: std::sync::atomic::AtomicU64::new(0),
+            settled_memory_bytes: std::sync::atomic::AtomicU64::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    pub(super) fn publish_settled_heap(&self, bytes: u64) {
-        self.settled_heap_bytes
+    pub(super) fn publish_settled_memory(&self, bytes: u64) {
+        self.settled_memory_bytes
             .store(bytes, std::sync::atomic::Ordering::Release);
     }
 
     /// The settled reading, or 0 when none is current.
-    pub fn settled_heap_bytes(&self) -> u64 {
-        self.settled_heap_bytes
+    pub fn settled_memory_bytes(&self) -> u64 {
+        self.settled_memory_bytes
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -117,8 +117,8 @@ impl InstanceLoad {
     }
 
     /// A run finished on the instance: whatever was settled is spent.
-    pub fn clear_settled_heap(&self) {
-        self.publish_settled_heap(0);
+    pub fn clear_settled_memory(&self) {
+        self.publish_settled_memory(0);
     }
 
     pub(super) fn close_window(&self, permille: u32) {

@@ -89,15 +89,25 @@ describe('warm instances', () => {
     expect(a2.value).toBe(2)
   })
 
-  test('heapUsedBytes is reported for prefix runs, absent for one-off runs', async () => {
-    await using prefix = await single.prepare({ id: crypto.randomUUID(), code: COUNTER })
-    const call = await prefix.call({ export: 'bump' })
+  test('memoryBytes counts buffers for warm calls and one-off runs', async () => {
+    const MB16 = 16 * 1024 * 1024
+    await using prefix = await single.prepare({
+      id: crypto.randomUUID(),
+      code: 'const kept = []\nexport function hold() { kept.push(new Uint8Array(16 << 20)); return 1 }',
+    })
+    const call = await prefix.call({ export: 'hold' })
     expect(call.ok).toBe(true)
-    expect(call.heapUsedBytes).toBeGreaterThan(0)
+    expect(call.memoryBytes).toBeGreaterThanOrEqual(MB16)
+    expect('heapUsedBytes' in call).toBe(false)
 
-    const oneOff = await single.run({ code: 'export default 1' })
+    const stats = await single.stats()
+    expect(stats.idleMemoryBytes).toBeGreaterThanOrEqual(MB16)
+    expect('idleHeapBytes' in stats).toBe(false)
+
+    const oneOff = await single.run({ code: 'globalThis.held = new Uint8Array(16 << 20)\nexport default held.length' })
     expect(oneOff.ok).toBe(true)
-    expect(oneOff.heapUsedBytes).toBeUndefined()
+    expect(oneOff.memoryBytes).toBeGreaterThanOrEqual(MB16)
+    expect('heapUsedBytes' in oneOff).toBe(false)
   })
 
   test('a prefix that blows the warm-up budget fails its first run with ERR_WARMUP_LIMIT', async () => {

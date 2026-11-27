@@ -165,8 +165,8 @@ pnpm changeset          # record a per-package version bump
 - Host → sandbox calls — `prefix.call({ export, args })` / `run({ code, call })` invoke exported handlers (`default.fetch`, named) with real typed arguments ✅
 - `sandbox.readExports()` — deploy-path declaration reader; non-serializable exports skipped and reported via `skippedExports` ✅
 - Warm instances — prefix runs reuse resident isolates and skip boot + prefix evaluation; a transparent cache, discarded on any fired limit, abort, or dispose ✅
-- Memory-bounded residency — `memoryBudgetMb` is an RSS mark for the runtime process: idle instances are evicted by `heapUsed × idleTime` and new warmth is refused above it, with no instance-count cap ✅
-- `sandbox.stats()` — active runs, queue depth, warm/idle counts, idle heap, budget/RSS, pressure latch, per-prefix counts, answered on a dedicated connection ✅
+- Memory-bounded residency — `memoryBudgetMb` is an RSS mark for the runtime process: idle instances are evicted by `memoryBytes × idleTime` and new warmth is refused above it, with no instance-count cap ✅
+- `sandbox.stats()` — active runs, queue depth, warm/idle counts, idle memory, budget/RSS, pressure latch, per-prefix counts, answered on a dedicated connection ✅
 - `@iso4/fetch` — rules-based origin + route allowlist, three-level middleware, DNS pinning, SSRF/redirect protection ✅
 
 ## How globals work

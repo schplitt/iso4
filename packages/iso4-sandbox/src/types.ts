@@ -674,7 +674,7 @@ export interface SandboxOptions {
    * cgroup's working set, Node host included, the number the container's
    * OOM killer acts on (where no cgroup exists, e.g. macOS, it falls back
    * to the runtime child's own RSS). At/above the mark it evicts idle warm
-   * instances by `heapUsed × idleTime^1.2` score (highest first) AND stops
+   * instances by `memoryBytes × idleTime^1.2` score (highest first) AND stops
    * pooling new instances — prefix runs without an idle instance execute
    * on cold one-off isolates — until usage falls back to 80 % of the mark
    * (hysteresis, so eviction doesn't flap). Reusing an already-warm
@@ -782,12 +782,13 @@ export interface SandboxStats {
    */
   idleInstances: number
   /**
-   * Summed heap of the idle instances in bytes, each measured after its
-   * last call — or, where the runtime's idle settle is switched on, after
-   * the collection a parked instance runs, which is the smaller and truer
-   * number (a busy instance's current heap is unknown mid-call).
+   * Summed memory of the idle instances in bytes (objects plus buffers, as
+   * {@link RunSuccess.memoryBytes}), each measured after its last call —
+   * or, where the runtime's idle settle is switched on, after the
+   * collection a parked instance runs, which is the smaller and truer
+   * number (a busy instance's current memory is unknown mid-call).
    */
-  idleHeapBytes: number
+  idleMemoryBytes: number
   /**
    * The memory mark the runtime sheds against, in bytes —
    * `memoryBudgetMb` as the runtime received it. 0 = watermarks disabled.
@@ -1411,11 +1412,17 @@ export interface CallSuccess {
   queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` of the isolate that served this call, measured after
-   * the call settled. Reported for prefix calls (warm instances);
-   * `undefined` for one-off `sandbox.run({ call })`.
+   * Memory the isolate holds after the call, in bytes: the JavaScript
+   * objects plus the buffers (ArrayBuffer, typed arrays, stream data).
+   * Measured without collecting garbage first, so it can include garbage,
+   * except when the heap ends over its memory line: then the runtime
+   * collects and reports the reading after that collection. It does not
+   * include compiled code or V8's own bookkeeping. `undefined` when the
+   * run was refused before it reached an isolate or its result was too
+   * large to send; `0` when no reading could be taken (the instance died
+   * or its warm-up failed).
    */
-  heapUsedBytes?: number
+  memoryBytes?: number
   /**
    * Present when the call registered background work with `waitUntil` —
    * see {@link RunSuccess.waitUntil}. Never rejects.
@@ -1614,12 +1621,17 @@ export interface RunSuccess {
    */
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` of the isolate that served this run, measured after the
-   * run settled. Present on a {@link CallResult} — warm instances keep their
-   * heap between calls, and this number feeds eviction. `undefined` for
-   * one-off `sandbox.run()` runs, whose isolate is disposed with the run.
+   * Memory the isolate holds after the run, in bytes: the JavaScript
+   * objects plus the buffers (ArrayBuffer, typed arrays, stream data).
+   * Measured without collecting garbage first, so it can include garbage,
+   * except when the heap ends over its memory line: then the runtime
+   * collects and reports the reading after that collection. It does not
+   * include compiled code or V8's own bookkeeping. `undefined` when the
+   * run was refused before it reached an isolate or its result was too
+   * large to send; `0` when no reading could be taken (the instance died
+   * or its warm-up failed).
    */
-  heapUsedBytes?: number
+  memoryBytes?: number
   /**
    * Present when the run registered background work with `waitUntil`:
    * the value in this result was delivered early, the work keeps running
@@ -1649,12 +1661,17 @@ export interface RunFailure {
   queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` of the isolate that served this run, measured after the
-   * run settled. Reported for prefix runs — warm instances keep their
-   * heap between calls, and this number feeds eviction. `undefined` for
-   * one-off `sandbox.run()` runs, whose isolate is disposed with the run.
+   * Memory the isolate holds after the run, in bytes: the JavaScript
+   * objects plus the buffers (ArrayBuffer, typed arrays, stream data).
+   * Measured without collecting garbage first, so it can include garbage,
+   * except when the heap ends over its memory line: then the runtime
+   * collects and reports the reading after that collection. It does not
+   * include compiled code or V8's own bookkeeping. `undefined` when the
+   * run was refused before it reached an isolate or its result was too
+   * large to send; `0` when no reading could be taken (the instance died
+   * or its warm-up failed).
    */
-  heapUsedBytes?: number
+  memoryBytes?: number
 }
 
 /**
