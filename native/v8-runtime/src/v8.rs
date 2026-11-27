@@ -163,23 +163,17 @@ struct NearHeapData {
 }
 
 // ── ArrayBuffer budget allocator ─────────────────────────────────────────────
-//
-// V8's `heap_limits` only caps the JS heap (strings, plain objects, closures).
-// TypedArray / ArrayBuffer backing stores are allocated through a separate
-// allocator interface and would otherwise bypass the cap entirely.  This
-// custom allocator tracks every backing-store byte and fires
-// `terminate_execution()` the moment the cumulative total exceeds the budget.
-//
-// The state is heap-allocated via `Arc` so it can be shared between the
-// allocator (which is registered in `CreateParams` *before* the isolate
-// exists) and the run context (which sets the `IsolateHandle` *after* the
-// isolate is created via the `OnceLock<IsolateHandle>` field).
+// Counts ArrayBuffer backing stores, which `heap_limits` does not see.
+
+/// The largest single buffer when uncapped: V8's 32 GiB CHECK on external
+/// memory changes aborts the process at 32 GiB.
+const UNCAPPED_MAX_BUFFER: usize = (32 << 30) - 1;
 
 struct BudgetAllocState {
-    /// Currently allocated ArrayBuffer bytes (may briefly exceed budget while
-    /// terminate_execution propagates to the next JS safepoint).
+    /// Allocated ArrayBuffer bytes. Only isolate boot (no handle yet) can push
+    /// it past `budget`; later requests that would are refused.
     used: AtomicUsize,
-    /// Hard cap in bytes.  Always > 0 when the allocator is active.
+    /// Hard line in bytes; `usize::MAX` when uncapped.
     budget: usize,
     /// Set once, immediately after `Isolate::new` returns.
     handle: OnceLock<v8::IsolateHandle>,
@@ -188,39 +182,67 @@ struct BudgetAllocState {
 }
 
 impl BudgetAllocState {
-    /// Called on every allocation path: if adding `n` bytes would exceed the
-    /// budget, fire termination.  We always service the allocation so V8 does
-    /// not crash — JS stops at the next safepoint.
+    fn new(hard_memory_mb: u32, reason: &Arc<ReasonCell>) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            budget: match hard_memory_mb {
+                0 => usize::MAX,
+                mb => (mb as usize).saturating_mul(1024 * 1024),
+            },
+            handle: OnceLock::new(),
+            reason: Arc::clone(reason),
+        }
+    }
+
+    /// Counts `n` bytes, or refuses them and terminates the run (never at boot).
+    /// Recheck with a self-built V8: a patch there could enforce this.
     #[inline]
-    fn check_and_maybe_terminate(&self, n: usize) {
-        let prev = self.used.fetch_add(n, Ordering::Relaxed);
-        if prev.saturating_add(n) > self.budget {
+    fn reserve(&self, n: usize) -> bool {
+        // One atomic read-modify-write: concurrent callers cannot both pass.
+        let booting = self.handle.get().is_none();
+        let counted = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(n)
+                    .filter(|&total| booting || total <= self.budget)
+            });
+        if counted.is_err() {
             if let Some(h) = self.handle.get() {
                 self.reason.set(TerminationReason::Memory);
                 h.terminate_execution();
             }
         }
+        counted.is_ok()
     }
 }
 
 /// Vtable functions must be `unsafe extern "C"` free functions.
 unsafe extern "C" fn budget_alloc_alloc(state: &BudgetAllocState, n: usize) -> *mut c_void {
-    if n == 0 {
+    if n == 0 || !state.reserve(n) {
         return std::ptr::null_mut();
     }
-    state.check_and_maybe_terminate(n);
-    Box::into_raw(vec![0u8; n].into_boxed_slice()) as *mut c_void
+    let p = std::alloc::Layout::array::<u8>(n).map_or(std::ptr::null_mut(), |l| {
+        // SAFETY: the layout has a non-zero size (n > 0).
+        unsafe { std::alloc::alloc_zeroed(l) }
+    });
+    if p.is_null() {
+        state.used.fetch_sub(n, Ordering::Relaxed);
+    }
+    p as *mut c_void
 }
 
 unsafe extern "C" fn budget_alloc_alloc_uninit(state: &BudgetAllocState, n: usize) -> *mut c_void {
-    if n == 0 {
+    if n == 0 || !state.reserve(n) {
         return std::ptr::null_mut();
     }
-    state.check_and_maybe_terminate(n);
-    let mut v: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(n);
-    // SAFETY: MaybeUninit<u8> requires no initialization.
-    v.set_len(n);
-    Box::into_raw(v.into_boxed_slice()) as *mut c_void
+    let p = std::alloc::Layout::array::<u8>(n).map_or(std::ptr::null_mut(), |l| {
+        // SAFETY: the layout has a non-zero size (n > 0).
+        unsafe { std::alloc::alloc(l) }
+    });
+    if p.is_null() {
+        state.used.fetch_sub(n, Ordering::Relaxed);
+    }
+    p as *mut c_void
 }
 
 unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_void, n: usize) {
@@ -228,29 +250,42 @@ unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_vo
         return;
     }
     state.used.fetch_sub(n, Ordering::Relaxed);
-    let slice = std::ptr::slice_from_raw_parts_mut(data as *mut u8, n);
-    drop(Box::from_raw(slice));
+    // SAFETY: V8 frees only what `allocate` returned for this same `n`, whose
+    // layout `Layout::array::<u8>(n)` equals `from_size_align(n, 1)`.
+    unsafe {
+        std::alloc::dealloc(
+            data as *mut u8,
+            std::alloc::Layout::from_size_align_unchecked(n, 1),
+        )
+    };
 }
 
 unsafe extern "C" fn budget_alloc_drop(state: *const BudgetAllocState) {
-    // Reconstruct + drop the Arc reference that was created via Arc::into_raw.
-    drop(Arc::from_raw(state));
+    // SAFETY: `state` is the one reference `budget_allocator` leaked with
+    // `Arc::into_raw`; the C++ destructor calls this exactly once.
+    drop(unsafe { Arc::from_raw(state) });
 }
 
-/// The allocator V8 uses for ArrayBuffer backing stores, so growth is charged
-/// against the run's memory budget.
-///
-/// There is deliberately no `reallocate` hook: V8 dropped
-/// `ArrayBuffer::Allocator::Reallocate` and `rusty_v8` removed the vtable slot
-/// with it. Resizes now run through `allocate` + copy + `free`, so every byte
-/// still passes `check_and_maybe_terminate` — the budget sees the new size
-/// before the old one is released, which is the conservative direction.
+/// No `reallocate` hook (V8 dropped it): a copy-resize is `allocate` + `free`.
 static BUDGET_ALLOC_VTABLE: v8::RustAllocatorVtable<BudgetAllocState> = v8::RustAllocatorVtable {
     allocate: budget_alloc_alloc,
     allocate_uninitialized: budget_alloc_alloc_uninit,
     free: budget_alloc_free,
     drop: budget_alloc_drop,
 };
+
+/// The isolate's allocator; it holds its own reference to `state`, dropped by
+/// `budget_alloc_drop` when V8 disposes it.
+fn budget_allocator(state: &Arc<BudgetAllocState>) -> v8::UniqueRef<v8::Allocator> {
+    // `MaxAllocationSize`: V8 throws a RangeError for a buffer length or
+    // `maxByteLength` above it. Recheck with a self-built V8 (abort instead).
+    let max = state.budget.min(UNCAPPED_MAX_BUFFER);
+    // SAFETY: the leaked reference matches the vtable's handle type and lives
+    // until `budget_alloc_drop`, which the allocator's destructor calls once.
+    unsafe {
+        crate::new_budget_allocator(Arc::into_raw(Arc::clone(state)), &BUDGET_ALLOC_VTABLE, max)
+    }
+}
 
 /// Near-heap-limit callback registered when `limits.hard_memory_mb > 0`.
 ///
@@ -1814,16 +1849,7 @@ fn run_module_inner(
     // ── ArrayBuffer budget allocator ──────────────────────────────────────────
     // Built before the isolate so we can pass it into CreateParams.
     // The IsolateHandle is set on the state right after Isolate::new returns.
-    let alloc_state: Option<Arc<BudgetAllocState>> = if limits.hard_memory_mb > 0 {
-        Some(Arc::new(BudgetAllocState {
-            used: AtomicUsize::new(0),
-            budget: limits.hard_memory_mb as usize * 1024 * 1024,
-            handle: OnceLock::new(),
-            reason: Arc::clone(&reason),
-        }))
-    } else {
-        None
-    };
+    let alloc_state = Arc::new(BudgetAllocState::new(limits.hard_memory_mb, &reason));
 
     let mut isolate = {
         let params = crate::snapshot::create_params();
@@ -1835,26 +1861,12 @@ fn run_module_inner(
             params
         };
         // Plug in the custom allocator to track ArrayBuffer/TypedArray memory.
-        let params = match &alloc_state {
-            Some(state) => {
-                // Arc::into_raw gives the allocator its own reference count.
-                // budget_alloc_drop reconstructs and drops it when V8 disposes.
-                let raw = Arc::into_raw(Arc::clone(state));
-                unsafe {
-                    params.array_buffer_allocator(v8::new_rust_allocator(raw, &BUDGET_ALLOC_VTABLE))
-                }
-            }
-            None => params,
-        };
-        v8::Isolate::new(params)
+        v8::Isolate::new(params.array_buffer_allocator(budget_allocator(&alloc_state)))
     };
 
-    // Wire the IsolateHandle into the allocator state now that the isolate
-    // exists.  Allocations made before this point (during isolate init) would
-    // have no handle to terminate, but none of those are user-code allocations.
-    if let Some(state) = &alloc_state {
-        state.handle.set(isolate.thread_safe_handle()).ok();
-    }
+    // From here on the allocator refuses over-budget requests; isolate boot
+    // before this point is never refused.
+    alloc_state.handle.set(isolate.thread_safe_handle()).ok();
     // V8's default assumes it owns the machine and collects lazily; wrong for
     // a container full of isolates (workerd flips the same switch).
     isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
@@ -4731,7 +4743,7 @@ pub struct InstanceCore {
     /// `used` counter deliberately accumulates across calls: the heap cap is
     /// per instance, not per call.
     #[allow(dead_code)]
-    alloc_state: Option<Arc<BudgetAllocState>>,
+    alloc_state: Arc<BudgetAllocState>,
     /// Owns the near-heap callback's data for the isolate's lifetime.
     #[allow(dead_code)]
     near_heap: Option<Box<NearHeapData>>,
@@ -4762,19 +4774,10 @@ fn new_capped_isolate(
     reason: &Arc<ReasonCell>,
 ) -> (
     v8::OwnedIsolate,
-    Option<Arc<BudgetAllocState>>,
+    Arc<BudgetAllocState>,
     Option<Box<NearHeapData>>,
 ) {
-    let alloc_state: Option<Arc<BudgetAllocState>> = if hard_memory_mb > 0 {
-        Some(Arc::new(BudgetAllocState {
-            used: AtomicUsize::new(0),
-            budget: hard_memory_mb as usize * 1024 * 1024,
-            handle: OnceLock::new(),
-            reason: Arc::clone(reason),
-        }))
-    } else {
-        None
-    };
+    let alloc_state = Arc::new(BudgetAllocState::new(hard_memory_mb, reason));
 
     let mut isolate = {
         let params = crate::snapshot::create_params();
@@ -4783,20 +4786,9 @@ fn new_capped_isolate(
         } else {
             params
         };
-        let params = match &alloc_state {
-            Some(state) => {
-                let raw = Arc::into_raw(Arc::clone(state));
-                unsafe {
-                    params.array_buffer_allocator(v8::new_rust_allocator(raw, &BUDGET_ALLOC_VTABLE))
-                }
-            }
-            None => params,
-        };
-        v8::Isolate::new(params)
+        v8::Isolate::new(params.array_buffer_allocator(budget_allocator(&alloc_state)))
     };
-    if let Some(state) = &alloc_state {
-        state.handle.set(isolate.thread_safe_handle()).ok();
-    }
+    alloc_state.handle.set(isolate.thread_safe_handle()).ok();
     // V8's default assumes it owns the machine and collects lazily; wrong for
     // a container full of isolates (workerd flips the same switch).
     isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
@@ -7095,6 +7087,7 @@ struct Watchdog {
 }
 
 /// The process-global watchdog, started on the first armed deadline.
+/// Recheck with a self-built V8: a patch there could enforce CPU exactly.
 fn watchdog() -> &'static Watchdog {
     static WATCHDOG: OnceLock<Watchdog> = OnceLock::new();
     static START: Once = Once::new();
@@ -10822,6 +10815,234 @@ mod tests {
             matches!(err, RunError::MemoryLimit),
             "expected MemoryLimit, got {err:?}"
         );
+    }
+
+    /// Run a classic script in a fresh context; `None` when it threw or was
+    /// terminated.
+    fn eval_in(isolate: &mut v8::OwnedIsolate, code: &str) -> Option<String> {
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        v8::tc_scope!(let tc, scope);
+        let src = v8::String::new(tc, code).unwrap();
+        let value = v8::Script::compile(tc, src, None)?.run(tc)?;
+        Some(value.to_rust_string_lossy(tc))
+    }
+
+    #[test]
+    fn budget_allocator_refuses_over_the_hard_line_without_counting() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (isolate, state, _near_heap) = new_capped_isolate(1, &reason);
+        let weak = Arc::downgrade(&state);
+        assert_eq!(state.budget, 1 << 20);
+        let base = state.used.load(Ordering::Relaxed);
+        let half = 512 * 1024;
+        unsafe {
+            let p = budget_alloc_alloc(&state, half);
+            assert!(!p.is_null());
+            assert_eq!(state.used.load(Ordering::Relaxed), base + half);
+            assert!(reason.get().is_none());
+            // Over the line, then V8's GC-and-retry asking again: both refused,
+            // nothing counted, the run marked once.
+            for _ in 0..2 {
+                assert!(budget_alloc_alloc(&state, 1 << 20).is_null());
+                assert!(budget_alloc_alloc_uninit(&state, 1 << 20).is_null());
+                assert_eq!(state.used.load(Ordering::Relaxed), base + half);
+                assert!(reason.get() == Some(TerminationReason::Memory));
+            }
+            assert!(budget_alloc_alloc(&state, usize::MAX).is_null());
+            assert!(budget_alloc_alloc(&state, 0).is_null());
+            budget_alloc_free(&state, std::ptr::null_mut(), 16);
+            budget_alloc_free(&state, std::ptr::null_mut(), 0);
+            assert_eq!(state.used.load(Ordering::Relaxed), base + half);
+            budget_alloc_free(&state, p, half);
+        }
+        assert_eq!(state.used.load(Ordering::Relaxed), base);
+        drop(isolate);
+        assert_eq!(
+            state.used.load(Ordering::Relaxed),
+            0,
+            "dispose frees every buffer"
+        );
+        drop(state);
+        assert!(
+            weak.upgrade().is_none(),
+            "V8's reference is dropped on dispose"
+        );
+    }
+
+    #[test]
+    fn budget_allocator_without_a_handle_counts_but_never_refuses() {
+        let reason = Arc::new(ReasonCell::new());
+        let state = BudgetAllocState::new(1, &reason);
+        unsafe {
+            let p = budget_alloc_alloc_uninit(&state, 2 << 20);
+            assert!(!p.is_null(), "no handle yet: not refused");
+            assert_eq!(state.used.load(Ordering::Relaxed), 2 << 20);
+            assert!(
+                budget_alloc_alloc(&state, usize::MAX).is_null(),
+                "the count cannot wrap"
+            );
+            assert_eq!(state.used.load(Ordering::Relaxed), 2 << 20);
+            budget_alloc_free(&state, p, 2 << 20);
+        }
+        assert_eq!(state.used.load(Ordering::Relaxed), 0);
+        assert!(reason.get().is_none());
+        assert_eq!(BudgetAllocState::new(0, &reason).budget, usize::MAX);
+        assert_eq!(
+            BudgetAllocState::new(u32::MAX, &reason).budget,
+            (u32::MAX as usize) << 20
+        );
+    }
+
+    #[test]
+    fn buffer_size_cap_is_the_hard_line_or_32_gib_minus_one() {
+        init_platform();
+        let probe = |limit: u64| {
+            format!(
+                "const fits = (o) => {{ try {{ o(); return 1 }} catch (e) {{ return e instanceof RangeError ? 0 : 'x' }} }};
+                [fits(() => new ArrayBuffer(8, {{ maxByteLength: {limit} }})),
+                 fits(() => new ArrayBuffer(8, {{ maxByteLength: {limit} + 1 }})),
+                 fits(() => new ArrayBuffer({limit} + 1)),
+                 fits(() => new Float64Array(10e9)),
+                 fits(() => new ArrayBuffer(2 ** 40))].join()"
+            )
+        };
+        for (mb, limit) in [
+            (1, 1u64 << 20),
+            (u32::MAX, (32u64 << 30) - 1),
+            (0, (32u64 << 30) - 1),
+        ] {
+            let reason = Arc::new(ReasonCell::new());
+            let (mut isolate, _, _) = new_capped_isolate(mb, &reason);
+            assert_eq!(
+                eval_in(&mut isolate, &probe(limit)).as_deref(),
+                Some("1,0,0,0,0"),
+                "memoryMb {mb}"
+            );
+            assert!(reason.get().is_none(), "a RangeError, not a termination");
+        }
+    }
+
+    #[test]
+    fn isolate_create_drop_loop_releases_the_allocator_state() {
+        init_platform();
+        for i in 0..200u32 {
+            let mb = if i % 2 == 0 { 0 } else { 16 };
+            let reason = Arc::new(ReasonCell::new());
+            let (mut isolate, state, near_heap) = new_capped_isolate(mb, &reason);
+            let weak = Arc::downgrade(&state);
+            eval_in(
+                &mut isolate,
+                "const keep = [];
+                 for (let i = 0; i < 4; i++) keep.push(new Uint8Array(1 << 20));
+                 try { new ArrayBuffer(2 ** 40) } catch {}
+                 for (let i = 0; i < 20; i++) keep.push(new Uint8Array(1 << 20));
+                 keep.length",
+            );
+            if mb > 0 {
+                assert!(
+                    reason.get() == Some(TerminationReason::Memory),
+                    "iteration {i}"
+                );
+            }
+            drop(isolate);
+            drop(near_heap);
+            assert_eq!(state.used.load(Ordering::Relaxed), 0, "iteration {i}");
+            drop(state);
+            assert!(weak.upgrade().is_none(), "iteration {i}");
+        }
+    }
+
+    #[test]
+    fn fixed_buffers_crossing_the_hard_line_are_memory_limit() {
+        let err = run_code(
+            "const a = new Uint8Array(20 << 20); const b = new Uint8Array(20 << 20); export default a.length + b.length",
+            "<test>",
+            Limits {
+                hard_memory_mb: 32,
+                wall_time_ms: 10_000,
+                cpu_time_ms: 10_000,
+                ..Default::default()
+            },
+        )
+        .map_err(|f| f.error)
+        .unwrap_err();
+        assert!(
+            matches!(err, RunError::MemoryLimit),
+            "expected MemoryLimit, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn huge_single_buffers_are_range_errors_capped_and_uncapped() {
+        for mb in [128, 0] {
+            for expr in [
+                "new ArrayBuffer(2 ** 40)",
+                "new Float64Array(10e9)",
+                "new ArrayBuffer(8, { maxByteLength: 2 ** 36 })",
+                "new ArrayBuffer(8).transfer(2 ** 40)",
+            ] {
+                let code = format!("let r; try {{ {expr}; r = 'ok' }} catch (e) {{ r = e.constructor.name }} export default r");
+                let limits = Limits {
+                    hard_memory_mb: mb,
+                    ..Default::default()
+                };
+                let out = run_code(&code, "<test>", limits)
+                    .unwrap_or_else(|f| panic!("{expr} @ {mb}: {:?}", f.error));
+                assert_eq!(
+                    get_default(&out).as_deref(),
+                    Some("RangeError"),
+                    "{expr} @ memoryMb {mb}"
+                );
+            }
+        }
+        for (mb, expr) in [
+            (128, "new ArrayBuffer(400 << 20)"),
+            (128, "new Uint8Array(400 << 20)"),
+            (128, "new ArrayBuffer(8, { maxByteLength: 400 << 20 })"),
+        ] {
+            let code = format!("let r; try {{ {expr}; r = 'ok' }} catch (e) {{ r = e.constructor.name }} export default r");
+            let limits = Limits {
+                hard_memory_mb: mb,
+                ..Default::default()
+            };
+            let out = run_code(&code, "<test>", limits)
+                .unwrap_or_else(|f| panic!("{expr}: {:?}", f.error));
+            assert_eq!(
+                get_default(&out).as_deref(),
+                Some("RangeError"),
+                "{expr} @ memoryMb {mb}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffers_within_the_cap_still_work() {
+        let code = "const r = new ArrayBuffer(8, { maxByteLength: 64 << 20 }); r.resize(32 << 20);
+            let over; try { r.resize((64 << 20) + 1) } catch (e) { over = e.constructor.name }
+            export default [r.byteLength, over, new ArrayBuffer(8).transfer(1 << 20).byteLength].join()";
+        let out = run_code(
+            code,
+            "<test>",
+            Limits {
+                hard_memory_mb: 128,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("33554432,RangeError,1048576")
+        );
+        let out = run_code(
+            "export default new Uint8Array(300 << 20).length",
+            "<test>",
+            Limits::default(),
+        )
+        .unwrap_or_else(|f| panic!("{:?}", f.error));
+        assert_eq!(get_default(&out).as_deref(), Some("314572800"));
     }
 
     #[test]
@@ -15464,8 +15685,8 @@ mod tests {
         init_platform();
         let result = create_instance_core(
             Some(PrefixSpec {
-                // ~64 MB backing store under an 8 MB cap.
-                code: "globalThis.hog = new Uint8Array(64 * 1024 * 1024)",
+                // 16 × 4 MB backing stores under an 8 MB cap: each fits, the total does not.
+                code: "globalThis.hog = []; for (let i = 0; i < 16; i++) hog.push(new Uint8Array(4 * 1024 * 1024))",
                 filename: "<prefix>",
                 globals: &[],
             }),
@@ -15480,6 +15701,30 @@ mod tests {
             "expected MemoryLimit, got {:?}",
             failure.error
         );
+    }
+
+    #[test]
+    fn warmup_single_buffer_above_the_cap_is_a_range_error() {
+        init_platform();
+        let result = create_instance_core(
+            Some(PrefixSpec {
+                code: "globalThis.hog = new Uint8Array(64 * 1024 * 1024)",
+                filename: "<prefix>",
+                globals: &[],
+            }),
+            &[],
+            8,
+        );
+        let Err(failure) = result else {
+            panic!("a buffer above the cap was handed out");
+        };
+        let RunError::RuntimeError(data) = &failure.error else {
+            panic!("expected a RangeError, got {:?}", failure.error);
+        };
+        assert_eq!(data.name, "RangeError");
+        let next = run_code("export default 1 + 1", "<test>", Limits::default())
+            .unwrap_or_else(|f| panic!("{:?}", f.error));
+        assert_eq!(get_default(&next).as_deref(), Some("2"));
     }
 
     /// Finding 6: prefix `console.log` output is delivered on the cold-start call's

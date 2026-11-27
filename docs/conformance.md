@@ -245,16 +245,17 @@ runs; uncaught, that is `ERR_HOST_BRIDGE`. Exports may still carry holes.
 
 ## Language and engine
 
-| API                                   |     | Notes                                                                                               |
-| ------------------------------------- | --- | --------------------------------------------------------------------------------------------------- |
-| ECMAScript built-ins                  | ✅  | whatever the embedded V8 provides, including `Temporal`, `Iterator` helpers, `AsyncDisposableStack` |
-| `eval` / `new Function`               | 🟡  | allowed while prefix code evaluates, `EvalError` from run code. `DESIGN.md` §7.4                    |
-| `Error.captureStackTrace`             | ✅  | V8 extension; `Error.stackTraceLimit` is 10                                                         |
-| `SharedArrayBuffer`                   | ❌  | deleted from the global object                                                                      |
-| `Atomics`                             | 🟡  | present and legal on plain `ArrayBuffer`s; `Atomics.wait` is disabled isolate-wide                  |
-| `WebAssembly`                         | ❌  | deleted from the global object; wasm codegen is additionally denied isolate-wide. `DESIGN.md` §7.5  |
-| `process` `Buffer` `require` `global` | ❌  | Node globals are not provided                                                                       |
-| `navigator` `self` `caches` `crypto`  | ❌  |                                                                                                     |
+| API                                   |     | Notes                                                                                                                                                                                                                             |
+| ------------------------------------- | --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ECMAScript built-ins                  | ✅  | whatever the embedded V8 provides, including `Temporal`, `Iterator` helpers, `AsyncDisposableStack`                                                                                                                               |
+| `eval` / `new Function`               | 🟡  | allowed while prefix code evaluates, `EvalError` from run code. `DESIGN.md` §7.4                                                                                                                                                  |
+| `Error.captureStackTrace`             | ✅  | V8 extension; `Error.stackTraceLimit` is 10                                                                                                                                                                                       |
+| `SharedArrayBuffer`                   | ❌  | deleted from the global object                                                                                                                                                                                                    |
+| `ArrayBuffer`                         | 🟡  | a length, `maxByteLength` or `transfer()` length above the hard memory line (32 GiB − 1 with `memoryMb: 0`) is a `RangeError`. Not counted against the line: memory committed by `resize()`, host stream chunks. `DESIGN.md` §4.1 |
+| `Atomics`                             | 🟡  | present and legal on plain `ArrayBuffer`s; `Atomics.wait` is disabled isolate-wide                                                                                                                                                |
+| `WebAssembly`                         | ❌  | deleted from the global object; wasm codegen is additionally denied isolate-wide. `DESIGN.md` §7.5                                                                                                                                |
+| `process` `Buffer` `require` `global` | ❌  | Node globals are not provided                                                                                                                                                                                                     |
+| `navigator` `self` `caches` `crypto`  | ❌  |                                                                                                                                                                                                                                   |
 
 **Code generation** is a prefix-stage capability on purpose: setup code
 may compile fast paths from strings (the zod pattern), and the moment per-run

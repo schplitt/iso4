@@ -65,6 +65,7 @@ iso4/                              ← workspace root
         warm.rs                    ← warm-instance registry
         snapshot.rs                ← build-time startup snapshot: create, boot, external refs
         clock_platform.cc          ← V8 platform whose wall clock is the isolate's frozen clock
+        budget_allocator.cc        ← ArrayBuffer allocator: rusty_v8's vtable + MaxAllocationSize cap
         policy.rs, rss.rs          ← eviction/pressure decisions + RSS reader
         ipc.rs, wire.rs, blob.rs   ← frames, payload codecs, V8 serialization
 ```
@@ -145,7 +146,8 @@ Toolchain:
   `.changeset/README.md` for the workflow.
 - **mise** pins the Node version (`mise.toml`).
 - **cargo** (Rust stable) for the V8 host binary under `native/v8-runtime/`.
-  `build.rs` also compiles `src/clock_platform.cc` against the vendored V8
+  `build.rs` also compiles `src/clock_platform.cc` and
+  `src/budget_allocator.cc` against the vendored V8
   headers and Chromium's libc++; on Linux that needs `clang++` (g++ cannot
   compile those headers).
 
