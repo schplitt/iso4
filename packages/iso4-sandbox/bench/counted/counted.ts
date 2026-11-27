@@ -49,12 +49,12 @@ function arrayCode(k: number, mb: number, keep: boolean): string {
     : `export function f() { return ${make}.length }`
 }
 
-// Per-instance PSS growth, and that growth minus the idle heap each instance reports.
-export function warmRows(idle: ProcReading, warm: ProcReading, idleHeapBytes: number, instances: number): CountedRow[] {
+// Per-instance PSS growth, and that growth minus the idle memory each instance reports.
+export function warmRows(idle: ProcReading, warm: ProcReading, idleMemoryBytes: number, instances: number): CountedRow[] {
   const pss = (warm.pssBytes - idle.pssBytes) / instances
   return [
     { name: 'warm.per_instance.pss_bytes', value: Math.round(pss), unit: 'bytes' },
-    { name: 'warm.per_instance.overhead_bytes', value: Math.round(pss - idleHeapBytes / instances), unit: 'bytes' },
+    { name: 'warm.per_instance.overhead_bytes', value: Math.round(pss - idleMemoryBytes / instances), unit: 'bytes' },
     { name: `warm.at${instances}.threads`, value: warm.threads, unit: 'count' },
   ]
 }
@@ -125,7 +125,7 @@ async function main(): Promise<void> {
       const at16 = readProc(pid())
       if (stats.warmInstances !== WARM_INSTANCES || stats.idleInstances !== WARM_INSTANCES)
         throw new Error(`[counted] expected ${WARM_INSTANCES} idle warm instances, got ${stats.idleInstances}/${stats.warmInstances}`)
-      return warmRows(idle, at16, stats.idleHeapBytes, WARM_INSTANCES)
+      return warmRows(idle, at16, stats.idleMemoryBytes, WARM_INSTANCES)
     })
   }
 
@@ -137,7 +137,7 @@ async function main(): Promise<void> {
       const stats = await sandbox.stats()
       if (stats.idleInstances !== 1)
         throw new Error(`[counted] expected 1 idle instance for the garbage reading, got ${stats.idleInstances}`)
-      return stats.idleHeapBytes
+      return stats.idleMemoryBytes
     })
   }
 

@@ -331,6 +331,7 @@ mod tests {
             Arc::clone(&recorder) as Arc<dyn Observer>,
             None,
         )
+        .0
         .unwrap();
         // The result keeps the capped buffers; the observer saw every line.
         assert_eq!(out.stdout, vec!["a".to_string()]);

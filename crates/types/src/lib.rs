@@ -412,11 +412,12 @@ pub struct RunSuccessPayload {
     pub cpu_time_ms: f64,
     /// One record per bridge call attempt, in attempt order.
     pub bridge_calls: Vec<BridgeCallRecord>,
-    /// `used_heap_size` of the isolate that served the run, measured after
-    /// the run settled. Present for prefix runs (warm instances —
-    /// feeds eviction scoring); absent for one-off runs, whose isolate
-    /// is already gone.
-    pub heap_used_bytes: Option<u64>,
+    /// Objects plus buffers the run's isolate holds after the run
+    /// (`used_heap_size + external_memory`), read without a GC first unless
+    /// the heap ended over its line (then after that collection). `None`:
+    /// refused before it ran, or result too large; `0`: no reading (instance
+    /// died or warm-up failed).
+    pub memory_bytes: Option<u64>,
     /// Post-Result flags: bit 0 = `waitUntil` background work is still
     /// running, bit 1 = outbound stream bodies are open. Nonzero means a
     /// final `RunComplete` frame follows this Result on the same
@@ -437,8 +438,8 @@ pub struct RunFailurePayload {
     pub cpu_time_ms: f64,
     /// One record per bridge call attempt, in attempt order.
     pub bridge_calls: Vec<BridgeCallRecord>,
-    /// See `RunSuccessPayload::heap_used_bytes`.
-    pub heap_used_bytes: Option<u64>,
+    /// See `RunSuccessPayload::memory_bytes`.
+    pub memory_bytes: Option<u64>,
 }
 
 impl RunFailurePayload {
@@ -452,7 +453,7 @@ impl RunFailurePayload {
             wall_time_ms: 0.0,
             cpu_time_ms: 0.0,
             bridge_calls: Vec::new(),
-            heap_used_bytes: None,
+            memory_bytes: None,
         }
     }
 }

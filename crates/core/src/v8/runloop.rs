@@ -29,8 +29,8 @@ use crate::v8::exceptions::{
 use crate::v8::globals::install_value_globals;
 use crate::v8::guard::{GuardTarget, InstanceGuard};
 use crate::v8::isolate::{
-    elapsed_ms, heap_check, heap_used, new_capped_isolate, LogBuffers, NearHeapData, ReasonCell,
-    TerminationReason,
+    elapsed_ms, heap_check, memory_reading, new_capped_isolate, LogBuffers, MemoryReading,
+    NearHeapData, ReasonCell, TerminationReason,
 };
 use crate::v8::modules::{
     extract_module_exports, install_resolver, module_resolver_callback, take_resolver,
@@ -153,9 +153,8 @@ pub struct GraceReport {
 pub struct EpilogueSpec {
     /// The run's wire id, echoed on the early Result and the RunComplete.
     pub run_id: u32,
-    /// Whether the early Result reports `heapUsedBytes` (prefix runs feed
-    /// eviction scoring; one-off runs do not).
-    pub report_heap: bool,
+    /// Whether the early Result reports `memoryBytes`.
+    pub report_memory: bool,
 }
 
 // ── Entry point ──────────────────────────────────────────────────────────────
@@ -192,12 +191,13 @@ pub fn execute(
         Arc::new(crate::link::NoopObserver),
         None,
     )
+    .0
 }
 
 /// `execute` with an explicit run I/O mode: the engine's one-off worker
 /// path. `token` is the run's table token (0 = allocate one internally);
 /// pass the token the run's handle carries, or mid-turn aborts never land.
-/// `epilogue` is `None` for hold mode.
+/// `epilogue` is `None` for hold mode. Also returns the run's memory bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_with_io(
     code: &str,
@@ -212,7 +212,7 @@ pub fn execute_with_io(
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
-) -> Result<Output, FailureOutput> {
+) -> (Result<Output, FailureOutput>, u64) {
     init_platform();
     run_module(
         code,
@@ -275,7 +275,7 @@ pub fn execute_with_prefix(
 ///
 /// When `call` is `Some`, the run's value is the called function's return
 /// value instead of the exports, resolved against the freshly evaluated
-/// module.
+/// module. Also returns the memory bytes read before the isolate drops.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_module(
     code: &str,
@@ -290,7 +290,7 @@ pub(super) fn run_module(
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
-) -> Result<Output, FailureOutput> {
+) -> (Result<Output, FailureOutput>, u64) {
     // The run clock, CPU budget, and bridge-call log live here (not inside
     // the inner function) so the final values can be stamped onto BOTH
     // result arms in one place — the inner function has many early-return
@@ -298,7 +298,7 @@ pub(super) fn run_module(
     let start = std::time::Instant::now();
     let cpu_budget = Arc::new(CpuBudget::new());
     let bridge_log: Arc<Mutex<BridgeCallLog>> = Arc::new(Mutex::new(BridgeCallLog::default()));
-    let mut result = run_module_inner(
+    let (mut result, memory_bytes) = run_module_inner(
         code,
         filename,
         limits,
@@ -330,7 +330,7 @@ pub(super) fn run_module(
             failure.bridge_calls = records;
         }
     }
-    result
+    (result, memory_bytes)
 }
 
 #[allow(clippy::too_many_arguments)] // internal; parameters mirror run_module + shared run state
@@ -355,7 +355,7 @@ fn run_module_inner(
     start: std::time::Instant,
     cpu_budget: Arc<CpuBudget>,
     bridge_log: Arc<Mutex<BridgeCallLog>>,
-) -> Result<Output, FailureOutput> {
+) -> (Result<Output, FailureOutput>, u64) {
     // One-off runs hold a single-entry run table for the run's life — the
     // same routing the warm instances use, so the native installs are
     // uniform across both paths.
@@ -428,20 +428,24 @@ fn run_module_inner(
     // cpu_budget.enter() is called immediately before module.evaluate() so
     // compilation and scope setup time is not charged against the CPU budget.
 
-    let context_global = {
+    let booted = {
         v8::scope!(let scope, &mut isolate);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
         // Setup runs with the guards already armed: a guard firing mid-setup
         // must report the timeout, not the step it interrupted.
-        crate::snapshot::boot_context(scope, &*run_table).map_err(|e| {
-            failure(
+        crate::snapshot::boot_context(scope, &*run_table).map(|()| v8::Global::new(scope, context))
+    };
+    let context_global = match booted {
+        Ok(context) => context,
+        Err(e) => {
+            let failed = failure(
                 termination_or(&reason, RunError::Internal(e)),
                 &unsafe { &*logs_ptr }.borrow(),
                 start,
-            )
-        })?;
-        v8::Global::new(scope, context)
+            );
+            return (Err(failed), memory_reading(&mut isolate).memory);
+        }
     };
 
     // Setup is done — hand over to the per-call phase shared with warm
@@ -451,7 +455,7 @@ fn run_module_inner(
     // One-off runs keep the slot table as a run-local: the context (and any
     // stub Function sandbox code stashed) dies with the isolate right after.
     let mut stub_slots = StubSlots::new();
-    let (result, _) = run_call_phase(
+    let (result, finish) = run_call_phase(
         &mut isolate,
         &context_global,
         RunEntry::Module { code, filename },
@@ -485,7 +489,18 @@ fn run_module_inner(
     // and the per-thread table pointer never dangles past the Box.
     close_run_streams(streams_ptr);
     close_out_streams(out_streams_ptr, "run ended");
-    result
+    // A run whose early Result went out ends with RunComplete: nothing reports this.
+    let early =
+        matches!(&result, Ok(o) if o.background.as_ref().is_some_and(|b| b.early_result_sent));
+    let memory_bytes = match (early, finish) {
+        (true, _) => 0,
+        (false, finish) => {
+            finish
+                .unwrap_or_else(|| memory_reading(&mut isolate))
+                .memory
+        }
+    };
+    (result, memory_bytes)
 }
 
 // ── Run I/O ──────────────────────────────────────────────────────────────────
@@ -674,8 +689,8 @@ pub(super) struct RunState {
     pub(super) parked_at: std::time::Instant,
     /// Set while a turn for this run executes on the thread.
     pub(super) turn_entered: Option<std::time::Instant>,
-    /// The end-of-turn heap reading of the turn that finished the run.
-    pub(super) finish_heap: Option<u64>,
+    /// The end-of-turn memory reading of the turn that finished the run.
+    pub(super) finish_memory: Option<MemoryReading>,
 }
 
 /// Post-Result bookkeeping: the `waitUntil` grace part (the dissolved
@@ -893,7 +908,7 @@ fn run_call_phase(
     stub_slots: &mut StubSlots,
     guard: &InstanceGuard,
     mut ctx: CallPhaseCtx<'_>,
-) -> (Result<Output, FailureOutput>, Option<u64>) {
+) -> (Result<Output, FailureOutput>, Option<MemoryReading>) {
     let (mut rs, start_outcome) = begin_call(isolate, context, entry, stub_slots, guard, &mut ctx);
     if let ScanOutcome::Finished(result) = start_outcome {
         return stamp_wall(&rs, *result);
@@ -967,13 +982,13 @@ fn run_call_phase(
 fn stamp_wall(
     rs: &RunState,
     mut result: Result<Output, FailureOutput>,
-) -> (Result<Output, FailureOutput>, Option<u64>) {
+) -> (Result<Output, FailureOutput>, Option<MemoryReading>) {
     let wall = counted_wall_ms(rs);
     match &mut result {
         Ok(output) => output.wall_time_ms = wall,
         Err(f) => f.wall_time_ms = wall,
     }
-    (result, rs.finish_heap)
+    (result, rs.finish_memory)
 }
 
 /// Build the run's state and execute its start turn: install this call's
@@ -1022,7 +1037,7 @@ pub(super) fn begin_call(
         counted: Duration::ZERO,
         parked_at: ctx.start,
         turn_entered: Some(ctx.start),
-        finish_heap: None,
+        finish_memory: None,
     };
     let start_outcome = start_turn(isolate, context, entry, stub_slots, ctx, &facts, &mut rs);
     rs.cpu_budget.leave();
@@ -1079,11 +1094,11 @@ pub(super) fn end_turn(
         return outcome;
     };
     if !over {
-        rs.finish_heap = matches!(outcome, ScanOutcome::Finished(_)).then_some(used);
+        rs.finish_memory = matches!(outcome, ScanOutcome::Finished(_)).then_some(used);
         return outcome;
     }
     facts.reason.set(TerminationReason::Memory);
-    rs.finish_heap = Some(used);
+    rs.finish_memory = Some(used);
     match (&rs.phase, outcome) {
         // The Result already went out: end the tail the way a guard kill does.
         (RunPhase::Grace(_), ScanOutcome::Continue) => finished(Ok(finish_killed_grace(facts, rs))),
@@ -1996,7 +2011,7 @@ pub(super) fn build_output_and_maybe_grace(
     let heap = heap_check(scope, facts.reason);
     if let Some((used, true)) = heap {
         facts.reason.set(TerminationReason::Memory);
-        rs.finish_heap = Some(used);
+        rs.finish_memory = Some(used);
         return finished(Err(rs.fail(RunError::MemoryLimit)));
     }
 
@@ -2026,9 +2041,10 @@ pub(super) fn build_output_and_maybe_grace(
 
     let early_result_sent = match (rs.epilogue, &rs.link) {
         (Some(spec), Some(link)) => {
-            let heap_used_bytes = spec
-                .report_heap
-                .then(|| heap.map_or_else(|| heap_used(scope), |(used, _)| used));
+            let memory_bytes = spec.report_memory.then(|| {
+                heap.map_or_else(|| memory_reading(scope), |(read, _)| read)
+                    .memory
+            });
             let completion = types::RunCompletion::Success(types::RunSuccessPayload {
                 exports: output.exports.clone(),
                 skipped_exports: output.skipped_exports.clone(),
@@ -2038,7 +2054,7 @@ pub(super) fn build_output_and_maybe_grace(
                 wall_time_ms: output.wall_time_ms,
                 cpu_time_ms: run_cpu_ms,
                 bridge_calls: run_records,
-                heap_used_bytes,
+                memory_bytes,
                 background_flags: (u8::from(has_grace)) | (u8::from(has_streams) << 1),
             });
             match link.send(Addr::Run(spec.run_id), Outbound::Result { completion }) {
@@ -2383,9 +2399,12 @@ pub struct CallOutcome {
     /// clean completions (including ordinary uncaught exceptions) leave the
     /// instance reusable.
     pub tainted: bool,
-    /// `used_heap_size` after the call — reported on the Result frame and
-    /// the input to eviction scoring.
-    pub heap_used_bytes: u64,
+    /// Objects plus buffers after the call (`MemoryReading::memory`):
+    /// reported on the Result frame, eviction scoring and idle stats.
+    pub memory_bytes: u64,
+    /// Temporary, heap only (`used_heap_size`): the soft line and admission
+    /// still compare it until one memory limit (plan 18.14 item 2).
+    pub heap_only_bytes: u64,
     /// True only for a cold start whose prefix failed deterministically:
     /// the store marks the prefix broken and the result says `prefix_stage`.
     pub prefix_failed: bool,
@@ -2482,7 +2501,7 @@ pub fn run_call_on_core(
         let scope = &mut v8::ContextScope::new(scope, context);
         install_prefix_bridge_placeholders(scope, prefix_globals, imports)
     };
-    let (mut result, finish_heap) = match placeholder_result {
+    let (mut result, finish_memory) = match placeholder_result {
         Err(error) => (
             Err(failure(
                 termination_or(&core.reason, error),
@@ -2571,10 +2590,12 @@ pub fn run_call_on_core(
     // Nothing may carry an unconsumed terminate into the next call.
     core.isolate.cancel_terminate_execution();
 
+    let finish = finish_memory.unwrap_or_else(|| memory_reading(&mut core.isolate));
     CallOutcome {
         result,
         tainted,
-        heap_used_bytes: finish_heap.unwrap_or_else(|| heap_used(&mut core.isolate)),
+        memory_bytes: finish.memory,
+        heap_only_bytes: finish.heap,
         prefix_failed: false,
     }
 }

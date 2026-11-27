@@ -747,26 +747,43 @@ pub(crate) fn idle_settle_after() -> Option<Duration> {
     }
 }
 
-pub(super) fn heap_used(isolate: &mut v8::Isolate) -> u64 {
-    isolate.get_heap_statistics().used_heap_size() as u64
+/// One statistics read: `used_heap_size` and the reported memory, objects
+/// plus buffers (`used_heap_size + external_memory`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MemoryReading {
+    pub heap: u64,
+    pub memory: u64,
 }
 
-/// `used_heap_size` after JS and whether its run fails (`None`: uncapped).
-/// Over the line, V8's low-memory collection decides, so garbage passes.
-pub(super) fn heap_check(isolate: &mut v8::Isolate, reason: &ReasonCell) -> Option<(u64, bool)> {
+pub(super) fn memory_reading(isolate: &mut v8::Isolate) -> MemoryReading {
+    let stats = isolate.get_heap_statistics();
+    let heap = stats.used_heap_size() as u64;
+    MemoryReading {
+        heap,
+        memory: heap + stats.external_memory() as u64,
+    }
+}
+
+/// The reading after JS and whether its run fails (`None`: uncapped); the
+/// line is checked against `heap`. Over it, V8's low-memory collection
+/// decides, so garbage passes.
+pub(super) fn heap_check(
+    isolate: &mut v8::Isolate,
+    reason: &ReasonCell,
+) -> Option<(MemoryReading, bool)> {
     let line = isolate.get_slot::<HeapLine>()?.0;
-    let used = heap_used(isolate);
-    if used <= line {
-        return Some((used, false));
+    let read = memory_reading(isolate);
+    if read.heap <= line {
+        return Some((read, false));
     }
     // Collecting promotes live young objects to the old generation; past 1.5
     // lines the callback's one raise (2 lines) might not hold them: V8 aborts.
-    if used > line + line / 2 {
-        return Some((used, true));
+    if read.heap > line + line / 2 {
+        return Some((read, true));
     }
     isolate.low_memory_notification();
-    let used = heap_used(isolate);
-    Some((used, reason.get().is_some() || used > line))
+    let read = memory_reading(isolate);
+    Some((read, reason.get().is_some() || read.heap > line))
 }
 
 /// One full collection when an instance goes idle — V8's own memory reducer
@@ -994,10 +1011,10 @@ mod tests {
                 .unwrap();
         }
         let line = 128 << 20;
-        let before = heap_used(&mut core.isolate);
+        let before = memory_reading(&mut core.isolate).heap;
         assert!(before > line, "the setup must end over the line: {before}");
         let (after, over) = heap_check(&mut core.isolate, &core.reason).unwrap();
-        assert!(!over && after <= line, "{before} -> {after}");
+        assert!(!over && after.heap <= line, "{before} -> {}", after.heap);
         assert!(core.reason.get().is_none());
     }
 
@@ -1267,9 +1284,83 @@ mod tests {
         let outcome = bump(&mut core, Limits::default());
         assert!(outcome.result.is_ok());
         assert!(
-            outcome.heap_used_bytes > 0,
+            outcome.memory_bytes > 0 && outcome.heap_only_bytes > 0,
             "a live isolate has a non-empty heap"
         );
+    }
+
+    const MB16: u64 = 16 << 20;
+
+    #[test]
+    fn memory_reading_is_heap_plus_external() {
+        let mut core = counter_core();
+        {
+            v8::scope!(let scope, &mut core.isolate);
+            let context = v8::Local::new(scope, &core.context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let src = v8::String::new(scope, "globalThis.held = new Uint8Array(16 << 20)").unwrap();
+            v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+        }
+        let read = memory_reading(&mut core.isolate);
+        assert!(read.heap > 0);
+        assert!(read.memory >= read.heap + MB16, "{read:?}");
+    }
+
+    #[test]
+    fn a_warm_call_holding_a_buffer_reports_it() {
+        init_platform();
+        let mut core = create_instance_core(
+            PrefixSpec {
+                code: "const kept = []\n\
+                       export function hold() { kept.push(new Uint8Array(16 << 20)); return 1 }",
+                filename: "<prefix>",
+                globals: &[],
+            },
+            &[],
+            0,
+            crate::v8::OomRunLabel::NONE,
+        )
+        .expect("prefix warms up");
+        let outcome = run_call_on_core(
+            &mut core,
+            &[],
+            Limits::default(),
+            &[],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            &call_spec("hold", &[]),
+        );
+        assert!(outcome.result.is_ok());
+        assert!(outcome.memory_bytes >= MB16, "{}", outcome.memory_bytes);
+        assert!(
+            outcome.heap_only_bytes < MB16,
+            "buffers stay out of the heap-only value"
+        );
+    }
+
+    #[test]
+    fn a_one_off_run_reports_its_memory() {
+        init_platform();
+        let (result, memory_bytes) = crate::v8::execute_with_io(
+            "globalThis.held = new Uint8Array(16 << 20)\nexport default held.length",
+            None,
+            Limits::default(),
+            &[],
+            &[],
+            RunIo::None,
+            0,
+            Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+            Arc::new(crate::link::NoopObserver),
+            None,
+        );
+        assert!(result.is_ok());
+        assert!(memory_bytes >= MB16, "{memory_bytes}");
     }
 
     #[test]

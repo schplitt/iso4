@@ -48,7 +48,7 @@ describe('counted /proc parser', () => {
 })
 
 describe('counted warm rows', () => {
-  test('divides PSS growth by the instance count and subtracts the idle heap per instance', () => {
+  test('divides PSS growth by the instance count and subtracts the idle memory per instance', () => {
     const idle = { privateBytes: 0, pssBytes: 10_000_000, threads: 11 }
     const warm = { privateBytes: 0, pssBytes: 226_000_005, threads: 27 }
     expect(warmRows(idle, warm, 148_000_000, 16)).toEqual([

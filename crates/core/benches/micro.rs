@@ -467,7 +467,7 @@ fn bench_policy(c: &mut Criterion) {
         let mut rand = prng(0xEC1C_7100 + count as u32);
         let idle: Vec<VictimFact> = (0..count)
             .map(|_| VictimFact {
-                heap_used_bytes: (rand() * 128.0 * 1024.0 * 1024.0) as u64,
+                memory_bytes: (rand() * 128.0 * 1024.0 * 1024.0) as u64,
                 last_used: now - Duration::from_micros((rand() * 60_000_000.0) as u64),
             })
             .collect();
