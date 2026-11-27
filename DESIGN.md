@@ -1936,7 +1936,15 @@ alias. Preparing an id the sandbox still holds, with the same hash and
 the same heap lines, returns another handle to the same prefix and
 compiles nothing. The client counts handles per id; each handle's
 `dispose()` gives up one, and the last one sends `DisposePrefix` and
-resolves when the runtime answers that the prefix is dropped. A `prepare()`
+resolves when the runtime answers that the prefix is dropped. Before that,
+`dispose({ mode })` ends the handle's own calls: those not sent yet
+reject with `ERR_PREFIX_DISPOSED` (queued for a slot or a connection at
+once, still serializing once the arguments have been read); those running
+finish (`'graceful'`, the default) or get a hard `Terminate` like a fired
+`hardAbortSignal` (`'abort'`), which also cuts the `waitUntil` work of
+calls that already returned. A
+later `dispose({ mode: 'abort' })` on a gracefully disposed handle still
+aborts what runs. Node only; the wire is unchanged. A `prepare()`
 of an id whose dispose is still unanswered waits for that answer first.
 When the connection ends before the answer, the dispose is sent once more,
 only while the sandbox is still alive; a `Precompile` that still meets the old prefix is

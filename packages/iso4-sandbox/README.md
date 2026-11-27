@@ -72,6 +72,20 @@ another handle to the same prefix; the runtime drops it when the last handle
 is disposed. Other code or other memory limits under a held id throw
 `ERR_PREFIX_ID_TAKEN`.
 
+`prefix.dispose()` ends the calls of that handle only. Calls not sent to
+the runtime yet reject with `ERR_PREFIX_DISPOSED`: one queued for a slot or
+a connection at once, one still serializing its arguments once they have
+been read. Calls already running finish, or, with `mode: 'abort'`, are
+hard-aborted as if their `hardAbortSignal` fired and resolve with
+`status: 'aborted'` (`reason` is the `ERR_PREFIX_DISPOSED` error); the
+`waitUntil` work of calls that already returned is cut too. `dispose()`
+does not wait for running calls; `await using` disposes gracefully.
+
+```ts
+await prefix.dispose() // graceful: running calls finish
+await prefix.dispose({ mode: 'abort' }) // also stops this handle's running calls
+```
+
 > `sandbox.prepare()` is the current name. The former name,
 > `sandbox.precompile()`, remains as a deprecated alias with identical
 > behavior and will be removed in a future major.
