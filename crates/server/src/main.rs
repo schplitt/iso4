@@ -67,11 +67,6 @@ fn main() {
         }
     };
 
-    if let Err(e) = process::write_pid_file(&socket_path) {
-        iso4_core::log!("[iso4-v8] {e}");
-        std::process::exit(1);
-    }
-
     // No pre-bind cleanup: the host hands this process a fresh path inside a
     // per-sandbox private directory, so a file already at it means two
     // children were given the same path. Deleting it would hide that bug;
