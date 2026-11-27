@@ -323,21 +323,38 @@ The **hard** line is enforced by:
 - A custom `v8::Allocator` tracking external `ArrayBuffer` bytes against the
   same budget. Without this, `new ArrayBuffer(2**30)` bypasses heap_limits.
   It checks before it hands memory out: a request that would cross the line
-  is refused (nothing allocated, nothing counted) and the run terminates with
-  `ERR_MEMORY_LIMIT`. Isolate boot, before the run's handle exists, is never
-  refused. The allocator is installed with `memoryMb: 0` too, with no budget.
+  is refused (nothing allocated, nothing counted). V8 collects and retries
+  first, so dead buffers normally do not end a run. A refusal its retries do
+  not resolve ends the run with `ERR_MEMORY_LIMIT` at once: V8's last-resort
+  collection invokes the near-heap-limit callback. The outstanding-refusal
+  check below only decides paths without that retry. Isolate boot, before
+  the run's handle exists, is never refused. The
+  allocator is installed with `memoryMb: 0` too, with no budget.
 - The same allocator's `MaxAllocationSize`: the hard line in bytes, or
   32 GiB − 1 uncapped. V8 checks it before allocating, so one buffer length,
   `maxByteLength` or `transfer()` length above it is a catchable `RangeError`
   in the guest, not a termination. Without it, a single request of 32 GiB or
   more (`new ArrayBuffer(2**40)`, `new Float64Array(10e9)`) hits V8's fatal
   external-memory CHECK and aborts the child, with or without a cap.
-  Not counted against the line today: memory committed by `resize()` of a
-  resizable buffer, which bypasses the allocator (counting it comes with the
-  next change). Host stream chunks delivered to the guest as `Uint8Array`s
-  are not counted either; the child allocates them outside the allocator, as
-  before. Both checks, and the CPU watchdog, are to be rechecked with a
-  self-built V8, where a patch inside V8 could enforce them exactly.
+- The memory check: V8's external-memory total (every buffer's backing
+  store: fixed, `resize()` commits, host stream chunks) against the same
+  line, plus any refusal still outstanding. Above the line it first runs
+  one full GC, so dead buffers normally do not end a run, and ends the run
+  with `ERR_MEMORY_LIMIT` only if the total is still above it; once a
+  termination reason is set it runs no GC. It runs on the isolate thread at
+  these points: every ~10 ms while a turn executes (the watchdog requests an
+  interrupt), right after a refusal, whenever the run loop scans a run's
+  state (every turn that does not already fail, and sometimes mid-turn),
+  after result serialization (which runs guest getters) and before the
+  result is built, and after prefix evaluation. Over the line at
+  a turn end, the instance is treated as after any hard-line crossing. On
+  the normal path it costs one read of V8's total and a compare. Mid-run it
+  is polled, so a run can overshoot by what the guest can write within one
+  10 ms interval: measured one-off at `memoryMb: 128`, typically 30 to 50 MB
+  above the line, about 140 MB in the worst run seen. The allocator
+  refusal, the size cap, the memory check and the CPU watchdog are to be
+  rechecked with a self-built V8, where a patch inside V8 could enforce
+  them exactly.
 - `add_near_heap_limit_callback` converts OOM into a clean
   `terminate_execution` instead of a Rust-process abort.
 
@@ -347,13 +364,37 @@ line is checked in the registry when a run completes — the heap figure is
 already read there — and fails nothing: an instance above it at two
 consecutive completions is marked dead (no new joins, dropped when its
 in-flight runs finish), and a completion below the line clears the count.
+The heap figure is the JS heap plus V8's external total, so ArrayBuffer
+memory, resized buffers and stream chunks included, counts toward the soft
+line; when it is over the line it is taken after one GC, so garbage never
+retires an instance.
 That is the difference between a prefix that accumulates memory across reuse
 being *replaced* and it eventually killing a run. workerd's two-line model
 (`IsolateLimitEnforcer::exitJs` condemns, `hasExcessivelyExceededHeapLimit`
-kills); iso4's soft line needs no forced collection because every isolate
-runs at `MemoryPressureLevel::Moderate` — V8's default assumes it owns the
-machine and collects lazily, which is wrong in a container full of isolates
-(workerd throws the same switch at startup).
+kills); iso4's soft line forces only the one GC above. Like workerd, the runtime
+sets `--noincremental-marking`, so a major GC runs only as one atomic pause
+at the allocation limit and garbage can stay in the heap longer; large warm
+heaps get more and longer GC pauses (lower total CPU, higher p99 latency). It also
+sends every isolate `MemoryPressureLevel::Moderate` once at creation: that
+frees caches and empties the isolate group's shared memory pools, starts no
+collection, and V8 resets the level at once.
+
+Under that flag V8 15.2 starts no incremental marking when ArrayBuffer
+memory grows, and collects for it only once the heap limit is reached, so
+dead buffers would pile up (an uncapped loop reached 2.4 GB). The allocator
+copies workerd's rule from its V8 patch (`HandleExternalMemoryInterrupt`):
+the base is its counted bytes at the last full GC, lowered whenever the
+count drops below it; once the count passes the base by 64 MiB, or by half
+the hard line if that is smaller (at least 4 MiB), it requests an interrupt
+and the isolate thread runs a full GC. Every guard collection uses V8's
+critical memory-pressure path (`MemoryPressureNotification(kCritical)`, the
+cheapest full collection the API offers), which may run two collections and
+also releases caches and the isolate group's shared page pool. The memory
+check above applies the
+same rule to V8's external total, which also sees `resize()` memory. One
+request of each kind is pending at a time. Both run on every isolate,
+`memoryMb: 0` too (with no line the check never terminates). A live buffer
+set costs one GC per 64 MiB of growth, not one per allocation.
 
 The near-heap conversion only holds for gradual growth. A heap allocation
 that crosses the cap in one step (a flattened 300 MB string, a huge
@@ -2491,7 +2532,8 @@ snapshot (active runs, queue depth, warm/idle instance counts, summed idle
 heap, the mark and the signal it acts on (`budgetBytes`/`rssBytes`) and
 the shedding latch (`underPressure`), per-prefix counts) over a
 **dedicated control connection** outside the run pool, so it answers
-precisely when everything is saturated. `used_heap_size` is reported on
+precisely when everything is saturated. `used_heap_size` plus V8's external
+(ArrayBuffer) total is reported on
 every `PrefixRun` Result frame (`heapUsedBytes`) and feeds the
 `heapUsed × idleTime^1.2` victim scoring — age superlinear because a fat
 instance may be an infrequently called one that is genuinely in use, while

@@ -231,10 +231,10 @@ pub struct RunSuccessPayload {
     pub cpu_time_ms: f64,
     /// One record per bridge call attempt, in attempt order.
     pub bridge_calls: Vec<BridgeCallRecord>,
-    /// `used_heap_size` of the isolate that served the run, measured after
-    /// the run settled. Present for prefix runs (warm instances —
-    /// feeds eviction scoring); absent for one-off runs, whose isolate
-    /// is already gone.
+    /// `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
+    /// that served the run, measured after the run settled. Present for
+    /// prefix runs (warm instances — feeds eviction scoring); absent for
+    /// one-off runs, whose isolate is already gone.
     pub heap_used_bytes: Option<u64>,
     /// Post-Result flags: bit 0 = `waitUntil` background work is still
     /// running, bit 1 = outbound stream bodies are open. Nonzero means a
