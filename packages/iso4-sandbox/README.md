@@ -263,15 +263,15 @@ const sandbox = await createSandbox({
 })
 ```
 
-`memoryMb` means two different things depending on whether the isolate is
-reused.
+`memoryMb` counts objects and buffers together (the V8 heap plus
+`ArrayBuffer` memory, the `memoryBytes` figure). It means two different things
+depending on whether the isolate is reused.
 
-**On a prefix**, the number is the retirement line: an instance whose heap sits
+**On a prefix**, the number is the retirement line: an instance whose memory sits
 above it when two runs in a row finish takes no new runs and drops once the
 runs it is already serving complete. Nothing fails. The terminating line sits a
 headroom band above it (`round(sqrt(8 × memoryMb))` MB, so 128 → 160); crossing
-_that_ kills the run and fails its co-residents, and only a runaway allocation
-gets there. The band is what lets a grown instance be replaced instead of
+_that_ at the end of a step kills the run and fails its co-residents. The band is what lets a grown instance be replaced instead of
 killing a run at the number — an optimization for reuse.
 
 ```ts
@@ -279,9 +279,10 @@ await sandbox.prepare({ id: 'big', code, memoryMb: { soft: 96, hard: 256 } }) //
 await sandbox.prepare({ id: 'strict', code, memoryMb: { hard: 128 } }) // terminate at 128, never retire
 ```
 
-**On a one-off `run()`**, a run that holds more than `memoryMb` when V8
-collects, or when one of its turns ends, fails with `ERR_MEMORY_LIMIT`; an
-allocation in flight may complete past it first. A fresh isolate is never
+**On a one-off `run()`**, a run that holds more than `memoryMb` when one of its
+steps ends fails with `ERR_MEMORY_LIMIT`. Within one step a run can go past
+it (objects and buffers are guarded separately mid-step, and an allocation in
+flight may finish); it is caught at the latest when the step ends. A fresh isolate is never
 reused, so there is nothing to retire and no band. It takes a plain number for
 the same reason: a soft line would be inert. A single allocation far past the
 limit (a huge array or string built in one step) can still end the runtime

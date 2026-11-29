@@ -392,10 +392,10 @@ describe('two heap lines (#169)', () => {
     return a.length
   }`
 
-  /// Retains V8-heap objects across calls, so the instance's
-  /// `used_heap_size` grows the way a leaking prefix's does. Number arrays,
-  /// not `ArrayBuffer`s (those are external, outside `used_heap_size`) and
-  /// not `repeat()` strings (V8 does not materialise those eagerly): one
+  /// Retains V8-heap objects across calls, so the instance's memory grows
+  /// the way a leaking prefix's does. Objects on purpose: buffers count
+  /// toward the same lines too (see 'one limit' below). Number arrays, not
+  /// `repeat()` strings (V8 does not materialise those eagerly): one
   /// 128K-element array of smis is ~1 MB of heap.
   const LEAK = `let n = 0
 const kept = []
@@ -515,6 +515,121 @@ export function grow(mb) {
     await expect(
       sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER, memoryMb: { soft: 32, hard: 0 } }),
     ).rejects.toThrow(/write memoryMb: 0 for uncapped/)
+  })
+})
+
+describe('one limit: objects plus buffers together', () => {
+  /// `obj` MB of flat string plus `buf` MB of `Uint8Array`, both held in
+  /// place of the last ones (doubling from 5 MB: `obj` is 0, 5, 10, 20 or 40).
+  const hold = (obj: number, buf: number): string => `
+    globalThis.keep = null
+    let s = ''
+    if (${obj} > 0) {
+      s = 'x'.repeat(5 * 1024 * 1024)
+      while (s.length < ${obj} * 1024 * 1024) s = s + s
+      s.charCodeAt(s.length - 1)
+    }
+    globalThis.keep = [s, new Uint8Array(${buf} * 1024 * 1024)]`
+  const LIMITS = { wallTimeMs: 20_000, cpuTimeMs: 20_000 }
+
+  test('a one-off fails holding objects plus buffers over memoryMb, each alone passes', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    const run = (code: string) => sandbox.run({ code, limits: { memoryMb: 64, ...LIMITS } })
+
+    expect((await run(hold(40, 0))).ok).toBe(true)
+    expect((await run(hold(0, 40))).ok).toBe(true)
+    const both = await run(hold(40, 40))
+    expect(both).toMatchObject({ ok: false, status: 'failed', error: { code: 'ERR_MEMORY_LIMIT' } })
+  })
+
+  test('a prefix between the lines in total succeeds and retires; over the hard line it fails', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // memoryMb 64: soft 64, hard 64 + round(sqrt(8 × 64)) = 87. The first
+    // call on an instance allocates ~72 MB and every call ends holding it.
+    await using between = await sandbox.prepare({
+      id: crypto.randomUUID(),
+      code: `let n = 0
+export function hold() { if (!globalThis.keep) { ${hold(40, 32)} } return ++n }`,
+      memoryMb: 64,
+    })
+    // Over the soft line, under the hard one: nobody fails, and `n` resets
+    // to 1 once two finishes in a row retired the instance.
+    const seen: number[] = []
+    for (let i = 0; i < 3; i++) {
+      const r = await between.call({ export: 'hold', limits: LIMITS })
+      expect(r.ok).toBe(true)
+      if (r.ok)
+        seen.push(r.value as number)
+    }
+    expect(seen).toEqual([1, 2, 1])
+
+    // ~96 MB in total, each part under 87.
+    await using over = await sandbox.prepare({
+      id: crypto.randomUUID(),
+      code: `export function hold() { ${hold(40, 56)}; return 1 }`,
+      memoryMb: 64,
+    })
+    const blown = await over.call({ export: 'hold', limits: LIMITS })
+    expect(blown).toMatchObject({ ok: false, status: 'failed', error: { code: 'ERR_MEMORY_LIMIT' } })
+  })
+
+  test('a one-off ending over the hard line in dropped buffers passes after the hard-line collection', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // 60 MB of buffers and 40 MB of objects, all dropped: ~100 MB at the
+    // turn's end against 64, nearly all garbage.
+    const r = await sandbox.run({
+      code: `let bufs = [new Uint8Array(30 << 20), new Uint8Array(30 << 20)]
+${hold(40, 0)}
+bufs = null
+globalThis.keep = null
+export default 1`,
+      limits: { memoryMb: 64, ...LIMITS },
+    })
+    expect(r.ok).toBe(true)
+  })
+
+  test('a warm call that drops a buffer each time is never failed or retired for it', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // memoryMb 32: soft 32, hard 48. Each call drops 10 MB of buffer.
+    await using prefix = await sandbox.prepare({
+      id: crypto.randomUUID(),
+      code: `let n = 0
+export function churn() { new Uint8Array(10 << 20).fill(1); return ++n }`,
+      memoryMb: 32,
+    })
+    const seen: number[] = []
+    for (let i = 0; i < 12; i++) {
+      const r = await prefix.call({ export: 'churn', limits: LIMITS })
+      expect(r).toMatchObject({ ok: true })
+      expect(r.memoryBytes).toBeTypeOf('number')
+      expect(r.memoryBytes).toBeLessThanOrEqual(32 * 1024 * 1024)
+      if (r.ok)
+        seen.push(r.value as number)
+    }
+    expect(seen).toEqual(Array.from({ length: 12 }, (_, i) => i + 1))
+  })
+
+  test('a resized buffer counts at its new size against memoryMb', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    const grown = (mb: number) => sandbox.run({
+      code: `${hold(40, 0)}
+globalThis.grown = new ArrayBuffer(1 << 20, { maxByteLength: 256 << 20 })
+grown.resize(${mb} << 20)
+export default grown.byteLength`,
+      limits: { memoryMb: 64, ...LIMITS },
+    })
+    expect((await grown(20)).ok).toBe(true)
+    const r = await grown(40)
+    expect(r).toMatchObject({ ok: false, status: 'failed', error: { code: 'ERR_MEMORY_LIMIT' } })
+  })
+
+  test('an uncapped run holding large buffers passes', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    const r = await sandbox.run({
+      code: `${hold(40, 128)}\nexport default 1`,
+      limits: { memoryMb: 0, ...LIMITS },
+    })
+    expect(r.ok).toBe(true)
   })
 })
 
