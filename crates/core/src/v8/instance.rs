@@ -14,7 +14,8 @@ use crate::types;
 use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog};
 use crate::v8::guard::GuardTarget;
 use crate::v8::isolate::{
-    elapsed_ms, idle_settle_after, memory_reading, settle_heap, LogBuffers, TerminationReason,
+    elapsed_ms, finish_reading, idle_settle_after, memory_reading, set_soft_line, settle_heap,
+    LogBuffers, TerminationReason,
 };
 use crate::v8::runloop::{
     begin_call, boundary_close, boundary_deadline, conclude_grace_wall, counted_wall_ms,
@@ -73,15 +74,11 @@ fn conclude_run(
     run_table.runs.borrow_mut().remove(&live.rs.token);
     // Between turns: nothing may carry an unconsumed terminate into later work.
     isolate.cancel_terminate_execution();
-    let finish = live
-        .rs
-        .finish_memory
-        .unwrap_or_else(|| memory_reading(isolate));
+    let (finish, tainted) = finish_reading(isolate, live.rs.finish_memory, tainted);
     let outcome = CallOutcome {
         result,
         tainted,
         memory_bytes: finish.memory,
-        heap_only_bytes: finish.heap,
         prefix_failed: false,
     };
     finish_job(&mut live.job, live.rs.link.take(), outcome);
@@ -132,7 +129,6 @@ pub(crate) fn dead_instance_outcome() -> CallOutcome {
         }),
         tainted: true,
         memory_bytes: 0,
-        heap_only_bytes: 0,
         prefix_failed: false,
     }
 }
@@ -470,7 +466,9 @@ pub fn serve_instance(
     first: Box<CallJob>,
     events: &crossbeam_channel::Receiver<RoutedEvent>,
     load: &InstanceLoad,
+    soft_memory_mb: u32,
 ) {
+    set_soft_line(&mut core.isolate, soft_memory_mb);
     let mut live: Vec<LiveRun> = Vec::new();
     let mut deadlines = DeadlineHeap::new();
     let mut retired = false;
@@ -936,7 +934,6 @@ fn taint_sweep(
             )),
             tainted: true,
             memory_bytes: 0,
-            heap_only_bytes: 0,
             prefix_failed: false,
         };
         let link = job.io.link();

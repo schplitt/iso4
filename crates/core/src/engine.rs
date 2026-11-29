@@ -750,7 +750,6 @@ impl Engine {
                             att.id,
                             outcome.tainted,
                             outcome.memory_bytes,
-                            outcome.heap_only_bytes,
                             wall_time_ms,
                             cpu_time_ms,
                             prefix_alive,

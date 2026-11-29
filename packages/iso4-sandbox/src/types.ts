@@ -16,16 +16,22 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 /**
- * The two heap lines a REUSED isolate is held to, when the managed default
+ * The two memory lines a REUSED isolate is held to, when the managed default
  * is not what you want. One-off `run()` isolates are never reused and take a
  * plain `memoryMb` number, with no headroom band.
  *
- * - `hard` **terminates**: V8's heap cap. A run that crosses it fails with
- *   `ERR_MEMORY_LIMIT`, the instance is reset, and its co-resident runs fail
- *   with `ERR_INSTANCE_RESET`. A single allocation can briefly pass the line
- *   before that happens. This is the ceiling the container reserves against
- *   its admission line.
- * - `soft` **retires**: a warm instance whose heap sits above it at two
+ * Both lines measure one number: objects plus buffers together (the V8 heap
+ * plus external `ArrayBuffer` memory, as in `memoryBytes`).
+ *
+ * - `hard` **fails**: a run holding more than it when one of its steps ends
+ *   (after a collection) fails with `ERR_MEMORY_LIMIT`, the instance is
+ *   reset, and its co-resident runs fail with `ERR_INSTANCE_RESET`. A run
+ *   whose objects alone are far over it (1.5 times) fails at once, without
+ *   a collection. Within one step a run can go past the line (objects and
+ *   buffers are guarded separately mid-step, and an allocation in flight
+ *   may finish); it is caught at the latest when the step ends. This is the
+ *   ceiling the container reserves against its admission line.
+ * - `soft` **retires**: a warm instance whose memory sits above it at two
  *   consecutive finishes takes no further runs and is dropped once the runs
  *   it is already serving complete. No run fails and nothing is terminated —
  *   it is how a prefix that accumulates memory across reuse gets replaced
@@ -58,11 +64,14 @@ export interface MemoryLimit {
  */
 export interface OneOffResourceLimits extends ResourceLimits {
   /**
-   * Hard cap on this run's isolate memory, in megabytes — V8 heap plus
-   * external `ArrayBuffer`s. A run that holds more than this when V8
-   * collects, or when one of its turns ends, fails with `ERR_MEMORY_LIMIT`;
-   * an allocation in flight may complete past it first, and a heap that ends
-   * far over it fails even if most of that is garbage.
+   * Hard cap on this run's isolate memory, in megabytes — objects and
+   * buffers together (V8 heap plus external `ArrayBuffer`s). A run that
+   * holds more than this when one of its steps ends (after a collection)
+   * fails with `ERR_MEMORY_LIMIT`; a run whose objects alone are far over
+   * it (1.5 times) fails at once, without a collection, even if most of
+   * them are garbage. Within one step a run can go past the cap (objects
+   * and buffers are guarded separately mid-step, and an allocation in
+   * flight may finish); it is caught at the latest when the step ends.
    *
    * A one-off always gets a fresh isolate, so — unlike a prefix's reused
    * instances — there is nothing to retire and no headroom band. A plain number only, for the
@@ -636,8 +645,9 @@ export interface SandboxOptions {
   maxQueuedRuns?: number
 
   /**
-   * Default hard cap on memory each isolate can use, in megabytes. Covers
-   * the V8 heap and all external `ArrayBuffer` allocations; also determines
+   * Default cap on memory each isolate can use, in megabytes: objects and
+   * buffers together (the V8 heap plus all external `ArrayBuffer`
+   * allocations), checked when each step of a run ends. Also determines
    * the BridgeResponse frame read cap (the sandbox cannot receive a
    * response larger than its own memory budget).
    *
@@ -653,7 +663,9 @@ export interface SandboxOptions {
    * is the retirement line, and the terminating cap sits a headroom band
    * above it (`+sqrt(8 × n)` MB, so `128` terminates at 160). An instance
    * over the number at two consecutive finishes is retired without failing
-   * anything; only a runaway allocation reaches the terminating cap. Pass a
+   * anything; a run that ends a step over the terminating cap fails. Within
+   * one step a run can go past either line; it is caught at the latest when
+   * the step ends. Pass a
    * {@link MemoryLimit} to set the two lines yourself, or `{ hard }` alone
    * for a single terminating cap and no retirement.
    *
@@ -991,8 +1003,9 @@ export interface PrecompileOptions<
   code: string
 
   /**
-   * Cap on isolate memory for THIS prefix, in megabytes — V8 heap plus
-   * external `ArrayBuffer`s, baked into every instance serving it (e.g.
+   * Cap on isolate memory for THIS prefix, in megabytes — objects and
+   * buffers together (V8 heap plus external `ArrayBuffer`s; the soft line
+   * retires, the hard line fails), baked into every instance serving it (e.g.
    * 256 MB edge functions beside 32 MB codemode functions in one sandbox).
    * Per-prefix and per-one-off are the only granularities: a per-run value
    * on a warm instance stays impossible — the cap is fixed at isolate
@@ -1415,8 +1428,9 @@ export interface CallSuccess {
    * Memory the isolate holds after the call, in bytes: the JavaScript
    * objects plus the buffers (ArrayBuffer, typed arrays, stream data).
    * Measured without collecting garbage first, so it can include garbage,
-   * except when the heap ends over its memory line: then the runtime
-   * collects and reports the reading after that collection. It does not
+   * except in two cases where the runtime collects first and reports the
+   * reading after that collection: the run ended over the hard line, or a
+   * warm call ended over the soft line because of buffers. It does not
    * include compiled code or V8's own bookkeeping. `undefined` when the
    * run was refused before it reached an isolate or its result was too
    * large to send; `0` when no reading could be taken (the instance died
@@ -1624,8 +1638,9 @@ export interface RunSuccess {
    * Memory the isolate holds after the run, in bytes: the JavaScript
    * objects plus the buffers (ArrayBuffer, typed arrays, stream data).
    * Measured without collecting garbage first, so it can include garbage,
-   * except when the heap ends over its memory line: then the runtime
-   * collects and reports the reading after that collection. It does not
+   * except in two cases where the runtime collects first and reports the
+   * reading after that collection: the run ended over the hard line, or a
+   * warm call ended over the soft line because of buffers. It does not
    * include compiled code or V8's own bookkeeping. `undefined` when the
    * run was refused before it reached an isolate or its result was too
    * large to send; `0` when no reading could be taken (the instance died
@@ -1664,8 +1679,9 @@ export interface RunFailure {
    * Memory the isolate holds after the run, in bytes: the JavaScript
    * objects plus the buffers (ArrayBuffer, typed arrays, stream data).
    * Measured without collecting garbage first, so it can include garbage,
-   * except when the heap ends over its memory line: then the runtime
-   * collects and reports the reading after that collection. It does not
+   * except in two cases where the runtime collects first and reports the
+   * reading after that collection: the run ended over the hard line, or a
+   * warm call ended over the soft line because of buffers. It does not
    * include compiled code or V8's own bookkeeping. `undefined` when the
    * run was refused before it reached an isolate or its result was too
    * large to send; `0` when no reading could be taken (the instance died

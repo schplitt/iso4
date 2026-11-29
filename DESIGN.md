@@ -275,7 +275,7 @@ Every call to `runtime.run(opts)`:
 
 ```ts
 {
-  memoryMb: 64,                   // V8 heap + ArrayBuffer budget combined
+  memoryMb: 64,                   // objects plus buffers: V8 heap + ArrayBuffers, one limit
   cpuTimeMs: 100,                 // CPU actually burned (no awaits, no contention)
   wallTimeMs: 30_000,             // Caps own logic time: execution + async waits (to arrival)
   maxExportBytes: 16 * 1024 * 1024,
@@ -308,6 +308,9 @@ outside it: the heap cap is fixed per prefix (`prepare({ memoryMb })`), see
 below.
 
 **Memory** is two lines for a REUSED instance, one for a one-off (#169).
+Both lines measure one number, objects plus buffers together
+(`used_heap_size + external_memory`, the `memoryBytes` figure): the soft
+line retires, the hard line fails.
 
 On a prefix, `memoryMb` is the **soft** line and the terminating cap sits a
 headroom band above it — `round(sqrt(8 × memoryMb))` MB, so 128 terminates at
@@ -326,11 +329,14 @@ The **hard** line is enforced by:
 - `add_near_heap_limit_callback`, which in most cases ends the executing run
   with `ERR_MEMORY_LIMIT` at the old generation's own limit, a little under
   the hard line. Some allocations still abort the child (below).
-- An end-of-turn heap check for what the callback cannot see (below).
+- An end-of-turn memory check, objects plus buffers, for what the callback
+  and the allocator cannot see (below). The first two guards act separately
+  and V8 lets an allocation in flight finish, so within one turn an isolate
+  can go past the line; it is caught at the latest when the turn ends.
 
 Crossing it terminates, taints and fails co-residents with
 `ERR_INSTANCE_RESET`, so only a runaway allocation gets there. The **soft**
-line is checked in the registry when a run completes — the heap figure is
+line is checked in the registry when a run completes — the memory figure is
 already read there — and fails nothing: an instance above it at two
 consecutive completions is marked dead (no new joins, dropped when its
 in-flight runs finish), and a completion below the line clears the count.
@@ -340,14 +346,21 @@ being *replaced* and it eventually killing a run. workerd's two-line model
 kills). Every isolate gets one `MemoryPressureLevel::Moderate` notification at
 creation, as workerd sends. In this V8 that starts one memory-reducing
 incremental marking, and the level does not persist. So the soft line reads
-the heap as V8 last left it (raw `used_heap_size`), which can include garbage.
+memory as V8 last left it (raw `used_heap_size + external_memory`), which can
+include garbage.
 The soft line itself never collects, by ruling: V8 schedules its own
 collections (`v8-isolate.h` says of its explicit GC request that it is "not
 to enforce a garbage collection schedule" and "has strong negative impact on
 the garbage collection performance"), and Cloudflare's model is to evict
 isolates that go over the limit, not to collect them back under it. One
 case reads a collected heap: a finish over the hard line, where the hard
-check below has already collected once.
+check below has already collected once. The exception is buffers: V8
+collects object garbage on its own but does not reliably collect dropped
+buffer memory (measured: 160 MB of dropped buffers stayed counted). So when buffers are what put a warm call over
+the soft line (its objects alone are under it), the runtime collects once at
+the end of the call and counts again. Measured before this: `memoryMb: 32`
+with a 10 MB buffer dropped per call failed every fifth call (every 17th at
+128).
 
 V8 keeps two parts of its heap: a young generation for new objects and an old
 generation for objects that survived a collection. The hard line is split
@@ -373,22 +386,25 @@ check for collections that free too little. The callback:
 
 V8 does not size-check a large object allocated in the young generation when
 the allocation succeeds without a collection. So a flattened string can land
-past the cap with no callback at all. The runtime therefore reads
-`used_heap_size` at the end of every turn, before an early Result goes out,
-and after prefix evaluation (the shape of workerd's
-`IsolateLimitEnforcer::exitJs`). The check reads the V8 heap only;
-`ArrayBuffer` bytes are the allocator's budget.
+past the cap with no callback at all, and the heap limit and the allocator
+budget each hold only their own part to the line. The runtime therefore reads `used_heap_size +
+external_memory` (objects plus buffers) at the end of every turn, before an
+early Result goes out, and after prefix evaluation (the shape of workerd's
+`IsolateLimitEnforcer::exitJs`; isolated-vm checks the same sum after a
+collection).
 
 - Under the hard line, nothing happens.
-- Over it, `used_heap_size` still counts dead objects, so the runtime runs V8's
+- Over it, both parts still count dead objects and dropped buffers, so the runtime runs V8's
   low-memory collection (`LowMemoryNotification`, two to seven full rounds).
-  The run fails if the callback fired during it or if the heap is still over
-  the line. Otherwise it goes on. Measured in the failing case, live data at
+  The run fails if the callback fired during it or if objects plus buffers
+  are still over the line. Otherwise it goes on. Measured in the failing case, live data at
   1.25 hard lines, release build, one machine: about 10 ms at 128 MB, 40 ms at
   300 MB, 0.2 s at 1024 MB.
-- Over 1.5 hard lines, the run fails without collecting, even if the heap is
-  garbage. A collection moves live young objects into the old generation, and
-  that much could exceed the callback's one raise and abort the child.
+- With the heap alone over 1.5 hard lines, the run fails without collecting,
+  even if the heap is garbage. A collection moves live young objects into the
+  old generation, and that much could exceed the callback's one raise and
+  abort the child. This shortcut reads the heap only: a dropped buffer stays
+  in `external_memory` until a collection, so buffers always get one first.
 
 The check and its collection run after the turn's guard is cleared. They count
 as wall time, not CPU time, so a finishing turn can report `wallTimeMs` above
@@ -1788,6 +1804,17 @@ To be resolved as we build, not blocking the start:
   the `Result`** frame, capped per stream by `limits.maxStdoutBytes` /
   `limits.maxStderrBytes`. Caps are per call, also on a warm instance.
   `console.*` written by *prefix* code is covered in §13.2.1.
+
+- **A call joins a warm instance by CPU only, never by memory.** Open, not
+  investigated. A second instance of a prefix opens when CPU demand exceeds
+  what the live ones absorb (`policy::should_spawn`). Memory plays no part,
+  so calls that wait on I/O and hold data all join one instance: ten calls
+  holding 15 MB each are 150 MB against one `memoryMb`, though each alone
+  is fine. The only reaction comes afterwards (soft line: retire after two
+  finishes; hard line: the run fails). Cloudflare also sends every request
+  of a Worker on a machine to one isolate and replaces it when over the
+  limit; whether it diverts requests before that is not public. Candidate:
+  do not join an instance already over its soft line when another may open.
 
 - **Prefix store LRU cap.** Still open, still unimplemented: prepared
   prefixes (source + declared shape) live in the Rust process's memory,
@@ -3411,7 +3438,7 @@ behavior.
   the limit once, to at least twice the hard line, so the allocation in
   flight completes (a large string flatten needs a block the size of the
   heap; with less room V8 aborts the child and every run in it), and an
-  end-of-turn heap check fails a run that leaves the heap over its line.
+  end-of-turn check fails a run that leaves objects plus buffers over its line.
   The overshoot is not small: up to the raise (one more hard line or so;
   past it the child aborts), or a young large object of up to about 1 GB
   (not measured) at any cap, held until its turn ends. Not built yet, part

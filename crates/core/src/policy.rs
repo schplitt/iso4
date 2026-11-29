@@ -235,6 +235,7 @@ pub struct SpawnFacts {
 /// target. Unknown CPU (nothing completed yet) spawns: today's
 /// one-instance-per-run behavior until data exists, so a compute-heavy
 /// prefix is never serialized by a wrong guess.
+/// Gap: memory is not a signal here, see DESIGN.md §10 ("joins by CPU only").
 pub fn should_spawn(f: &SpawnFacts) -> bool {
     if f.live_instances >= f.cores {
         return false;

@@ -414,7 +414,8 @@ pub struct RunSuccessPayload {
     pub bridge_calls: Vec<BridgeCallRecord>,
     /// Objects plus buffers the run's isolate holds after the run
     /// (`used_heap_size + external_memory`), read without a GC first unless
-    /// the heap ended over its line (then after that collection). `None`:
+    /// it ended over the hard line, or a warm call over the soft line because
+    /// of buffers (then after that collection). `None`:
     /// refused before it ran, or result too large; `0`: no reading (instance
     /// died or warm-up failed).
     pub memory_bytes: Option<u64>,
