@@ -575,17 +575,32 @@ export function hold() { if (!globalThis.keep) { ${hold(40, 32)} } return ++n }`
 
   test('a one-off ending over the hard line in dropped buffers passes after the hard-line collection', async () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
-    // 60 MB of buffers and 40 MB of objects, all dropped: ~100 MB at the
-    // turn's end against 64, nearly all garbage.
+    // 60 MB of buffers, then 40 MB of objects, each dropped before the next:
+    // ~100 MB at the turn's end against 64, nearly all garbage. Live memory
+    // stays under the line, so a check mid-step only collects.
     const r = await sandbox.run({
       code: `let bufs = [new Uint8Array(30 << 20), new Uint8Array(30 << 20)]
-${hold(40, 0)}
 bufs = null
+${hold(40, 0)}
 globalThis.keep = null
 export default 1`,
       limits: { memoryMb: 64, ...LIMITS },
     })
     expect(r.ok).toBe(true)
+  })
+
+  test('a one-off holding live memory over the hard line mid-step fails', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // 60 MB of buffers and 40 MB of objects alive, then a spin only the
+    // memory check can end (the CPU limit would be another code).
+    const r = await sandbox.run({
+      code: `let bufs = [new Uint8Array(30 << 20), new Uint8Array(30 << 20)]
+${hold(40, 0)}
+for (;;) bufs[0][0]++
+export default 1`,
+      limits: { memoryMb: 64, wallTimeMs: 10_000, cpuTimeMs: 5_000 },
+    })
+    expect(r).toMatchObject({ ok: false, status: 'failed', error: { code: 'ERR_MEMORY_LIMIT' } })
   })
 
   test('a warm call that drops a buffer each time is never failed or retired for it', async () => {
@@ -613,7 +628,7 @@ export function churn() { new Uint8Array(10 << 20).fill(1); return ++n }`,
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
     const grown = (mb: number) => sandbox.run({
       code: `${hold(40, 0)}
-globalThis.grown = new ArrayBuffer(1 << 20, { maxByteLength: 256 << 20 })
+globalThis.grown = new ArrayBuffer(1 << 20, { maxByteLength: 64 << 20 })
 grown.resize(${mb} << 20)
 export default grown.byteLength`,
       limits: { memoryMb: 64, ...LIMITS },
@@ -630,6 +645,41 @@ export default grown.byteLength`,
       limits: { memoryMb: 0, ...LIMITS },
     })
     expect(r.ok).toBe(true)
+  })
+
+  test('a 40 GiB buffer is a catchable RangeError, not a dead child', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // Used to abort the child: V8's CHECK on a 32 GiB external change. Now
+    // above the size cap: the hard line, or 32 GiB - 1 uncapped.
+    const code = `let r = 'none'
+try { globalThis.b = new ArrayBuffer(40 * 1024 ** 3); r = 'ok' } catch (e) { r = e.name }
+export default r`
+    for (const memoryMb of [128, 0]) {
+      const r = await sandbox.run({ code, limits: { memoryMb, ...LIMITS } })
+      expect(r).toMatchObject({ ok: true, exports: { default: 'RangeError' } })
+    }
+    const after = await sandbox.run({ code: 'export default 2', limits: LIMITS })
+    expect(after.ok).toBe(true)
+  })
+
+  test('a resizable buffer grown in one step is stopped while the step runs', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // memoryMb 128: hard 160. Growth bypasses the allocator; it used to pass.
+    await using prefix = await sandbox.prepare({
+      id: crypto.randomUUID(),
+      code: `export function grow() {
+  globalThis.keep = new Uint8Array(100 << 20)
+  let ab = new ArrayBuffer(1 << 20, { maxByteLength: 150 << 20 })
+  ab.resize(150 << 20)
+  const u = new Uint8Array(ab)
+  for (let i = 0; i < u.length; i++) u[i] = 1
+  ab = null
+  return u.length
+}`,
+      memoryMb: 128,
+    })
+    const r = await prefix.call({ export: 'grow', limits: LIMITS })
+    expect(r).toMatchObject({ ok: false, status: 'failed', error: { code: 'ERR_MEMORY_LIMIT' } })
   })
 })
 

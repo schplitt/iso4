@@ -41,6 +41,15 @@ mod native {
     // No OOM handlers either, for the same two reasons.
     pub(crate) unsafe fn set_oom_error_handler(_: &mut ::v8::Isolate, _: &crate::v8::OomRecord) {}
     pub(crate) fn set_fatal_callbacks() {}
+
+    // The snapshot boots no guest code: rusty_v8's allocator, uncapped.
+    pub(crate) unsafe fn new_budget_allocator<T: Send + Sync + 'static>(
+        handle: *const T,
+        vtable: &'static ::v8::RustAllocatorVtable<T>,
+        _max: *const usize,
+    ) -> ::v8::UniqueRef<::v8::Allocator> {
+        unsafe { ::v8::new_rust_allocator(handle, vtable) }
+    }
 }
 
 fn main() {
@@ -64,6 +73,7 @@ fn compile_cpp() {
         .std("c++20")
         .file("src/clock_platform.cc")
         .file("src/oom_handler.cc")
+        .file("src/budget_allocator.cc")
         .flag("-nostdinc++")
         .include(vendor.join("buildtools/third_party/libc++"))
         .include(vendor.join("third_party/libc++/src/include"))
