@@ -268,7 +268,9 @@ runs, not only when it ends. Live memory over the hard line in the middle of
 a step ends the run with `ERR_MEMORY_LIMIT` when a check lands, even if the
 step drops it before it ends. Before, only the end of the step counted. So a
 short overshoot passes or fails depending on timing. Dropped memory alone
-does not fail a run: the check collects first. `DESIGN.md` §4.1
+does not fail a run: the check collects first. For a new buffer, what is
+left of the line is the line minus the buffers held and the objects as of
+the last full collection. `DESIGN.md` §4.1
 
 ---
 
