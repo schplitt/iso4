@@ -756,8 +756,8 @@ answered by the held-id rules above.
 
 The limits travel as two blocks: `HeapLimits` (`memoryMb`, `hardMemoryMb`)
 on `Run` and `Precompile`, `RunLimits` (the other eight) on `Run` and
-`PrefixRun`. A prefix's heap cap is set once at `Precompile`; a `PrefixRun`
-cannot change it. Every field is `Optional<u32>`. The client sends only the limits the caller
+`PrefixRun`. A prefix's memory lines (objects plus buffers) are set once at
+`Precompile`; a `PrefixRun` cannot change them. Every field is `Optional<u32>`. The client sends only the limits the caller
 explicitly set; the runtime fills any absent field from its own defaults (it
 owns the default safety posture — the numbers below live in
 `crates/types/src/lib.rs` as the source of truth). An **absent** field
@@ -767,7 +767,7 @@ distinct from absent.
 | Field                | Encoding        | Default  | Notes                                                                                                                                                |
 | -------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `memoryMb`           | `Optional<u32>` | `128`    | `HeapLimits`. The **soft line** — the retirement trigger, not a kill. Zero = no soft line (and, with `hardMemoryMb` absent, no cap at all).          |
-| `hardMemoryMb`       | `Optional<u32>` | derived  | `HeapLimits`. The **hard line** — V8's terminating heap cap. Absent = derived from `memoryMb` (see below). Zero = uncapped.                          |
+| `hardMemoryMb`       | `Optional<u32>` | derived  | `HeapLimits`. The **hard line** — the terminating memory line, objects plus buffers. Absent = derived from `memoryMb` (see below). Zero = uncapped.  |
 | `cpuTimeMs`          | `Optional<u32>` | `5000`   | Zero = no limit.                                                                                                                                     |
 | `wallTimeMs`         | `Optional<u32>` | `30000`  | Caps the run's own logic time (the result's `wallTimeMs`): execution + async waits, each counted to its answer's arrival. Zero = no limit.           |
 | `maxExportBytes`     | `Optional<u32>` | `16 MiB` | Max byte length of the exports value blob. Zero = no limit. Violation → `ERR_EXPORT_TOO_LARGE`.                                                      |
