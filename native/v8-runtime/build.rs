@@ -50,7 +50,7 @@ fn new_platform() -> ::v8::UniqueRef<::v8::Platform> {
 unsafe fn new_budget_allocator<T: Send + Sync + 'static>(
     handle: *const T,
     vtable: &'static ::v8::RustAllocatorVtable<T>,
-    _max: usize,
+    _max: *const usize,
 ) -> ::v8::UniqueRef<::v8::Allocator> {
     ::v8::new_rust_allocator(handle, vtable)
 }

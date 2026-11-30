@@ -29,7 +29,7 @@ export interface CallSuccess {
   cpuTimeMs: number;
   queueWaitMs?: number;
   bridgeCalls: BridgeCallEntry[];
-  heapUsedBytes?: number;
+  memoryBytes?: number;
   waitUntil?: Promise<WaitUntilResult>;
 }
 export interface CallTarget {
@@ -131,7 +131,7 @@ export interface RunFailure {
   cpuTimeMs: number;
   queueWaitMs?: number;
   bridgeCalls: BridgeCallEntry[];
-  heapUsedBytes?: number;
+  memoryBytes?: number;
 }
 export interface RunOptions {
   code: string;
@@ -154,7 +154,7 @@ export interface RunSuccess {
   cpuTimeMs: number;
   queueWaitMs?: number;
   bridgeCalls: BridgeCallEntry[];
-  heapUsedBytes?: number;
+  memoryBytes?: number;
   waitUntil?: Promise<WaitUntilResult>;
 }
 export interface Sandbox {
@@ -185,7 +185,7 @@ export interface SandboxStats {
   openConnections: number;
   warmInstances: number;
   idleInstances: number;
-  idleHeapBytes: number;
+  idleMemoryBytes: number;
   budgetBytes: number;
   rssBytes: number;
   usageBytes: number;

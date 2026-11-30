@@ -368,7 +368,7 @@ fn write_result_frame(sink: &ipc::FrameSink, run_id: u32, payload: Vec<u8>) -> s
                     wall_time_ms: 0.0,
                     cpu_time_ms: 0.0,
                     bridge_calls: Vec::new(),
-                    heap_used_bytes: None,
+                    memory_bytes: None,
                 }),
             );
             sink.write(ipc::RustToTsMessageType::Result, replacement)
@@ -425,7 +425,7 @@ fn write_completion(
     sink: &ipc::FrameSink,
     run_id: u32,
     outcome_result: &Result<sandbox::Output, sandbox::FailureOutput>,
-    heap_used_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
     prefix_stage: bool,
 ) {
     let (frame_is_run_complete, payload) = match outcome_result {
@@ -448,7 +448,7 @@ fn write_completion(
                         wall_time_ms: output.wall_time_ms,
                         cpu_time_ms: output.cpu_time_ms,
                         bridge_calls: output.bridge_calls.clone(),
-                        heap_used_bytes,
+                        memory_bytes,
                         background_flags: 0,
                     }),
                 ),
@@ -469,7 +469,7 @@ fn write_completion(
                     wall_time_ms: failure.wall_time_ms,
                     cpu_time_ms: failure.cpu_time_ms,
                     bridge_calls: failure.bridge_calls.clone(),
-                    heap_used_bytes,
+                    memory_bytes,
                 }),
             ),
         ),
@@ -985,7 +985,7 @@ fn refuse_duplicate_run(sink: &ipc::FrameSink, run_id: u32) {
             wall_time_ms: 0.0,
             cpu_time_ms: 0.0,
             bridge_calls: Vec::new(),
-            heap_used_bytes: None,
+            memory_bytes: None,
         }),
     );
     if let Err(e) = write_result_frame(sink, run_id, payload) {
@@ -1054,9 +1054,9 @@ fn dispatch_oneoff_run(
             sandbox::set_oom_run(sandbox::OomRun::Run(run_id));
             sandbox::set_run_epilogue_spec(Some(sandbox::EpilogueSpec {
                 run_id,
-                report_heap: false,
+                report_heap: true,
             }));
-            let result = sandbox::execute_with_io(
+            let (result, memory_bytes) = sandbox::execute_with_io(
                 &payload.code,
                 payload.filename.as_deref(),
                 sandbox::Limits {
@@ -1103,7 +1103,7 @@ fn dispatch_oneoff_run(
             shared
                 .warm
                 .release_oneoff(result.is_err(), wall_time_ms, cpu_time_ms);
-            write_completion(&sink, run_id, &result, None, false);
+            write_completion(&sink, run_id, &result, memory_bytes, false);
         });
     if let Err(e) = spawned {
         eprintln!("[iso4-v8] failed to spawn one-off worker: {e}");
@@ -1183,7 +1183,7 @@ fn write_setup_refusal(sink: &ipc::FrameSink, run_id: u32, error: wire::RunError
             wall_time_ms: 0.0,
             cpu_time_ms: 0.0,
             bridge_calls: Vec::new(),
-            heap_used_bytes: None,
+            memory_bytes: None,
         }),
     );
     if let Err(e) = write_result_frame(sink, run_id, payload) {
@@ -1439,7 +1439,7 @@ fn dispatch_prefix_run(
                         &prefix_id,
                         att.id,
                         outcome.tainted,
-                        outcome.heap_used_bytes,
+                        outcome.memory_bytes,
                         wall_time_ms,
                         cpu_time_ms,
                         prefix_alive,
@@ -1475,7 +1475,7 @@ fn dispatch_prefix_run(
                 &sink,
                 run_id,
                 &outcome.result,
-                Some(outcome.heap_used_bytes),
+                Some(outcome.memory_bytes),
                 outcome.prefix_failed,
             );
         })

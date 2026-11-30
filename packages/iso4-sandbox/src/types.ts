@@ -17,17 +17,19 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 /**
- * The two heap lines a REUSED isolate is held to, when the managed default
+ * The two memory lines a REUSED isolate is held to, when the managed default
  * is not what you want. One-off `run()` isolates are never reused and take a
- * plain `memoryMb` number, enforced exactly.
+ * plain `memoryMb` number with no soft line.
  *
- * - `hard` **terminates**: V8's heap cap. Crossing it kills whatever JS is
+ * - `hard` **terminates**: one cap for the JS heap and buffer memory
+ *   (ArrayBuffers and typed arrays, including `resize()` growth, and stream
+ *   chunks) together. Crossing it kills whatever JS is
  *   executing, taints the instance, and fails its co-resident runs with
  *   `ERR_INSTANCE_RESET`. This is the ceiling the container reserves against
  *   its admission line.
- * - `soft` **retires**: a warm instance whose heap sits above it at two
- *   consecutive finishes takes no further runs and is dropped once the runs
- *   it is already serving complete. No run fails and nothing is terminated —
+ * - `soft` **retires**: a warm instance whose memory (JS heap plus buffers)
+ *   sits above it at two consecutive finishes takes no further runs and is
+ *   dropped once the runs it is already serving complete. No run fails and nothing is terminated —
  *   it is how a prefix that accumulates memory across reuse gets replaced
  *   instead of eventually killing a run. Omit it for a hard line only.
  *
@@ -58,8 +60,9 @@ export interface MemoryLimit {
  */
 export interface OneOffResourceLimits extends ResourceLimits {
   /**
-   * Hard cap on this run's isolate memory, in megabytes — V8 heap plus
-   * external `ArrayBuffer`s. Enforced exactly: this run dies at this number.
+   * Hard cap on this run's isolate memory, in megabytes — one limit for the
+   * JS heap and buffer memory together. The run is ended once it holds more,
+   * checked every ~10 ms and at every turn end, so it can overshoot briefly.
    *
    * A one-off always gets a fresh isolate, so — unlike a prefix's reused
    * instances — there is nothing to retire and no headroom band. The number
@@ -634,8 +637,8 @@ export interface SandboxOptions {
   maxQueuedRuns?: number
 
   /**
-   * Default hard cap on memory each isolate can use, in megabytes. Covers
-   * the V8 heap and all external `ArrayBuffer` allocations; also determines
+   * Default hard cap on memory each isolate can use, in megabytes. One
+   * limit for the JS heap and all buffer memory together; also determines
    * the BridgeResponse frame read cap (the sandbox cannot receive a
    * response larger than its own memory budget).
    *
@@ -672,7 +675,7 @@ export interface SandboxOptions {
    * cgroup's working set, Node host included, the number the container's
    * OOM killer acts on (where no cgroup exists, e.g. macOS, it falls back
    * to the runtime child's own RSS). At/above the mark it evicts idle warm
-   * instances by `heapUsed × idleTime^1.2` score (highest first) AND stops
+   * instances by `memoryBytes × idleTime^1.2` score (highest first) AND stops
    * pooling new instances — prefix runs without an idle instance execute
    * on cold one-off isolates — until usage falls back to 80 % of the mark
    * (hysteresis, so eviction doesn't flap). Reusing an already-warm
@@ -780,12 +783,13 @@ export interface SandboxStats {
    */
   idleInstances: number
   /**
-   * Summed heap of the idle instances in bytes, each measured after its
+   * Summed memory of the idle instances in bytes (JS heap plus buffer
+   * memory, as {@link RunSuccess.memoryBytes}), each measured after its
    * last call — or, where the runtime's idle settle is switched on, after
    * the collection a parked instance runs, which is the smaller and truer
-   * number (a busy instance's current heap is unknown mid-call).
+   * number (a busy instance's current memory is unknown mid-call).
    */
-  idleHeapBytes: number
+  idleMemoryBytes: number
   /**
    * The memory mark the runtime sheds against, in bytes —
    * `memoryBudgetMb` as the runtime received it. 0 = watermarks disabled.
@@ -1433,12 +1437,20 @@ export interface CallSuccess {
   queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
-   * that served this call, measured after the call settled. Reported for
-   * prefix calls (warm instances); `undefined` for one-off
-   * `sandbox.run({ call })`.
+   * Memory of the isolate that served this call, in bytes: the JS heap plus
+   * buffer memory (ArrayBuffers and typed arrays, including memory grown with
+   * `resize()`, and stream chunks). Read once when the call ends, on prefix
+   * and one-off calls alike; it includes garbage not yet collected (a warm
+   * instance pushed over its soft line by buffers, with objects alone under
+   * it, is collected once first). A call that sends its result early
+   * (`waitUntil` work, open stream bodies) reports a reading taken at that
+   * moment, before any run-end collection, so it can differ from the figure
+   * the soft line uses. `0` on a prefix call whose instance could not be
+   * measured (failed warm-up, dead instance). `undefined` when the call was
+   * answered without a reading: refused before it started, or a result too
+   * large to send.
    */
-  heapUsedBytes?: number
+  memoryBytes?: number
   /**
    * Present when the call registered background work with `waitUntil` —
    * see {@link RunSuccess.waitUntil}. Never rejects.
@@ -1636,13 +1648,21 @@ export interface RunSuccess {
    */
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
-   * that served this run, measured after the run settled. Reported for
-   * prefix runs — warm instances keep their heap between calls, and this
-   * number feeds eviction. `undefined` for one-off `sandbox.run()` runs,
-   * whose isolate is disposed with the run.
+   * Memory of the isolate that served this run, in bytes: the JS heap plus
+   * buffer memory (ArrayBuffers and typed arrays, including memory grown with
+   * `resize()`, and stream chunks). Read once when the run ends, on prefix
+   * and one-off runs alike; on a prefix it feeds eviction, since warm
+   * instances keep their memory between calls. It includes garbage not yet
+   * collected (a warm instance pushed over its soft line by buffers, with
+   * objects alone under it, is collected once first). A run that sends its
+   * result early (`waitUntil` work, open stream bodies) reports a reading
+   * taken at that moment, before any run-end collection, so it can differ
+   * from the figure the soft line uses. `0` on a prefix run whose instance
+   * could not be measured (failed warm-up, dead instance). `undefined` when
+   * the run was answered without a reading: refused before it started, or a
+   * result too large to send.
    */
-  heapUsedBytes?: number
+  memoryBytes?: number
   /**
    * Present when the run registered background work with `waitUntil`:
    * the value in this result was delivered early, the work keeps running
@@ -1672,13 +1692,21 @@ export interface RunFailure {
   queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
-   * that served this run, measured after the run settled. Reported for
-   * prefix runs — warm instances keep their heap between calls, and this
-   * number feeds eviction. `undefined` for one-off `sandbox.run()` runs,
-   * whose isolate is disposed with the run.
+   * Memory of the isolate that served this run, in bytes: the JS heap plus
+   * buffer memory (ArrayBuffers and typed arrays, including memory grown with
+   * `resize()`, and stream chunks). Read once when the run ends, on prefix
+   * and one-off runs alike; on a prefix it feeds eviction, since warm
+   * instances keep their memory between calls. It includes garbage not yet
+   * collected (a warm instance pushed over its soft line by buffers, with
+   * objects alone under it, is collected once first). A run that sends its
+   * result early (`waitUntil` work, open stream bodies) reports a reading
+   * taken at that moment, before any run-end collection, so it can differ
+   * from the figure the soft line uses. `0` on a prefix run whose instance
+   * could not be measured (failed warm-up, dead instance). `undefined` when
+   * the run was answered without a reading: refused before it started, or a
+   * result too large to send.
    */
-  heapUsedBytes?: number
+  memoryBytes?: number
 }
 
 /**

@@ -19,7 +19,7 @@
 //! Capacity model (v4, #77 — full rationale: DESIGN.md §13.2.1): metered
 //! against GLOBAL container memory (`container.rs`; child RSS where no
 //! cgroup exists). Two lines: the warm budget latches shedding (evict idle
-//! by `heapUsed × idleTime^1.2`, stop pooling new; release at 4/5), and the
+//! by `memoryBytes × idleTime^1.2`, stop pooling new; release at 4/5), and the
 //! hard admission line (90% of limit − reserve) refuses CREATING an
 //! isolate that could tip the container — refused runs fail, never queue;
 //! uncapped runs are refused from the budget mark. Reuse is never gated.
@@ -59,7 +59,7 @@ pub struct InstanceHandle {
     /// Heap plus ArrayBuffer bytes after the last call — Result-frame report
     /// and the heap factor of the eviction score. 0 until a call finishes, so
     /// an instance that never served scores nothing despite its ~1.7 MB.
-    pub heap_used_bytes: u64,
+    pub memory_bytes: u64,
     /// The owner loop's shared signals — join routing's saturation input
     /// and the settled idle heap.
     load: Arc<sandbox::InstanceLoad>,
@@ -116,9 +116,9 @@ impl InstanceHandle {
     /// deliberately does NOT read this — it must compare all candidates on
     /// the same basis, and only instances past the settle threshold have a
     /// collected one.
-    fn idle_heap_bytes(&self) -> u64 {
-        match self.load.settled_heap_bytes() {
-            0 => self.heap_used_bytes,
+    fn idle_memory_bytes(&self) -> u64 {
+        match self.load.settled_memory_bytes() {
+            0 => self.memory_bytes,
             settled => settled,
         }
     }
@@ -149,7 +149,7 @@ pub(crate) fn dead_instance_outcome() -> sandbox::CallOutcome {
             bridge_calls: Vec::new(),
         }),
         tainted: true,
-        heap_used_bytes: 0,
+        memory_bytes: 0,
         prefix_failed: false,
     }
 }
@@ -180,7 +180,7 @@ pub fn spawn_instance(
     Ok(InstanceHandle {
         msgs: tx,
         last_used: Instant::now(),
-        heap_used_bytes: 0,
+        memory_bytes: 0,
         load,
     })
 }
@@ -245,7 +245,7 @@ fn instance_main(
             let outcome = |f: &sandbox::FailureOutput| sandbox::CallOutcome {
                 result: Err(f.clone()),
                 tainted: true,
-                heap_used_bytes: 0,
+                memory_bytes: 0,
                 prefix_failed,
             };
             if let Some(complete) = first_job.complete.take() {
@@ -328,9 +328,9 @@ pub struct RegistryStats {
     pub warm_runs: usize,
     /// Idle warm instances ready for reuse.
     pub warm_idle: usize,
-    /// Summed `heap_used_bytes` of the idle instances (last-call
+    /// Summed `memory_bytes` of the idle instances (last-call
     /// measurements; busy instances' current heap is unknown mid-call).
-    pub idle_heap_bytes: u64,
+    pub idle_memory_bytes: u64,
     /// Per-prefix `(prefix_id, idle, busy)` instance counts.
     pub per_prefix: Vec<(String, usize, usize)>,
     /// The warm budget this registry sheds against (0 = disabled) — next
@@ -434,10 +434,10 @@ struct PrefixDemand {
     /// When a completed run last updated the minima — the staleness check
     /// that keeps a silent prefix out of the aggregate.
     last_sample: Option<Instant>,
-    /// Mean measured heap at release — the admission input for further
+    /// Mean measured memory at release — the admission input for further
     /// instances of a recurring prefix (seeded with the run cap until real
     /// samples exist, #77 expansion item 4).
-    heap_bytes: Ewma,
+    memory_bytes: Ewma,
 }
 
 impl PrefixDemand {
@@ -768,9 +768,9 @@ impl WarmRegistry {
         let id = inner.next_instance_id;
         let entry = inner.prefixes.entry(prefix_id.to_string()).or_default();
         entry.demand.note_arrival(now);
-        if !entry.demand.heap_bytes.seeded && run_cap_bytes > 0 {
+        if !entry.demand.memory_bytes.seeded && run_cap_bytes > 0 {
             // Seed: the theoretical cap, until measurements fade it out.
-            entry.demand.heap_bytes.update(run_cap_bytes as f64);
+            entry.demand.memory_bytes.update(run_cap_bytes as f64);
         }
 
         // Fast path: the warmest idle instance (cap must match, #81 r6).
@@ -830,7 +830,7 @@ impl WarmRegistry {
         // theoretical cap (#77 expansion item 4).
         let spawn_cap = entry
             .demand
-            .heap_bytes
+            .memory_bytes
             .get()
             .map_or(run_cap_bytes, |h| h as u64);
         let can_spawn =
@@ -934,7 +934,7 @@ impl WarmRegistry {
         prefix_id: &str,
         instance_id: u64,
         outcome_tainted: bool,
-        heap_used_bytes: u64,
+        memory_bytes: u64,
         wall_time_ms: f64,
         cpu_time_ms: f64,
         prefix_alive: bool,
@@ -948,8 +948,8 @@ impl WarmRegistry {
         if let Some(entry) = inner.prefixes.get_mut(prefix_id) {
             if !outcome_tainted {
                 entry.demand.cpu_ms.update(cpu_time_ms);
-                if heap_used_bytes > 0 {
-                    entry.demand.heap_bytes.update(heap_used_bytes as f64);
+                if memory_bytes > 0 {
+                    entry.demand.memory_bytes.update(memory_bytes as f64);
                 }
             }
             if let Some(pos) = entry.instances.iter().position(|i| i.id == instance_id) {
@@ -958,7 +958,7 @@ impl WarmRegistry {
                 // A tainted reading is taken after a terminate, so it says
                 // nothing about the heap: no strike.
                 if !outcome_tainted && inst.caps.soft_bytes > 0 {
-                    let over = heap_used_bytes > inst.caps.soft_bytes;
+                    let over = memory_bytes > inst.caps.soft_bytes;
                     let (strikes, retire) = policy::soft_strike(inst.soft_strikes, over);
                     inst.soft_strikes = strikes;
                     if retire {
@@ -975,10 +975,10 @@ impl WarmRegistry {
                     }
                 } else if inst.in_flight == 0 {
                     inst.handle.last_used = Instant::now();
-                    inst.handle.heap_used_bytes = heap_used_bytes;
+                    inst.handle.memory_bytes = memory_bytes;
                     // This call outlived the last settle; the owner thread
                     // takes a fresh one when the idle stretch is long enough.
-                    inst.handle.load.clear_settled_heap();
+                    inst.handle.load.clear_settled_memory();
                     inner.idle_total += 1;
                 }
             }
@@ -1023,7 +1023,7 @@ impl WarmRegistry {
         let mut warm_busy = 0;
         let mut warm_runs = 0;
         let mut warm_idle = 0;
-        let mut idle_heap_bytes = 0u64;
+        let mut idle_memory_bytes = 0u64;
         let mut per_prefix: Vec<(String, usize, usize)> = inner
             .prefixes
             .iter()
@@ -1038,11 +1038,11 @@ impl WarmRegistry {
                 warm_busy += busy;
                 warm_idle += idle;
                 warm_runs += entry.instances.iter().map(|i| i.in_flight).sum::<usize>();
-                idle_heap_bytes += entry
+                idle_memory_bytes += entry
                     .instances
                     .iter()
                     .filter(|i| i.in_flight == 0 && !i.dead)
-                    .map(|i| i.handle.idle_heap_bytes())
+                    .map(|i| i.handle.idle_memory_bytes())
                     .sum::<u64>();
                 (id.clone(), idle, busy)
             })
@@ -1058,7 +1058,7 @@ impl WarmRegistry {
             warm_busy,
             warm_runs,
             warm_idle,
-            idle_heap_bytes,
+            idle_memory_bytes,
             per_prefix,
             warm_budget_bytes: self.warm_budget_bytes,
             // Read directly (not `sample_usage`): stats are diagnostics
@@ -1095,7 +1095,7 @@ fn attachment(inst: &Instance) -> AttachedInstance {
 }
 
 /// Drop the highest-scored idle instance across ALL prefixes:
-/// `heapUsed × idleTime^1.2`, ties to the longest-idle — `policy::pick_victim`
+/// `memoryBytes × idleTime^1.2`, ties to the longest-idle — `policy::pick_victim`
 /// decides, this function only gathers facts and performs. Returns false
 /// when nothing is idle. The single victim-picking path: every eviction
 /// (shed passes today, anything later) comes through here, so policies
@@ -1106,7 +1106,7 @@ fn evict_scored(inner: &mut RegistryInner, now: Instant) -> bool {
     for (prefix_id, entry) in &inner.prefixes {
         for inst in entry.instances.iter().filter(|i| i.in_flight == 0 && !i.dead) {
             facts.push(policy::VictimFact {
-                heap_used_bytes: inst.handle.heap_used_bytes,
+                memory_bytes: inst.handle.memory_bytes,
                 last_used: inst.handle.last_used,
             });
             locations.push((prefix_id, inst.id));
@@ -1251,7 +1251,7 @@ mod tests {
             Ok(o) => o.cpu_time_ms,
             Err(f) => f.cpu_time_ms,
         };
-        reg.release(prefix, a.id, out.tainted, out.heap_used_bytes, 0.0, cpu, true);
+        reg.release(prefix, a.id, out.tainted, out.memory_bytes, 0.0, cpu, true);
     }
 
     #[test]
@@ -1277,7 +1277,7 @@ mod tests {
         let registry = WarmRegistry::new(0, 0);
         let a1 = att(acquire(&registry, "p0", TEST_CAP));
         let outcome = call_via(&a1, bump_job());
-        registry.release("p0", a1.id, true, outcome.heap_used_bytes, 0.0, 0.0, true);
+        registry.release("p0", a1.id, true, outcome.memory_bytes, 0.0, 0.0, true);
 
         // Nothing idle — the next acquire spawns fresh, state reset.
         let a2 = att(acquire(&registry, "p0", TEST_CAP));
@@ -1734,7 +1734,7 @@ mod tests {
         assert_eq!(stats.warm_busy, 1);
         assert_eq!(stats.warm_runs, 1);
         assert_eq!(stats.warm_idle, 1);
-        assert_eq!(stats.idle_heap_bytes, 1_000);
+        assert_eq!(stats.idle_memory_bytes, 1_000);
         assert_eq!(stats.warm_budget_bytes, 0);
         assert_eq!(stats.per_prefix, vec![("a".to_string(), 1, 1)]);
 
@@ -1749,7 +1749,7 @@ mod tests {
         assert_eq!(stats.warm_busy, 0);
         assert_eq!(stats.warm_runs, 0);
         assert_eq!(stats.warm_idle, 0);
-        assert_eq!(stats.idle_heap_bytes, 0);
+        assert_eq!(stats.idle_memory_bytes, 0);
         assert!(stats.per_prefix.is_empty());
     }
 
@@ -1766,7 +1766,7 @@ mod tests {
         registry.reserve_oneoff(TEST_CAP).unwrap();
         let stats = registry.stats();
         assert_eq!(stats.warm_idle, 0);
-        assert_eq!(stats.idle_heap_bytes, 0);
+        assert_eq!(stats.idle_memory_bytes, 0);
         assert_eq!(stats.oneoff_running, 1);
         assert!(stats.per_prefix.is_empty());
         registry.release_oneoff(false, 0.0, 0.0);
@@ -1778,7 +1778,7 @@ mod tests {
         let stats = registry.stats();
         assert_eq!(stats.warm_idle, 1);
         assert_eq!(stats.warm_busy, 0);
-        assert_eq!(stats.idle_heap_bytes, 300);
+        assert_eq!(stats.idle_memory_bytes, 300);
     }
 
     #[test]
@@ -1813,17 +1813,17 @@ mod tests {
         let outcome = call_via(&a, churn_job());
         assert!(!outcome.tainted);
         assert_eq!(bump_value(&outcome), 1.0);
-        let at_release = outcome.heap_used_bytes;
+        let at_release = outcome.memory_bytes;
         release_outcome(&registry, "p0", &a, &outcome);
         assert_eq!(
-            registry.stats().idle_heap_bytes,
+            registry.stats().idle_memory_bytes,
             at_release,
             "before the settle the registry reads the release-time heap"
         );
 
         let after = sandbox::idle_settle_after().expect("the suite runs with the settle on");
         std::thread::sleep(after + Duration::from_millis(500));
-        let settled = registry.stats().idle_heap_bytes;
+        let settled = registry.stats().idle_memory_bytes;
         assert!(
             settled < at_release / 2,
             "the settle must drop the call's garbage: {at_release} -> {settled}"
