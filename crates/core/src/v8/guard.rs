@@ -9,8 +9,13 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::v8::isolate::{ReasonCell, TerminationReason};
+use crate::v8::isolate::{BudgetAllocState, ReasonCell, TerminationReason, WORK_CHECK};
 use crate::v8::CpuBudget;
+
+/// How often an executing turn's memory is checked (`memory_interrupt`):
+/// growing resizable buffers pass the allocator.
+/// Remove with our own V8 build (Cloudflare external-memory patch).
+const MEMORY_POLL: Duration = Duration::from_millis(10);
 
 /// What the watchdog enforces while a turn is executing.
 pub(super) struct GuardTarget {
@@ -48,6 +53,8 @@ struct GuardShared {
     handle: v8::IsolateHandle,
     /// First-writer-wins verdict slot, written before terminating.
     reason: Arc<ReasonCell>,
+    /// Polled while a turn executes when capped.
+    memory: Arc<BudgetAllocState>,
 }
 
 /// The per-instance face of the process-global [`Watchdog`] (amending
@@ -92,7 +99,11 @@ impl GuardCtl {
 }
 
 impl InstanceGuard {
-    pub(super) fn new(handle: v8::IsolateHandle, reason: Arc<ReasonCell>) -> Self {
+    pub(super) fn new(
+        handle: v8::IsolateHandle,
+        reason: Arc<ReasonCell>,
+        memory: &Arc<BudgetAllocState>,
+    ) -> Self {
         Self {
             shared: Arc::new(GuardShared {
                 target: Mutex::new(None),
@@ -100,6 +111,7 @@ impl InstanceGuard {
                 generation: AtomicU64::new(0),
                 handle,
                 reason,
+                memory: Arc::clone(memory),
             }),
         }
     }
@@ -127,7 +139,8 @@ impl InstanceGuard {
         // The turn's epoch has not opened yet, so this reads the banked total
         // without touching a thread clock.
         let cpu_ms = (t.cpu_cap_ms > 0).then(|| t.budget.elapsed_ms());
-        let next_check = next_check_for(&t, std::time::Instant::now(), cpu_ms);
+        let now = std::time::Instant::now();
+        let next_check = with_poll(&self.shared, next_check_for(&t, now, cpu_ms), now);
         let generation;
         {
             let mut guard = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
@@ -304,8 +317,24 @@ fn check_deadline(entry: &WatchEntry) -> Option<std::time::Instant> {
         s.handle.terminate_execution();
         Some(now + Duration::from_millis(10))
     } else {
-        next_check_for(t, now, cpu_ms)
+        if s.memory.capped() {
+            s.memory.request(WORK_CHECK);
+        }
+        with_poll(s, next_check_for(t, now, cpu_ms), now)
     }
+}
+
+/// `next`, or sooner when the instance's memory is polled.
+fn with_poll(
+    s: &GuardShared,
+    next: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Instant> {
+    if !s.memory.capped() {
+        return next;
+    }
+    let poll = now + MEMORY_POLL;
+    Some(next.map_or(poll, |n| n.min(poll)))
 }
 
 /// The next moment worth re-reading `t`'s budgets: the earlier of the

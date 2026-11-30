@@ -245,21 +245,30 @@ runs; uncaught, that is `ERR_HOST_BRIDGE`. Exports may still carry holes.
 
 ## Language and engine
 
-| API                                   |     | Notes                                                                                               |
-| ------------------------------------- | --- | --------------------------------------------------------------------------------------------------- |
-| ECMAScript built-ins                  | ✅  | whatever the embedded V8 provides, including `Temporal`, `Iterator` helpers, `AsyncDisposableStack` |
-| `eval` / `new Function`               | 🟡  | allowed while prefix code evaluates, `EvalError` from run code. `DESIGN.md` §7.4                    |
-| `Error.captureStackTrace`             | ✅  | V8 extension; `Error.stackTraceLimit` is 10                                                         |
-| `SharedArrayBuffer`                   | ❌  | deleted from the global object                                                                      |
-| `Atomics`                             | 🟡  | present and legal on plain `ArrayBuffer`s; `Atomics.wait` is disabled isolate-wide                  |
-| `WebAssembly`                         | ❌  | deleted from the global object; wasm codegen is additionally denied isolate-wide. `DESIGN.md` §7.5  |
-| `process` `Buffer` `require` `global` | ❌  | Node globals are not provided                                                                       |
-| `navigator` `self` `caches` `crypto`  | ❌  |                                                                                                     |
+| API                                   |     | Notes                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------- | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ECMAScript built-ins                  | ✅  | whatever the embedded V8 provides, including `Temporal`, `Iterator` helpers, `AsyncDisposableStack`                                                                                                                                                                                                                                                                                                     |
+| `eval` / `new Function`               | 🟡  | allowed while prefix code evaluates, `EvalError` from run code. `DESIGN.md` §7.4                                                                                                                                                                                                                                                                                                                        |
+| `Error.captureStackTrace`             | ✅  | V8 extension; `Error.stackTraceLimit` is 10                                                                                                                                                                                                                                                                                                                                                             |
+| `ArrayBuffer`                         | 🟡  | a length, `maxByteLength` or `transfer()` length above the hard memory line, at most 32 GiB − 1 (also the cap with `memoryMb: 0`), is a catchable `RangeError`; a buffer that does not fit what is left of the line ends the run with `ERR_MEMORY_LIMIT`, also when the `RangeError` is caught. A resizable buffer sent by the host keeps its own `maxByteLength`, even above the cap. `DESIGN.md` §4.1 |
+| `ArrayBuffer.prototype.resize`        | 🟡  | replaced by a native wrapper: growing past the hard memory line ends the whole run with `ERR_MEMORY_LIMIT`, which cannot be caught. `TypeError` text for a bad receiver differs: `[object Number]` where V8 prints `42`, `#<Object>` (the global object) where V8 prints `undefined` or `null`. If the wrapper cannot run, it throws `[iso4] ArrayBuffer resize is unavailable`                         |
+| `SharedArrayBuffer`                   | ❌  | deleted from the global object                                                                                                                                                                                                                                                                                                                                                                          |
+| `Atomics`                             | 🟡  | present and legal on plain `ArrayBuffer`s; `Atomics.wait` is disabled isolate-wide                                                                                                                                                                                                                                                                                                                      |
+| `WebAssembly`                         | ❌  | deleted from the global object; wasm codegen is additionally denied isolate-wide. `DESIGN.md` §7.5                                                                                                                                                                                                                                                                                                      |
+| `process` `Buffer` `require` `global` | ❌  | Node globals are not provided                                                                                                                                                                                                                                                                                                                                                                           |
+| `navigator` `self` `caches` `crypto`  | ❌  |                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 **Code generation** is a prefix-stage capability on purpose: setup code
 may compile fast paths from strings (the zod pattern), and the moment per-run
 code starts, `eval` and `new Function` throw a catchable `EvalError` at the
 call site. There is no override. This is the same line workerd draws.
+
+**Memory** (objects plus buffers) is checked about every 10 ms while a step
+runs, not only when it ends. Live memory over the hard line in the middle of
+a step ends the run with `ERR_MEMORY_LIMIT` when a check lands, even if the
+step drops it before it ends. Before, only the end of the step counted. So a
+short overshoot passes or fails depending on timing. Dropped memory alone
+does not fail a run: the check collects first. `DESIGN.md` §4.1
 
 ---
 

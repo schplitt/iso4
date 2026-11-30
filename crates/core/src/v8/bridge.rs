@@ -250,7 +250,8 @@ pub(super) fn invoke_requested_call(
     // The argument list crosses as one blob holding an array (identity
     // between arguments preserved, same convention as BridgeCall args);
     // host types (Request/…) rehydrate to real instances.
-    let Some(args_value) = blob::deserialize_value_with_web_types(scope, &call.args_blob) else {
+    let Some(args_value) = crate::v8::isolate::deserialize_host_value(scope, &call.args_blob)
+    else {
         let error = match blob::take_codec_error() {
             Some(e) => codec_error_to_run_error(e),
             None => RunError::Internal("failed to deserialize call arguments".to_string()),
@@ -1139,7 +1140,8 @@ pub(super) fn host_bridge_error_to_v8<'s>(
     // payload cannot override Error identity or inject a fake stack, and drop
     // "__proto__" per the protocol-wide policy (it never crosses either way).
     if let Some(bytes) = &err.fields {
-        if let Some(fields) = blob::deserialize_value(scope, bytes).and_then(|v| v.to_object(scope))
+        if let Some(fields) = crate::v8::isolate::deserialize_host_bytes(scope, bytes)
+            .and_then(|v| v.to_object(scope))
         {
             copy_own_properties_except(scope, fields, obj, &RESERVED_ERROR_KEYS);
         }

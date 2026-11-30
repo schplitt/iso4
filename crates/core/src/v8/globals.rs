@@ -99,7 +99,7 @@ pub(super) fn install_value_globals(
                 // Web-aware: a data global is one of the two ways a host
                 // Request/Response reaches the sandbox.
                 let v8_value =
-                    blob::deserialize_value_with_web_types(scope, blob).ok_or_else(|| {
+                    crate::v8::isolate::deserialize_host_value(scope, blob).ok_or_else(|| {
                         match blob::take_codec_error() {
                             Some(e) => codec_error_to_run_error(e),
                             None => RunError::Internal(format!(
