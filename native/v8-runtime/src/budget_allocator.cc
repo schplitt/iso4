@@ -1,5 +1,5 @@
-// rusty_v8's RustAllocator plus MaxAllocationSize, which its vtable lacks:
-// V8 checks it before allocating and throws a RangeError above it.
+// rusty_v8's RustAllocator plus MaxAllocationSize (a RangeError above it).
+// Remove with our own V8 build (Cloudflare external-memory patch).
 
 #include <cstddef>
 
@@ -17,7 +17,7 @@ struct Vtable {
 
 class BudgetAllocator final : public v8::ArrayBuffer::Allocator {
  public:
-  BudgetAllocator(void* handle, const Vtable* vtable, size_t max)
+  BudgetAllocator(void* handle, const Vtable* vtable, const size_t* max)
       : handle_(handle), vtable_(vtable), max_(max) {}
   ~BudgetAllocator() override { vtable_->drop(handle_); }
 
@@ -30,17 +30,20 @@ class BudgetAllocator final : public v8::ArrayBuffer::Allocator {
   void Free(void* data, size_t length) override {
     vtable_->free(handle_, data, length);
   }
-  size_t MaxAllocationSize() const override { return max_; }
+  // `max_` is an AtomicUsize in the handle's state, alive until `drop`.
+  size_t MaxAllocationSize() const override {
+    return __atomic_load_n(max_, __ATOMIC_RELAXED);
+  }
 
  private:
   void* handle_;
   const Vtable* vtable_;
-  size_t max_;
+  const size_t* max_;
 };
 
 }  // namespace
 
 extern "C" v8::ArrayBuffer::Allocator* iso4_new_budget_allocator(
-    void* handle, const Vtable* vtable, size_t max) {
+    void* handle, const Vtable* vtable, const size_t* max) {
   return new BudgetAllocator(handle, vtable, max);
 }

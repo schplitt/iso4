@@ -33,7 +33,7 @@ tracks musl support).
 import { createSandbox } from '@iso4/sandbox'
 import { createSafeFetch } from '@iso4/fetch'
 
-const sandbox = await createSandbox({ memoryMb: 128 }) // per-isolate heap cap
+const sandbox = await createSandbox({ memoryMb: 128 }) // per-isolate memory cap (JS heap + buffers)
 
 // Store host setup once; it is evaluated on each cold start
 const prefix = await sandbox.prepare({
@@ -52,7 +52,7 @@ const result = await prefix.execute({
     const res = await fetch(config.apiBase + '/users')
     export default { count: res.length }
   `,
-  limits: { cpuTimeMs: 200, wallTimeMs: 5_000 }, // heap cap: prepare({ memoryMb }) or the sandbox default
+  limits: { cpuTimeMs: 200, wallTimeMs: 5_000 }, // memory cap: prepare({ memoryMb }) or the sandbox default
 })
 
 if (result.ok) {
@@ -231,7 +231,7 @@ Residency is bounded by memory, not by a count:
 
 ```ts
 const sandbox = await createSandbox({
-  memoryMb: 128, // default heap cap per isolate (override per prefix at prepare())
+  memoryMb: 128, // default memory cap per isolate, JS heap + buffers (override per prefix at prepare())
   memoryBudgetMb: 2048, // RSS mark for the whole runtime process (0 = off)
   hostReserveMb: 128, // container memory held back for this host process
 })
@@ -240,21 +240,24 @@ const sandbox = await createSandbox({
 `memoryMb` means two different things depending on whether the isolate is
 reused.
 
-**On a prefix**, the number is the retirement line: an instance whose heap sits
+**On a prefix**, the number is the retirement line: an instance whose memory sits
 above it when two runs in a row finish takes no new runs and drops once the
 runs it is already serving complete. Nothing fails. The terminating line sits a
 headroom band above it (`round(sqrt(8 × memoryMb))` MB, so 128 → 160); crossing
 _that_ kills the run and fails its co-residents, and only a runaway allocation
 gets there. The band is what lets a grown instance be replaced instead of
-killing a run at the number — an optimization for reuse.
+killing a run at the number — an optimization for reuse. Both lines count the
+JS heap and buffer memory (ArrayBuffers, typed arrays, `resize()` growth, stream
+chunks) together.
 
 ```ts
 await sandbox.prepare({ code, memoryMb: { soft: 96, hard: 256 } }) // exact lines
 await sandbox.prepare({ code, memoryMb: { hard: 128 } }) // terminate at 128, never retire
 ```
 
-**On a one-off `run()`**, the number is enforced exactly — `memoryMb: 128`
-dies at 128. A fresh isolate is never reused, so there is nothing to retire
+**On a one-off `run()`**, the number is the terminating line — `memoryMb: 128`
+ends the run at 128 (checked every ~10 ms and at every turn end, so it can
+overshoot briefly). A fresh isolate is never reused, so there is nothing to retire
 and no band. It takes a plain number for the same reason: a soft line would
 be inert.
 
@@ -283,7 +286,7 @@ the container is genuinely too small for `maxConcurrentRuns × memoryMb` —
 `createSandbox` warns at startup when those two contradict each other.
 
 `sandbox.stats()` reports the live picture — active runs, queue depth, warm and
-idle instance counts, summed idle heap, `budgetBytes` / `rssBytes`, whether the
+idle instance counts, summed idle memory, `budgetBytes` / `rssBytes`, whether the
 runtime is currently `underPressure`, and per-prefix counts. It answers on a
 dedicated connection, so it works even when every run slot is busy.
 

@@ -88,19 +88,25 @@ describe('warm instances', () => {
     expect(a2.value).toBe(2)
   })
 
-  test('heapUsedBytes is reported for prefix runs, absent for one-off runs', async () => {
+  test('memoryBytes is reported for prefix runs and one-off runs', async () => {
     await using prefix = await single.prepare({ code: COUNTER })
     const call = await prefix.call({ export: 'bump' })
     expect(call.ok).toBe(true)
-    expect(call.heapUsedBytes).toBeGreaterThan(0)
+    expect(call.memoryBytes).toBeGreaterThan(0)
 
     const execute = await prefix.execute({ code: 'export default 1' })
     expect(execute.ok).toBe(true)
-    expect(execute.heapUsedBytes).toBeGreaterThan(0)
+    expect(execute.memoryBytes).toBeGreaterThan(0)
 
-    const oneOff = await single.run({ code: 'export default 1' })
+    const oneOff = await single.run({
+      code: 'globalThis.keep = new Uint8Array(32 * 1024 * 1024); export default 1',
+    })
     expect(oneOff.ok).toBe(true)
-    expect(oneOff.heapUsedBytes).toBeUndefined()
+    expect(oneOff.memoryBytes).toBeGreaterThanOrEqual(32 * 1024 * 1024)
+
+    const failed = await single.run({ code: 'throw new Error("x")' })
+    expect(failed.ok).toBe(false)
+    expect(failed.memoryBytes).toBeGreaterThan(0)
   })
 
   test('a prefix that blows the warm-up budget fails its first run with ERR_WARMUP_LIMIT', async () => {

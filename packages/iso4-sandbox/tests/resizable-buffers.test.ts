@@ -65,7 +65,7 @@ for (const mode of ['one-off', 'warm'] as const) {
           for (let i = 0; i < 40; i++) {
             const r = await execute(code)
             expect(value(r), `run ${i}`).toBe(1)
-            expect(r.heapUsedBytes!, `run ${i}`).toBeLessThan(160 * 1024 * 1024)
+            expect(r.memoryBytes!, `run ${i}`).toBeLessThan(160 * 1024 * 1024)
           }
         }, 30_000)
       }
@@ -140,7 +140,7 @@ test('a warm instance whose runs each drop a 48 MB resized buffer keeps serving'
   for (let i = 0; i < 8; i++) {
     const r = await prefix.execute({ code })
     expect(value(r), `run ${i}`).toBe(true)
-    expect(r.heapUsedBytes!, `run ${i}`).toBeLessThan(160 * 1024 * 1024)
+    expect(r.memoryBytes!, `run ${i}`).toBeLessThan(160 * 1024 * 1024)
   }
 }, 60_000)
 
@@ -214,7 +214,7 @@ test('garbage over the soft line does not retire a warm instance; live memory st
   for (let i = 1; i <= 8; i++) {
     const r = await dropping.call({ export: 'drop' })
     expect(r.ok && r.value, `call ${i}: same instance`).toBe(i)
-    expect(r.heapUsedBytes!, `call ${i}`).toBeLessThan(32 * 1024 * 1024)
+    expect(r.memoryBytes!, `call ${i}`).toBeLessThan(32 * 1024 * 1024)
   }
   // Live 40 and 60 MB at two consecutive finishes: retired, as before.
   await using holding = await sandbox.prepare({
@@ -259,22 +259,112 @@ test('stream chunks kept past the hard line end the run with ERR_MEMORY_LIMIT', 
   expect(value(await sandbox.run({ code: 'export default 1' }))).toBe(1)
 }, 30_000)
 
-test('the run-end collection leaves no stop request for the next call', async () => {
-  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
-  await using prefix = await sandbox.prepare({ code: 'export const b = 1', memoryMb: { soft: 1, hard: 16 } })
-  const heavy = `
-    let s = ''
-    for (let i = 0; i < 12 * 16; i++) s += String.fromCharCode(97 + (i % 26)).repeat(65536)
-    globalThis.keep = s
-    keep.charCodeAt(5)
-    const b = new ArrayBuffer(0, { maxByteLength: 6 * 1024 * 1024 })
-    b.resize(6 * 1024 * 1024)
+describe('memoryMb is one line for JS heap and buffers together', () => {
+  // 0.6 of a 128 MB line on each side; each alone fits.
+  const HEAP = 'globalThis.h = Array.from({ length: 77 * 16 }, () => new Array(8192).fill(0.5))\n'
+  const FIXED = 'globalThis.f = new Uint8Array(77 * 1024 * 1024).fill(1)\n'
+  const RESIZED = `globalThis.r = (() => {
+    const b = new ArrayBuffer(0, { maxByteLength: 77 * 1024 * 1024 })
+    b.resize(77 * 1024 * 1024)
     new Uint8Array(b).fill(1)
-    export default 'ok'`
-  for (let i = 0; i < 3; i++) {
-    const first = await prefix.execute({ code: heavy })
-    expect(first.ok ? first.exports.default : first.error, `round ${i}: not relabelled`).toBe('ok')
-    const next = await prefix.execute({ code: 'export default 1 + 1' })
-    expect(next.ok ? next.exports.default : next.error, `round ${i}, after ${first.ok ? 'ok' : first.error.code}`).toBe(2)
+    return b
+  })()\n`
+
+  // A warm instance keeps its globals between runs: one prefix per test.
+  const target = async (mode: 'one-off' | 'warm') => {
+    const prefix = mode === 'warm'
+      ? await sandbox.prepare({ code: 'export const b = 1', memoryMb: { hard: 128 } })
+      : undefined
+    return {
+      execute: (code: string): Promise<RunResult> => prefix
+        ? prefix.execute({ code })
+        : sandbox.run({ code, limits: { memoryMb: 128 } }),
+      [Symbol.asyncDispose]: async () => prefix?.dispose(),
+    }
+  }
+
+  for (const mode of ['one-off', 'warm'] as const) {
+    for (const [name, buffer] of [['fixed', FIXED], ['resized', RESIZED]] as const) {
+      test(`${mode}: heap plus ${name} buffers over the line is ERR_MEMORY_LIMIT, and the child lives`, async () => {
+        await using t = await target(mode)
+        const bystander = sandbox.run({
+          code: `await new Promise(r => setTimeout(r, 300)); export default 'by-ok'`,
+        })
+        const result = await t.execute(`${HEAP}${buffer}export default 1`)
+        expect(result.ok).toBe(false)
+        if (!result.ok)
+          expect(result.error.code).toBe('ERR_MEMORY_LIMIT')
+        expect(value(await bystander)).toBe('by-ok')
+        expect(value(await t.execute('export default 1 + 1'))).toBe(2)
+      }, 15_000)
+    }
+
+    for (const [name, part] of [['heap', HEAP], ['fixed buffers', FIXED], ['resized buffers', RESIZED]] as const) {
+      test(`${mode}: ${name} alone fits`, async () => {
+        await using t = await target(mode)
+        expect(value(await t.execute(`${part}export default 1`))).toBe(1)
+      }, 15_000)
+    }
+  }
+})
+
+test('a warm worker dropping a 10 MB buffer per call at memoryMb 32 keeps serving under the soft line', async () => {
+  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  await using prefix = await sandbox.prepare({
+    code: `
+      let n = 0
+      export function drop() { new Uint8Array(10 * 1024 * 1024).fill(1); return ++n }`,
+    memoryMb: 32,
+  })
+  for (let i = 1; i <= 12; i++) {
+    const r = await prefix.call({ export: 'drop' })
+    expect(r.ok && r.value, `call ${i}: same worker`).toBe(i)
+    expect(typeof r.memoryBytes, `call ${i}`).toBe('number')
+    expect(r.memoryBytes!, `call ${i}`).toBeLessThanOrEqual(32 * 1024 * 1024)
   }
 }, 30_000)
+
+test('a warm worker holding 20 MB and dropping 12 MB per call at memoryMb 32 is collected at the soft line, not retired', async () => {
+  // The live 20 MB raises the dead-buffer guard's base, so the dropped 12 MB
+  // stay under its 24 MB step; without the run-end collection the second call
+  // already reports over 32 MB.
+  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  await using prefix = await sandbox.prepare({
+    code: `
+      const live = new Uint8Array(20 * 1024 * 1024).fill(1)
+      let n = 0
+      export function drop() { new Uint8Array(12 * 1024 * 1024).fill(1); return ++n * live[0] }`,
+    memoryMb: 32,
+  })
+  for (let i = 1; i <= 12; i++) {
+    const r = await prefix.call({ export: 'drop' })
+    expect(r.ok && r.value, `call ${i}: same worker`).toBe(i)
+    expect(r.memoryBytes!, `call ${i}`).toBeLessThanOrEqual(32 * 1024 * 1024)
+  }
+}, 30_000)
+
+describe('one-off at memoryMb 64: objects and buffers share the line', () => {
+  const OBJECTS = 'globalThis.h = Array.from({ length: 40 * 16 }, () => new Array(8192).fill(0.5))\n'
+  const FIXED = 'globalThis.f = new Uint8Array(40 * 1024 * 1024).fill(1)\n'
+  const resized = (mb: number): string => `globalThis.r = (() => {
+    const b = new ArrayBuffer(0, { maxByteLength: ${mb} * 1024 * 1024 })
+    b.resize(${mb} * 1024 * 1024)
+    new Uint8Array(b).fill(1)
+    return b
+  })()\n`
+  const run = (code: string): Promise<RunResult> =>
+    sandbox.run({ code: `${code}export default 1`, limits: { memoryMb: 64 } })
+
+  test('40 MB objects plus a 40 MB buffer fail; each alone passes', async () => {
+    const both = await run(`${OBJECTS}${FIXED}`)
+    expect(both.ok ? 'ok' : both.error.code).toBe('ERR_MEMORY_LIMIT')
+    expect(value(await run(OBJECTS))).toBe(1)
+    expect(value(await run(FIXED))).toBe(1)
+  }, 15_000)
+
+  test('a buffer resized to 40 MB plus 40 MB objects fails; resized to 20 MB passes', async () => {
+    const over = await run(`${OBJECTS}${resized(40)}`)
+    expect(over.ok ? 'ok' : over.error.code).toBe('ERR_MEMORY_LIMIT')
+    expect(value(await run(`${OBJECTS}${resized(20)}`))).toBe(1)
+  }, 15_000)
+})

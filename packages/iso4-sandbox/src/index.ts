@@ -921,7 +921,7 @@ class SandboxImpl implements Sandbox {
       openConnections: this.pool.openConnections,
       warmInstances: raw.warmBusy + raw.warmIdle,
       idleInstances: raw.warmIdle,
-      idleHeapBytes: raw.idleHeapBytes,
+      idleMemoryBytes: raw.idleMemoryBytes,
       budgetBytes: raw.warmBudgetBytes,
       rssBytes: raw.rssBytes,
       usageBytes: raw.usageBytes,
