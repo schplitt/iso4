@@ -517,6 +517,30 @@ export function grow(mb) {
   })
 })
 
+describe('one limit: objects plus buffers together', () => {
+  /// `obj` MB of flat string (doubled from 5 MB), held in place of the last one.
+  const hold = (obj: number): string => `
+    globalThis.keep = null
+    let s = 'x'.repeat(5 * 1024 * 1024)
+    while (s.length < ${obj} * 1024 * 1024) s = s + s
+    s.charCodeAt(s.length - 1)
+    globalThis.keep = s`
+
+  test('a one-off holding live memory over the hard line mid-step fails', async () => {
+    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    // 60 MB of buffers and 40 MB of objects alive, then a spin only the
+    // memory check can end (the CPU limit would be another code).
+    const r = await sandbox.run({
+      code: `let bufs = [new Uint8Array(30 << 20), new Uint8Array(30 << 20)]
+${hold(40)}
+for (;;) bufs[0][0]++
+export default 1`,
+      limits: { memoryMb: 64, wallTimeMs: 10_000, cpuTimeMs: 5_000 },
+    })
+    expect(r).toMatchObject({ ok: false, status: 'failed', error: { code: 'ERR_MEMORY_LIMIT' } })
+  })
+})
+
 describe('prefix-aware acquire (#77)', () => {
   test('waiting-heavy concurrent runs share one instance', async () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 4 })

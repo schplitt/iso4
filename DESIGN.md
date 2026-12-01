@@ -385,22 +385,26 @@ their sum may not pass it. It is enforced by:
   Above the line it first runs one full GC and re-reads both, so dead
   objects and buffers normally do not end a run, and ends the run with
   `ERR_MEMORY_LIMIT` only if the sum is still above it; once a
-  termination reason is set it runs no GC. It runs on the isolate thread at
-  these points: every ~10 ms while a turn executes (the watchdog requests an
+  termination reason is set it runs no GC. With the JS heap alone above
+  1.5 lines it ends the run without collecting, as main does: a collection
+  promotes live young objects, which the near-heap callback's one raise
+  (below) might not hold, and V8 would abort the child. That figure counts
+  garbage too: a heap above 1.5 lines of dead objects ends the run without
+  the collection. It runs on the isolate thread at these points: every ~10 ms while a turn executes (the watchdog requests an
   interrupt), right after a refusal, whenever the run loop scans a run's
   state (every turn that does not already fail, and sometimes mid-turn),
   after result serialization (which runs guest getters) and before the
   result is built, and after prefix evaluation. Over the line at
   a turn end, the instance is treated as after any hard-line crossing. On
-  the normal path it costs one read of V8's cheap external-memory counter
-  (`AdjustAmountOfExternalAllocatedMemory(0)`) and a compare; the statistics
-  are read (`GetHeapStatistics`, about 170 ns on the development Mac) only
-  when that counter is above zero. The counter moves with every buffer, but
-  also counts a few non-buffer V8 objects (Intl formatters and similar), so
-  it can open the gate without buffers; that only costs a statistics read,
-  and the figure compared with the line is heap plus buffers either way. Without buffers the sum is the heap alone,
-  which V8's own heap limit (`heap_limits` above) caps at the line; past it
-  the near-heap callback ends the run and grants V8 32 MB to unwind. Mid-run it
+  the normal path a capped check costs one read of V8's external-memory
+  counter (`AdjustAmountOfExternalAllocatedMemory(0)`), one statistics read
+  (`GetHeapStatistics`, about 170 ns on the development Mac) and a compare,
+  with or without buffers, as on main; uncapped it reads no statistics and
+  ends nothing. There is no gate on buffers: V8's heap limit does not cap
+  the heap alone at the line, since one large allocation (a 64 MB string
+  flattened at `memoryMb: 32`) passes it without the near-heap callback
+  firing, and only this check then ends the run. Gradual growth reaches
+  the callback at the line. Mid-run it
   is polled, so a run can overshoot by what the guest can write within one
   10 ms interval: measured one-off at `memoryMb: 128`, typically 30 to 50 MB
   above the line, about 140 MB in the worst run seen. The allocator
@@ -410,7 +414,21 @@ their sum may not pass it. It is enforced by:
   external-memory patch (workerd,
   `patches/v8/2026-04-15-Track-external-memory-separately-from-the-global-allocation-limit.patch`).
 - `add_near_heap_limit_callback` converts OOM into a clean
-  `terminate_execution` instead of a Rust-process abort.
+  `terminate_execution` instead of a Rust-process abort. Its first call
+  records the memory reason, terminates and raises V8's limit once, to the
+  current limit plus 32 MB or twice the hard line, whichever is larger;
+  later calls return the current limit. A heap that reaches the raised
+  limit is V8's fatal out-of-memory, which aborts the child and every run
+  in it. Measured against the earlier grant of 32 MB per call: one built-in
+  call that cannot be interrupted and builds several hundred MB (`JSON.parse`
+  at `memoryMb: 128`) now aborts the child where it ended the run with
+  `ERR_MEMORY_LIMIT`; a live heap of 1.1 to 1.45 lines (at `memoryMb: 32`)
+  now ends with `ERR_MEMORY_LIMIT` where it aborted the child. Accepted;
+  only process isolation closes it. Its data lives in the allocator state, which V8 releases only
+  when it destroys the allocator after the isolate's teardown GC; that GC
+  can call it once rusty_v8 has nulled the isolate handle, and then the
+  callback grants 1 TiB, so teardown never aborts. No guest JS runs once
+  the handle is nulled.
 
 Crossing it terminates, taints and fails co-residents with
 `ERR_INSTANCE_RESET`, so only a runaway allocation gets there. The **soft**
@@ -432,10 +450,6 @@ the reading). When the heap alone is over
 the soft line there is no GC: the reading, garbage included, stands and
 counts. If the near-heap callback fires inside that GC, its stop is
 cancelled and the instance is retired; the finished call keeps its result.
-Unlike main, the hard-line check has no shortcut that fails without
-collecting when the heap alone is far over the line: it always collects
-once first, and the near-heap callback here grants 32 MB on every call
-instead of one raise, so the collection cannot outgrow it.
 That is the difference between a prefix that accumulates memory across reuse
 being *replaced* and it eventually killing a run. workerd's two-line model
 (`IsolateLimitEnforcer::exitJs` condemns, `hasExcessivelyExceededHeapLimit`
@@ -445,11 +459,16 @@ at the allocation limit and garbage can stay in the heap longer; large warm
 heaps get more and longer GC pauses (lower total CPU, higher p99 latency). It also
 sends every isolate `MemoryPressureLevel::Moderate` once at creation: that
 frees caches and empties the isolate group's shared memory pools, starts no
-collection, and V8 resets the level at once.
+collection, and V8 resets the level at once. The runtime also sets
+`--no-concurrent-array-buffer-sweeping`, so dead buffers are freed inside
+the collection itself and V8's retry after a refusal sees them. Both flags
+apply to the build-time snapshot too (`build.rs` starts V8 through the same
+`init_platform`). That V8 does not call the near-heap callback during
+teardown rests only on incremental marking being off; the callback's data
+lifetime and its teardown grant cover that case either way.
 
-Under that flag V8 15.2 starts no incremental marking when ArrayBuffer
-memory grows, and collects for it only once the heap limit is reached, so
-dead buffers would pile up (an uncapped loop reached 2.4 GB). The allocator
+Under that flag V8 15.2 does not reliably collect when ArrayBuffer memory
+grows, so dead buffers would pile up (an uncapped loop reached 2.4 GB). The allocator
 copies workerd's rule from its V8 patch (`HandleExternalMemoryInterrupt`):
 the base is its counted bytes at the last full GC, lowered whenever the
 count drops below it; once the count passes the base by 64 MiB, or by half
@@ -461,12 +480,27 @@ also releases caches and the isolate group's shared page pool. The memory
 check above applies the
 same rule to V8's external total, which also sees `resize()` memory. One
 request of each kind is pending at a time. Both run on every isolate,
-`memoryMb: 0` too (with no line the check never terminates). A live buffer
-set costs one GC per 64 MiB of growth, not one per allocation.
+`memoryMb: 0` too (with no line the check never terminates), so uncapped
+runs pay the ~10 ms check as well. A live buffer
+set costs one GC per 64 MiB of growth, not one per allocation; a resizable
+buffer grown and shrunk in a loop can trigger a collection per step's worth
+of growth, paid from the run's own budgets. Both are accepted.
 
-The near-heap conversion only holds for gradual growth. A heap allocation
-that crosses the cap in one step (a flattened 300 MB string, a huge
-`Array.prototype.fill`) still ends in V8's fatal out-of-memory abort, which
+V8's 32 GiB external-memory CHECK stays on (no
+`--external-memory-max-reasonable-size=0`). One known path aborts the
+child and is accepted: a host-sent resizable buffer whose `maxByteLength`
+is 32 GiB or more (the host is trusted with it, see above), grown by the
+guest with one `resize()` of 32 GiB or more. The 32 GiB check and the
+hard-line cleanup (the collection in the memory check, the guard
+collections, the allocator refusal) are stopgaps until our own V8 build
+with Cloudflare's patches.
+
+The near-heap conversion only holds for gradual growth. One allocation
+somewhat past the cap (64 MB flattened at `memoryMb: 32`) passes V8's limit
+without the callback, and the memory check ends the run without collecting.
+A heap allocation that crosses the cap by far more in one step (a flattened
+300 MB string, a huge `Array.prototype.fill`) can still end in V8's fatal
+out-of-memory abort, which
 takes the whole runtime child and every run in flight on it. The child
 registers V8's OOM error handler on every user-code isolate, so before that
 abort it writes one line on its stderr:
