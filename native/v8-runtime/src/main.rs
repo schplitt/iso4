@@ -38,6 +38,22 @@ fn main() {
     // 0 when no container limit is readable (line disabled).
     let hard_line_bytes = container::admission_line_bytes();
 
+    // A live isolate keeps V8's shared read-only heap, which V8 frees with the
+    // last isolate; without it every one-off at concurrency 1 rebuilds it.
+    let (keeper_ready, keeper_up) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("iso4-keeper".to_string())
+        .spawn(move || {
+            sandbox::init_platform();
+            let _keeper = ::v8::Isolate::new(iso4_v8_runtime::snapshot::create_params());
+            keeper_ready.send(()).ok();
+            loop {
+                std::thread::park();
+            }
+        })
+        .expect("spawn keeper thread");
+    keeper_up.recv().expect("keeper isolate created");
+
     // Compute the V8 serialization probe (and with it this binary's write
     // format version) once, in a throwaway isolate, before any connection
     // arrives. The handshake in `session.rs` is then a byte comparison — no

@@ -188,6 +188,7 @@ host hands it over by name.
   │      │     v8::Context with curated globals             │    
   │      │     deadlines on the shared watchdog thread      │    
   │      │     per-run CPU budgets (enter/leave per turn)   │    
+  │      ├─ one parked keeper thread holding an idle isolate │   
   │      └─ build-time snapshot for sub-ms isolate boot     │    
   └─────────────────────────────────────────────────────────┘    
 ```
@@ -2007,8 +2008,9 @@ prefix already evaluated, taken by the next `PrefixRun` and skipping boot and
 evaluation entirely.
 
 It differs from the pool sketched here in two ways, both deliberate:
-**nothing is pre-warmed** (an instance is created by the first call that
-needs one, so no isolate is paid for before it is used), and **there are no
+**no warm instance is pre-warmed** (an instance is created by the first call
+that needs one, so no prefix isolate is paid for before it is used; the bare
+keeper isolate in §11.6 is not a warm instance), and **there are no
 pool knobs** — no size, no maximum, no eviction timeout, no
 warmup-on-prepare. The only capacity knob is the memory budget, and
 residency follows memory pressure rather than a configured count. The full
@@ -2032,15 +2034,25 @@ creation in a live multi-isolate process:
    the last live isolate dies** and rebuilds them on the next boot.
    Snapshots created before such a reset reference read-only pages that no
    longer exist afterwards (`Deserializer::ReadReadOnlyHeapRef` indexes out
-   of bounds). iso4 constantly crosses the zero-live-isolates boundary
-   between runs, and **no locking can fix this one** — it is state loss,
-   not a race. Verified empirically: fully serializing every isolate boot
-   and `create_blob` still crashed 9/10 test runs.
+   of bounds). Back then iso4 constantly crossed the zero-live-isolates
+   boundary between runs, and **no locking could fix this one**: it is
+   state loss, not a race. Verified empirically: fully serializing every
+   isolate boot and `create_blob` still crashed 9/10 test runs.
 
-A working mitigation existed (a global mutex for (1) plus an immortal
-"keeper" isolate pinning the artifacts for (2) — 10/10 green under stress),
-but it papered over an unsupported usage rather than fixing a bug on a
-supported path.
+**The old keeper.** A working mitigation existed: a global mutex for (1)
+plus an immortal "keeper" isolate pinning the artifacts for (2), 10/10
+green under stress. It papered over an unsupported usage rather than
+fixing a bug on a supported path.
+
+**The keeper today.** The keeper is back, for CPU only, not to make
+snapshots safe. The child holds one bare isolate (no context) for its whole
+life, on its own parked thread `iso4-keeper`, created in `main.rs` before
+the handshake probe. It keeps the shared read-only heap alive, so one-off
+runs at concurrency 1 no longer rebuild it each time (V8 frees it when the
+last isolate dies, `isolate-group.cc` `IsolateGroup::RemoveIsolate`). It
+runs no JS, is not a warm instance and does not appear in `stats()`; its
+pages (about 1.8 MB, macOS footprint) count in measured memory like any
+other. Runtime snapshots stay removed.
 
 **Upstream position.** V8's snapshot owner describes the supported workflow
 as mksnapshot's: "a single snapshot of a well-known, simple heap state,
