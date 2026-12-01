@@ -13271,6 +13271,8 @@ mod tests {
             let code = code(if keep { "globalThis.keep = bs" } else { "" });
             let ends = RESIZE_ENDS.with(|c| c.get());
             let mut core = create_instance_core(None, &[], 32).expect("warms up");
+            // A poll queued by a warm-up over 10 ms runs at the next JS.
+            eval_in(&mut core.isolate, SPIN);
             let held = core.alloc_state.check_pending.swap(true, Ordering::Relaxed);
             assert!(!held, "no poll queued");
             let outcome = run_call_on_core(
