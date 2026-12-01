@@ -585,7 +585,12 @@ impl Outbox {
     /// smaller one), with `BrokenPipe` when the connection is dead, and
     /// with `TimedOut` when the queue stays full past the stall bound —
     /// which also declares the connection dead.
-    fn send(&self, message_type: RustToTsMessageType, head: Vec<u8>, tail: Vec<u8>) -> io::Result<()> {
+    fn send(
+        &self,
+        message_type: RustToTsMessageType,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+    ) -> io::Result<()> {
         // The same ceiling check the direct writer does, kept synchronous so
         // callers can react (write_result_frame substitutes a minimal
         // Result for an oversized one).
@@ -753,7 +758,10 @@ impl<'a> FrameProgress<'a> {
                 Ok(n) => self.written += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e)
-                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
                 {
                     return Ok(false);
                 }
@@ -970,8 +978,7 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
 /// Encode an `Authenticate` payload from structured fields — the inverse of
 /// `parse_authenticate_payload`, used by tests.
 pub fn encode_authenticate_payload(auth: &AuthenticatePayload) -> Vec<u8> {
-    let mut payload =
-        Vec::with_capacity(6 + auth.probe.len() + 4 + auth.descriptor_token.len());
+    let mut payload = Vec::with_capacity(6 + auth.probe.len() + 4 + auth.descriptor_token.len());
     payload.extend_from_slice(&auth.protocol_version.to_be_bytes());
     payload.extend_from_slice(&(auth.probe.len() as u32).to_be_bytes());
     payload.extend_from_slice(&auth.probe);
@@ -1084,8 +1091,7 @@ impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
             soft_memory_mb: DEFAULT_MEMORY_MB,
-            hard_memory_mb: DEFAULT_MEMORY_MB
-                + crate::policy::heap_band_mb(DEFAULT_MEMORY_MB),
+            hard_memory_mb: DEFAULT_MEMORY_MB + crate::policy::heap_band_mb(DEFAULT_MEMORY_MB),
             cpu_time_ms: DEFAULT_CPU_TIME_MS,
             wall_time_ms: DEFAULT_WALL_TIME_MS,
             max_export_bytes: DEFAULT_MAX_EXPORT_BYTES,
@@ -1859,11 +1865,7 @@ pub fn encode_stream_chunk_payload(run_id: u32, stream_id: u32, data: &[u8]) -> 
 
 /// Encode a `StreamEnd` payload for an outbound stream:
 /// `u32 runId, u32 streamId, bool ok, Optional<String> error`.
-pub fn encode_stream_end_payload(
-    run_id: u32,
-    stream_id: u32,
-    error: Option<&str>,
-) -> Vec<u8> {
+pub fn encode_stream_end_payload(run_id: u32, stream_id: u32, error: Option<&str>) -> Vec<u8> {
     let mut out = Vec::with_capacity(10 + error.map_or(0, |e| 5 + e.len()));
     out.extend_from_slice(&run_id.to_be_bytes());
     out.extend_from_slice(&stream_id.to_be_bytes());
@@ -2019,7 +2021,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(dribbled.0, whole, "partial writes must not reorder or drop bytes");
+        assert_eq!(
+            dribbled.0, whole,
+            "partial writes must not reorder or drop bytes"
+        );
 
         // Empty pieces are legal (a payload-less frame, a header-only frame).
         let mut empty_tail = DribbleWriter(Vec::new());
@@ -2131,7 +2136,10 @@ mod tests {
         failed.push(1); // error present
         push_string(&mut failed, "disk on fire");
         let end = parse_stream_end_payload(&failed).unwrap();
-        assert_eq!((end.ok, end.error.as_deref()), (false, Some("disk on fire")));
+        assert_eq!(
+            (end.ok, end.error.as_deref()),
+            (false, Some("disk on fire"))
+        );
     }
 
     #[test]
@@ -2594,7 +2602,7 @@ mod tests {
         v.push(0);
         push_string(&mut v, "fetch");
         v.push(1); // enumerable
-        // string expr (non-enumerable — the flag parses on every kind)
+                   // string expr (non-enumerable — the flag parses on every kind)
         v.push(1);
         push_string(&mut v, "PI");
         v.push(0); // enumerable = false
@@ -2788,7 +2796,10 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("nests deeper than 64 levels"), "{err}");
+        assert!(
+            err.to_string().contains("nests deeper than 64 levels"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -3162,14 +3173,15 @@ mod tests {
         }
         let e = stall_error.expect("a peer that stops draining must fail producers");
         assert!(
-            matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe),
+            matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe
+            ),
             "unexpected error kind: {e}"
         );
         // Latched: the next write fails immediately, without waiting.
         let start = std::time::Instant::now();
-        let e2 = sink
-            .write(RustToTsMessageType::Log, vec![0])
-            .unwrap_err();
+        let e2 = sink.write(RustToTsMessageType::Log, vec![0]).unwrap_err();
         assert_eq!(e2.kind(), io::ErrorKind::BrokenPipe);
         assert!(start.elapsed() < OUTBOX_STALL_TIMEOUT);
         drop(host);
@@ -3193,7 +3205,8 @@ mod tests {
             let mut head = vec![0u8; 4];
             head[..4].copy_from_slice(&(i as u32).to_be_bytes());
             let tail = vec![i as u8; 65536];
-            sink.write_parts(RustToTsMessageType::Log, head, tail).unwrap();
+            sink.write_parts(RustToTsMessageType::Log, head, tail)
+                .unwrap();
         }
         drop(sink);
 
@@ -3211,7 +3224,10 @@ mod tests {
                 "frame {i} payload corrupted across the inline/writer handoff"
             );
         }
-        assert!(read_rust_to_ts_frame(&mut host).is_err(), "clean EOF after drain");
+        assert!(
+            read_rust_to_ts_frame(&mut host).is_err(),
+            "clean EOF after drain"
+        );
     }
 
     #[test]

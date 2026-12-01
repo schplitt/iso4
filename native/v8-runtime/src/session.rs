@@ -61,26 +61,6 @@ macro_rules! trace {
     };
 }
 
-/// True when the run needs the session socket for bridge calls: some global
-/// installs a bridge stub (a plain function or a shim handler), or some host
-/// import declares a function leaf (the runtime then installs the reserved
-/// `__iso4_call` dispatcher stub itself). String/data-only runs do not.
-fn needs_bridge_stub(defs: &[ipc::HostGlobalDef], imports: &[ipc::ImportBinding]) -> bool {
-    defs.iter().any(|g| g.bridge_stub_name().is_some())
-        || imports.iter().any(|b| match &b.module {
-            ipc::ImportModule::Source(_) => false,
-            ipc::ImportModule::Host(exports) => has_function_leaf(exports),
-        })
-}
-
-fn has_function_leaf(entries: &[(String, ipc::HostModuleNode)]) -> bool {
-    entries.iter().any(|(_, node)| match node {
-        ipc::HostModuleNode::Function => true,
-        ipc::HostModuleNode::Object(children) => has_function_leaf(children),
-        ipc::HostModuleNode::Data(_) => false,
-    })
-}
-
 /// Validate the globals a `PrefixRun` carries. Only declared bridge stubs may
 /// be re-installed; value globals are frozen with the prefix. A name declared
 /// as a data or string global is `FrozenBinding`, anything else
@@ -691,20 +671,19 @@ pub fn handle_client(mut stream: UnixStream, shared: Arc<SharedState>) {
     let _teardown = FailRunsOnDrop(Arc::clone(&conn_runs));
 
     loop {
-        let frame = match ipc::read_ts_to_rust_frame_with_limit(
-            &mut stream,
-            ipc::DEFAULT_MAX_FRAME_LENGTH,
-        ) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                eprintln!("[iso4-v8] connection closed without close frame");
-                break;
-            }
-            Err(e) => {
-                eprintln!("[iso4-v8] connection error: {e}");
-                break;
-            }
-        };
+        let frame =
+            match ipc::read_ts_to_rust_frame_with_limit(&mut stream, ipc::DEFAULT_MAX_FRAME_LENGTH)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    eprintln!("[iso4-v8] connection closed without close frame");
+                    break;
+                }
+                Err(e) => {
+                    eprintln!("[iso4-v8] connection error: {e}");
+                    break;
+                }
+            };
 
         match frame.message_type {
             ipc::TsToRustMessageType::Close => {
@@ -898,7 +877,9 @@ fn route_terminate(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
     if mode == ipc::TerminateMode::Hard {
         if let Some(ctl) = route.ctl.get() {
             if ctl.abort_executing(route.token) {
-                eprintln!("[iso4-v8] hard Terminate for run {run_id} landed mid-turn — terminating");
+                eprintln!(
+                    "[iso4-v8] hard Terminate for run {run_id} landed mid-turn — terminating"
+                );
                 // The loop classifies the kill and resets the instance; no
                 // frame delivery needed (the run's channel dies with it).
                 return Ok(());
@@ -1341,9 +1322,7 @@ fn dispatch_prefix_run(
         crate::warm::Acquired::SpawnFailed(e) => {
             eprintln!("[iso4-v8] PrefixRun {run_id} — failed to spawn instance thread: {e}");
             let failure = sandbox::FailureOutput {
-                error: sandbox::RunError::Internal(format!(
-                    "failed to spawn instance thread: {e}"
-                )),
+                error: sandbox::RunError::Internal(format!("failed to spawn instance thread: {e}")),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 duration_ms: 0.0,
@@ -1429,8 +1408,7 @@ fn dispatch_prefix_run(
                         .prefix_store
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    let prefix_alive =
-                        matches!(store.get(&prefix_id), Some(PrefixEntry::Ready(_)));
+                    let prefix_alive = matches!(store.get(&prefix_id), Some(PrefixEntry::Ready(_)));
                     let (wall_time_ms, cpu_time_ms) = match &outcome.result {
                         Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
                         Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
@@ -1538,7 +1516,13 @@ mod tests {
                 "x".into(),
                 ipc::HostModuleNode::Object(vec![
                     ("a.b".into(), ipc::HostModuleNode::Function),
-                    ("c".into(), ipc::HostModuleNode::Object(vec![("d".into(), ipc::HostModuleNode::Function)])),
+                    (
+                        "c".into(),
+                        ipc::HostModuleNode::Object(vec![(
+                            "d".into(),
+                            ipc::HostModuleNode::Function,
+                        )]),
+                    ),
                 ]),
             )]),
         }];
@@ -1556,15 +1540,26 @@ mod tests {
             check(&["x", "a", "b"]),
             Err(sandbox::RunError::UndeclaredBinding(m)) if m == "import 'api'.x.a was not declared at precompile time"
         ));
-        assert!(matches!(check(&["x", "c.d"]), Err(sandbox::RunError::UndeclaredBinding(_))));
+        assert!(matches!(
+            check(&["x", "c.d"]),
+            Err(sandbox::RunError::UndeclaredBinding(_))
+        ));
     }
 
     #[test]
     fn prefix_run_globals_may_only_rebind_declared_bridge_stubs() {
         let declared = vec![
             ipc::HostGlobalDef::bridge("tool"),
-            ipc::HostGlobalDef::Data { name: "config".into(), blob: Vec::new(), enumerable: true },
-            ipc::HostGlobalDef::StringExpr { name: "expr".into(), expr: "1".into(), enumerable: true },
+            ipc::HostGlobalDef::Data {
+                name: "config".into(),
+                blob: Vec::new(),
+                enumerable: true,
+            },
+            ipc::HostGlobalDef::StringExpr {
+                name: "expr".into(),
+                expr: "1".into(),
+                enumerable: true,
+            },
             ipc::HostGlobalDef::Shim {
                 name: "shimmed".into(),
                 shim: "(h) => h".into(),
@@ -1576,13 +1571,30 @@ mod tests {
             .iter()
             .filter_map(|g| g.bridge_stub_name().map(str::to_string))
             .collect();
-        let check = |globals: Vec<ipc::HostGlobalDef>| validate_global_rebinds(&globals, &stubs, &declared);
+        let check =
+            |globals: Vec<ipc::HostGlobalDef>| validate_global_rebinds(&globals, &stubs, &declared);
 
-        assert!(check(vec![ipc::HostGlobalDef::bridge("tool"), ipc::HostGlobalDef::bridge("__iso4_shimmed_h")]).is_ok());
-        assert!(matches!(check(vec![ipc::HostGlobalDef::bridge("other")]), Err(sandbox::RunError::UndeclaredBinding(_))));
-        assert!(matches!(check(vec![ipc::HostGlobalDef::bridge("console")]), Err(sandbox::RunError::UndeclaredBinding(_))));
-        assert!(matches!(check(vec![ipc::HostGlobalDef::bridge("config")]), Err(sandbox::RunError::FrozenBinding(_))));
-        assert!(matches!(check(vec![ipc::HostGlobalDef::bridge("expr")]), Err(sandbox::RunError::FrozenBinding(_))));
+        assert!(check(vec![
+            ipc::HostGlobalDef::bridge("tool"),
+            ipc::HostGlobalDef::bridge("__iso4_shimmed_h")
+        ])
+        .is_ok());
+        assert!(matches!(
+            check(vec![ipc::HostGlobalDef::bridge("other")]),
+            Err(sandbox::RunError::UndeclaredBinding(_))
+        ));
+        assert!(matches!(
+            check(vec![ipc::HostGlobalDef::bridge("console")]),
+            Err(sandbox::RunError::UndeclaredBinding(_))
+        ));
+        assert!(matches!(
+            check(vec![ipc::HostGlobalDef::bridge("config")]),
+            Err(sandbox::RunError::FrozenBinding(_))
+        ));
+        assert!(matches!(
+            check(vec![ipc::HostGlobalDef::bridge("expr")]),
+            Err(sandbox::RunError::FrozenBinding(_))
+        ));
         assert!(matches!(
             check(vec![ipc::HostGlobalDef::Data { name: "config".into(), blob: Vec::new(), enumerable: true }]),
             Err(sandbox::RunError::FrozenBinding(m)) if m.contains("frozen with the prefix")
@@ -1592,7 +1604,11 @@ mod tests {
             Err(sandbox::RunError::UndeclaredBinding(m)) if m == "global 'fresh' was not declared at precompile time"
         ));
         assert!(matches!(
-            check(vec![ipc::HostGlobalDef::StringExpr { name: "fresh".into(), expr: "1".into(), enumerable: true }]),
+            check(vec![ipc::HostGlobalDef::StringExpr {
+                name: "fresh".into(),
+                expr: "1".into(),
+                enumerable: true
+            }]),
             Err(sandbox::RunError::UndeclaredBinding(_))
         ));
         assert!(matches!(
@@ -1789,8 +1805,8 @@ mod tests {
         p.extend_from_slice(&run_id.to_be_bytes());
         pstr(&mut p, code);
         p.push(0); // filename absent
-        // limits: memory, cpu, wall, export, stdout, stderr, bridgeBytes,
-        // bridgeCalls, grace, hardMemory — each an Optional<u32>.
+                   // limits: memory, cpu, wall, export, stdout, stderr, bridgeBytes,
+                   // bridgeCalls, grace, hardMemory — each an Optional<u32>.
         match memory_mb {
             Some(v) => {
                 p.push(1);
@@ -1815,7 +1831,7 @@ mod tests {
         p.push(0); // kind = bridge
         pstr(&mut p, "tool");
         p.push(1); // enumerable
-        // imports: none
+                   // imports: none
         p.extend_from_slice(&0u32.to_be_bytes());
         p.push(0); // call absent
         p
@@ -1851,7 +1867,11 @@ mod tests {
         let p = &frame.payload;
         let run_id = u32::from_be_bytes(p[0..4].try_into().unwrap());
         // p[4..8] is slotAllowance.
-        assert_eq!(p[8], 1, "run {run_id} must succeed, payload says ok = {}", p[8]);
+        assert_eq!(
+            p[8], 1,
+            "run {run_id} must succeed, payload says ok = {}",
+            p[8]
+        );
         assert_eq!(p[9], 1);
         let blob_len = u32::from_be_bytes(p[10..14].try_into().unwrap()) as usize;
         let exports = testval::from_blob(&p[14..14 + blob_len]);
@@ -2055,7 +2075,10 @@ mod tests {
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
         assert_eq!(p[8], 0, "the aborted run must fail");
         let text = String::from_utf8_lossy(p);
-        assert!(text.contains("ERR_ABORTED"), "unexpected failure shape: {text}");
+        assert!(
+            text.contains("ERR_ABORTED"),
+            "unexpected failure shape: {text}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the abort must land mid-turn, not at the wall"
@@ -2103,7 +2126,10 @@ mod tests {
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
         assert_eq!(p[8], 0, "the aborted run must fail");
         let text = String::from_utf8_lossy(p);
-        assert!(text.contains("ERR_ABORTED"), "unexpected failure shape: {text}");
+        assert!(
+            text.contains("ERR_ABORTED"),
+            "unexpected failure shape: {text}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the hard abort must conclude promptly, not hang to the wall"
@@ -2151,7 +2177,10 @@ mod tests {
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
         assert_eq!(p[8], 0, "the aborted run must fail");
         let text = String::from_utf8_lossy(p);
-        assert!(text.contains("ERR_ABORTED"), "unexpected failure shape: {text}");
+        assert!(
+            text.contains("ERR_ABORTED"),
+            "unexpected failure shape: {text}"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the soft abort must land at the turn boundary, not the wall"
@@ -2183,7 +2212,10 @@ mod tests {
         .unwrap();
         let refusal = ipc::read_rust_to_ts_frame(&mut host).expect("a refusal Result");
         assert_eq!(refusal.message_type, ipc::RustToTsMessageType::Result);
-        assert_eq!(u32::from_be_bytes(refusal.payload[0..4].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_be_bytes(refusal.payload[0..4].try_into().unwrap()),
+            1
+        );
         assert_eq!(refusal.payload[4], 0, "the duplicate must fail");
         let text = String::from_utf8_lossy(&refusal.payload);
         assert!(
@@ -2266,5 +2298,4 @@ mod tests {
             "a malformed token must not be answered"
         );
     }
-
 }
