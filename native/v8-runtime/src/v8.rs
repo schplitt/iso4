@@ -46,6 +46,9 @@ pub fn init_platform() {
         // load here: a missing one aborts the process on the first
         // locale-aware call, which the Intl tests cover.
         let platform = crate::new_platform().make_shared();
+        // As in workerd. `--single-threaded-gc` and a smaller helper pool
+        // could be revisited.
+        v8::V8::set_flags_from_string("--noincremental-marking");
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
@@ -169,32 +172,74 @@ struct NearHeapData {
 /// memory changes aborts the process at 32 GiB.
 const UNCAPPED_MAX_BUFFER: usize = (32 << 30) - 1;
 
+/// workerd's external-memory soft step (V8's `kExternalAllocationSoftLimit`).
+const GUARD_SOFT_STEP: usize = 64 << 20;
+/// Below this a tiny limit would mean a full GC per few hundred KiB of churn.
+const GUARD_MIN_STEP: usize = 4 << 20;
+
 struct BudgetAllocState {
     /// Allocated ArrayBuffer bytes. Only isolate boot (no handle yet) can push
     /// it past `budget`; later requests that would are refused.
     used: AtomicUsize,
     /// Hard line in bytes; `usize::MAX` when uncapped.
     budget: usize,
-    /// Set once, immediately after `Isolate::new` returns.
+    /// Set once by `attach`, immediately after `Isolate::new` returns.
     handle: OnceLock<v8::IsolateHandle>,
     /// Shared with wall / cpu guards — first writer wins.
     reason: Arc<ReasonCell>,
+    /// Size of a refused request V8 has not yet retried successfully; 0 = none.
+    refused: AtomicUsize,
+    /// `used` at the last full GC, lowered whenever `used` drops below it.
+    gc_base: AtomicUsize,
+    /// The same base for V8's external total, which includes `resize()`.
+    ext_base: AtomicU64,
+    /// Growth above a base that triggers a GC: workerd's soft and hard steps.
+    gc_step: usize,
+    /// A guard GC interrupt is queued; at most one at a time.
+    gc_pending: AtomicBool,
+    /// A memory-check interrupt is queued; at most one at a time.
+    check_pending: AtomicBool,
+    #[cfg(test)]
+    guard_gcs: AtomicUsize,
 }
 
 impl BudgetAllocState {
     fn new(hard_memory_mb: u32, reason: &Arc<ReasonCell>) -> Self {
+        let budget = match hard_memory_mb {
+            0 => usize::MAX,
+            mb => (mb as usize).saturating_mul(1024 * 1024),
+        };
         Self {
             used: AtomicUsize::new(0),
-            budget: match hard_memory_mb {
-                0 => usize::MAX,
-                mb => (mb as usize).saturating_mul(1024 * 1024),
-            },
+            budget,
             handle: OnceLock::new(),
             reason: Arc::clone(reason),
+            refused: AtomicUsize::new(0),
+            gc_base: AtomicUsize::new(0),
+            ext_base: AtomicU64::new(0),
+            gc_step: GUARD_SOFT_STEP.min(budget / 2).max(GUARD_MIN_STEP),
+            gc_pending: AtomicBool::new(false),
+            check_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            guard_gcs: AtomicUsize::new(0),
         }
     }
 
-    /// Counts `n` bytes, or refuses them and terminates the run (never at boot).
+    /// Ends boot: from here on over-the-line requests are refused and the
+    /// GC guard runs.
+    fn attach(self: &Arc<Self>, isolate: &mut v8::OwnedIsolate) {
+        // The allocator's own reference keeps `self` alive past every GC.
+        isolate.add_gc_epilogue_callback(
+            guard_gc_epilogue,
+            Arc::as_ptr(self) as *mut c_void,
+            v8::GCType::kGCTypeMarkSweepCompact,
+        );
+        self.handle.set(isolate.thread_safe_handle()).ok();
+        // Once at creation, as in workerd; with the flag it starts no GC.
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+    }
+
+    /// Counts `n` bytes, or refuses them (never at boot) for V8 to retry.
     /// Recheck with a self-built V8: a patch there could enforce this.
     #[inline]
     fn reserve(&self, n: usize) -> bool {
@@ -206,14 +251,139 @@ impl BudgetAllocState {
                 used.checked_add(n)
                     .filter(|&total| booting || total <= self.budget)
             });
-        if counted.is_err() {
-            if let Some(h) = self.handle.get() {
-                self.reason.set(TerminationReason::Memory);
-                h.terminate_execution();
+        match counted {
+            Ok(prev) => {
+                if self.refused.load(Ordering::Relaxed) == n {
+                    // V8's retry after its GC: the refusal is resolved.
+                    self.refused.store(0, Ordering::Relaxed);
+                }
+                // `checked_add` above passed, so this cannot overflow.
+                self.request_gc_if_due(prev + n);
             }
+            Err(_) if !booting => {
+                self.refused.store(n, Ordering::Relaxed);
+                self.request_memory_check();
+            }
+            Err(_) => {}
         }
         counted.is_ok()
     }
+
+    /// workerd's external-memory rule (`HandleExternalMemoryInterrupt`).
+    fn gc_due(&self, used: usize) -> bool {
+        used > self
+            .gc_base
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gc_step)
+    }
+
+    /// Under the flag V8 starts no GC on external growth below the heap
+    /// limit: queue one on the isolate thread.
+    fn request_gc_if_due(&self, used: usize) {
+        let Some(h) = self.handle.get() else { return };
+        if self.gc_due(used)
+            && !self.gc_pending.swap(true, Ordering::Relaxed)
+            && !h.request_interrupt(guard_gc_cb, self as *const Self as *mut c_void)
+        {
+            self.gc_pending.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Any thread: queue one memory check on the isolate thread.
+    fn request_memory_check(&self) {
+        let Some(h) = self.handle.get() else { return };
+        if !self.check_pending.swap(true, Ordering::Relaxed)
+            && !h.request_interrupt(memory_check_cb, self as *const Self as *mut c_void)
+        {
+            self.check_pending.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The guard's GC, unless one since the request made it moot.
+unsafe extern "C" fn guard_gc_cb(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: `data` is the isolate's allocator state, which the allocator
+    // keeps alive until V8 disposes the isolate; interrupts only run before.
+    let state = unsafe { &*(data as *const BudgetAllocState) };
+    if state.gc_due(state.used.load(Ordering::Relaxed)) {
+        #[cfg(test)]
+        state.guard_gcs.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: V8 passes the isolate this interrupt runs on.
+        let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+    }
+    state.gc_pending.store(false, Ordering::Relaxed);
+}
+
+/// After every full GC both bases become what is still counted.
+unsafe extern "C" fn guard_gc_epilogue(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    _type: v8::GCType,
+    _flags: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: as in `guard_gc_cb`: the state outlives every GC of its isolate.
+    let state = unsafe { &*(data as *const BudgetAllocState) };
+    let used = &state.used;
+    state
+        .gc_base
+        .store(used.load(Ordering::SeqCst), Ordering::SeqCst);
+    // Re-lowered for a sweeper free between load and store; SeqCst with free.
+    state
+        .gc_base
+        .fetch_min(used.load(Ordering::SeqCst), Ordering::SeqCst);
+    // SAFETY: V8 passes the isolate being collected, on its own thread.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    state
+        .ext_base
+        .store(external_total(isolate), Ordering::Relaxed);
+}
+
+/// V8's external-memory total: every buffer's backing store, resized included.
+fn external_total(isolate: &mut v8::Isolate) -> u64 {
+    u64::try_from(isolate.adjust_amount_of_external_allocated_memory(0)).unwrap_or(0)
+}
+
+/// The memory check (poll, turn end, warm-up): `true` ends the run with Memory.
+/// At most one GC first, so dead buffers normally do not end a run.
+fn memory_over_line(isolate: &mut v8::Isolate, state: &BudgetAllocState) -> bool {
+    if state.refused.load(Ordering::Relaxed) != 0 {
+        return true;
+    }
+    let mut total = external_total(isolate);
+    let mut base = state.ext_base.load(Ordering::Relaxed);
+    if total < base {
+        base = total;
+        state.ext_base.fetch_min(total, Ordering::Relaxed);
+    }
+    if total > state.budget as u64 || total > base.saturating_add(state.gc_step as u64) {
+        // Already ending: no fresh GC (the poll would run one every 10 ms).
+        if state.reason.get().is_some() {
+            return false;
+        }
+        #[cfg(test)]
+        state.guard_gcs.fetch_add(1, Ordering::Relaxed);
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        // The first collection's buffers are swept by now; a second one's
+        // may still be sweeping.
+        total = external_total(isolate);
+        state.ext_base.store(total, Ordering::Relaxed);
+    }
+    total > state.budget as u64
+}
+
+/// The watchdog's poll (and a refusal's check): over the line ends the turn.
+/// Recheck with a self-built V8: a patch inside V8 could enforce it exactly.
+unsafe extern "C" fn memory_check_cb(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: as in `guard_gc_cb`.
+    let state = unsafe { &*(data as *const BudgetAllocState) };
+    // SAFETY: V8 passes the isolate this interrupt runs on.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    if memory_over_line(isolate, state) {
+        state.reason.set(TerminationReason::Memory);
+        isolate.terminate_execution();
+    }
+    state.check_pending.store(false, Ordering::Relaxed);
 }
 
 /// Vtable functions must be `unsafe extern "C"` free functions.
@@ -249,7 +419,9 @@ unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_vo
     if data.is_null() || n == 0 {
         return;
     }
-    state.used.fetch_sub(n, Ordering::Relaxed);
+    let left = state.used.fetch_sub(n, Ordering::SeqCst).saturating_sub(n);
+    // Sweeper threads free too; SeqCst pairs with the epilogue's re-lowering.
+    state.gc_base.fetch_min(left, Ordering::SeqCst);
     // SAFETY: V8 frees only what `allocate` returned for this same `n`, whose
     // layout `Layout::array::<u8>(n)` equals `from_size_align(n, 1)`.
     unsafe {
@@ -1866,10 +2038,7 @@ fn run_module_inner(
 
     // From here on the allocator refuses over-budget requests; isolate boot
     // before this point is never refused.
-    alloc_state.handle.set(isolate.thread_safe_handle()).ok();
-    // V8's default assumes it owns the machine and collects lazily; wrong for
-    // a container full of isolates (workerd flips the same switch).
-    isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+    alloc_state.attach(&mut isolate);
     isolate.set_oom_error_handler(oom_error_cb);
 
     // Explicit policy: microtasks only drain when we call
@@ -1901,7 +2070,7 @@ fn run_module_inner(
     // per-call guard threads covered it.
     let handle = isolate.thread_safe_handle();
     let cancel_handle = handle.clone(); // for cancel_terminate_execution on success
-    let guard = InstanceGuard::new(handle.clone(), Arc::clone(&reason));
+    let guard = InstanceGuard::new(handle.clone(), Arc::clone(&reason), &alloc_state);
     if let Some(slot) = &ctl_slot {
         slot.set(guard.ctl()).ok();
     }
@@ -3575,6 +3744,16 @@ fn scan(
     facts: &RunFacts<'_>,
     rs: &mut RunState,
 ) -> ScanOutcome {
+    // Reached at every turn end that does not already fail (and mid-turn):
+    // the memory check for turns too short to be polled.
+    if memory_over_line(scope, &facts.guard.shared.memory) {
+        facts.reason.set(TerminationReason::Memory);
+        return if matches!(rs.phase, RunPhase::Grace(_)) {
+            finished(Ok(finish_killed_grace(facts, rs)))
+        } else {
+            finished(Err(rs.fail(reason_error(facts.reason))))
+        };
+    }
     loop {
         let (root, module, call_pending, root_is_call_result) = match &rs.phase {
             RunPhase::Grace(_) => return grace_scan(scope, facts, rs),
@@ -3857,6 +4036,11 @@ fn build_output_and_maybe_grace(
             RunError::Internal("terminated during result serialization".to_string()),
         ))));
     }
+    // After serialization, which runs guest getters, and before the result.
+    if memory_over_line(scope, &facts.guard.shared.memory) {
+        facts.reason.set(TerminationReason::Memory);
+        return finished(Err(rs.fail(reason_error(facts.reason))));
+    }
     // A bridge violation inside a getter never makes the run a success.
     if let Some(err) = rs.bridge_error.get() {
         return finished(Err(rs.fail(owned_bridge_error(err))));
@@ -3973,10 +4157,9 @@ fn build_output_and_maybe_grace(
 
     let early_result_sent = match (rs.epilogue, &rs.sink) {
         (Some(spec), Some(sink)) => {
-            let heap_used_bytes = spec.report_heap.then(|| {
-                let stats = scope.get_heap_statistics();
-                stats.used_heap_size() as u64
-            });
+            let heap_used_bytes = spec
+                .report_heap
+                .then(|| heap_used(scope, rs.limits.soft_memory_mb, None).0);
             let payload = wire::encode_run_completion_payload(
                 spec.run_id,
                 wire::RunCompletion::Success(wire::RunSuccessPayload {
@@ -4764,11 +4947,6 @@ pub struct InstanceCore {
 /// near-heap callback wired to `reason` — the CreateParams dance shared by
 /// `run_module_inner`-style one-off setup, warm instance creation, and
 /// `prepare()` validation. `hard_memory_mb == 0` means uncapped.
-///
-/// The isolate is told memory is under moderate pressure for its whole life
-/// (workerd's posture): V8's default assumes it owns the machine and collects
-/// lazily, which is wrong in a container packed with isolates and would leave
-/// the soft line reading garbage instead of live data.
 fn new_capped_isolate(
     hard_memory_mb: u32,
     reason: &Arc<ReasonCell>,
@@ -4788,10 +4966,7 @@ fn new_capped_isolate(
         };
         v8::Isolate::new(params.array_buffer_allocator(budget_allocator(&alloc_state)))
     };
-    alloc_state.handle.set(isolate.thread_safe_handle()).ok();
-    // V8's default assumes it owns the machine and collects lazily; wrong for
-    // a container full of isolates (workerd flips the same switch).
-    isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+    alloc_state.attach(&mut isolate);
     isolate.set_oom_error_handler(oom_error_cb);
     isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
     isolate.set_host_initialize_import_meta_object_callback(host_import_meta_callback);
@@ -4849,7 +5024,7 @@ pub fn create_instance_core(
     let warmup_budget = Arc::new(CpuBudget::new());
     // The instance's watchdog registration, reused by every later call.
     // Warm-up runs under the fixed warm-up target.
-    let guard = InstanceGuard::new(handle.clone(), Arc::clone(&reason));
+    let guard = InstanceGuard::new(handle.clone(), Arc::clone(&reason), &alloc_state);
     guard.set(GuardTarget {
         budget: Arc::clone(&warmup_budget),
         cpu_cap_ms: WARMUP_CPU_MS,
@@ -4879,6 +5054,9 @@ pub fn create_instance_core(
         Ok((v8::Global::new(scope, context), prefix_module))
     })();
     warmup_budget.leave();
+    if memory_over_line(&mut isolate, &alloc_state) {
+        reason.set(TerminationReason::Memory);
+    }
     // Clearing the target serializes with any in-flight fire under the
     // target lock: after this line, a fire that won the race has already
     // set the reason cell, so the verdict below observes it — no join.
@@ -4969,8 +5147,8 @@ pub struct CallOutcome {
     /// clean completions (including ordinary uncaught exceptions) leave the
     /// instance reusable.
     pub tainted: bool,
-    /// `used_heap_size` after the call — reported on the Result frame and
-    /// the input to eviction scoring.
+    /// Heap plus ArrayBuffer bytes after the call (`heap_used`): the Result
+    /// frame's figure, the soft line's and eviction scoring's input.
     pub heap_used_bytes: u64,
     /// True only for a cold start whose prefix failed deterministically:
     /// the store marks the prefix broken and the result says `prefix_stage`.
@@ -5143,11 +5321,15 @@ pub fn run_call_on_core(
     let tainted = instance_tainted(core);
     // Nothing may carry an unconsumed terminate into the next call.
     core.isolate.cancel_terminate_execution();
+    // No collection for an instance about to be dropped.
+    let gc_reason = (!tainted && result.is_ok()).then_some(&*core.reason);
+    let (heap_used_bytes, hit_limit) =
+        heap_used(&mut core.isolate, limits.soft_memory_mb, gc_reason);
 
     CallOutcome {
         result,
-        tainted,
-        heap_used_bytes: heap_used(&mut core.isolate),
+        tainted: tainted || hit_limit,
+        heap_used_bytes,
         prefix_failed: false,
     }
 }
@@ -5175,6 +5357,7 @@ fn instance_tainted(core: &mut InstanceCore) -> bool {
 /// completion hook and/or the blocking caller's channel).
 fn conclude_run(
     isolate: &mut v8::OwnedIsolate,
+    reason: &ReasonCell,
     run_table: &RunTable,
     mut live: LiveRun,
     mut result: Result<Output, FailureOutput>,
@@ -5205,10 +5388,13 @@ fn conclude_run(
     run_table.runs.borrow_mut().remove(&live.rs.token);
     // Between turns: nothing may carry an unconsumed terminate into later work.
     isolate.cancel_terminate_execution();
+    // No collection for an instance about to be dropped.
+    let gc_reason = (!tainted && result.is_ok()).then_some(reason);
+    let (heap_used_bytes, hit_limit) = heap_used(isolate, live.rs.limits.soft_memory_mb, gc_reason);
     let outcome = CallOutcome {
         result,
-        tainted,
-        heap_used_bytes: heap_used(isolate),
+        tainted: tainted || hit_limit,
+        heap_used_bytes,
         prefix_failed: false,
     };
     // The hook and the respond channel are mutually exclusive consumers
@@ -5320,14 +5506,28 @@ fn sweep_expired_deadlines(
             let tainted_now = instance_tainted(core);
             match outcome {
                 ScanOutcome::Finished(result) => {
-                    conclude_run(&mut core.isolate, &core.run_table, l, *result, tainted_now);
+                    conclude_run(
+                        &mut core.isolate,
+                        &core.reason,
+                        &core.run_table,
+                        l,
+                        *result,
+                        tainted_now,
+                    );
                 }
                 ScanOutcome::Continue => {
                     if tainted_now {
                         // Bare terminate mid-turn: classify and conclude
                         // here (the event arm's rule).
                         let failure = l.rs.fail(reason_error(&core.reason));
-                        conclude_run(&mut core.isolate, &core.run_table, l, Err(failure), true);
+                        conclude_run(
+                            &mut core.isolate,
+                            &core.reason,
+                            &core.run_table,
+                            l,
+                            Err(failure),
+                            true,
+                        );
                     } else {
                         leave_turn(&mut l.rs);
                         if let Some(next) = next_deadline(&l.rs) {
@@ -5362,12 +5562,26 @@ fn sweep_expired_deadlines(
                 let tainted_now = instance_tainted(core);
                 match outcome {
                     ScanOutcome::Finished(result) => {
-                        conclude_run(&mut core.isolate, &core.run_table, l, *result, tainted_now);
+                        conclude_run(
+                            &mut core.isolate,
+                            &core.reason,
+                            &core.run_table,
+                            l,
+                            *result,
+                            tainted_now,
+                        );
                     }
                     ScanOutcome::Continue => {
                         if tainted_now {
                             let failure = l.rs.fail(reason_error(&core.reason));
-                            conclude_run(&mut core.isolate, &core.run_table, l, Err(failure), true);
+                            conclude_run(
+                                &mut core.isolate,
+                                &core.reason,
+                                &core.run_table,
+                                l,
+                                Err(failure),
+                                true,
+                            );
                         } else {
                             leave_turn(&mut l.rs);
                             if let Some(next) = next_deadline(&l.rs) {
@@ -5391,7 +5605,14 @@ fn sweep_expired_deadlines(
                 enter_turn(&mut l.rs, at);
                 match conclude_grace_wall(&mut l.rs) {
                     Some(output) => {
-                        conclude_run(&mut core.isolate, &core.run_table, l, Ok(output), false);
+                        conclude_run(
+                            &mut core.isolate,
+                            &core.reason,
+                            &core.run_table,
+                            l,
+                            Ok(output),
+                            false,
+                        );
                     }
                     None => {
                         leave_turn(&mut l.rs);
@@ -5414,7 +5635,14 @@ fn sweep_expired_deadlines(
         note_turn_owner(&l.job);
         enter_turn(&mut l.rs, at);
         let result = boundary_deadline(&mut l.rs);
-        conclude_run(&mut core.isolate, &core.run_table, l, result, false);
+        conclude_run(
+            &mut core.isolate,
+            &core.reason,
+            &core.run_table,
+            l,
+            result,
+            false,
+        );
     }
     false
 }
@@ -5535,7 +5763,7 @@ pub fn serve_instance(
             Err(crossbeam_channel::RecvTimeoutError::Timeout) if live.is_empty() => {
                 settled = true;
                 settle_heap(&mut core.isolate);
-                load.publish_settled_heap(heap_used(&mut core.isolate));
+                load.publish_settled_heap(heap_used(&mut core.isolate, 0, None).0);
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 // The recv timed out: the channel was empty for the whole
@@ -5562,7 +5790,14 @@ pub fn serve_instance(
                         &mut l.rs,
                         io::Error::new(io::ErrorKind::BrokenPipe, "demux gone"),
                     );
-                    conclude_run(&mut core.isolate, &core.run_table, l, result, false);
+                    conclude_run(
+                        &mut core.isolate,
+                        &core.reason,
+                        &core.run_table,
+                        l,
+                        result,
+                        false,
+                    );
                 }
                 return;
             }
@@ -5645,7 +5880,14 @@ pub fn serve_instance(
                 let tainted_now = instance_tainted(core);
                 match outcome {
                     Some(result) => {
-                        conclude_run(&mut core.isolate, &core.run_table, l, result, tainted_now);
+                        conclude_run(
+                            &mut core.isolate,
+                            &core.reason,
+                            &core.run_table,
+                            l,
+                            result,
+                            tainted_now,
+                        );
                     }
                     None => {
                         if tainted_now {
@@ -5653,7 +5895,14 @@ pub fn serve_instance(
                             // while this run's own turn ran): the owner is
                             // still live — classify and conclude it here.
                             let failure = l.rs.fail(reason_error(&core.reason));
-                            conclude_run(&mut core.isolate, &core.run_table, l, Err(failure), true);
+                            conclude_run(
+                                &mut core.isolate,
+                                &core.reason,
+                                &core.run_table,
+                                l,
+                                Err(failure),
+                                true,
+                            );
                         } else {
                             leave_turn(&mut l.rs);
                             let current = next_deadline(&l.rs);
@@ -5874,18 +6123,39 @@ fn dispatch_job(
                 job,
                 respond,
             };
-            conclude_run(&mut core.isolate, &core.run_table, l, Err(f), tainted_now);
+            conclude_run(
+                &mut core.isolate,
+                &core.reason,
+                &core.run_table,
+                l,
+                Err(f),
+                tainted_now,
+            );
         }
         Ok((rs, outcome)) => {
             let l = LiveRun { rs, job, respond };
             match outcome {
                 ScanOutcome::Finished(result) => {
-                    conclude_run(&mut core.isolate, &core.run_table, l, *result, tainted_now);
+                    conclude_run(
+                        &mut core.isolate,
+                        &core.reason,
+                        &core.run_table,
+                        l,
+                        *result,
+                        tainted_now,
+                    );
                 }
                 ScanOutcome::Continue => {
                     if tainted_now {
                         let f = l.rs.fail(reason_error(&core.reason));
-                        conclude_run(&mut core.isolate, &core.run_table, l, Err(f), true);
+                        conclude_run(
+                            &mut core.isolate,
+                            &core.reason,
+                            &core.run_table,
+                            l,
+                            Err(f),
+                            true,
+                        );
                     } else {
                         // Covers a settling run's wall deadline, a run that
                         // entered grace within its start turn, and any
@@ -5931,7 +6201,14 @@ fn taint_sweep(
             cause,
             culprit_run_id,
         });
-        conclude_run(&mut core.isolate, &core.run_table, l, Err(f), true);
+        conclude_run(
+            &mut core.isolate,
+            &core.reason,
+            &core.run_table,
+            l,
+            Err(f),
+            true,
+        );
     }
     // Jobs already queued but never started: answer them instead of letting
     // their callers hang on a dropped channel. Queued events belong to runs
@@ -5975,8 +6252,31 @@ pub fn note_turn_owner(job: &CallJob) {
     set_oom_run(OomRun::Run(run_id));
 }
 
-fn heap_used(isolate: &mut v8::OwnedIsolate) -> u64 {
-    isolate.get_heap_statistics().used_heap_size() as u64
+/// The soft line's figure: JS heap plus V8's external total; over the line and
+/// given a clean `reason`, taken after one GC. `true`: that GC hit the heap limit.
+fn heap_used(
+    isolate: &mut v8::Isolate,
+    soft_memory_mb: u32,
+    reason: Option<&ReasonCell>,
+) -> (u64, bool) {
+    let measure = |isolate: &mut v8::Isolate| {
+        let heap = isolate.get_heap_statistics().used_heap_size() as u64;
+        heap.saturating_add(external_total(isolate))
+    };
+    let figure = measure(isolate);
+    let soft = u64::from(soft_memory_mb) << 20;
+    let Some(reason) = reason.filter(|r| soft != 0 && figure > soft && r.get().is_none()) else {
+        return (figure, false);
+    };
+    isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+    // Between turns only the near-heap callback can set a reason here; its
+    // stop must not reach the next call.
+    let hit_limit = reason.get().is_some();
+    if hit_limit {
+        isolate.cancel_terminate_execution();
+        reason.reset();
+    }
+    (measure(isolate), hit_limit)
 }
 
 /// One full collection when an instance goes idle — V8's own memory reducer
@@ -6924,6 +7224,8 @@ struct GuardShared {
     handle: v8::IsolateHandle,
     /// First-writer-wins verdict slot, written before terminating.
     reason: Arc<ReasonCell>,
+    /// Polled on every executing turn (`memory_check_cb`).
+    memory: Arc<BudgetAllocState>,
 }
 
 /// The per-instance face of the process-global [`Watchdog`] (#145, amending
@@ -6968,7 +7270,11 @@ impl GuardCtl {
 }
 
 impl InstanceGuard {
-    fn new(handle: v8::IsolateHandle, reason: Arc<ReasonCell>) -> Self {
+    fn new(
+        handle: v8::IsolateHandle,
+        reason: Arc<ReasonCell>,
+        alloc: &Arc<BudgetAllocState>,
+    ) -> Self {
         Self {
             shared: Arc::new(GuardShared {
                 target: Mutex::new(None),
@@ -6976,6 +7282,7 @@ impl InstanceGuard {
                 generation: AtomicU64::new(0),
                 handle,
                 reason,
+                memory: Arc::clone(alloc),
             }),
         }
     }
@@ -6994,11 +7301,8 @@ impl InstanceGuard {
         self.set_for(t, 0)
     }
 
-    /// Arm the target, mark `token`'s turn as the one executing (0 for
-    /// spans that are not a run's turn, e.g. warm-up), and register the
-    /// turn's earliest deadline with the watchdog. An uncapped target
-    /// registers nothing — it is still armed so `abort_executing` can match
-    /// the turn.
+    /// Arm the target, mark `token`'s turn as executing (0 = not a run's
+    /// turn) and register its next check with the watchdog.
     fn set_for(&self, t: GuardTarget, token: u64) {
         // The turn's epoch has not opened yet, so this reads the banked total
         // without touching a thread clock.
@@ -7181,13 +7485,13 @@ fn check_deadline(entry: &WatchEntry) -> Option<std::time::Instant> {
         s.handle.terminate_execution();
         Some(now + Duration::from_millis(10))
     } else {
+        s.memory.request_memory_check();
         next_check_for(t, now, cpu_ms)
     }
 }
 
-/// The next moment worth re-reading `t`'s budgets: the earlier of the
-/// estimated CPU expiry and the wall deadline. `None` when the target caps
-/// nothing. Floored at 1 ms so a paused budget cannot spin the watchdog.
+/// The next check of `t`: the earliest of the CPU estimate, the wall deadline
+/// and the 10 ms memory poll, floored at 1 ms.
 ///
 /// CPU advances at most at wall rate, so cap-minus-elapsed is a lower bound
 /// on expiry, never late. It is optimistic for a starved turn, which re-arms
@@ -7207,10 +7511,8 @@ fn next_check_for(
         (now + Duration::from_millis(remaining)).max(floor)
     });
     let wall = t.wall_deadline.map(|d| d.max(floor));
-    match (cpu, wall) {
-        (Some(c), Some(w)) => Some(c.min(w)),
-        (c, w) => c.or(w),
-    }
+    let memory = Some(now + Duration::from_millis(10));
+    [cpu, wall, memory].into_iter().flatten().min()
 }
 
 // ── Bridge globals ───────────────────────────────────────────────────────────
@@ -10844,12 +11146,14 @@ mod tests {
             assert_eq!(state.used.load(Ordering::Relaxed), base + half);
             assert!(reason.get().is_none());
             // Over the line, then V8's GC-and-retry asking again: both refused,
-            // nothing counted, the run marked once.
+            // nothing counted, one refusal outstanding and one check queued.
             for _ in 0..2 {
                 assert!(budget_alloc_alloc(&state, 1 << 20).is_null());
                 assert!(budget_alloc_alloc_uninit(&state, 1 << 20).is_null());
                 assert_eq!(state.used.load(Ordering::Relaxed), base + half);
-                assert!(reason.get() == Some(TerminationReason::Memory));
+                assert_eq!(state.refused.load(Ordering::Relaxed), 1 << 20);
+                assert!(state.check_pending.load(Ordering::Relaxed));
+                assert!(reason.get().is_none(), "ended at the check, not here");
             }
             assert!(budget_alloc_alloc(&state, usize::MAX).is_null());
             assert!(budget_alloc_alloc(&state, 0).is_null());
@@ -10973,6 +11277,611 @@ mod tests {
             matches!(err, RunError::MemoryLimit),
             "expected MemoryLimit, got {err:?}"
         );
+    }
+
+    /// Run `setup`, queue a memory check, then run `probe` in the same
+    /// context: the check runs at the probe's first interrupt point.
+    fn check_between(
+        isolate: &mut v8::OwnedIsolate,
+        state: &BudgetAllocState,
+        setup: &str,
+        probe: &str,
+    ) -> Option<String> {
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        v8::tc_scope!(let tc, scope);
+        let src = v8::String::new(tc, setup).unwrap();
+        v8::Script::compile(tc, src, None)?.run(tc)?;
+        state.request_memory_check();
+        assert!(state.check_pending.load(Ordering::Relaxed));
+        let src = v8::String::new(tc, probe).unwrap();
+        let value = v8::Script::compile(tc, src, None)?.run(tc)?;
+        Some(value.to_rust_string_lossy(tc))
+    }
+
+    /// Two 12 MB resizable buffers, grown with `resize()` and written.
+    const RESIZED_24MB: &str = "globalThis.keep = [0, 1].map(() => {
+           const b = new ArrayBuffer(0, { maxByteLength: 12 << 20 });
+           b.resize(12 << 20);
+           new Uint8Array(b).fill(1);
+           return b;
+         }); 'ok'";
+    /// The same, dropped at once: dead memory still in V8's total.
+    const DROPPED_24MB: &str = "[0, 1].forEach(() => {
+           const b = new ArrayBuffer(0, { maxByteLength: 12 << 20 });
+           b.resize(12 << 20);
+           new Uint8Array(b).fill(1);
+         }); 'ok'";
+    const SPIN: &str = "let x = 0; for (let i = 0; i < 1e7; i++) x += i; String(x > 0)";
+
+    #[test]
+    fn memory_check_counts_resized_memory_against_the_hard_line() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(16, &reason);
+        assert_eq!(
+            check_between(&mut isolate, &state, RESIZED_24MB, SPIN),
+            None,
+            "over the line: terminated"
+        );
+        assert!(reason.get() == Some(TerminationReason::Memory));
+        assert!(!state.check_pending.load(Ordering::Relaxed));
+        assert!(
+            state.used.load(Ordering::Relaxed) < 12 << 20,
+            "resize() bypasses the allocator"
+        );
+
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(64, &reason);
+        assert_eq!(
+            check_between(&mut isolate, &state, RESIZED_24MB, SPIN).as_deref(),
+            Some("true"),
+            "under the line: untouched"
+        );
+        assert!(reason.get().is_none());
+        assert!(!state.check_pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn memory_check_collects_dead_resized_memory_before_ending_a_run() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(16, &reason);
+        assert_eq!(
+            check_between(&mut isolate, &state, DROPPED_24MB, SPIN).as_deref(),
+            Some("true"),
+            "garbage over the line: collected, the run lives"
+        );
+        assert!(reason.get().is_none());
+        assert_eq!(state.guard_gcs.load(Ordering::Relaxed), 1);
+        assert!(!state.check_pending.load(Ordering::Relaxed));
+        assert!(external_total(&mut isolate) < 12 << 20);
+    }
+
+    #[test]
+    fn memory_check_skips_a_turn_that_already_has_a_reason() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(16, &reason);
+        reason.set(TerminationReason::Cpu);
+        // Over the line, but already ended: no Memory, no fresh GC.
+        assert_eq!(
+            check_between(&mut isolate, &state, RESIZED_24MB, SPIN).as_deref(),
+            Some("true")
+        );
+        assert!(reason.get() == Some(TerminationReason::Cpu));
+        assert_eq!(state.guard_gcs.load(Ordering::Relaxed), 0);
+        assert!(!state.check_pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_memory_check_runs_no_gc_once_a_reason_is_set() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(16, &reason);
+        eval_in(&mut isolate, DROPPED_24MB);
+        reason.set(TerminationReason::Cpu);
+        // The shared check behind the poll, `scan` and the result.
+        assert!(!memory_over_line(&mut isolate, &state));
+        assert_eq!(state.guard_gcs.load(Ordering::Relaxed), 0);
+        assert!(
+            external_total(&mut isolate) >= 24 << 20,
+            "nothing collected"
+        );
+    }
+
+    #[test]
+    fn the_run_end_figure_collects_only_for_a_clean_success() {
+        init_platform();
+        let limits = Limits {
+            soft_memory_mb: 8,
+            hard_memory_mb: 128,
+            ..Default::default()
+        };
+        for (code, collects) in [
+            ("new Uint8Array(20 << 20).fill(1); export default 1", true),
+            (
+                "new Uint8Array(20 << 20).fill(1); throw new Error('x')",
+                false,
+            ),
+        ] {
+            let mut core = create_instance_core(None, &[], 128).expect("warms up");
+            let outcome = run_call_on_core(
+                &mut core,
+                Some(code),
+                "<iso4>",
+                &[],
+                limits,
+                &[],
+                &[],
+                None,
+                Arc::new(AtomicU32::new(0)),
+                None,
+            );
+            assert_eq!(outcome.result.is_ok(), collects);
+            // 20 MB of garbage: gone after the run-end GC, still counted without.
+            assert_eq!(outcome.heap_used_bytes < 20 << 20, collects, "{code}");
+            assert!(!outcome.tainted);
+        }
+    }
+
+    #[test]
+    fn a_refusal_v8_retries_successfully_is_resolved() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (_isolate, state, _near_heap) = new_capped_isolate(1, &reason);
+        assert_eq!(state.used.load(Ordering::Relaxed), 0);
+        unsafe {
+            let p = budget_alloc_alloc(&state, 768 << 10);
+            assert!(budget_alloc_alloc(&state, 512 << 10).is_null());
+            assert_eq!(state.refused.load(Ordering::Relaxed), 512 << 10);
+            // A different size does not resolve it; the retry of this size does.
+            let q = budget_alloc_alloc(&state, 4 << 10);
+            assert_eq!(state.refused.load(Ordering::Relaxed), 512 << 10);
+            budget_alloc_free(&state, p, 768 << 10);
+            let r = budget_alloc_alloc(&state, 512 << 10);
+            assert!(!r.is_null());
+            assert_eq!(state.refused.load(Ordering::Relaxed), 0);
+            budget_alloc_free(&state, q, 4 << 10);
+            budget_alloc_free(&state, r, 512 << 10);
+        }
+        assert_eq!(state.used.load(Ordering::Relaxed), 0);
+        assert!(reason.get().is_none());
+    }
+
+    #[test]
+    fn dead_fixed_buffers_never_end_a_run() {
+        for (mb, code) in [
+            (128, "let a = new ArrayBuffer(60 << 20); a = null; const b = new ArrayBuffer(70 << 20); export default b.byteLength"),
+            (64, "const keep = new Uint8Array(40 << 20); let n = 0;
+                  for (let i = 0; i < 200; i++) n += new ArrayBuffer(1 << 20).byteLength;
+                  export default n + keep.length"),
+        ] {
+            let out = run_code(
+                code,
+                "<test>",
+                Limits {
+                    hard_memory_mb: mb,
+                    ..Default::default()
+                },
+            );
+            assert!(out.is_ok(), "memoryMb {mb}: {:?}", out.map_err(|f| f.error).err());
+        }
+        init_platform();
+        let core = create_instance_core(
+            Some(PrefixSpec {
+                code: "let a = new ArrayBuffer(60 << 20); a = null; globalThis.b = new ArrayBuffer(70 << 20)",
+                filename: "<prefix>",
+                globals: &[],
+            }),
+            &[],
+            128,
+        );
+        assert!(core.is_ok(), "warm-up: {:?}", core.err().map(|f| f.error));
+    }
+
+    #[test]
+    fn a_real_fixed_overflow_still_ends_the_run() {
+        let limits = Limits {
+            hard_memory_mb: 32,
+            ..Default::default()
+        };
+        for code in [
+            // Uncaught, straight-line.
+            "const a = new Uint8Array(20 << 20); const b = new Uint8Array(20 << 20); export default 1",
+            // Caught, then spinning: V8's last-resort collection already
+            // invoked the near-heap callback, so the spin is terminated.
+            "const keep = new Uint8Array(20 << 20); let caught = false;
+             try { new Uint8Array(20 << 20) } catch { caught = true }
+             let x = 0; for (let i = 0; i < 1e9; i++) x += i;
+             export default caught",
+            // Caught in a loop.
+            "const keep = []; for (;;) { try { keep.push(new Uint8Array(4 << 20)) } catch {} }",
+        ] {
+            let err = run_code(code, "<test>", limits)
+                .map_err(|f| f.error)
+                .unwrap_err();
+            assert!(matches!(err, RunError::MemoryLimit), "{code}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn resized_buffers_over_the_hard_line_end_a_run_without_time_caps() {
+        // Bounded so a missing check fails the test instead of eating memory.
+        let code = "const keep = [];
+            for (let i = 0; i < 64; i++) {
+              const b = new ArrayBuffer(0, { maxByteLength: 16 << 20 });
+              b.resize(16 << 20);
+              new Uint8Array(b).fill(1);
+              keep.push(b);
+            }
+            export default 'not ended'";
+        let err = run_code(
+            code,
+            "<test>",
+            Limits {
+                hard_memory_mb: 64,
+                ..Default::default()
+            },
+        )
+        .map_err(|f| f.error)
+        .unwrap_err();
+        assert!(
+            matches!(err, RunError::MemoryLimit),
+            "expected MemoryLimit, got {err:?}"
+        );
+
+        init_platform();
+        let mut core = create_instance_core(None, &[], 64).expect("warms up");
+        let outcome = run_call_on_core(
+            &mut core,
+            Some(code),
+            "<iso4>",
+            &[],
+            Limits {
+                hard_memory_mb: 64,
+                ..Default::default()
+            },
+            &[],
+            &[],
+            None,
+            Arc::new(AtomicU32::new(0)),
+            None,
+        );
+        assert!(outcome.tainted);
+        assert!(
+            matches!(
+                outcome.result.map_err(|f| f.error),
+                Err(RunError::MemoryLimit)
+            ),
+            "warm: expected MemoryLimit"
+        );
+    }
+
+    #[test]
+    fn resized_buffers_count_toward_the_soft_line_figure() {
+        init_platform();
+        let mut core = create_instance_core(None, &[], 0).expect("warms up");
+        let outcome = run_call_on_core(
+            &mut core,
+            Some(
+                "const b = new ArrayBuffer(0, { maxByteLength: 32 << 20 });
+                 b.resize(32 << 20);
+                 globalThis.keep = b;
+                 export default 1",
+            ),
+            "<iso4>",
+            &[],
+            Limits::default(),
+            &[],
+            &[],
+            None,
+            Arc::new(AtomicU32::new(0)),
+            None,
+        );
+        assert!(outcome.result.is_ok());
+        assert!(
+            outcome.heap_used_bytes >= 32 << 20,
+            "heap figure {} leaves out the resized buffer",
+            outcome.heap_used_bytes
+        );
+    }
+
+    #[test]
+    fn one_resized_buffer_at_a_time_never_ends_a_run() {
+        // 1 GB through a 64 MB line, 16 MB alive at a time.
+        let out = run_code(
+            "let n = 0;
+             for (let i = 0; i < 64; i++) {
+               const b = new ArrayBuffer(0, { maxByteLength: 16 << 20 });
+               b.resize(16 << 20);
+               new Uint8Array(b).fill(1);
+               n += b.byteLength;
+             }
+             export default n",
+            "<test>",
+            Limits {
+                hard_memory_mb: 64,
+                ..Default::default()
+            },
+        );
+        assert!(out.is_ok(), "{:?}", out.map_err(|f| f.error).err());
+    }
+
+    #[test]
+    fn dropped_resized_buffers_are_collected_mid_run_with_no_limit() {
+        init_platform();
+        let mut core = create_instance_core(None, &[], 0).expect("warms up");
+        // 4 GB in 16 MB steps; the heap figure includes V8's external total.
+        let outcome = run_call_on_core(
+            &mut core,
+            Some(
+                "for (let i = 0; i < 256; i++) {
+                   const b = new ArrayBuffer(0, { maxByteLength: 16 << 20 });
+                   b.resize(16 << 20);
+                   new Uint8Array(b).fill(1);
+                 }
+                 export default 1",
+            ),
+            "<iso4>",
+            &[],
+            Limits::default(),
+            &[],
+            &[],
+            None,
+            Arc::new(AtomicU32::new(0)),
+            None,
+        );
+        assert!(outcome.result.is_ok());
+        let total = external_total(&mut core.isolate);
+        assert!(total < 512 << 20, "{} MB of external memory", total >> 20);
+        // The turn end collects at most once; more means the poll did mid-run.
+        assert!(core.alloc_state.guard_gcs.load(Ordering::Relaxed) >= 2);
+    }
+
+    /// 72 MB of live resized memory, held at the end; no spin, so the run
+    /// ends long before the first 10 ms poll.
+    const KEEP_72MB: &str = "globalThis.keep = [0, 1, 2].map(() => {
+           const b = new ArrayBuffer(0, { maxByteLength: 24 << 20 });
+           b.resize(24 << 20);
+           return b;
+         });
+         export default 1";
+
+    #[test]
+    fn a_short_run_ending_over_the_hard_line_is_memory_limit() {
+        let limits = Limits {
+            hard_memory_mb: 64,
+            ..Default::default()
+        };
+        let err = run_code(KEEP_72MB, "<test>", limits)
+            .map_err(|f| f.error)
+            .unwrap_err();
+        assert!(matches!(err, RunError::MemoryLimit), "one-off: {err:?}");
+
+        init_platform();
+        let mut core = create_instance_core(None, &[], 64).expect("warms up");
+        let call = |core: &mut InstanceCore, code: &str| {
+            run_call_on_core(
+                core,
+                Some(code),
+                "<iso4>",
+                &[],
+                limits,
+                &[],
+                &[],
+                None,
+                Arc::new(AtomicU32::new(0)),
+                None,
+            )
+        };
+        let outcome = call(&mut core, KEEP_72MB);
+        assert!(outcome.tainted, "treated as a hard-line crossing");
+        assert!(matches!(
+            outcome.result.map_err(|f| f.error),
+            Err(RunError::MemoryLimit)
+        ));
+        let mut fresh = create_instance_core(None, &[], 64).expect("warms up");
+        assert!(call(&mut fresh, "export default 1").result.is_ok());
+    }
+
+    #[test]
+    fn a_prefix_ending_over_the_hard_line_is_memory_limit() {
+        init_platform();
+        let err = create_instance_core(
+            Some(PrefixSpec {
+                code: "globalThis.keep = [0, 1, 2].map(() => {
+                         const b = new ArrayBuffer(0, { maxByteLength: 24 << 20 });
+                         b.resize(24 << 20);
+                         return b;
+                       })",
+                filename: "<prefix>",
+                globals: &[],
+            }),
+            &[],
+            64,
+        )
+        .map(|_| ())
+        .map_err(|f| f.error)
+        .unwrap_err();
+        assert!(matches!(err, RunError::MemoryLimit), "{err:?}");
+    }
+
+    #[test]
+    fn many_short_warm_runs_dropping_resized_buffers_stay_bounded() {
+        init_platform();
+        for mb in [0, 128] {
+            let mut core = create_instance_core(None, &[], mb).expect("warms up");
+            // 1.6 GB in 16 MB steps, one buffer per run, each run well under 10 ms.
+            for i in 0..100 {
+                let outcome = run_call_on_core(
+                    &mut core,
+                    Some(
+                        "const b = new ArrayBuffer(0, { maxByteLength: 16 << 20 });
+                         b.resize(16 << 20);
+                         new Uint8Array(b)[0] = 1;
+                         export default 1",
+                    ),
+                    "<iso4>",
+                    &[],
+                    Limits {
+                        hard_memory_mb: mb,
+                        ..Default::default()
+                    },
+                    &[],
+                    &[],
+                    None,
+                    Arc::new(AtomicU32::new(0)),
+                    None,
+                );
+                assert!(outcome.result.is_ok(), "memoryMb {mb}, run {i}");
+                let total = external_total(&mut core.isolate);
+                assert!(
+                    total <= 128 << 20,
+                    "memoryMb {mb}, run {i}: {} MB",
+                    total >> 20
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn untouched_resized_memory_is_judged_by_what_is_alive_at_the_turn_end() {
+        // 512 MB resized, never written, in straight-line code. A module-level
+        // `const` no closure captures is dead once evaluation ends.
+        let one = "{ const b = new ArrayBuffer(0, { maxByteLength: 16 << 20 });
+                     b.resize(16 << 20); keep.push(b); }\n";
+        let limits = Limits {
+            hard_memory_mb: 64,
+            ..Default::default()
+        };
+        init_platform();
+        for (decl, alive) in [("const keep = [];", false), ("globalThis.keep = [];", true)] {
+            let code = format!("{decl}\n{}export default keep.length", one.repeat(32));
+            let one_off = run_code(&code, "<test>", limits).map_err(|f| f.error);
+            let mut core = create_instance_core(None, &[], 64).expect("warms up");
+            let warm = run_call_on_core(
+                &mut core,
+                Some(&code),
+                "<iso4>",
+                &[],
+                limits,
+                &[],
+                &[],
+                None,
+                Arc::new(AtomicU32::new(0)),
+                None,
+            );
+            if alive {
+                assert!(matches!(one_off, Err(RunError::MemoryLimit)), "{decl}");
+                assert!(matches!(
+                    warm.result.map_err(|f| f.error),
+                    Err(RunError::MemoryLimit)
+                ));
+            } else {
+                assert!(one_off.is_ok(), "{decl}");
+                assert!(warm.result.is_ok(), "{decl}");
+                assert!(external_total(&mut core.isolate) <= 64 << 20);
+            }
+        }
+    }
+
+    #[test]
+    fn guard_collects_dropped_buffers_with_no_limit() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(0, &reason);
+        // 4 GB in 4 MB buffers; a 64 MB ring keeps each alive past the young
+        // generation, so only a full GC frees it.
+        let out = eval_in(
+            &mut isolate,
+            "const ring = new Array(16); let n = 0;
+             for (let i = 0; i < 1000; i++) { ring[i % 16] = new Uint8Array(4 << 20); n += ring[i % 16].length }
+             String(n)",
+        );
+        assert_eq!(out.as_deref(), Some("4194304000"));
+        let used = state.used.load(Ordering::Relaxed);
+        assert!(
+            used <= (64 << 20) + 2 * GUARD_SOFT_STEP,
+            "{used} bytes still counted"
+        );
+        assert!(state.guard_gcs.load(Ordering::Relaxed) >= 10);
+        assert!(reason.get().is_none());
+        assert!(!state.gc_pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn guard_gcs_for_a_live_buffer_set_are_one_per_step() {
+        init_platform();
+        let reason = Arc::new(ReasonCell::new());
+        let (mut isolate, state, _near_heap) = new_capped_isolate(0, &reason);
+        let out = eval_in(
+            &mut isolate,
+            "const keep = [];
+             for (let i = 0; i < 50; i++) keep.push(new Uint8Array(4 << 20));
+             for (let i = 0; i < 100; i++) keep.push(new Uint8Array(64 << 10));
+             String(keep.length)",
+        );
+        assert_eq!(out.as_deref(), Some("150"));
+        assert!(state.used.load(Ordering::Relaxed) >= 200 << 20);
+        // One GC per 64 MB of growth (about 3 for 200 MB), never one per buffer.
+        let gcs = state.guard_gcs.load(Ordering::Relaxed);
+        assert!(gcs <= 4, "{gcs} guard GCs for a live set");
+    }
+
+    #[test]
+    fn create_drop_loop_with_guard_gcs_memory_checks_and_aborts_leaks_nothing() {
+        init_platform();
+        for i in 0..60u32 {
+            let mb = if i % 3 == 0 { 0 } else { 16 };
+            let reason = Arc::new(ReasonCell::new());
+            let (mut isolate, state, near_heap) = new_capped_isolate(mb, &reason);
+            let weak = Arc::downgrade(&state);
+            if i % 3 == 2 {
+                // GC, then the run lives.
+                assert_eq!(
+                    check_between(&mut isolate, &state, DROPPED_24MB, SPIN).as_deref(),
+                    Some("true"),
+                    "iteration {i}"
+                );
+                assert!(reason.get().is_none(), "iteration {i}");
+                assert!(!state.check_pending.load(Ordering::Relaxed));
+            } else if mb == 0 {
+                eval_in(
+                    &mut isolate,
+                    "const ring = new Array(16);
+                     for (let i = 0; i < 64; i++) ring[i % 16] = new Uint8Array(4 << 20)",
+                );
+                assert!(state.guard_gcs.load(Ordering::Relaxed) > 0, "iteration {i}");
+                // Uncapped poll: never a termination.
+                assert_eq!(
+                    check_between(&mut isolate, &state, DROPPED_24MB, SPIN).as_deref(),
+                    Some("true")
+                );
+                assert!(reason.get().is_none(), "iteration {i}");
+            } else {
+                // GC, then still over the line: ended.
+                assert_eq!(
+                    check_between(&mut isolate, &state, RESIZED_24MB, SPIN),
+                    None
+                );
+                assert!(
+                    reason.get() == Some(TerminationReason::Memory),
+                    "iteration {i}"
+                );
+            }
+            // Dropped with both interrupts still queued: they never run.
+            state.request_memory_check();
+            state.request_gc_if_due(usize::MAX);
+            assert!(state.check_pending.load(Ordering::Relaxed));
+            assert!(state.gc_pending.load(Ordering::Relaxed));
+            drop(isolate);
+            drop(near_heap);
+            assert_eq!(state.used.load(Ordering::Relaxed), 0, "iteration {i}");
+            drop(state);
+            assert!(weak.upgrade().is_none(), "iteration {i}");
+        }
     }
 
     #[test]

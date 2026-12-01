@@ -33,7 +33,7 @@ use std::time::Instant;
 /// never candidates and must not appear in the slice.
 #[derive(Clone, Copy, Debug)]
 pub struct VictimFact {
-    /// `used_heap_size` reported when the instance last finished a call.
+    /// Heap plus ArrayBuffer bytes reported when the instance last finished a call.
     pub heap_used_bytes: u64,
     /// When the instance last finished a call.
     pub last_used: Instant,

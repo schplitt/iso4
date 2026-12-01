@@ -1433,9 +1433,10 @@ export interface CallSuccess {
   queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` of the isolate that served this call, measured after
-   * the call settled. Reported for prefix calls (warm instances);
-   * `undefined` for one-off `sandbox.run({ call })`.
+   * `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
+   * that served this call, measured after the call settled. Reported for
+   * prefix calls (warm instances); `undefined` for one-off
+   * `sandbox.run({ call })`.
    */
   heapUsedBytes?: number
   /**
@@ -1635,10 +1636,11 @@ export interface RunSuccess {
    */
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` of the isolate that served this run, measured after the
-   * run settled. Reported for prefix runs — warm instances keep their
-   * heap between calls, and this number feeds eviction. `undefined` for
-   * one-off `sandbox.run()` runs, whose isolate is disposed with the run.
+   * `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
+   * that served this run, measured after the run settled. Reported for
+   * prefix runs — warm instances keep their heap between calls, and this
+   * number feeds eviction. `undefined` for one-off `sandbox.run()` runs,
+   * whose isolate is disposed with the run.
    */
   heapUsedBytes?: number
   /**
@@ -1670,10 +1672,11 @@ export interface RunFailure {
   queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
-   * `used_heap_size` of the isolate that served this run, measured after the
-   * run settled. Reported for prefix runs — warm instances keep their
-   * heap between calls, and this number feeds eviction. `undefined` for
-   * one-off `sandbox.run()` runs, whose isolate is disposed with the run.
+   * `used_heap_size` plus V8's external (ArrayBuffer) total of the isolate
+   * that served this run, measured after the run settled. Reported for
+   * prefix runs — warm instances keep their heap between calls, and this
+   * number feeds eviction. `undefined` for one-off `sandbox.run()` runs,
+   * whose isolate is disposed with the run.
    */
   heapUsedBytes?: number
 }
