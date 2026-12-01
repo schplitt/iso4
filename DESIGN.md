@@ -322,6 +322,22 @@ The **hard** line is enforced by:
 - `v8::CreateParams::heap_limits(0, hard * MB)` for the V8 heap.
 - A custom `v8::Allocator` tracking external `ArrayBuffer` bytes against the
   same budget. Without this, `new ArrayBuffer(2**30)` bypasses heap_limits.
+  It checks before it hands memory out: a request that would cross the line
+  is refused (nothing allocated, nothing counted) and the run terminates with
+  `ERR_MEMORY_LIMIT`. Isolate boot, before the run's handle exists, is never
+  refused. The allocator is installed with `memoryMb: 0` too, with no budget.
+- The same allocator's `MaxAllocationSize`: the hard line in bytes, or
+  32 GiB − 1 uncapped. V8 checks it before allocating, so one buffer length,
+  `maxByteLength` or `transfer()` length above it is a catchable `RangeError`
+  in the guest, not a termination. Without it, a single request of 32 GiB or
+  more (`new ArrayBuffer(2**40)`, `new Float64Array(10e9)`) hits V8's fatal
+  external-memory CHECK and aborts the child, with or without a cap.
+  Not counted against the line today: memory committed by `resize()` of a
+  resizable buffer, which bypasses the allocator (counting it comes with the
+  next change). Host stream chunks delivered to the guest as `Uint8Array`s
+  are not counted either; the child allocates them outside the allocator, as
+  before. Both checks, and the CPU watchdog, are to be rechecked with a
+  self-built V8, where a patch inside V8 could enforce them exactly.
 - `add_near_heap_limit_callback` converts OOM into a clean
   `terminate_execution` instead of a Rust-process abort.
 
@@ -339,8 +355,8 @@ runs at `MemoryPressureLevel::Moderate` — V8's default assumes it owns the
 machine and collects lazily, which is wrong in a container full of isolates
 (workerd throws the same switch at startup).
 
-The near-heap conversion only holds for gradual growth. An allocation that
-crosses the cap in one step (a flattened 300 MB string, a huge
+The near-heap conversion only holds for gradual growth. A heap allocation
+that crosses the cap in one step (a flattened 300 MB string, a huge
 `Array.prototype.fill`) still ends in V8's fatal out-of-memory abort, which
 takes the whole runtime child and every run in flight on it. The child
 registers V8's OOM error handler on every user-code isolate, so before that
