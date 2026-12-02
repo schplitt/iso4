@@ -17,8 +17,8 @@
 //! channel.
 //!
 //! Capacity model (v4, #77 — full rationale: DESIGN.md §13.2.1): metered
-//! against GLOBAL container memory (`container.rs`; child RSS where no
-//! cgroup exists). Two lines: the warm budget latches shedding (evict idle
+//! by this child's own RSS (`rss.rs`) against lines drawn from the
+//! container limit minus the host reserve. Two lines: the warm budget latches shedding (evict idle
 //! by `memoryBytes × idleTime^1.2`, stop pooling new; release at 4/5), and the
 //! hard admission line (90% of limit − reserve) refuses CREATING an
 //! isolate that could tip the container — refused runs fail, never queue;
@@ -291,7 +291,7 @@ fn instance_main(
     drop(permit);
 }
 
-/// Return free malloc arenas to the OS so the container meter — the signal
+/// Return free malloc arenas to the OS so the RSS meter — the signal
 /// every watermark acts on — sees the disposal.
 fn trim_malloc_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -338,16 +338,12 @@ pub struct RegistryStats {
     pub idle_memory_bytes: u64,
     /// Per-prefix `(prefix_id, idle, busy)` instance counts.
     pub per_prefix: Vec<(String, usize, usize)>,
-    /// The warm budget this registry sheds against (0 = disabled) — next
-    /// to `usage_bytes` so utilization is computable from one snapshot.
+    /// The warm budget this registry sheds against (0 = disabled);
+    /// utilization is `rss_bytes / warm_budget_bytes`.
     pub warm_budget_bytes: u64,
     /// The runtime process's own RSS at snapshot time (0 when unreadable)
-    /// — diagnostics for the child's share of the container.
+    /// — the signal both lines act on.
     pub rss_bytes: u64,
-    /// Measured global container usage at snapshot time — the signal both
-    /// lines act on (cgroup working set; falls back to `rss_bytes` where
-    /// no cgroup exists; 0 when neither is readable).
-    pub usage_bytes: u64,
     /// The hard admission line (0 = no container limit readable).
     pub hard_line_bytes: u64,
     /// The shedding latch: usage reached the budget and has not yet fallen
@@ -362,7 +358,7 @@ pub struct WarmRegistry {
     /// `dispose()`; the host's default budget makes that an explicit
     /// opt-out, not a default.
     warm_budget_bytes: u64,
-    /// The hard admission line in bytes (90% of container limit − Node
+    /// The hard admission line in bytes (90% of container limit − host
     /// reserve, `container::admission_line_bytes()`). 0 = disabled (no
     /// container limit readable).
     hard_line_bytes: u64,
@@ -689,15 +685,17 @@ impl WarmRegistry {
         }
     }
 
-    /// One usage sample for the pressure/admission checks — taken BEFORE
-    /// the registry lock (a read does not belong under the mutex): global
-    /// container usage where a cgroup exists, the child's own RSS
-    /// otherwise. Skipped entirely when both lines are disabled, so that
-    /// path pays nothing.
+    /// One usage sample (this child's RSS) for the pressure/admission
+    /// checks, taken before the registry lock; skipped when both lines are off.
     fn sample_usage(&self) -> Option<u64> {
         if self.warm_budget_bytes == 0 && self.hard_line_bytes == 0 {
             return None;
         }
+        self.measured_rss()
+    }
+
+    /// This child's RSS, or the test override so stats show what the verdicts saw.
+    fn measured_rss(&self) -> Option<u64> {
         #[cfg(test)]
         {
             let injected = self
@@ -707,7 +705,7 @@ impl WarmRegistry {
                 return Some(injected);
             }
         }
-        crate::container::usage_bytes().or_else(rss::process_rss_bytes)
+        rss::process_rss_bytes()
     }
 
     /// Watermark tests inject the usage sample; everything downstream of
@@ -741,7 +739,7 @@ impl WarmRegistry {
         Err(if run_cap_bytes == 0 {
             format!(
                 "no capacity for a new isolate: this run is uncapped (memoryMb: 0), so \
-                 the memory budget is its refusal line — measured container memory \
+                 the memory budget is its refusal line — measured iso4 memory \
                  ({} MB) is at or above the budget ({} MB, set by memoryBudgetMb)",
                 usage_bytes / MB,
                 self.warm_budget_bytes / MB,
@@ -759,7 +757,7 @@ impl WarmRegistry {
                 "no heap ceiling fits under the line until memory frees".to_string()
             };
             format!(
-                "no capacity for a new isolate: measured container memory ({} MB) plus \
+                "no capacity for a new isolate: measured iso4 memory ({} MB) plus \
                  this run's heap ceiling ({} MB) totals {} MB, crossing the admission \
                  line of {} MB — 90% of (container limit {} MB minus host reserve \
                  {} MB); {}",
@@ -1090,30 +1088,11 @@ impl WarmRegistry {
             idle_memory_bytes,
             per_prefix,
             warm_budget_bytes: self.warm_budget_bytes,
-            // Read directly (not `sample_usage`): stats are diagnostics
-            // and want the numbers even when both lines are disabled. The
-            // test override still applies so watermark tests see the same
-            // usage the verdicts acted on.
-            rss_bytes: rss::process_rss_bytes().unwrap_or(0),
-            usage_bytes: self.stats_usage_bytes(),
+            // Not `sample_usage`: stats want the number even with both lines off.
+            rss_bytes: self.measured_rss().unwrap_or(0),
             hard_line_bytes: self.hard_line_bytes,
             under_pressure: inner.shedding,
         }
-    }
-
-    fn stats_usage_bytes(&self) -> u64 {
-        #[cfg(test)]
-        {
-            let injected = self
-                .usage_override
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if injected != u64::MAX {
-                return injected;
-            }
-        }
-        crate::container::usage_bytes()
-            .or_else(rss::process_rss_bytes)
-            .unwrap_or(0)
     }
 }
 
@@ -1586,6 +1565,10 @@ mod tests {
             msg.contains("admission line"),
             "message names the line: {msg}"
         );
+        assert!(
+            msg.contains("measured iso4 memory (800 MB)"),
+            "message names the iso4 meter: {msg}"
+        );
         // The reader can reconstruct the whole calculation: the explicit sum,
         // the line's derivation inputs, and the cap that would still fit.
         assert!(
@@ -1614,6 +1597,24 @@ mod tests {
         assert_eq!(stats.warm_busy, 1);
         assert_eq!(stats.hard_line_bytes, 900 * TEST_MB);
         registry.release("p", again.id, false, 0, 0.0, 0.0, true);
+    }
+
+    #[test]
+    fn a_200_mb_reserve_on_512_mb_admits_about_281_mb_of_iso4_memory() {
+        // Line for 512 MB limit - 200 MB reserve; sample + cap above it is refused.
+        let line = 312 * TEST_MB / 10 * 9; // ~280.8 MB
+        let registry = WarmRegistry::new(0, line);
+        let cap = 24 * TEST_MB;
+        registry.set_usage_for_test(256 * TEST_MB);
+        registry
+            .reserve_oneoff(cap)
+            .expect("256 + 24 = 280 MB fits under the ~280.8 MB line");
+        registry.release_oneoff(false, 0.0, 0.0);
+        registry.set_usage_for_test(257 * TEST_MB);
+        assert!(
+            registry.reserve_oneoff(cap).is_err(),
+            "257 + 24 = 281 MB crosses the ~280.8 MB line"
+        );
     }
 
     #[test]

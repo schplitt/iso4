@@ -724,7 +724,6 @@ pub fn encode_stats_payload(stats: &crate::warm::RegistryStats) -> Vec<u8> {
     encode_u64(stats.idle_memory_bytes, &mut out);
     encode_u64(stats.warm_budget_bytes, &mut out);
     encode_u64(stats.rss_bytes, &mut out);
-    encode_u64(stats.usage_bytes, &mut out);
     encode_u64(stats.hard_line_bytes, &mut out);
     out.push(u8::from(stats.under_pressure));
     encode_count(stats.per_prefix.len(), &mut out);

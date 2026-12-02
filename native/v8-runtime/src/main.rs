@@ -21,16 +21,12 @@ fn main() {
 
     // A budget with no readable meter would silently never be enforced —
     // fail at startup instead (rationale: DESIGN.md §13.2.1).
-    if warm_budget_bytes > 0
-        && container::usage_bytes().is_none()
-        && rss::process_rss_bytes().is_none()
-    {
+    if warm_budget_bytes > 0 && rss::process_rss_bytes().is_none() {
         eprintln!(
-            "[iso4-v8] cannot read container memory or this process's \
-             resident memory, so the {warm_budget_bytes}-byte memory budget \
-             could never be enforced. This usually means neither the cgroup \
-             filesystem nor /proc is readable in this environment. Mount \
-             one, or pass memoryBudgetMb: 0 to run without a budget."
+            "[iso4-v8] cannot read this process's resident memory, so the \
+             {warm_budget_bytes}-byte memory budget could never be enforced. \
+             This OS has no resident-memory reader, or /proc is not readable. \
+             Mount it, or pass memoryBudgetMb: 0 to run without a budget."
         );
         std::process::exit(1);
     }

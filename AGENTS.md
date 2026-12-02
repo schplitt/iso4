@@ -354,15 +354,14 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
   because they don't know V8's type system. They can only wrap V8 bytes as
   opaque `Data` blobs — net overhead, not savings. The current
   length-prefixed frame format is already appropriately minimal.
-- **Memory watermarks measure GLOBAL container memory.** Every
-  capacity/pressure comparison (the eviction budget, the admission
-  headroom check) is against the whole container's usage — cgroup
-  `memory.current`, which includes the Node host — not the runtime
-  child's own RSS. That is the number the container OOM killer acts on.
-  Where no cgroup exists (macOS, bare metal), fall back to child RSS.
-  When a design note or issue says "memory" with no qualifier, read it
-  as global container memory; verify against this rule before wiring a
-  meter to a process-local number.
+- **Memory watermarks measure the iso4 child's RSS against the
+  container limit minus the host reserve.** Both capacity lines (the
+  eviction budget, the admission line) compare the runtime child's own
+  RSS with lines drawn from `limit − hostReserveMb`. The LIMIT is still
+  the container's (cgroup, else host total); the Node host is not
+  measured, `hostReserveMb` is what it is assumed to use. Do not wire a
+  line to container usage (cgroup `memory.current`) — that counts Node
+  twice.
 
 ### Common Mistakes to Avoid
 
