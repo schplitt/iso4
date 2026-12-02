@@ -389,8 +389,8 @@ export interface BridgeWithShim<
 export type RebindValue<V extends HostGlobalValue>
   = V extends BridgeWithShim<infer H> ? H
     : V extends BridgeGlobal<infer H> ? H
-      : V extends HostExportFunction ? V
-        : never
+    : V extends HostExportFunction ? V
+    : never
 
 /**
  * The per-run globals override map for a `Prefix<G>`.
@@ -469,10 +469,10 @@ export interface HostModuleObject {
 /**
  * Any node the recursive walker may encounter inside a `HostModuleObject`.
  */
-export type HostModuleValue
-  = | HostExportFunction
-    | HostExportData
-    | HostModuleObject
+export type HostModuleValue =
+  | HostExportFunction
+  | HostExportData
+  | HostModuleObject
 
 /**
  * The set of data values that can cross the sandbox boundary.
@@ -495,33 +495,33 @@ export type HostModuleValue
  *
  * @see `docs/protocol.md` §4.2 for the full table, both directions.
  */
-export type HostExportData
-  = | null
-    | undefined
-    | boolean
-    | number
-    | bigint
-    | string
-    | Date
-    | RegExp
-    | Error
-    | Map<HostExportData, HostExportData>
-    | Set<HostExportData>
-    | ArrayBuffer
-    | DataView
-    | Int8Array
-    | Uint8Array
-    | Uint8ClampedArray
-    | Int16Array
-    | Uint16Array
-    | Int32Array
-    | Uint32Array
-    | Float32Array
-    | Float64Array
-    | BigInt64Array
-    | BigUint64Array
-    | HostExportData[]
-    | { [key: string]: HostExportData }
+export type HostExportData =
+  | null
+  | undefined
+  | boolean
+  | number
+  | bigint
+  | string
+  | Date
+  | RegExp
+  | Error
+  | Map<HostExportData, HostExportData>
+  | Set<HostExportData>
+  | ArrayBuffer
+  | DataView
+  | Int8Array
+  | Uint8Array
+  | Uint8ClampedArray
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | Float32Array
+  | Float64Array
+  | BigInt64Array
+  | BigUint64Array
+  | HostExportData[]
+  | { [key: string]: HostExportData }
 
 /**
  * A host-side function exposed as a global or import-tree leaf.
@@ -1818,8 +1818,8 @@ export type ResetCause = 'cpu' | 'memory' | 'wall' | 'abort' | 'internal' | 'uns
  * answer the same way. `ERR_PREFIX_DISPOSED`: the prefix was disposed, or the
  * runtime no longer holds it.
  */
-export type SetupErrorCode
-  = | 'ERR_PREFIX_DISPOSED'
+export type SetupErrorCode =
+  | 'ERR_PREFIX_DISPOSED'
     /**
      * The prefix is broken: its cold start failed with one of the prefix's
      * own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`,
@@ -1830,33 +1830,33 @@ export type SetupErrorCode
      * `stage: 'prefix'`; every run after that is refused without booting an
      * isolate. The only retry is a new `prepare()`.
      */
-    | 'ERR_PREFIX_BROKEN'
+  | 'ERR_PREFIX_BROKEN'
     /**
      * A `prefix.run()` / `prefix.call()` binding (global or import rebind)
      * names something that was never declared at `prepare()` time, a
      * runtime-owned name included. Declared-but-locked locations are
      * `ERR_FROZEN_BINDING`.
      */
-    | 'ERR_UNDECLARED_BINDING'
+  | 'ERR_UNDECLARED_BINDING'
     /**
      * A host global uses a name the runtime owns (`console`, `setTimeout`,
      * `Response`, … — see {@link HostGlobals}) and may not shadow it, or one
      * of the non-writable `NaN`, `undefined` and `Infinity`, or `__proto__`.
      */
-    | 'ERR_RESERVED_NAME'
+  | 'ERR_RESERVED_NAME'
     /**
      * A rebind targets a declared location that is frozen with the prefix: a
      * source module, a host-module data leaf, or a data or string global.
      * Only function leaves and function globals can be rebound.
      */
-    | 'ERR_FROZEN_BINDING'
+  | 'ERR_FROZEN_BINDING'
     /**
      * A rebind offered a value of the wrong type for its declared location —
      * a function leaf or a function global can only be rebound with a
      * function, a host module or object node only with a plain object.
      * Host-detected, never reported by the runtime.
      */
-    | 'ERR_INVALID_REBIND'
+  | 'ERR_INVALID_REBIND'
 
 /**
  * Why a run failed, in a `{ ok: false }` result. Setup refusals are thrown
@@ -1864,24 +1864,24 @@ export type SetupErrorCode
  * any failure; `prepare()` never runs anything, so a broken prefix reports
  * these on its first run.
  */
-export type RunErrorCode
-  = | /**
-       * Uncaught exception or rejected top-level await in sandbox JS, in run
-       * or prefix code. A syntax error is one too: `name` is `SyntaxError`,
-       * `stack` carries the file and line (`<prefix>` or the prefix's
-       * `filename` when the prefix is broken), and for a source import the
-       * message names the specifier.
-       */
-    'ERR_USER_CODE'
-    | 'ERR_MEMORY_LIMIT'
-    | 'ERR_CPU_TIMEOUT'
-    | 'ERR_WALL_TIMEOUT'
-    | 'ERR_ABORTED'
+export type RunErrorCode =
+  | /**
+     * Uncaught exception or rejected top-level await in sandbox JS, in run
+     * or prefix code. A syntax error is one too: `name` is `SyntaxError`,
+     * `stack` carries the file and line (`<prefix>` or the prefix's
+     * `filename` when the prefix is broken), and for a source import the
+     * message names the specifier.
+     */
+  'ERR_USER_CODE'
+  | 'ERR_MEMORY_LIMIT'
+  | 'ERR_CPU_TIMEOUT'
+  | 'ERR_WALL_TIMEOUT'
+  | 'ERR_ABORTED'
     /**
      * No module with this specifier. The message names it, and the importing
      * module when that is not the run's own code.
      */
-    | 'ERR_MODULE_NOT_FOUND'
+  | 'ERR_MODULE_NOT_FOUND'
     /**
      * Any other import failure, with V8's message: a missing named export,
      * or another module-linking error. Also a dynamic `import()`, which is
@@ -1889,26 +1889,26 @@ export type RunErrorCode
      * An `import()` whose arguments V8 itself rejects (`import(Symbol())`)
      * throws a catchable error instead, and loads nothing.
      */
-    | 'ERR_IMPORT'
-    | 'ERR_FUNCTION_ARGUMENT_NOT_SUPPORTED'
-    | 'ERR_EXPORT_NOT_SERIALIZABLE'
+  | 'ERR_IMPORT'
+  | 'ERR_FUNCTION_ARGUMENT_NOT_SUPPORTED'
+  | 'ERR_EXPORT_NOT_SERIALIZABLE'
     /**
      * A registered host type (`Request`, `Response`, …) cannot cross this
      * boundary in this position — an unimplemented tag, or content that is not
      * self-contained such as a stream body — or a host value nests too deep
      * for the runtime to read. See `docs/protocol.md` §4.4.5.
      */
-    | 'ERR_TYPE_NOT_SERIALIZABLE'
-    | 'ERR_EXPORT_TOO_LARGE'
+  | 'ERR_TYPE_NOT_SERIALIZABLE'
+  | 'ERR_EXPORT_TOO_LARGE'
     /**
      * A `call.export` path did not resolve against the module's exports, or
      * resolved to a value that is not callable. The message says which and
      * names the path.
      */
-    | 'ERR_CALL_TARGET_NOT_FOUND'
-    | 'ERR_HOST_BRIDGE'
-    | 'ERR_BRIDGE_PAYLOAD_TOO_LARGE'
-    | 'ERR_BRIDGE_CALL_LIMIT_EXCEEDED'
+  | 'ERR_CALL_TARGET_NOT_FOUND'
+  | 'ERR_HOST_BRIDGE'
+  | 'ERR_BRIDGE_PAYLOAD_TOO_LARGE'
+  | 'ERR_BRIDGE_CALL_LIMIT_EXCEEDED'
     /**
      * This run was an innocent victim: a co-resident run on the same shared
      * instance was interrupted mid-execution (CPU/memory guard, a forced
@@ -1918,7 +1918,7 @@ export type RunErrorCode
      * telemetry fields are this run's real partial values. Never retried
      * automatically — the victim may have had side effects.
      */
-    | 'ERR_INSTANCE_RESET'
+  | 'ERR_INSTANCE_RESET'
     /**
      * The runtime's memory admission refused this run: it needed a NEW
      * isolate, and measured container memory plus its `memoryMb` would
@@ -1928,19 +1928,19 @@ export type RunErrorCode
      * frees is safe. Concurrency overload is `ERR_QUEUE_FULL`, not this:
      * the two capacity limits are separate, and only this one is memory.
      */
-    | 'ERR_CAPACITY_MEMORY'
+  | 'ERR_CAPACITY_MEMORY'
     /**
      * Shed at the host-side queue bound: `maxQueuedRuns` callers were
      * already waiting for a run slot. Never reached the runtime; telemetry
      * is zero. Retry when load falls, or raise `maxQueuedRuns`.
      */
-    | 'ERR_QUEUE_FULL'
+  | 'ERR_QUEUE_FULL'
     /**
      * Prefix top-level evaluation never settled — nothing in the isolate
      * can resolve the awaited promise while a prefix evaluates. Reported on
      * the run that cold-started the instance.
      */
-    | 'ERR_PREFIX_DID_NOT_SETTLE'
+  | 'ERR_PREFIX_DID_NOT_SETTLE'
     /**
      * Prefix code called a bridge callable (bridge global, shim global, or
      * host-import function). The bridge does not exist while a prefix
@@ -1948,7 +1948,7 @@ export type RunErrorCode
      * the call in `run()` code instead. Reported on the run that
      * cold-started the instance.
      */
-    | 'ERR_PREFIX_BRIDGE_CALL'
+  | 'ERR_PREFIX_BRIDGE_CALL'
     /**
      * Warm-up (prefix evaluation + per-instance runtime installs) exceeded its fixed budget
      * (1 s wall / 1 s CPU — not configurable; Cloudflare's script-startup
@@ -1956,7 +1956,7 @@ export type RunErrorCode
      * that paid for it. Move expensive setup into the handler: lazy init on
      * first call runs under that call's budget and survives warm reuse.
      */
-    | 'ERR_WARMUP_LIMIT'
+  | 'ERR_WARMUP_LIMIT'
     /**
      * The runtime answered with a `Result` belonging to a different run, or
      * sent a frame that has no place in the run protocol. Host-detected, never
@@ -1968,5 +1968,5 @@ export type RunErrorCode
      * so a retry runs on a fresh one. Seeing this at all is a bug worth
      * reporting; it should be unreachable.
      */
-    | 'ERR_PROTOCOL_DESYNC'
-    | 'ERR_INTERNAL'
+  | 'ERR_PROTOCOL_DESYNC'
+  | 'ERR_INTERNAL'

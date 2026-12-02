@@ -346,8 +346,7 @@ describe('bad paths — runtime', () => {
         extractBridgeGlobals(
           { fetch: 'https://evil.com' } as unknown as RebindGlobals<HostGlobals>,
           { fetch: shimGlobal },
-        ),
-      ).toThrow(expect.objectContaining({ code: 'ERR_INVALID_REBIND', message: expect.stringMatching(/can only be rebound with a function/) }))
+        )).toThrow(expect.objectContaining({ code: 'ERR_INVALID_REBIND', message: expect.stringMatching(/can only be rebound with a function/) }))
     })
 
     it('a supplied undefined override throws (e.g. a tenant handler resolving to undefined)', () => {
@@ -356,8 +355,7 @@ describe('bad paths — runtime', () => {
         extractBridgeGlobals(
           { myTool: undefined as unknown as HostExportFunction },
           { myTool: defaultFn },
-        ),
-      ).toThrow(expect.objectContaining({ code: 'ERR_INVALID_REBIND', message: expect.stringMatching(/can only be rebound with a function/) }))
+        )).toThrow(expect.objectContaining({ code: 'ERR_INVALID_REBIND', message: expect.stringMatching(/can only be rebound with a function/) }))
     })
 
     it('an omitted override still falls back to the precompile default', () => {

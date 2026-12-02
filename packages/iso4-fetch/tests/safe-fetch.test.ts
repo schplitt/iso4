@@ -88,8 +88,7 @@ describe('createSafeFetch construction', () => {
     expect(() =>
       createSafeFetch({
         rules: { host: 'api.example.com', routes: [{ path: '/**' }] },
-      }),
-    ).not.toThrow()
+      })).not.toThrow()
   })
 
   it('accepts policy-only without throwing', () => {
@@ -101,8 +100,7 @@ describe('createSafeFetch construction', () => {
       createSafeFetch({
         rules: { host: 'api.example.com', routes: [{ path: '/**' }] },
         policy: () => false,
-      }),
-    ).not.toThrow()
+      })).not.toThrow()
   })
 
   it('accepts full option surface without throwing', () => {
@@ -125,8 +123,7 @@ describe('createSafeFetch construction', () => {
         maxBodyBytes: 1024 * 1024,
         allowCompressedResponses: false,
         onDenied: () => {},
-      }),
-    ).not.toThrow()
+      })).not.toThrow()
   })
 })
 
@@ -1341,8 +1338,7 @@ describe('middleware', () => {
       middleware: async (ctx, next) => {
         await new Promise<void>((resolve) => {
           setTimeout(resolve, 1)
-        },
-        )
+        })
         tokenResolved = true
         ctx.req.header('authorization', 'Bearer token')
         await next()

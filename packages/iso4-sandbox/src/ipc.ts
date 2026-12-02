@@ -610,11 +610,11 @@ export function decodeHelloPayload(payload: Uint8Array): HelloPayload {
  * `enumerable` defaults to `true` when omitted; the wire always carries an
  * explicit bool.
  */
-export type GlobalDefPayload
-  = | { kind: 'bridge', name: string, enumerable?: boolean }
-    | { kind: 'string', name: string, expr: string, enumerable?: boolean }
-    | { kind: 'data', name: string, value: unknown, enumerable?: boolean }
-    | { kind: 'shim', name: string, shim: string, handlerName: string, enumerable?: boolean }
+export type GlobalDefPayload =
+  | { kind: 'bridge', name: string, enumerable?: boolean }
+  | { kind: 'string', name: string, expr: string, enumerable?: boolean }
+  | { kind: 'data', name: string, value: unknown, enumerable?: boolean }
+  | { kind: 'shim', name: string, shim: string, handlerName: string, enumerable?: boolean }
 
 /**
  * Wire tag for each `GlobalDefPayload` kind. Mirrors `HostGlobalDef` on the
@@ -1007,10 +1007,10 @@ class PayloadReader {
  * markers (the runtime assigns handle IDs in tree-walk order), data leaves
  * cross as value blobs, and no JS source is ever generated from the tree.
  */
-export type HostModuleNodePayload
-  = | { kind: 'function' }
-    | { kind: 'data', value: unknown }
-    | { kind: 'object', entries: readonly (readonly [string, HostModuleNodePayload])[] }
+export type HostModuleNodePayload =
+  | { kind: 'function' }
+  | { kind: 'data', value: unknown }
+  | { kind: 'object', entries: readonly (readonly [string, HostModuleNodePayload])[] }
 
 /**
  * Wire-shaped import declaration for `Run`/`Precompile` payloads.
@@ -1019,9 +1019,9 @@ export type HostModuleNodePayload
  * as ordered `(exportName, node)` pairs. The runtime builds host modules
  * natively — the client generates no sandbox source.
  */
-export type ImportBindingPayload
-  = | { specifier: string, source: string }
-    | { specifier: string, module: readonly (readonly [string, HostModuleNodePayload])[] }
+export type ImportBindingPayload =
+  | { specifier: string, source: string }
+  | { specifier: string, module: readonly (readonly [string, HostModuleNodePayload])[] }
 
 /**
  * One host-import function-leaf rebinding for a `PrefixRun` payload. Only the
@@ -1217,9 +1217,9 @@ export interface BridgeCallInfo {
  * What a `BridgeCall` targets: a global by name (`targetKind = 0`), or a
  * host-module function leaf by its import key (`targetKind = 1`).
  */
-export type BridgeTarget
-  = | { targetKind: 0, exportName: string }
-    | { targetKind: 1, key: string }
+export type BridgeTarget =
+  | { targetKind: 0, exportName: string }
+  | { targetKind: 1, key: string }
 
 /**
  * The handler-map key of a host-module function leaf: its specifier and path
@@ -2062,9 +2062,9 @@ function exportsBlobToExports(raw: unknown): SandboxExports {
 
 // ── PrecompileResultPayload decoder ────────────────────────────────────────
 
-export type PrecompileResult
-  = | { ok: true, requestId: number, prefixId: string }
-    | { ok: false, requestId: number, error: { code: string, name: string, message: string, stack?: string } }
+export type PrecompileResult =
+  | { ok: true, requestId: number, prefixId: string }
+  | { ok: false, requestId: number, error: { code: string, name: string, message: string, stack?: string } }
 
 /**
  * The leading `u32 requestId` of a `PrecompileResult` payload — how the
