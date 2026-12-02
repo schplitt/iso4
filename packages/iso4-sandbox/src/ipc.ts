@@ -2159,16 +2159,9 @@ export interface RuntimeStatsPayload {
   warmBudgetBytes: number
   /**
    * The runtime process's own resident set size in bytes at snapshot time
-   * (0 when unreadable) — the child's share of the container, diagnostics.
+   * (0 when unreadable) — the signal both capacity lines act on.
    */
   rssBytes: number
-  /**
-   * Measured global container memory at snapshot time — the signal both
-   * capacity lines act on (cgroup working set incl. the Node host; falls
-   * back to the child's RSS where no cgroup exists; 0 when neither is
-   * readable).
-   */
-  usageBytes: number
   /**
    * The isolate admission line in bytes (90% of container limit − host
    * reserve); 0 = no container limit readable, line disabled.
@@ -2213,7 +2206,6 @@ export function decodeStatsPayload(buf: Uint8Array): RuntimeStatsPayload {
   const idleMemoryBytes = reader.readU64()
   const warmBudgetBytes = reader.readU64()
   const rssBytes = reader.readU64()
-  const usageBytes = reader.readU64()
   const hardLineBytes = reader.readU64()
   // readBool, not readU8: any byte other than 0/1 here means the frame is
   // misaligned — fail loudly (strict frame handling on the control path).
@@ -2227,7 +2219,7 @@ export function decodeStatsPayload(buf: Uint8Array): RuntimeStatsPayload {
     prefixes.push({ prefixId, idle, busy })
   }
   reader.assertDone()
-  return { oneoffRunning, warmBusy, warmRuns, warmIdle, idleMemoryBytes, warmBudgetBytes, rssBytes, usageBytes, hardLineBytes, underPressure, prefixes }
+  return { oneoffRunning, warmBusy, warmRuns, warmIdle, idleMemoryBytes, warmBudgetBytes, rssBytes, hardLineBytes, underPressure, prefixes }
 }
 
 export function parseTsToRustMessageType(

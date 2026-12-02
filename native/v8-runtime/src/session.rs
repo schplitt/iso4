@@ -231,8 +231,8 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// `warm_budget_bytes` is the mark the registry sheds against (global
-    /// container usage; 0 disables it); `hard_line_bytes` is the isolate
+    /// `warm_budget_bytes` is the mark the registry sheds against (child
+    /// RSS; 0 disables it); `hard_line_bytes` is the isolate
     /// admission line (0 = no container limit readable). Concurrency is
     /// bounded by the host pool; there is no instance-count cap.
     pub fn new(warm_budget_bytes: u64, hard_line_bytes: u64) -> Self {

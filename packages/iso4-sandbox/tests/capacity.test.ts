@@ -191,7 +191,7 @@ describe('memory budget → live-isolate cap', () => {
     // Pretend the process runs in a 2 GB container: constrainedMemory()
     // reports the cgroup limit os.totalmem() cannot see. Budget = 80% of
     // (2048 − the 128 MB host reserve) = 1536 MB — the shedding mark the
-    // runtime holds against global container memory.
+    // runtime holds its own RSS against.
     const constrained = vi
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(2 * 1024 * 1024 * 1024)

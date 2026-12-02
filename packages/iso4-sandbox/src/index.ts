@@ -177,9 +177,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   const brandKey = brandKeyForToken(descriptorToken)
 
   // The runtime needs two capacity facts: the warm budget (the shedding
-  // mark it holds against measured global container memory) and the host
-  // reserve its own admission line subtracts from the container limit —
-  // passed, not mirrored, so both lines share one base.
+  // mark it holds its own RSS against) and the host reserve its admission
+  // line subtracts from the container limit, so both lines share one base.
   // Concurrency is bounded by this host's slot pool;
   // there is no instance-count cap (celld's stance — their resident
   // ceiling defaults to unlimited).
@@ -283,8 +282,8 @@ function resolveWarmBudgetBytes(
 }
 
 /**
- * Default Node-host reserve subtracted from the container limit before any
- * capacity line is drawn. Mirrors the runtime's `container.rs`
+ * Default Node-host reserve (what the Node process uses) subtracted from the
+ * container limit before any capacity line is drawn. Mirrors the runtime's `container.rs`
  * `DEFAULT_HOST_RESERVE_BYTES` — change both together. Sized for a typical
  * Node host (~80 MB measured) with margin; `hostReserveMb` tunes it.
  */
@@ -316,9 +315,8 @@ function resolveHostReserveMb(hostReserveMb: number | undefined): number {
  * container limit after the Node-host reserve — container/cgroup-aware via
  * `process.constrainedMemory()` (`os.totalmem()` lies inside containers;
  * the fallback covers bare metal, where constrainedMemory reports 0). The
- * runtime compares it against measured GLOBAL container memory (the same
- * limit's usage), and derives its own hard admission line at 90% of the
- * identical base.
+ * runtime compares its own RSS against it, and derives its hard admission
+ * line at 90% of the identical base.
  *
  * Floored at 64 MB: on a host at or below the reserve the subtraction goes
  * to zero or negative, and a zero DEFAULT would silently disable the
@@ -924,7 +922,6 @@ class SandboxImpl implements Sandbox {
       idleMemoryBytes: raw.idleMemoryBytes,
       budgetBytes: raw.warmBudgetBytes,
       rssBytes: raw.rssBytes,
-      usageBytes: raw.usageBytes,
       hardLineBytes: raw.hardLineBytes,
       underPressure: raw.underPressure,
       prefixes: Object.fromEntries(

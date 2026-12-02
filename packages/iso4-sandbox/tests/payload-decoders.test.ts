@@ -940,7 +940,6 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
     idleMemoryBytes: number
     warmBudgetBytes: number
     rssBytes: number
-    usageBytes: number
     hardLineBytes: number
     underPressure: boolean
     prefixes: { prefixId: string, idle: number, busy: number }[]
@@ -953,7 +952,6 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       u64(stats.idleMemoryBytes),
       u64(stats.warmBudgetBytes),
       u64(stats.rssBytes),
-      u64(stats.usageBytes),
       u64(stats.hardLineBytes),
       Buffer.from([stats.underPressure ? 1 : 0]),
       u32(stats.prefixes.length),
@@ -970,7 +968,6 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       idleMemoryBytes: 5_000_000_000, // above u32 — exercises the u64 read
       warmBudgetBytes: 7_000_000_000, // also above u32
       rssBytes: 6_000_000_000, // also above u32
-      usageBytes: 8_000_000_000,
       hardLineBytes: 9_000_000_000,
       underPressure: true,
       prefixes: [
@@ -990,7 +987,6 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       idleMemoryBytes: 0,
       warmBudgetBytes: 0,
       rssBytes: 0,
-      usageBytes: 0,
       hardLineBytes: 0,
       underPressure: false,
       prefixes: [],
@@ -1007,7 +1003,6 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       idleMemoryBytes: 42,
       warmBudgetBytes: 42,
       rssBytes: 42,
-      usageBytes: 42,
       hardLineBytes: 42,
       underPressure: false,
       prefixes: [{ prefixId: '0', idle: 1, busy: 0 }],
@@ -1027,16 +1022,15 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       idleMemoryBytes: 0,
       warmBudgetBytes: 0,
       rssBytes: 0,
-      usageBytes: 0,
       hardLineBytes: 0,
       underPressure: false,
       prefixes: [],
     })
-    // underPressure sits after 4×u32 + 5×u64 = offset 56. Any byte other
+    // underPressure sits after 4×u32 + 4×u64 = offset 48. Any byte other
     // than 0/1 there means the frame is misaligned — must fail loudly, not
     // decode as `false`.
     const badLatch = Buffer.from(good)
-    badLatch[4 * 4 + 5 * 8] = 2
+    badLatch[4 * 4 + 4 * 8] = 2
     expect(() => decodeStatsPayload(badLatch)).toThrow(PayloadDecodeError)
 
     // A u64 above 2^53-1 is no real byte count; Number() would silently
