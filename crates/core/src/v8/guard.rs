@@ -53,7 +53,7 @@ struct GuardShared {
     handle: v8::IsolateHandle,
     /// First-writer-wins verdict slot, written before terminating.
     reason: Arc<ReasonCell>,
-    /// Polled while a turn executes when capped.
+    /// Polled while a turn executes, uncapped too (as on 0.x).
     memory: Arc<BudgetAllocState>,
 }
 
@@ -132,15 +132,14 @@ impl InstanceGuard {
 
     /// Arm the target, mark `token`'s turn as the one executing (0 for
     /// spans that are not a run's turn, e.g. warm-up), and register the
-    /// turn's earliest deadline with the watchdog. An uncapped target
-    /// registers nothing — it is still armed so `abort_executing` can match
-    /// the turn.
+    /// turn's earliest deadline with the watchdog, at the latest the memory
+    /// poll.
     pub(super) fn set_for(&self, t: GuardTarget, token: u64) {
         // The turn's epoch has not opened yet, so this reads the banked total
         // without touching a thread clock.
         let cpu_ms = (t.cpu_cap_ms > 0).then(|| t.budget.elapsed_ms());
         let now = std::time::Instant::now();
-        let next_check = with_poll(&self.shared, next_check_for(&t, now, cpu_ms), now);
+        let next_check = with_poll(next_check_for(&t, now, cpu_ms), now);
         let generation;
         {
             let mut guard = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
@@ -148,13 +147,11 @@ impl InstanceGuard {
             generation = self.shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
             *guard = Some(t);
         }
-        if let Some(next_check) = next_check {
-            watchdog().register(WatchEntry {
-                next_check,
-                generation,
-                shared: Arc::clone(&self.shared),
-            });
-        }
+        watchdog().register(WatchEntry {
+            next_check,
+            generation,
+            shared: Arc::clone(&self.shared),
+        });
     }
 
     pub(super) fn clear(&self) {
@@ -317,24 +314,15 @@ fn check_deadline(entry: &WatchEntry) -> Option<std::time::Instant> {
         s.handle.terminate_execution();
         Some(now + Duration::from_millis(10))
     } else {
-        if s.memory.capped() {
-            s.memory.request(WORK_CHECK);
-        }
-        with_poll(s, next_check_for(t, now, cpu_ms), now)
+        s.memory.request(WORK_CHECK);
+        Some(with_poll(next_check_for(t, now, cpu_ms), now))
     }
 }
 
-/// `next`, or sooner when the instance's memory is polled.
-fn with_poll(
-    s: &GuardShared,
-    next: Option<std::time::Instant>,
-    now: std::time::Instant,
-) -> Option<std::time::Instant> {
-    if !s.memory.capped() {
-        return next;
-    }
+/// `next`, or sooner: the instance's memory is polled.
+fn with_poll(next: Option<std::time::Instant>, now: std::time::Instant) -> std::time::Instant {
     let poll = now + MEMORY_POLL;
-    Some(next.map_or(poll, |n| n.min(poll)))
+    next.map_or(poll, |n| n.min(poll))
 }
 
 /// The next moment worth re-reading `t`'s budgets: the earlier of the
@@ -378,6 +366,36 @@ mod tests {
         create_instance_core, execute_with_prefix, init_platform, run_call_on_core, FailureOutput,
         Limits, Output, PrefixSpec, RunError, RunIo,
     };
+
+    /// As on 0.x, a turn with no memory, CPU or wall cap is polled too: the
+    /// collect rule for resizable growth applies there.
+    #[test]
+    fn an_uncapped_turn_polls_memory() {
+        init_platform();
+        let prefix = PrefixSpec {
+            code: "export const ready = true",
+            filename: "<prefix>",
+            globals: &[],
+        };
+        let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE)
+            .expect("prefix warms up");
+        core.guard.set(GuardTarget {
+            budget: Arc::new(CpuBudget::new()),
+            cpu_cap_ms: 0,
+            wall_deadline: None,
+        });
+        let entry = WatchEntry {
+            next_check: std::time::Instant::now(),
+            generation: core.guard.shared.generation.load(Ordering::Relaxed),
+            shared: Arc::clone(&core.guard.shared),
+        };
+        // No JS runs here, so the requested bit stays.
+        core.guard.shared.memory.work.store(0, Ordering::SeqCst);
+        assert!(check_deadline(&entry).is_some(), "the turn is polled");
+        let work = core.guard.shared.memory.work.load(Ordering::SeqCst);
+        assert_ne!(work & WORK_CHECK, 0, "a memory check was requested");
+        core.guard.clear();
+    }
 
     // ── CPU and wall limits ───────────────────────────────────────────────
 

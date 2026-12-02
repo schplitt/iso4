@@ -353,8 +353,9 @@ That is the difference between a prefix that accumulates memory across reuse
 being *replaced* and it eventually killing a run. workerd's two-line model
 (`IsolateLimitEnforcer::exitJs` condemns, `hasExcessivelyExceededHeapLimit`
 kills). Every isolate gets one `MemoryPressureLevel::Moderate` notification at
-creation, as workerd sends. In this V8 that starts one memory-reducing
-incremental marking, and the level does not persist. So the soft line reads
+creation, as workerd sends. With incremental marking off
+(`--noincremental-marking`, as in workerd) it starts no collection, and the
+level does not persist. So the soft line reads
 memory as V8 last left it (raw `used_heap_size + external_memory`), which can
 include garbage.
 The soft line itself never collects, by ruling: V8 schedules its own
@@ -374,7 +375,9 @@ about half the time of the low-memory collection, measured in
 with a 10 MB buffer dropped per call failed every fifth call (every 17th at
 128).
 
-Buffers need their own handling, because V8 does not collect for them:
+Buffers need their own handling. V8 has no rule that reliably collects for
+buffer growth. Code that only grows or drops buffers and makes no objects is
+not reliably collected by V8, so the runtime asks for the collection itself:
 
 - One buffer is capped at the hard line, at most 32 GiB - 1 (also the cap
   with `memoryMb: 0`): a small C++ allocator (`budget_allocator.cc`) gives V8
@@ -392,25 +395,37 @@ Buffers need their own handling, because V8 does not collect for them:
   line still ends the run.
 - With `memoryMb: 0` nothing is lifted.
 - The allocator refuses a request that cannot fit: when the buffer bytes
-  already counted plus the request are over the hard line, it returns null
-  before any memory is handed out. V8 then collects twice and retries, then
-  runs its last-resort collection, which always calls the near-heap callback;
-  that records the memory reason and terminates, so the run ends with
-  `ERR_MEMORY_LIMIT`. Catching the `RangeError` does not save the run.
+  already counted, plus the object bytes at the last full collection, plus
+  the request are over the hard line, it returns null before any memory is
+  handed out. A callback after every full collection records the object
+  bytes; the allocator itself only reads them. So the object bytes it counts
+  are the ones seen at the last full collection (0 on a fresh instance until
+  the first one), and a request can pass that the 10 ms check then catches.
+  On a refusal V8 runs up to two full collections, retrying after each (it
+  skips them once a recent full collection freed too little), then its
+  last-resort collection (two to seven full collections), then one last
+  retry (`HeapAllocator::RetryCustomAllocate`). The last-resort collection
+  always calls the near-heap callback first; that records the memory reason
+  and terminates, so the run ends with `ERR_MEMORY_LIMIT`. Catching the
+  `RangeError` does not save the run.
 - The runtime sets `--no-concurrent-array-buffer-sweeping`, so V8 frees dead
   buffers inside the collection instead of on a background thread. Without
   it, a retry often ran before the frees landed, and runs inside their limit
   that only dropped buffers failed: on Linux under load, 25 to 28 of 40
-  fresh instances. A fresh instance still needs V8's second retry: the first
-  collection only finishes the marking every new isolate starts. Measured
-  cost: none on calls without buffers, about 4 % on calls that drop big
+  fresh instances. Measured cost: none on calls without buffers, about 4 % on calls that drop big
   buffers, and a lower peak with many small ones (180 to 48 MB in one test).
-- The allocator asks for a collection after every 64 MB of new buffer
-  bytes, uncapped isolates included. Into V8 it only calls the thread-safe
-  `request_interrupt`; the collection runs on the isolate's thread at the
-  next interrupt check. Measured on Linux with `memoryMb: 0`: a warm call
-  that makes 150 buffers of 8 MB and keeps only the last 4, called for 15 s,
-  peaked at 135 to 152 MB of child memory instead of 455 to 461.
+- The allocator asks for a collection when the buffer bytes are more than
+  a step above their count at the last full collection (workerd's rule, as
+  on 0.x). The step is the smaller of 64 MB and half the hard line, at least
+  4 MB; 64 MB with `memoryMb: 0`. Freed buffers lower the base. Into V8 the
+  allocator only calls the thread-safe `request_interrupt`; the collection
+  runs on the isolate's thread at the next interrupt check. The 10 ms check
+  applies the same rule to V8's external memory total (`external_memory`
+  in its heap statistics: buffer bytes, `resize()` included, plus external
+  strings), uncapped runs too. Measured on Linux with `memoryMb: 0`: a
+  warm call that makes 150 buffers of 8 MB and keeps only the last 4, called
+  for 15 s, peaked at 135 to 152 MB of child memory instead of 455 to 461
+  (with a collection after every 64 MB of new buffer bytes, the rule before).
 - A resizable `ArrayBuffer` lives in pages it reserves up front, outside the
   allocator: its initial length, `resize()` and a `transfer()` from it
   bypass the counting (only the size cap above applies). A `transfer()` from
@@ -438,9 +453,10 @@ Buffers need their own handling, because V8 does not collect for them:
   8 buffers were all written (about 1 GB). So the overshoot is about two
   hard lines, bounded by the 10 ms check.
 - V8 aborts the process on any single external-memory change of 32 GiB or
-  more (`CHECK` in `AdjustAmountOfExternalAllocatedMemory`). The runtime
-  sets `--external-memory-max-reasonable-size=0` (as Node and Deno do), at
-  startup and in the snapshot build.
+  more (`CHECK` in `AdjustAmountOfExternalAllocatedMemory`). The size cap
+  keeps guest buffers under it. Accepted gap: a resizable buffer from the
+  host with a `maxByteLength` of 32 GiB or more, grown by 32 GiB or more in
+  one step, aborts the child and every run in it.
 
 This is a fix from outside V8. The better fix is to build V8 ourselves with
 Cloudflare's external-memory patch (workerd,
@@ -463,10 +479,11 @@ check for collections that free too little. The callback:
   or V8 aborts.
 - On a later call on the same live isolate: raises nothing. If V8 still needs
   room, it aborts the child with the fatal line below.
-- During teardown: always grants 1 TiB. Disposing the isolate finishes any
-  incremental marking with a full collection (`Isolate::Deinit` →
-  `Heap::StartTearDown` → `CppHeap::StartDetachingIsolate`), which can call
-  the callback. No guest code runs any more, and a refusal would abort the
+- During teardown: always grants 1 TiB. With incremental marking on,
+  disposing the isolate finishes it with a full collection (`Isolate::Deinit`
+  → `Heap::StartTearDown` → `CppHeap::StartDetachingIsolate`), which can call
+  the callback; with `--noincremental-marking` there is no marking to
+  finish. No guest code runs any more, and a refusal would abort the
   process. The callback's data outlives the isolate for the same reason.
 
 V8 does not size-check a large object allocated in the young generation when
@@ -479,12 +496,14 @@ early Result goes out, and after prefix evaluation (the shape of workerd's
 collection).
 
 - Under the hard line, nothing happens.
-- Over it, both parts still count dead objects and dropped buffers, so the runtime runs V8's
-  low-memory collection (`LowMemoryNotification`, two to seven full rounds).
-  The run fails if the callback fired during it or if objects plus buffers
-  are still over the line. Otherwise it goes on. Measured in the failing case, live data at
-  1.25 hard lines, release build, one machine: about 10 ms at 128 MB, 40 ms at
-  300 MB, 0.2 s at 1024 MB.
+- Over it, both parts still count dead objects and dropped buffers, so the
+  runtime runs one memory-pressure collection
+  (`MemoryPressureNotification(kCritical)`, one full collection, sometimes
+  two). The run fails if the callback fired during it or if objects plus
+  buffers are still over the line. Otherwise it goes on. Measured in the
+  failing case with the earlier low-memory collection (two to seven full
+  rounds), live data at 1.25 hard lines, release build, one machine: about
+  10 ms at 128 MB, 40 ms at 300 MB, 0.2 s at 1024 MB.
 - With the heap alone over 1.5 hard lines, the run fails without collecting,
   even if the heap is garbage. A collection moves live young objects into the
   old generation, and that much could exceed the callback's one raise and

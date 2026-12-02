@@ -57,8 +57,8 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
     INIT.call_once(|| {
         settings();
         ran = true;
-        // No abort on one external change of 32 GiB or more (Node and Deno set it too).
-        v8::V8::set_flags_from_string("--external-memory-max-reasonable-size=0");
+        // As in workerd and on 0.x.
+        v8::V8::set_flags_from_string("--noincremental-marking");
         // Buffers freed in the collection, so a refused request's retry sees them.
         // Remove with our own V8 build (Cloudflare external-memory patch).
         v8::V8::set_flags_from_string("--no-concurrent-array-buffer-sweeping");
@@ -228,20 +228,22 @@ const TEARDOWN_HEAP_LIMIT: usize = 1 << 40;
 // TypedArray / ArrayBuffer backing stores are allocated through a separate
 // allocator interface and would otherwise bypass the cap entirely. This
 // allocator counts the backing stores V8 allocates (not host-made ones such as
-// stream chunks), refuses a request that cannot fit the budget, and asks for a
-// collection after every `COLLECT_EVERY_BYTES` of new buffers. Into V8 it only
-// calls the thread-safe `request_interrupt`.
+// stream chunks), refuses a request that cannot fit the budget with the objects
+// of the last full collection, and asks for a collection once buffers grew a
+// step past the last one (0.x's rule). Into V8 it only calls the thread-safe
+// `request_interrupt`.
 //
 // The state is heap-allocated via `Arc` so it can be shared between the
 // allocator (which is registered in `CreateParams` *before* the isolate
 // exists) and the run context (which sets the `IsolateHandle` *after* the
 // isolate is created via the `OnceLock<IsolateHandle>` field).
 
-/// New buffer bytes after which the allocator asks for a collection
-/// ("EXT64", `internal/V8_FLAGS.md` 5.5): V8 marks for buffers only near its heap
-/// limits and does not free dropped buffers in time.
+/// workerd's external-memory soft step (V8's `kExternalAllocationSoftLimit`):
+/// V8 does not reliably collect for buffer growth, so the runtime asks for a collection.
 /// Remove with our own V8 build (Cloudflare external-memory patch).
-const COLLECT_EVERY_BYTES: usize = 64 << 20;
+const GC_SOFT_STEP: usize = 64 << 20;
+/// Below this a small line would mean a full collection every few MB of churn.
+const GC_MIN_STEP: usize = 4 << 20;
 
 /// The largest buffer, `maxByteLength` or `transfer()` length when uncapped
 /// (capped: the hard line); V8 throws a RangeError above it before reserving.
@@ -263,10 +265,16 @@ pub(super) struct BudgetAllocState {
     pub(super) handle: OnceLock<v8::IsolateHandle>,
     /// Shared with wall / cpu guards — first writer wins.
     pub(super) reason: Arc<ReasonCell>,
-    /// New buffer bytes since the last requested collection.
-    since_collect: AtomicUsize,
+    /// `used` at the last full collection, lowered whenever `used` drops below it.
+    gc_base: AtomicUsize,
+    /// The same base for V8's external total, which includes `resize()`.
+    ext_base: AtomicU64,
+    /// Growth over a base that asks for a collection: min(64 MB, hard / 2), at least 4 MB.
+    gc_step: usize,
+    /// Object bytes (`used_heap_size`) after the last full collection; capped only.
+    heap_seen: AtomicUsize,
     /// `WORK_*` bits for the next [`memory_interrupt`].
-    work: AtomicU8,
+    pub(super) work: AtomicU8,
     /// A [`memory_interrupt`] is queued; at most one at a time.
     pending: AtomicBool,
     /// V8's `MaxAllocationSize()`; lifted while a host value's bytes are read.
@@ -286,7 +294,10 @@ impl BudgetAllocState {
             budget,
             handle: OnceLock::new(),
             reason: Arc::clone(reason),
-            since_collect: AtomicUsize::new(0),
+            gc_base: AtomicUsize::new(0),
+            ext_base: AtomicU64::new(0),
+            gc_step: GC_SOFT_STEP.min(budget / 2).max(GC_MIN_STEP),
+            heap_seen: AtomicUsize::new(0),
             work: AtomicU8::new(0),
             pending: AtomicBool::new(false),
             max: AtomicUsize::new(budget.min(UNCAPPED_MAX_BUFFER)),
@@ -298,29 +309,46 @@ impl BudgetAllocState {
         self.budget != usize::MAX
     }
 
-    /// Counts `n` bytes, or refuses them when they cannot fit (never at boot).
-    /// V8 collects and retries a refused request before it throws a RangeError.
+    /// Counts `n` bytes, or refuses them when they do not fit with the objects of
+    /// the last full collection (never at boot); calls no V8 but `request_interrupt`.
+    /// Remove with our own V8 build (Cloudflare external-memory patch).
     #[inline]
     fn reserve(&self, n: usize) -> bool {
         let booting = self.handle.get().is_none();
+        let heap = self.heap_seen.load(Ordering::Relaxed);
         let counted = self
             .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(n)
-                    .filter(|&total| booting || total <= self.budget)
+                    .filter(|&total| booting || total.saturating_add(heap) <= self.budget)
             });
-        if counted.is_err() {
+        let Ok(prev) = counted else {
             self.refused.store(true, Ordering::Relaxed);
             return false;
-        }
+        };
         // Only the last request counts: V8's retry after a collect may succeed.
         self.refused.store(false, Ordering::Relaxed);
-        let since = self.since_collect.fetch_add(n, Ordering::Relaxed);
-        if since.saturating_add(n) >= COLLECT_EVERY_BYTES {
-            self.since_collect.store(0, Ordering::Relaxed);
+        // `checked_add` above passed, so this cannot overflow.
+        if self.gc_due(prev + n) {
             self.request(WORK_COLLECT);
         }
         true
+    }
+
+    /// workerd's external-memory rule (`HandleExternalMemoryInterrupt`), as on 0.x.
+    /// Remove with our own V8 build (Cloudflare external-memory patch).
+    fn gc_due(&self, used: usize) -> bool {
+        used > self
+            .gc_base
+            .load(Ordering::SeqCst)
+            .saturating_add(self.gc_step)
+    }
+
+    /// The same rule for V8's external total (poll only): growth by `resize()`.
+    /// Remove with our own V8 build (Cloudflare external-memory patch).
+    fn ext_due(&self, total: u64) -> bool {
+        let base = self.ext_base.fetch_min(total, Ordering::Relaxed).min(total);
+        total > base.saturating_add(self.gc_step as u64)
     }
 
     /// Any thread: queue `work` for [`memory_interrupt`] on the isolate thread.
@@ -350,16 +378,58 @@ unsafe extern "C" fn memory_interrupt(mut isolate: v8::UnsafeRawIsolatePtr, data
     let work = state.work.swap(0, Ordering::SeqCst);
     // SAFETY: V8 passes the isolate this interrupt runs on, on its thread.
     let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
-    if work & WORK_COLLECT != 0 {
+    // Unless a collection since the request made it moot.
+    if work & WORK_COLLECT != 0 && state.gc_due(state.used.load(Ordering::SeqCst)) {
         // Remove with our own V8 build (Cloudflare external-memory patch).
         isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     }
-    if work & WORK_CHECK != 0
-        && state.reason.get().is_none()
-        && heap_check(isolate, &state.reason).is_some_and(|(_, over)| over)
-    {
-        state.reason.set(TerminationReason::Memory);
-        isolate.terminate_execution();
+    if work & WORK_CHECK == 0 || state.reason.get().is_some() {
+        return;
+    }
+    let read = match heap_check(isolate, &state.reason) {
+        Some((_, true)) => {
+            state.reason.set(TerminationReason::Memory);
+            isolate.terminate_execution();
+            return;
+        }
+        Some((read, false)) if read.collected => return,
+        Some((read, false)) => read,
+        None => memory_reading(isolate),
+    };
+    if state.ext_due(read.memory - read.heap) {
+        // Remove with our own V8 build (Cloudflare external-memory patch).
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+    }
+}
+
+/// After every full collection: the bases of both collect rules, and the object
+/// bytes the allocator adds to its count. Runs on the isolate's thread.
+/// Remove with our own V8 build (Cloudflare external-memory patch).
+unsafe extern "C" fn gc_epilogue(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    _type: v8::GCType,
+    _flags: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: `data` is the isolate's allocator state. The allocator holds a
+    // reference until V8 destroys it, after the isolate's last collection.
+    let state = unsafe { &*(data as *const BudgetAllocState) };
+    let used = &state.used;
+    state
+        .gc_base
+        .store(used.load(Ordering::SeqCst), Ordering::SeqCst);
+    // Lowered again for a free between the load and the store; SeqCst as in free.
+    state
+        .gc_base
+        .fetch_min(used.load(Ordering::SeqCst), Ordering::SeqCst);
+    // SAFETY: V8 passes the isolate being collected, on its own thread.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    let read = memory_reading(isolate);
+    state
+        .ext_base
+        .store(read.memory - read.heap, Ordering::Relaxed);
+    if state.capped() {
+        state.heap_seen.store(read.heap as usize, Ordering::Relaxed);
     }
 }
 
@@ -397,7 +467,9 @@ unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_vo
     if data.is_null() || n == 0 {
         return;
     }
-    state.used.fetch_sub(n, Ordering::Relaxed);
+    let left = state.used.fetch_sub(n, Ordering::SeqCst).saturating_sub(n);
+    // Remove with our own V8 build (Cloudflare external-memory patch).
+    state.gc_base.fetch_min(left, Ordering::SeqCst);
     // SAFETY: V8 frees only what `allocate` returned for this same `n`, with
     // the layout `Layout::array::<u8>(n)`, which is `(n, 1)`.
     unsafe {
@@ -810,10 +882,17 @@ pub(super) fn new_capped_isolate(
         };
         v8::Isolate::new(params)
     };
+    // Never removed: its data is the allocator's state, alive until V8 destroys
+    // the allocator, after the isolate's last collection.
+    isolate.add_gc_epilogue_callback(
+        gc_epilogue,
+        Arc::as_ptr(&alloc_state) as *mut c_void,
+        v8::GCType::kGCTypeMarkSweepCompact,
+    );
     alloc_state.handle.set(isolate.thread_safe_handle()).ok();
     isolate.set_slot(Arc::clone(&alloc_state));
-    // Sent once at creation (workerd does too); in this V8 it starts one
-    // memory-reducing incremental marking, and the level does not persist.
+    // Sent once at creation (workerd does too); with incremental marking off it
+    // starts no collection, and the level does not persist.
     isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
     // SAFETY: `oom` outlives the isolate: declared before it as a local, after it
     // as an InstanceCore field.
@@ -1046,8 +1125,8 @@ pub(super) fn finish_reading(
 }
 
 /// The reading after JS and whether its run fails (`None`: uncapped); the
-/// line is checked against `memory`, objects plus buffers. Over it, V8's
-/// low-memory collection decides, so garbage passes.
+/// line is checked against `memory`, objects plus buffers. Over it, one
+/// memory-pressure collection decides, so garbage passes.
 pub(super) fn heap_check(
     isolate: &mut v8::Isolate,
     reason: &ReasonCell,
@@ -1063,7 +1142,9 @@ pub(super) fn heap_check(
     if read.heap > line + line / 2 {
         return Some((read, true));
     }
-    isolate.low_memory_notification();
+    // One full collection, sometimes two (low-memory: two to seven).
+    // Remove with our own V8 build (Cloudflare external-memory patch).
+    isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     let read = MemoryReading {
         collected: true,
         ..memory_reading(isolate)
@@ -1582,8 +1663,8 @@ mod tests {
         }
     }
 
-    /// Without the flag, V8 aborts on a 40 GiB resize as well. Now the
-    /// `maxByteLength` is above the cap, capped and uncapped.
+    /// V8's 32 GiB check is on: a 40 GiB `maxByteLength` is above the cap, so
+    /// no resize reaches the check, capped and uncapped.
     #[test]
     fn a_40_gib_resizable_buffer_is_a_range_error_not_a_crash() {
         let code = "let r = 'none'\n\
@@ -2004,6 +2085,414 @@ mod tests {
             let (one, warm) = t.join().unwrap();
             assert!(one.is_ok(), "{one:?}");
             assert!(warm, "a warm instance failed on garbage");
+        }
+    }
+
+    // ── Alignment with 0.x (plan 18.15, ruled 2026-11-30) ─────────────────
+
+    /// Accepted gap: V8's 32 GiB check is on, so a host-sent resizable buffer
+    /// grown by 40 GiB in one step aborts the process (here a child process).
+    /// A control child grows it by 1 MB and exits normally. Skipped where the
+    /// OS refuses to reserve 40 GiB (e.g. `ulimit -v`) or to commit it (the
+    /// resize then throws its catchable `RangeError` before V8's check).
+    /// To see the commit skip line by hand, run this test alone with
+    /// `ISO4_TEST_40_GIB_CHILD=fake-commit-refused`.
+    #[test]
+    fn a_host_resizable_buffer_grown_by_40_gib_aborts_the_process() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "ISO4_TEST_40_GIB_CHILD";
+        const GIB_40: usize = 40 << 30;
+        if let Some(mode) = std::env::var_os(CHILD) {
+            // Ask the OS directly first; a clamped maxByteLength below is a
+            // failure, not a skip.
+            // SAFETY: maps and unmaps fresh anonymous pages nothing else uses.
+            let probe = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    GIB_40,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if probe == libc::MAP_FAILED {
+                println!("cannot reserve: {}", std::io::Error::last_os_error());
+                return;
+            }
+            // SAFETY: `probe` is the mapping made just above.
+            unsafe { libc::munmap(probe, GIB_40) };
+            // V8 wire format: header, then '~' (resizable), length 0, then max.
+            let blob = |mut max: usize| {
+                let mut blob = vec![0xFF, 0x0F, b'~', 0];
+                while max >= 0x80 {
+                    blob.push(max as u8 | 0x80);
+                    max >>= 7;
+                }
+                blob.push(max as u8);
+                blob
+            };
+            let run = |max: usize, code: &str| {
+                let global = HostGlobalDef::Data {
+                    name: "data".to_string(),
+                    blob: blob(max),
+                    enumerable: false,
+                };
+                execute(
+                    &format!(
+                        "if (data.maxByteLength !== {max}) throw new Error('maxByteLength ' + data.maxByteLength)\n\
+                         {code}\nexport default 1"
+                    ),
+                    None,
+                    capped(128),
+                    std::slice::from_ref(&global),
+                    &[],
+                    RunIo::None,
+                    Arc::new(AtomicU32::new(0)),
+                    None,
+                )
+                .map(|_| ())
+                .map_err(|f| f.error)
+            };
+            if let Err(e) = run(GIB_40, "") {
+                // V8 makes the buffer or fails, it never clamps: a failed read
+                // while the same blob with a 1 MiB max works is V8 out of room.
+                let refused =
+                    matches!(&e, RunError::Internal(m) if m.contains("failed to materialise"));
+                if refused && run(1 << 20, "").is_ok() {
+                    println!("V8 cannot reserve: {e:?}");
+                } else {
+                    println!("no 40 GiB host buffer: {e:?}");
+                }
+                return;
+            }
+            println!("40 GiB reserved");
+            let code = if mode == "control" {
+                "data.resize(1 << 20)".to_string()
+            } else if mode == "fake-commit-refused" {
+                "throw new RangeError('ArrayBuffer.prototype.resize: Out of memory')".to_string()
+            } else {
+                format!("data.resize({GIB_40})")
+            };
+            println!("growing now");
+            let out = run(GIB_40, &code);
+            if let Err(RunError::RuntimeError(e)) = &out {
+                if e.name == "RangeError" && e.message.contains("resize: Out of memory") {
+                    println!("cannot commit: {out:?}");
+                    return;
+                }
+            }
+            println!("child survived: {out:?}");
+            return;
+        }
+        let path = module_path!().split_once("::").expect("crate prefix").1;
+        let name = format!("{path}::a_host_resizable_buffer_grown_by_40_gib_aborts_the_process");
+        let child = |mode: &str| {
+            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD, mode)
+                .output()
+                .expect("child runs");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let report = format!(
+                "{mode}: status {:?}\nstdout: {stdout}\nstderr: {stderr}",
+                out.status
+            );
+            (out.status, stdout, stderr, report)
+        };
+        let (status, stdout, stderr, report) = child("grow");
+        if status.success() && stdout.contains("cannot reserve: ") {
+            eprintln!("SKIPPED: this environment cannot reserve 40 GiB of address space\n{report}");
+            return;
+        }
+        if status.success() && stdout.contains("V8 cannot reserve: ") {
+            eprintln!("SKIPPED: V8 cannot reserve 40 GiB for the buffer here\n{report}");
+            return;
+        }
+        assert!(
+            stdout.contains("40 GiB reserved"),
+            "the child got no 40 GiB host buffer\n{report}"
+        );
+        if status.success() && stdout.contains("cannot commit: ") {
+            eprintln!("SKIPPED: this environment cannot commit 40 GiB of memory\n{report}");
+            return;
+        }
+        // V8's fatal error: SIGTRAP with `--hard-abort` (its default), else
+        // SIGABRT. A Rust panic (exit 101) or a SIGKILL is not it.
+        let v8_abort = matches!(status.signal(), Some(libc::SIGTRAP | libc::SIGABRT))
+            || stderr.contains("Check failed");
+        assert!(
+            v8_abort && stdout.contains("growing now") && !stdout.contains("child survived"),
+            "the 40 GiB growth did not abort in V8\n{report}"
+        );
+        let (status, stdout, _, report) = child("control");
+        assert!(
+            status.success() && stdout.contains("child survived: Ok(())"),
+            "the control child did not exit normally\n{report}"
+        );
+    }
+
+    unsafe extern "C" fn count_full_gcs(
+        _isolate: v8::UnsafeRawIsolatePtr,
+        _type: v8::GCType,
+        _flags: v8::GCCallbackFlags,
+        data: *mut c_void,
+    ) {
+        // SAFETY: `data` is the test's counter, removed before it goes.
+        unsafe { &*(data as *const AtomicUsize) }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Over the hard line the check runs V8's memory-pressure call: one full
+    /// collection, two when V8 sees enough free committed memory plus external
+    /// memory (`CollectGarbageOnMemoryPressure`). Never more; the earlier
+    /// `low_memory_notification` ran two to seven.
+    #[test]
+    fn the_hard_line_check_runs_one_or_two_full_collections() {
+        let mut core = buffer_core("export const ready = true", 64);
+        {
+            v8::scope!(let scope, &mut core.isolate);
+            let context = v8::Local::new(scope, &core.context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let src = "let bufs = [new Uint8Array(30 << 20), new Uint8Array(30 << 20)]\n\
+                bufs = null";
+            let src = v8::String::new(scope, src).unwrap();
+            v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+        }
+        let line = 64 << 20;
+        let before = memory_reading(&mut core.isolate);
+        assert!(before.memory < line, "{before:?}");
+        // Over the line by dropped buffers only, so the run goes on.
+        core.isolate.set_slot(HeapLine(32 << 20));
+        let count = AtomicUsize::new(0);
+        let data = &count as *const AtomicUsize as *mut c_void;
+        core.isolate.add_gc_epilogue_callback(
+            count_full_gcs,
+            data,
+            v8::GCType::kGCTypeMarkSweepCompact,
+        );
+        let (after, over) = heap_check(&mut core.isolate, &core.reason).unwrap();
+        core.isolate
+            .remove_gc_epilogue_callback(count_full_gcs, data);
+        assert!(!over && after.collected, "{before:?} -> {after:?}");
+        let count = count.load(Ordering::Relaxed);
+        assert!(
+            (1..=2).contains(&count),
+            "{count} full collections, {before:?} -> {after:?}"
+        );
+    }
+
+    /// Objects count in the refusal: 40 MB held (seen by a full collection)
+    /// plus a 30 MB buffer does not fit 64, though the buffer alone does.
+    #[test]
+    fn a_buffer_that_fits_only_without_the_objects_is_refused() {
+        let mut core = buffer_core(
+            &format!(
+                "export function hold() {{\n{OBJECTS_40}return 1 }}\n\
+                 export function take() {{\n\
+                     console.log('before')\n\
+                     globalThis.buffer = new Uint8Array(30 << 20)\n\
+                     console.log('allocated')\n\
+                     return 1\n\
+                 }}"
+            ),
+            64,
+        );
+        assert!(!call_on(&mut core, "hold").tainted);
+        core.isolate.low_memory_notification();
+        let out = call_on(&mut core, "take");
+        assert!(out.tainted);
+        let fail = out.result.expect_err("refused");
+        assert!(
+            matches!(fail.error, RunError::MemoryLimit),
+            "got {:?}",
+            fail.error
+        );
+        assert_eq!(fail.stdout, ["before"], "the buffer was handed out");
+    }
+
+    /// 6 x 4 MB dropped at hard 32 (step 16): the allocator asks for a
+    /// collection once 20 MB are counted, which frees the dropped ones.
+    #[test]
+    fn dropped_buffers_are_collected_after_one_step() {
+        let mut core = buffer_core(
+            "export function churn() {\n\
+                 for (let i = 0; i < 6; i++) new Uint8Array(4 << 20).fill(i)\n\
+                 let x = 0\n\
+                 for (let i = 0; i < 1e5; i++) x += i\n\
+                 return x\n\
+             }",
+            32,
+        );
+        assert!(!call_on(&mut core, "churn").tainted);
+        let used = core.alloc_state.used.load(Ordering::Relaxed);
+        assert!(used < 16 << 20, "{used} buffer bytes still counted");
+    }
+
+    /// A resizable buffer grown by 100 MB and dropped: a requested check
+    /// interrupt applies the external-growth rule and collects (growth over
+    /// the step), capped under the line and uncapped.
+    #[test]
+    fn the_check_interrupt_collects_after_resizable_growth_of_a_step() {
+        for mb in [160, 0] {
+            let mut core = buffer_core(
+                "export function grow() {\n\
+                     const ab = new ArrayBuffer(0, { maxByteLength: 100 << 20 })\n\
+                     ab.resize(100 << 20)\n\
+                     return ab.byteLength\n\
+                 }\n\
+                 export function idle() { let x = 0; for (let i = 0; i < 1e5; i++) x += i; return x }",
+                mb,
+            );
+            assert!(!call_on(&mut core, "grow").tainted, "memoryMb {mb}");
+            core.alloc_state.request(WORK_CHECK);
+            assert!(!call_on(&mut core, "idle").tainted, "memoryMb {mb}");
+            let read = memory_reading(&mut core.isolate);
+            let external = read.memory - read.heap;
+            assert!(external < 64 << 20, "memoryMb {mb}: {read:?}");
+        }
+    }
+
+    /// The external-growth rule of the check interrupt: growth under one step
+    /// past the last full collection does not collect, growth over it does,
+    /// and a collection that frees nothing does not trigger the next check.
+    /// No JS runs: V8's own allocation-limit collections stay out of the count.
+    #[test]
+    fn the_external_growth_rule_collects_once_per_step() {
+        let mut core = buffer_core("export const ready = true", 0);
+        // Sets the rule's base (step 64 MB uncapped).
+        core.isolate.low_memory_notification();
+        let count = AtomicUsize::new(0);
+        let data = &count as *const AtomicUsize as *mut c_void;
+        core.isolate.add_gc_epilogue_callback(
+            count_full_gcs,
+            data,
+            v8::GCType::kGCTypeMarkSweepCompact,
+        );
+        let state = Arc::as_ptr(&core.alloc_state) as *mut c_void;
+        let check = |core: &mut InstanceCore| {
+            core.alloc_state.work.fetch_or(WORK_CHECK, Ordering::SeqCst);
+            // SAFETY: the isolate's own thread, its own allocator state.
+            unsafe { memory_interrupt(core.isolate.as_raw_isolate_ptr(), state) };
+            count.swap(0, Ordering::Relaxed)
+        };
+        let mut held = Vec::new();
+        // A live host-made buffer of `mb`: V8's external total grows, the allocator's does not.
+        let mut hold = |core: &mut InstanceCore, mb: usize| {
+            v8::scope!(let scope, &mut core.isolate);
+            let context = v8::Local::new(scope, &core.context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let store = v8::ArrayBuffer::new_backing_store_from_vec(vec![1; mb << 20]);
+            let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.make_shared());
+            held.push(v8::Global::new(scope, buffer));
+        };
+        hold(&mut core, 32);
+        let under = check(&mut core);
+        hold(&mut core, 48);
+        let over = check(&mut core);
+        // Both buffers are live: that collection freed nothing.
+        let again = check(&mut core);
+        drop(held);
+        core.isolate
+            .remove_gc_epilogue_callback(count_full_gcs, data);
+        assert_eq!(under, 0, "32 MB is under the step");
+        assert!(over > 0, "80 MB is over the step");
+        assert_eq!(again, 0, "a collection that freed nothing triggered again");
+    }
+
+    /// The allocator state is not leaked or re-registered per call: its
+    /// reference count and interrupt state settle over many warm calls.
+    #[test]
+    fn collect_rule_state_settles_over_many_warm_calls() {
+        let mut core = buffer_core(
+            "export function churn() {\n\
+                 for (let i = 0; i < 10; i++) new Uint8Array(8 << 20).fill(i)\n\
+                 return 1\n\
+             }\n\
+             export function idle() { let x = 0; for (let i = 0; i < 1e5; i++) x += i; return x }",
+            48,
+        );
+        let refs = Arc::strong_count(&core.alloc_state);
+        for i in 0..200 {
+            assert!(!call_on(&mut core, "churn").tainted, "call {i}");
+        }
+        assert!(!call_on(&mut core, "idle").tainted);
+        assert_eq!(Arc::strong_count(&core.alloc_state), refs);
+        assert!(!core.alloc_state.pending.load(Ordering::SeqCst));
+        assert_eq!(core.alloc_state.work.load(Ordering::SeqCst), 0);
+    }
+
+    /// Another thread requests collections and checks while instances churn,
+    /// and on after they are dropped.
+    #[test]
+    fn teardown_while_collections_are_requested() {
+        for _ in 0..20 {
+            let mut core = buffer_core(
+                "export function churn() {\n\
+                     for (let i = 0; i < 10; i++) new Uint8Array(8 << 20).fill(i)\n\
+                     return 1\n\
+                 }",
+                48,
+            );
+            let state = Arc::clone(&core.alloc_state);
+            let stop = Arc::new(AtomicBool::new(false));
+            let hammer = {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::Relaxed) || n < 1000 {
+                        state.request(WORK_COLLECT | WORK_CHECK);
+                        n += 1;
+                        std::thread::yield_now();
+                    }
+                })
+            };
+            for _ in 0..3 {
+                assert!(!call_on(&mut core, "churn").tainted);
+            }
+            drop(core);
+            stop.store(true, Ordering::Relaxed);
+            hammer.join().unwrap();
+        }
+        assert!(run_code("export default 1", "<test>", Limits::default()).is_ok());
+    }
+
+    /// Each isolate's collect rules and object count are its own.
+    #[test]
+    fn many_isolates_refusing_on_objects_in_parallel() {
+        init_platform();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut core = buffer_core(
+                        &format!(
+                            "export function hold() {{\n{OBJECTS_40}return 1 }}\n\
+                             export function take() {{ globalThis.b = new Uint8Array(30 << 20); return 1 }}\n\
+                             export function churn() {{\n\
+                                 for (let i = 0; i < 10; i++) new Uint8Array(8 << 20).fill(i)\n\
+                                 return 1\n\
+                             }}"
+                        ),
+                        64,
+                    );
+                    let churned = (0..10).all(|_| !call_on(&mut core, "churn").tainted);
+                    assert!(!call_on(&mut core, "hold").tainted);
+                    core.isolate.low_memory_notification();
+                    let refused = call_on(&mut core, "take");
+                    (churned, refused.result.err().map(|f| f.error))
+                })
+            })
+            .collect();
+        for t in threads {
+            let (churned, refused) = t.join().unwrap();
+            assert!(churned, "an instance failed on garbage");
+            assert!(
+                matches!(refused, Some(RunError::MemoryLimit)),
+                "{refused:?}"
+            );
         }
     }
 
