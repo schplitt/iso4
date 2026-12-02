@@ -385,6 +385,72 @@ describe('rules: route matching', () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────
+// Rules — rou3 1.0 pattern semantics
+// ─────────────────────────────────────────────────────────────────────────
+
+describe('rules: rou3 1.0 pattern semantics', () => {
+  const routeParams = async (routes: FetchOriginRule['routes'], path: string): Promise<Record<string, string> | 'denied'> => {
+    let seen: Record<string, string> | undefined
+    const { handler } = createSafeFetch({
+      rules: { host: 'api.example.com', routes },
+      middleware: async (ctx, next) => {
+        seen = ctx.req.params
+        await next()
+      },
+      pinDns: false,
+    })
+    try {
+      await handler(`https://api.example.com${path}`, { method: 'GET', headers: {}, body: null })
+    } catch {
+      return 'denied'
+    }
+    return seen ?? {}
+  }
+
+  it('several params in one segment match in linear time (ReDoS)', async () => {
+    // rou3 0.8 backtracked polynomially here: about 34 s for this path.
+    const start = performance.now()
+    expect(await routeParams([{ path: '/:a.:b.:c.json' }], `/${'.'.repeat(4000)}`)).toBe('denied')
+    expect(performance.now() - start).toBeLessThan(1000)
+  })
+
+  it('* spans segments; a named param stays inside one', async () => {
+    expect(await routeParams([{ path: '/files/*' }], '/files/a/b')).toEqual({ 0: 'a/b' })
+    expect(await routeParams([{ path: '/files/:name' }], '/files/a/b')).toBe('denied')
+  })
+
+  it('segments after ** must match the end of the path', async () => {
+    expect(await routeParams([{ path: '/a/**/b' }], '/a/x/b')).toEqual({ 0: 'x', _: 'x' })
+    expect(await routeParams([{ path: '/a/**/b' }], '/a/x/c')).toBe('denied')
+    expect(await routeParams([{ path: '/a/:rest+/b' }], '/a/x/y')).toBe('denied')
+  })
+
+  it('a bare ** is keyed "0" and "_", and is absent when it matches nothing', async () => {
+    expect(await routeParams([{ path: '/api/**' }], '/api/a/b')).toEqual({ 0: 'a/b', _: 'a/b' })
+    expect(await routeParams([{ path: '/api/**' }], '/api')).toEqual({})
+  })
+
+  it('a - ends a param name', async () => {
+    expect(await routeParams([{ path: '/blog/:year-:month' }], '/blog/2024-05')).toEqual({ year: '2024', month: '05' })
+  })
+
+  it('literal non-ASCII text matches its percent-encoded form', async () => {
+    expect(await routeParams([{ path: '/café' }], '/café')).toEqual({})
+  })
+
+  it('at most one trailing slash is ignored', async () => {
+    expect(await routeParams([{ path: '/users/:id' }], '/users/42/')).toEqual({ id: '42' })
+    expect(await routeParams([{ path: '/users/:id' }], '/users/42//')).toBe('denied')
+  })
+
+  it('patterns with no clear meaning throw at construction', () => {
+    for (const path of ['/s/:slug((?!admin)\\w+)', '/p/:id(^\\d+$)', '/**/**', '/a/**?']) {
+      expect(() => createSafeFetch({ rules: { host: 'api.example.com', routes: [{ path }] } })).toThrow(/rou3:/)
+    }
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────
 // Rules — origin matched but no route → does NOT fall through to policy
 // ─────────────────────────────────────────────────────────────────────────
 
