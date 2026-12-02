@@ -1,4 +1,4 @@
-//! The pid and crash files next to the socket, `--node-pid` and `--cores`,
+//! The crash file next to the socket, `--node-pid` and `--cores`,
 //! observed on the real binary.
 
 mod common;
@@ -147,34 +147,6 @@ fn send_run(stream: &mut UnixStream, code: &str, memory_mb: Option<u32>) {
     stream.write_all(&frame(0x02, &p)).unwrap();
 }
 
-#[cfg(target_os = "linux")]
-fn start_value(pid: u32) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let rest = &stat[stat.rfind(')').unwrap() + 1..];
-    rest.split_ascii_whitespace()
-        .nth(19)
-        .unwrap()
-        .parse()
-        .unwrap()
-}
-
-#[cfg(target_os = "macos")]
-fn start_value(pid: u32) -> u64 {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    let n = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut info).cast(),
-            size,
-        )
-    };
-    assert_eq!(n, size);
-    info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
-}
-
 fn read_stderr(child: &mut Child) -> String {
     let mut text = String::new();
     child
@@ -187,34 +159,14 @@ fn read_stderr(child: &mut Child) -> String {
 }
 
 #[test]
-fn the_pid_file_names_the_child_by_the_time_the_socket_accepts() {
-    let (spawned, _stream) = spawn(&[]);
-    let text = std::fs::read_to_string(spawned.dir.join("pid")).unwrap();
-    let line = text
-        .strip_suffix('\n')
-        .expect("one line ending in a newline");
-    let (pid, start) = line.split_once(' ').unwrap();
-    assert_eq!(pid.parse::<u32>().unwrap(), spawned.child.id());
-    assert_eq!(
-        start.parse::<u64>().unwrap(),
-        start_value(spawned.child.id())
-    );
-    assert!(!spawned.dir.join("pid.tmp").exists());
-}
-
-#[test]
-fn a_missing_socket_directory_fails_at_the_pid_file() {
+fn a_missing_socket_directory_fails_at_the_bind() {
     let dir = fresh_dir().join("missing");
     let socket = dir.join("sock");
     let out = run_to_exit(&["--socket", socket.to_str().unwrap(), "--id", "1"]);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("pid file"), "{stderr}");
-    assert!(
-        stderr.contains(&*dir.join("pid.tmp").to_string_lossy()),
-        "{stderr}"
-    );
+    assert!(stderr.contains("failed to bind socket"), "{stderr}");
 }
 
 #[test]

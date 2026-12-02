@@ -1,6 +1,5 @@
-//! This process's `pid` file and the watch on the Node host's pid.
+//! The watch on the Node host's pid.
 
-use std::path::Path;
 use std::time::Duration;
 
 /// One read of a pid's process record. The start value is opaque: it is only
@@ -9,24 +8,6 @@ enum Record {
     Start(u64),
     Zombie,
     Unreadable,
-}
-
-/// Writes `<pid> <start>\n` to `pid` next to the socket, via `pid.tmp`.
-pub fn write_pid_file(socket_path: &str) -> Result<(), String> {
-    let dir = Path::new(socket_path).parent().unwrap_or(Path::new(""));
-    let path = dir.join("pid");
-    let tmp = dir.join("pid.tmp");
-    let pid = std::process::id();
-    let Record::Start(start) = imp::record(pid as i32) else {
-        return Err(format!(
-            "cannot read this process's start time for the pid file at {}",
-            path.display()
-        ));
-    };
-    std::fs::write(&tmp, format!("{pid} {start}\n"))
-        .map_err(|e| format!("failed to write the pid file at {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("failed to rename the pid file to {}: {e}", path.display()))
 }
 
 /// Exits this process once `pid` is gone, checked once a second.
