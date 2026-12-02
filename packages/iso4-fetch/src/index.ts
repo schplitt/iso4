@@ -98,10 +98,10 @@ function compileRules(rawRules: FetchOriginRule | FetchOriginRule[]): CompiledRu
 // Origin + route matching
 // ─────────────────────────────────────────────────────────────────────────
 
-type MatchResult
-  = | { kind: 'allow', originRule: FetchOriginRule, matchedRule: FetchRouteRule, params: Record<string, string> }
-    | { kind: 'deny-route' }
-    | { kind: 'no-origin' }
+type MatchResult =
+  | { kind: 'allow', originRule: FetchOriginRule, matchedRule: FetchRouteRule, params: Record<string, string> }
+  | { kind: 'deny-route' }
+  | { kind: 'no-origin' }
 
 /**
  * Two-pass origin matching: exact hostname rules are checked before wildcard

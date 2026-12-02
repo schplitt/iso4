@@ -302,8 +302,7 @@ describe('prepare + prefix.call()', () => {
 
     const results = await Promise.all(
       [1, 2, 3, 4, 5].map((n) =>
-        prefix.call({ export: 'default', args: [n] }),
-      ),
+        prefix.call({ export: 'default', args: [n] })),
     )
 
     for (const [i, result] of results.entries()) {
@@ -5473,8 +5472,7 @@ describe('limits validation', () => {
     ['prefix.call()', (limits) => prefix.call({ export: 'default', limits })],
   ]
   const cases = entryPoints.flatMap(([entry, invoke]) =>
-    fields.flatMap((field) => bad.map(([kind, value]) => [entry, field, kind, value, invoke] as const)),
-  )
+    fields.flatMap((field) => bad.map(([kind, value]) => [entry, field, kind, value, invoke] as const)))
 
   test.each(cases)('%s refuses a %s that is %s', async (_entry, field, _kind, value, invoke) => {
     await expect(invoke({ [field]: value } as never))

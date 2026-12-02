@@ -155,10 +155,10 @@ export function processGlobals(globals: HostGlobals): ProcessedGlobals {
  * What a prefix keeps of one declared global: its kind, and for a function
  * global the default handler. Data values and source text are not kept.
  */
-export type DeclaredGlobal
-  = | { kind: 'value' }
-    | { kind: 'bridge', handler: HostExportFunction, enumerable: boolean }
-    | { kind: 'shim', handler: HostExportFunction }
+export type DeclaredGlobal =
+  | { kind: 'value' }
+  | { kind: 'bridge', handler: HostExportFunction, enumerable: boolean }
+  | { kind: 'shim', handler: HostExportFunction }
 
 /**
  * Copy the declared global shape at `prepare()`, so later changes to the
