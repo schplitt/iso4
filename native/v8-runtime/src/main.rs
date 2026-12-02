@@ -204,5 +204,10 @@ fn parse_args() -> (String, u64, u64, u64) {
         std::process::exit(1);
     });
 
-    (socket, warm_budget_bytes, host_reserve_bytes, idle_settle_secs)
+    (
+        socket,
+        warm_budget_bytes,
+        host_reserve_bytes,
+        idle_settle_secs,
+    )
 }

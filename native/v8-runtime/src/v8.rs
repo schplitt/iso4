@@ -146,7 +146,10 @@ impl ReasonCell {
     }
 
     fn get(&self) -> Option<TerminationReason> {
-        self.reason.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.reason
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn bare_terminate(&self) -> bool {
@@ -591,7 +594,12 @@ thread_local! {
 
 /// Set once per instance thread, before the prefix evaluates.
 pub fn set_oom_prefix_id(prefix_id: Option<u64>) {
-    OOM_RUN_LABEL.with(|c| c.set(OomRunLabel { prefix_id, ..c.get() }));
+    OOM_RUN_LABEL.with(|c| {
+        c.set(OomRunLabel {
+            prefix_id,
+            ..c.get()
+        })
+    });
 }
 
 /// Mark what this thread executes now; `OomRun::None` between runs.
@@ -621,7 +629,10 @@ fn format_oom_line(
         (OomRun::Run(run_id), Some(p)) => write!(cur, " in run {run_id} of prefix {p}"),
         (OomRun::Run(run_id), None) => write!(cur, " in one-off run {run_id}"),
         (OomRun::ColdStart(run_id), Some(p)) => {
-            write!(cur, " during cold start of prefix {p} (triggered by run {run_id})")
+            write!(
+                cur,
+                " during cold start of prefix {p} (triggered by run {run_id})"
+            )
         }
         (OomRun::ColdStart(run_id), None) => {
             write!(cur, " during cold start (triggered by run {run_id})")
@@ -634,7 +645,7 @@ fn format_oom_line(
     if let Some(d) = detail.and_then(|d| d.to_str().ok()) {
         let _ = write!(cur, " ({d})");
     }
-    let _ = write!(cur, " — aborting the process\n");
+    let _ = writeln!(cur, " — aborting the process");
     cap - cur.len()
 }
 
@@ -895,6 +906,12 @@ pub struct CpuBudget {
 struct CpuEpoch {
     clock: crate::cpuclock::ThreadClock,
     start_ns: u64,
+}
+
+impl Default for CpuBudget {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CpuBudget {
@@ -1407,10 +1424,7 @@ impl OutStreamTable {
 /// Returns the allocated stream id, or `None` when the executing run cannot
 /// stream (no run, table not armed — hold-mode runs, or a leg where stream
 /// bodies are not allowed; the codec turns `None` into its own error).
-pub fn register_out_stream(
-    scope: &mut v8::PinScope,
-    body: v8::Local<v8::Object>,
-) -> Option<u32> {
+pub fn register_out_stream(scope: &mut v8::PinScope, body: v8::Local<v8::Object>) -> Option<u32> {
     if !RESULT_STREAM_MODE.with(|c| c.get()) {
         return None;
     }
@@ -1609,7 +1623,10 @@ const LOAD_STALE_MS: u64 = 500;
 /// Milliseconds on the process-wide load epoch (cross-thread comparable).
 pub fn load_now_ms() -> u64 {
     static ANCHOR: OnceLock<std::time::Instant> = OnceLock::new();
-    ANCHOR.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    ANCHOR
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 impl InstanceLoad {
@@ -1673,7 +1690,8 @@ impl InstanceLoad {
         if now_ms.saturating_sub(at) > LOAD_STALE_MS {
             return 0;
         }
-        self.util_permille.load(std::sync::atomic::Ordering::Acquire)
+        self.util_permille
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -2024,6 +2042,8 @@ pub enum RunError {
 /// on `stream_fd` and block until the matching `BridgeResponse`; string/data
 /// globals are evaluated/materialised in-isolate and need no socket. Pass
 /// `None` for `stream_fd` when no global installs a bridge stub.
+#[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 pub fn execute(
     code: &str,
     filename: Option<&str>,
@@ -2110,6 +2130,8 @@ pub struct PrefixSpec<'a> {
 /// `stream_fd` for this run — overwrite the prefix-time placeholders, then
 /// the postfix runs. String/data globals and shim wrappers are replayed from
 /// `prefix.globals` and are not re-sent per run.
+#[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 pub fn execute_with_prefix(
     prefix: PrefixSpec<'_>,
     code: Option<&str>,
@@ -2214,6 +2236,7 @@ fn run_module(
 }
 
 #[allow(clippy::too_many_arguments)] // internal; parameters mirror run_module + shared run state
+#[allow(clippy::result_large_err)]
 fn run_module_inner(
     code: Option<&str>,
     filename: &str,
@@ -2660,10 +2683,13 @@ impl RunState {
     /// stream idle), or its earliest timer — whichever is sooner.
     fn next_timeout(&self) -> Option<Duration> {
         let now = std::time::Instant::now();
-        let boundary = deadline_instant(self)
-            .map(|at| at.saturating_duration_since(now).max(Duration::from_millis(1)));
+        let boundary = deadline_instant(self).map(|at| {
+            at.saturating_duration_since(now)
+                .max(Duration::from_millis(1))
+        });
         let timer = earliest_timer(self).map(|at| {
-            at.saturating_duration_since(now).max(Duration::from_millis(1))
+            at.saturating_duration_since(now)
+                .max(Duration::from_millis(1))
         });
         match (boundary, timer) {
             (Some(b), Some(t)) => Some(b.min(t)),
@@ -2761,7 +2787,10 @@ fn wait_event(
     match source {
         RunSource::Fd(fd) => {
             // A blocking read: the frame's arrival IS the read's return.
-            (wait_frame_on_fd(*fd, timeout, limit), std::time::Instant::now())
+            (
+                wait_frame_on_fd(*fd, timeout, limit),
+                std::time::Instant::now(),
+            )
         }
         RunSource::Instance => {
             unreachable!("instance-channel runs are driven by serve_instance, not wait_event")
@@ -2783,12 +2812,10 @@ fn wait_event(
                 .unwrap_or_else(|_| std::time::Instant::now());
             let event = match received.map(|routed| routed.event) {
                 Ok(RunEvent::Frame(frame)) => LoopEvent::Frame(frame),
-                Ok(RunEvent::ConnLost(detail)) => {
-                    LoopEvent::SourceClosed(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        detail.unwrap_or_else(|| "connection closed".to_string()),
-                    ))
-                }
+                Ok(RunEvent::ConnLost(detail)) => LoopEvent::SourceClosed(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    detail.unwrap_or_else(|| "connection closed".to_string()),
+                )),
                 // Instance-loop message kinds; a one-off's private channel
                 // never carries them.
                 Ok(RunEvent::Job(_) | RunEvent::Retire) => {
@@ -2799,9 +2826,9 @@ fn wait_event(
                     ))
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => LoopEvent::DeadlineHit,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => LoopEvent::SourceClosed(
-                    io::Error::new(io::ErrorKind::BrokenPipe, "demux gone"),
-                ),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    LoopEvent::SourceClosed(io::Error::new(io::ErrorKind::BrokenPipe, "demux gone"))
+                }
             };
             (event, woke_at)
         }
@@ -2840,6 +2867,7 @@ fn wait_frame_on_fd(fd: RawFd, timeout: Option<Duration>, limit: u32) -> LoopEve
 /// cover the pre-phase placeholder install); this function clears it when
 /// the run first suspends and every later turn re-arms it.
 #[allow(clippy::too_many_arguments)] // the two callers bundle their own state
+#[allow(clippy::result_large_err)]
 fn run_call_phase(
     isolate: &mut v8::OwnedIsolate,
     context: &v8::Global<v8::Context>,
@@ -2928,6 +2956,7 @@ fn run_call_phase(
 
 /// Stamp the counted logic time onto a concluding single-run result (the
 /// instance loop's counterpart is in `conclude_run`).
+#[allow(clippy::result_large_err)]
 fn stamp_wall(
     rs: &RunState,
     mut result: Result<Output, FailureOutput>,
@@ -3173,6 +3202,7 @@ fn conn_lost_stream_turn(
 /// failure — nothing was interrupted mid-JS, the instance keeps serving
 /// (E1 ruling 3; this deliberately no longer taints). Grace deadline =
 /// truncation.
+#[allow(clippy::result_large_err)]
 fn boundary_deadline(rs: &mut RunState) -> Result<Output, FailureOutput> {
     match rs.phase {
         RunPhase::Starting | RunPhase::Settling { .. } => Err(rs.fail(RunError::WallTimeout)),
@@ -3182,11 +3212,12 @@ fn boundary_deadline(rs: &mut RunState) -> Result<Output, FailureOutput> {
 
 /// The run's event source died while it was suspended: fail this run alone,
 /// cleanly (E1 ruling 3 narrows the old taint).
+#[allow(clippy::result_large_err)]
 fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, FailureOutput> {
     match rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } => Err(rs.fail(RunError::Internal(
-            format!("poll loop socket read: {e}"),
-        ))),
+        RunPhase::Starting | RunPhase::Settling { .. } => {
+            Err(rs.fail(RunError::Internal(format!("poll loop socket read: {e}"))))
+        }
         RunPhase::Grace(_) => {
             if let RunPhase::Grace(g) = &mut rs.phase {
                 if g.error.is_none() {
@@ -3400,9 +3431,9 @@ fn start_turn(
             ))));
         };
         let Some(filename_str) = v8::String::new(scope, filename) else {
-            return finished(Err(rs.fail(RunError::Internal(
-                "failed to intern filename".to_string(),
-            ))));
+            return finished(Err(
+                rs.fail(RunError::Internal("failed to intern filename".to_string()))
+            ));
         };
         let origin = v8::ScriptOrigin::new(
             scope,
@@ -3422,10 +3453,9 @@ fn start_turn(
         let module = match v8::script_compiler::compile_module(scope, &mut source) {
             Some(m) => m,
             None => {
-                return finished(Err(rs.fail(termination_or(
-                    facts.reason,
-                    syntax_error(scope),
-                ))));
+                return finished(Err(
+                    rs.fail(termination_or(facts.reason, syntax_error(scope)))
+                ));
             }
         };
 
@@ -3456,7 +3486,9 @@ fn start_turn(
             Some(value) => value,
             None => {
                 if let Some(err) = rs.bridge_error.get() {
-                    return finished(Err(rs.fail(termination_or(facts.reason, owned_bridge_error(err)))));
+                    return finished(Err(
+                        rs.fail(termination_or(facts.reason, owned_bridge_error(err)))
+                    ));
                 }
                 let error = match facts.reason.get() {
                     Some(TerminationReason::Wall) => RunError::WallTimeout,
@@ -3527,6 +3559,7 @@ fn start_turn(
 /// Invoke the requested call against `module`'s namespace: resolve the export
 /// path, call it, and either finish the run (sync value → serialized now) or
 /// re-suspend on the returned promise. Runs inside the CPU budget.
+#[allow(clippy::result_large_err)]
 fn invoke_requested_call(
     scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     facts: &RunFacts<'_>,
@@ -3650,6 +3683,7 @@ fn invoke_requested_call(
 }
 
 /// Serialize a call's return value under the run's budgets.
+#[allow(clippy::result_large_err)]
 fn serialize_call_result(
     scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     facts: &RunFacts<'_>,
@@ -3769,7 +3803,9 @@ fn frame_turn(
                                             "failed to deserialize response value".to_string(),
                                         ),
                                     };
-                                    return finished(Err(rs.fail(termination_or(facts.reason, error))));
+                                    return finished(Err(
+                                        rs.fail(termination_or(facts.reason, error))
+                                    ));
                                 };
                                 resolver.resolve(scope, v8_val);
                             }
@@ -3834,9 +3870,9 @@ fn frame_turn(
             match ipc::parse_stream_pull_payload(&frame.payload) {
                 Ok(pull) => note_out_credit(rs, &pull),
                 Err(e) => {
-                    return finished(Err(rs.fail(RunError::Internal(format!(
-                        "stream pull decode: {e}"
-                    )))));
+                    return finished(Err(
+                        rs.fail(RunError::Internal(format!("stream pull decode: {e}")))
+                    ));
                 }
             }
         }
@@ -3849,9 +3885,9 @@ fn frame_turn(
                     cancel_out_stream(scope, rs, cancel.stream_id, &cancel.reason, false);
                 }
                 Err(e) => {
-                    return finished(Err(rs.fail(RunError::Internal(format!(
-                        "stream cancel decode: {e}"
-                    )))));
+                    return finished(Err(
+                        rs.fail(RunError::Internal(format!("stream cancel decode: {e}")))
+                    ));
                 }
             }
         }
@@ -3905,7 +3941,9 @@ fn finish_turn(
             }
             return finished(Ok(finish_post_phase(rs)));
         }
-        return finished(Err(rs.fail(termination_or(facts.reason, owned_bridge_error(err)))));
+        return finished(Err(
+            rs.fail(termination_or(facts.reason, owned_bridge_error(err)))
+        ));
     }
 
     scan(scope, facts, rs)
@@ -4007,7 +4045,12 @@ fn scan(
                 module,
                 call_pending,
                 root_is_call_result,
-            } => (root.clone(), module.clone(), *call_pending, *root_is_call_result),
+            } => (
+                root.clone(),
+                module.clone(),
+                *call_pending,
+                *root_is_call_result,
+            ),
         };
         let root_local = v8::Local::new(scope, &root);
         match root_local.state() {
@@ -4016,7 +4059,9 @@ fn scan(
                 // BridgeResponse will ever arrive — fail now, not at the
                 // wall.
                 if let Some(err) = rs.bridge_error.get() {
-                    return finished(Err(rs.fail(termination_or(facts.reason, owned_bridge_error(err)))));
+                    return finished(Err(
+                        rs.fail(termination_or(facts.reason, owned_bridge_error(err)))
+                    ));
                 }
                 if rs.source.is_none() && earliest_timer(rs).is_none() {
                     // Pending with no socket and no pending timer —
@@ -4058,7 +4103,9 @@ fn scan(
                     return finished(Err(rs.fail(termination_or(facts.reason, err))));
                 }
                 if let Some(err) = rs.bridge_error.get() {
-                    return finished(Err(rs.fail(termination_or(facts.reason, owned_bridge_error(err)))));
+                    return finished(Err(
+                        rs.fail(termination_or(facts.reason, owned_bridge_error(err)))
+                    ));
                 }
                 let err = runtime_error_from_value(scope, rejection);
                 let err = rs.bridge_error.get().map_or(err, owned_bridge_error);
@@ -4087,10 +4134,8 @@ fn scan(
                     return build_output_and_maybe_grace(scope, facts, rs, exports, Vec::new());
                 }
                 // Plain module run: walk the namespace exports.
-                let module_local = v8::Local::new(
-                    scope,
-                    module.as_ref().expect("module run without a module"),
-                );
+                let module_local =
+                    v8::Local::new(scope, module.as_ref().expect("module run without a module"));
                 return extract_module_exports(scope, facts, rs, module_local);
             }
         }
@@ -4425,8 +4470,7 @@ fn build_output_and_maybe_grace(
                     cpu_time_ms: run_cpu_ms,
                     bridge_calls: run_records,
                     memory_bytes,
-                    background_flags: (u8::from(has_grace))
-                        | (u8::from(has_streams) << 1),
+                    background_flags: (u8::from(has_grace)) | (u8::from(has_streams) << 1),
                 }),
             );
             match sink.write(ipc::RustToTsMessageType::Result, payload) {
@@ -4582,7 +4626,9 @@ fn cancel_out_stream(
         let Some(st) = slot.as_mut() else { return };
         let run_id = st.run_id;
         let sink = st.sink.clone();
-        let Some(stream) = st.streams.get_mut(&id) else { return };
+        let Some(stream) = st.streams.get_mut(&id) else {
+            return;
+        };
         if stream.done {
             return;
         }
@@ -4598,14 +4644,23 @@ fn cancel_out_stream(
         stream.body.clone()
     };
     let body_local = v8::Local::new(scope, &body);
-    let Some(name) = v8::String::new(scope, "_cancelSource") else { return };
-    let Some(method) = body_local.get(scope, name.into()) else { return };
-    let Ok(method) = v8::Local::<v8::Function>::try_from(method) else { return };
+    let Some(name) = v8::String::new(scope, "_cancelSource") else {
+        return;
+    };
+    let Some(method) = body_local.get(scope, name.into()) else {
+        return;
+    };
+    let Ok(method) = v8::Local::<v8::Function>::try_from(method) else {
+        return;
+    };
     let reason_v8: v8::Local<v8::Value> = match v8::String::new(scope, reason) {
         Some(r) => r.into(),
         None => v8::undefined(scope).into(),
     };
-    if method.call(scope, body_local.into(), &[reason_v8]).is_none() {
+    if method
+        .call(scope, body_local.into(), &[reason_v8])
+        .is_none()
+    {
         // Guest cleanup threw (or was killed — the caller's tail sees the
         // reason cell). A plain throw in cleanup is swallowed: the stream
         // is already over either way.
@@ -4767,10 +4822,14 @@ fn drive_out_stream(
         // SAFETY: `out_streams` points into the run's live table entry.
         let table = unsafe { &*rs.out_streams };
         let mut slot = table.slot.borrow_mut();
-        let Some(st) = slot.as_mut() else { return Step::Idle };
+        let Some(st) = slot.as_mut() else {
+            return Step::Idle;
+        };
         let run_id = st.run_id;
         let sink = st.sink.clone();
-        let Some(stream) = st.streams.get_mut(&id) else { return Step::Idle };
+        let Some(stream) = st.streams.get_mut(&id) else {
+            return Step::Idle;
+        };
         if stream.done {
             return Step::Idle;
         }
@@ -4817,7 +4876,9 @@ fn drive_out_stream(
         let Some(st) = slot.as_mut() else { return };
         let run_id = st.run_id;
         let sink = st.sink.clone();
-        let Some(stream) = st.streams.get_mut(&id) else { return };
+        let Some(stream) = st.streams.get_mut(&id) else {
+            return;
+        };
         stream.pending = None;
         match outcome {
             Ok(Some(bytes)) => {
@@ -5241,6 +5302,7 @@ fn warmup_error(reason: &ReasonCell, fallback: RunError) -> RunError {
 /// half. A guard fired during warm-up reports `ERR_WARMUP_LIMIT` (the
 /// caller's limits are not armed, so neither timeout code would be honest);
 /// blowing the heap cap keeps `ERR_MEMORY_LIMIT`.
+#[allow(clippy::result_large_err)]
 pub fn create_instance_core(
     prefix: Option<PrefixSpec<'_>>,
     imports: &[ImportBinding],
@@ -5265,27 +5327,33 @@ pub fn create_instance_core(
     });
 
     let table_ptr: *const RunTable = &*run_table;
-    let setup = (|| -> Result<(v8::Global<v8::Context>, Option<v8::Global<v8::Module>>), RunError> {
-        v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::new(scope, Default::default());
-        let scope = &mut v8::ContextScope::new(scope, context);
-        // No run entry exists during prefix evaluation: a setup-time
-        // waitUntil or setTimeout throws, and warm-up console output lands
-        // in setup_logs.
-        crate::snapshot::boot_context(scope, table_ptr).map_err(RunError::Internal)?;
-        let mut prefix_module: Option<v8::Global<v8::Module>> = None;
-        if let Some(prefix) = &prefix {
-            // Enter the CPU meter for compile + evaluate only — isolate boot
-            // is ours, the prefix's code is what the budget polices.
-            warmup_budget.enter();
-            v8::tc_scope!(let tc, scope);
-            let module =
-                evaluate_prefix_module(tc, prefix.code, prefix.filename, prefix.globals, imports)?;
-            prefix_module = Some(module);
-            warmup_budget.leave();
-        }
-        Ok((v8::Global::new(scope, context), prefix_module))
-    })();
+    let setup =
+        (|| -> Result<(v8::Global<v8::Context>, Option<v8::Global<v8::Module>>), RunError> {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            // No run entry exists during prefix evaluation: a setup-time
+            // waitUntil or setTimeout throws, and warm-up console output lands
+            // in setup_logs.
+            crate::snapshot::boot_context(scope, table_ptr).map_err(RunError::Internal)?;
+            let mut prefix_module: Option<v8::Global<v8::Module>> = None;
+            if let Some(prefix) = &prefix {
+                // Enter the CPU meter for compile + evaluate only — isolate boot
+                // is ours, the prefix's code is what the budget polices.
+                warmup_budget.enter();
+                v8::tc_scope!(let tc, scope);
+                let module = evaluate_prefix_module(
+                    tc,
+                    prefix.code,
+                    prefix.filename,
+                    prefix.globals,
+                    imports,
+                )?;
+                prefix_module = Some(module);
+                warmup_budget.leave();
+            }
+            Ok((v8::Global::new(scope, context), prefix_module))
+        })();
     warmup_budget.leave();
     if memory_over_line(&mut isolate, &alloc_state).0 {
         reason.set(TerminationReason::Memory);
@@ -5360,10 +5428,7 @@ pub struct CallJob {
 
 /// One message to an instance owner thread: the job, plus an optional
 /// blocking-caller channel for the outcome.
-pub type JobMsg = (
-    Box<CallJob>,
-    Option<crossbeam_channel::Sender<CallOutcome>>,
-);
+pub type JobMsg = (Box<CallJob>, Option<crossbeam_channel::Sender<CallOutcome>>);
 
 /// The session completion hook a [`CallJob`] can carry: runs on the instance
 /// thread when the run finishes and OWNS the outcome — no payload cloning on
@@ -5565,7 +5630,6 @@ pub fn run_call_on_core(
         prefix_failed: false,
     }
 }
-
 
 // ── The instance loop ────────────────────────────────────────────────────────
 
@@ -5954,8 +6018,14 @@ pub fn serve_instance(
 
     // The job that triggered instance creation, then the loop.
     load.open_turn(load_now_ms());
-    let first_tainted =
-        dispatch_job(core, prefix_globals, imports, &mut live, &mut deadlines, first);
+    let first_tainted = dispatch_job(
+        core,
+        prefix_globals,
+        imports,
+        &mut live,
+        &mut deadlines,
+        first,
+    );
     load.close_turn();
     if first_tainted {
         taint_sweep(core, &mut live, events);
@@ -5973,7 +6043,11 @@ pub fn serve_instance(
                 .map(|(at, _)| at.saturating_duration_since(std::time::Instant::now()))
                 // Nothing pending and the last run's garbage still held:
                 // wake once to settle the heap, then park indefinitely.
-                .or_else(|| (live.is_empty() && !settled).then(idle_settle_after).flatten());
+                .or_else(|| {
+                    (live.is_empty() && !settled)
+                        .then(idle_settle_after)
+                        .flatten()
+                });
             let oper = match timeout {
                 Some(t) => sel.select_timeout(t).ok(),
                 None => Some(sel.select()),
@@ -6050,7 +6124,14 @@ pub fn serve_instance(
                     taint_sweep(core, &mut live, events);
                     return;
                 }
-                if dispatch_job(core, prefix_globals, imports, &mut live, &mut deadlines, msg) {
+                if dispatch_job(
+                    core,
+                    prefix_globals,
+                    imports,
+                    &mut live,
+                    &mut deadlines,
+                    msg,
+                ) {
                     taint_sweep(core, &mut live, events);
                     return;
                 }
@@ -6073,9 +6154,9 @@ pub fn serve_instance(
                             "[iso4-v8] discarding late {:?} frame (run already concluded)",
                             f.message_type
                         ),
-                        RunEvent::ConnLost(_) => eprintln!(
-                            "[iso4-v8] discarding late ConnLost (run already concluded)"
-                        ),
+                        RunEvent::ConnLost(_) => {
+                            eprintln!("[iso4-v8] discarding late ConnLost (run already concluded)")
+                        }
                         RunEvent::Job(_) | RunEvent::Retire => {}
                     }
                     // Discarding is the whole turn; an unclosed one reads
@@ -6159,9 +6240,8 @@ pub fn serve_instance(
         busy_nanos += turn_started.elapsed().as_nanos() as u64;
         let window = window_start.elapsed();
         if window.as_millis() as u64 >= LOAD_WINDOW_MS {
-            let permille = (busy_nanos.saturating_mul(1000)
-                / (window.as_nanos() as u64).max(1))
-            .min(1000) as u32;
+            let permille = (busy_nanos.saturating_mul(1000) / (window.as_nanos() as u64).max(1))
+                .min(1000) as u32;
             load.close_window(permille);
             window_start = std::time::Instant::now();
             busy_nanos = 0;
@@ -6345,7 +6425,7 @@ fn dispatch_job(
                     logs: logs_ptr,
                     pending: pending_ptr,
                     streams: streams_ptr,
-                out_streams: out_streams_ptr,
+                    out_streams: out_streams_ptr,
                     timers: timers_ptr,
                     phase: RunPhase::Starting,
                     counted: Duration::ZERO,
@@ -6493,14 +6573,17 @@ fn memory_used(
 ) -> (u64, bool) {
     let measure = |isolate: &mut v8::Isolate| {
         let s = isolate.get_heap_statistics();
-        (s.used_heap_size() as u64, (s.used_heap_size() + s.external_memory()) as u64)
+        (
+            s.used_heap_size() as u64,
+            (s.used_heap_size() + s.external_memory()) as u64,
+        )
     };
     let (heap, figure) = measure(isolate);
     let soft = u64::from(soft_memory_mb) << 20;
     let collected = reason.is_some_and(|r| r.check_collected.swap(false, Ordering::Relaxed));
-    let Some(reason) = reason.filter(|r| {
-        soft != 0 && figure > soft && heap <= soft && !collected && r.get().is_none()
-    }) else {
+    let Some(reason) = reason
+        .filter(|r| soft != 0 && figure > soft && heap <= soft && !collected && r.get().is_none())
+    else {
         return (figure, false);
     };
     #[cfg(test)]
@@ -6597,8 +6680,8 @@ fn deliver_stream_frame(
             // Buffered: the host must stay inside the credit window; a small
             // slack of one max chunk absorbs frames in flight when a cancel
             // races the pump.
-            let cap = ipc::STREAM_CREDIT_WINDOW_BYTES as usize
-                + ipc::STREAM_CHUNK_MAX_BYTES as usize;
+            let cap =
+                ipc::STREAM_CREDIT_WINDOW_BYTES as usize + ipc::STREAM_CHUNK_MAX_BYTES as usize;
             if stream.buffered_bytes + chunk.data.len() > cap {
                 return Err(RunError::Internal(
                     "stream credit window violated by the host".to_string(),
@@ -6907,15 +6990,6 @@ fn failure(error: RunError, logs: &LogBuffers, start: std::time::Instant) -> Fai
     }
 }
 
-fn no_import_resolver<'a>(
-    _context: v8::Local<'a, v8::Context>,
-    _specifier: v8::Local<'a, v8::String>,
-    _import_assertions: v8::Local<'a, v8::FixedArray>,
-    _referrer: v8::Local<'a, v8::Module>,
-) -> Option<v8::Local<'a, v8::Module>> {
-    None
-}
-
 // ── Module resolver (Phases 6 + 7) ──────────────────────────────────────────
 //
 // Two flavours per DESIGN.md §4.3:
@@ -7153,7 +7227,10 @@ fn compile_source_module<'s>(
                 record_resolve_error(syntax_error(tc));
                 return None;
             };
-            data.message = format!("failed to compile source import '{specifier}': {}", data.message);
+            data.message = format!(
+                "failed to compile source import '{specifier}': {}",
+                data.message
+            );
             record_resolve_error(RunError::RuntimeError(data));
             None
         }
@@ -7402,9 +7479,21 @@ fn is_valid_export_identifier(name: &str) -> bool {
     };
     // ID minus XID; V8 uses ID.
     let id_not_xid = |c: char| {
-        matches!(c, '\u{037A}' | '\u{309B}' | '\u{309C}' | '\u{FC5E}'..='\u{FC63}'
-            | '\u{FDFA}' | '\u{FDFB}' | '\u{FE70}' | '\u{FE72}' | '\u{FE74}' | '\u{FE76}'
-            | '\u{FE78}' | '\u{FE7A}' | '\u{FE7C}' | '\u{FE7E}')
+        matches!(
+            c,
+            '\u{037A}' | '\u{309B}' | '\u{309C}' | '\u{FC5E}'
+                ..='\u{FC63}'
+                    | '\u{FDFA}'
+                    | '\u{FDFB}'
+                    | '\u{FE70}'
+                    | '\u{FE72}'
+                    | '\u{FE74}'
+                    | '\u{FE76}'
+                    | '\u{FE78}'
+                    | '\u{FE7A}'
+                    | '\u{FE7C}'
+                    | '\u{FE7E}'
+        )
     };
     if !(unicode_ident::is_xid_start(first)
         || id_not_xid(first)
@@ -7949,7 +8038,11 @@ fn bridge_global_callback(
         // Take an Rc handle (one refcount bump) so no table borrow is held
         // across the serialization below, which can run guest getters.
         // SAFETY: entry pointers are valid for the remainder of the turn.
-        unsafe { &*state }.stubs.borrow().get(&slot.stub_name).cloned()
+        unsafe { &*state }
+            .stubs
+            .borrow()
+            .get(&slot.stub_name)
+            .cloned()
     };
     let Some(data) = data else {
         // The calling run did not bind this name: the Function was captured
@@ -8101,12 +8194,8 @@ fn bridge_global_callback(
         );
         return;
     };
-    let bridge_call_header = wire::encode_bridge_call_header(
-        data.run_id,
-        call_id,
-        target,
-        args_blob_len,
-    );
+    let bridge_call_header =
+        wire::encode_bridge_call_header(data.run_id, call_id, target, args_blob_len);
     let payload_len = bridge_call_header.len() + args_blob.len();
 
     if data.max_bridge_call_bytes > 0 && payload_len > data.max_bridge_call_bytes as usize {
@@ -8386,14 +8475,14 @@ fn install_value_globals(
                 // Web-aware: a data global is one of the two ways a host
                 // Request/Response reaches the sandbox.
                 let v8_value =
-                    deserialize_host_value(scope, blob).ok_or_else(|| {
-                        match blob::take_codec_error() {
+                    deserialize_host_value(scope, blob).ok_or_else(
+                        || match blob::take_codec_error() {
                             Some(e) => codec_error_to_run_error(e),
                             None => RunError::Internal(format!(
                                 "failed to materialise data global '{name}'"
                             )),
-                        }
-                    })?;
+                        },
+                    )?;
                 install_public_global(scope, name, v8_value, *enumerable)?;
             }
             HostGlobalDef::Shim {
@@ -8792,7 +8881,9 @@ const ISO4_RUNTIME_WAITUNTIL_SYMBOL: &str = "iso4.runtime.waitUntil";
 /// nothing: privates are unreachable from JS (the type-tag mechanism).
 const GRACE_ALL_SETTLED_KEY: &str = "iso4::graceAllSettled";
 
-fn grace_all_settled_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Private>> {
+fn grace_all_settled_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Private>> {
     let name = v8::String::new(scope, GRACE_ALL_SETTLED_KEY)?;
     Some(v8::Private::for_api(scope, Some(name)))
 }
@@ -8916,7 +9007,10 @@ pub(crate) fn stream_read_callback(
 
     let state = attributed_state(scope, run_table);
     if state.is_null() {
-        let msg = v8_error_value(scope, "[iso4] streamed bodies are only readable during a run");
+        let msg = v8_error_value(
+            scope,
+            "[iso4] streamed bodies are only readable during a run",
+        );
         resolver.reject(scope, msg);
         return;
     }
@@ -8925,7 +9019,10 @@ pub(crate) fn stream_read_callback(
     let mut slot = table.slot.borrow_mut();
     let Some(state) = slot.as_mut() else {
         drop(slot);
-        let msg = v8_error_value(scope, "[iso4] streamed bodies are only readable during a run");
+        let msg = v8_error_value(
+            scope,
+            "[iso4] streamed bodies are only readable during a run",
+        );
         resolver.reject(scope, msg);
         return;
     };
@@ -9034,10 +9131,7 @@ pub(crate) fn stream_cancel_callback(
 }
 
 /// A plain `Error` value for rejections built inside native callbacks.
-fn v8_error_value<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    message: &str,
-) -> v8::Local<'s, v8::Value> {
+fn v8_error_value<'s>(scope: &mut v8::PinScope<'s, '_>, message: &str) -> v8::Local<'s, v8::Value> {
     let msg = v8::String::new(scope, message).unwrap_or_else(|| v8::String::empty(scope));
     v8::Exception::type_error(scope, msg)
 }
@@ -9158,8 +9252,9 @@ pub(crate) fn set_timeout_callback(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let (token, state) = slot_table(scope)
-        .map_or((0, std::ptr::null()), |table| attributed_token_and_state(scope, table));
+    let (token, state) = slot_table(scope).map_or((0, std::ptr::null()), |table| {
+        attributed_token_and_state(scope, table)
+    });
     if state.is_null() {
         throw_v8_error(
             scope,
@@ -9236,8 +9331,9 @@ pub(crate) fn clear_timeout_callback(
     mut rv: v8::ReturnValue,
 ) {
     rv.set_undefined();
-    let (token, state) = slot_table(scope)
-        .map_or((0, std::ptr::null()), |table| attributed_token_and_state(scope, table));
+    let (token, state) = slot_table(scope).map_or((0, std::ptr::null()), |table| {
+        attributed_token_and_state(scope, table)
+    });
     if state.is_null() {
         return;
     }
@@ -9363,7 +9459,11 @@ fn render_console_arg(
             // JSON said nothing. `String(v)` names a Map, a Promise or a
             // RegExp; for a genuinely empty object it says less than `{}`.
             let named = display_string(scope, value);
-            return if named == "[object Object]" { text } else { named };
+            return if named == "[object Object]" {
+                text
+            } else {
+                named
+            };
         }
         scope.reset();
     }
@@ -9384,7 +9484,10 @@ fn is_json_renderable(value: v8::Local<v8::Value>) -> bool {
 
 /// `JSON.stringify(value)`, or `None` when it throws (a cycle) or yields
 /// `undefined` (a function, a symbol) — both fall back to `String(v)`.
-fn render_json_arg(scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>, value: v8::Local<v8::Value>) -> Option<String> {
+fn render_json_arg(
+    scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    value: v8::Local<v8::Value>,
+) -> Option<String> {
     if scope.has_terminated() {
         return None;
     }
@@ -9394,7 +9497,10 @@ fn render_json_arg(scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::Handle
 
 /// The stack is the useful part of a logged error; `Name: message` when it is
 /// absent or throws.
-fn render_error_arg(scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>, value: v8::Local<v8::Value>) -> String {
+fn render_error_arg(
+    scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    value: v8::Local<v8::Value>,
+) -> String {
     if let Ok(object) = v8::Local::<v8::Object>::try_from(value) {
         if let Some(key) = v8::String::new(scope, "stack") {
             if let Some(stack) = object.get(scope, key.into()) {
@@ -9409,7 +9515,10 @@ fn render_error_arg(scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::Handl
 }
 
 /// `String(value)`, or a placeholder when even that throws.
-fn display_string(scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>, value: v8::Local<v8::Value>) -> String {
+fn display_string(
+    scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    value: v8::Local<v8::Value>,
+) -> String {
     if scope.has_terminated() {
         return "[unprintable]".to_string();
     }
@@ -9724,7 +9833,11 @@ fn syntax_error(
         unreachable!("runtime_error_from_value always builds a RuntimeError");
     };
     // V8 gives a SyntaxError a header-only stack; add the frame it lacks.
-    if !data.stack.as_deref().is_some_and(|s| s.contains("\n    at ")) {
+    if !data
+        .stack
+        .as_deref()
+        .is_some_and(|s| s.contains("\n    at "))
+    {
         let location = scope.message().and_then(|m| {
             let file = m
                 .get_script_resource_name(scope)
@@ -9735,7 +9848,10 @@ fn syntax_error(
             Some(format!("{file}:{line}:{}", m.get_start_column() + 1))
         });
         if let Some(location) = location {
-            data.stack = Some(format!("{}: {}\n    at {location}", data.name, data.message));
+            data.stack = Some(format!(
+                "{}: {}\n    at {location}",
+                data.name, data.message
+            ));
         }
     }
     RunError::RuntimeError(data)
@@ -9774,7 +9890,8 @@ fn error_message_from_value(
     if msg.is_undefined() || msg.is_null() {
         return None;
     }
-    msg.to_string(scope).map(|s| capped_text_lossy(scope, s, ERROR_TEXT_BYTES))
+    msg.to_string(scope)
+        .map(|s| capped_text_lossy(scope, s, ERROR_TEXT_BYTES))
 }
 
 fn stack_from_value(
@@ -10355,15 +10472,26 @@ mod tests {
     /// One `console.log(<expr>)` line, rendered.
     fn logged(expr: &str) -> String {
         let out = run_ok(&format!("console.log({expr}); export default 1"));
-        assert_eq!(out.stdout.len(), 1, "expected one line, got {:?}", out.stdout);
+        assert_eq!(
+            out.stdout.len(),
+            1,
+            "expected one line, got {:?}",
+            out.stdout
+        );
         out.stdout.into_iter().next().unwrap()
     }
 
     #[test]
     fn plain_data_logs_as_json() {
-        assert_eq!(logged("{ user: 'bob', tries: 3 }"), r#"{"user":"bob","tries":3}"#);
+        assert_eq!(
+            logged("{ user: 'bob', tries: 3 }"),
+            r#"{"user":"bob","tries":3}"#
+        );
         assert_eq!(logged("[1, 2, 3]"), "[1,2,3]");
-        assert_eq!(logged("{ nested: { deep: [1] } }"), r#"{"nested":{"deep":[1]}}"#);
+        assert_eq!(
+            logged("{ nested: { deep: [1] } }"),
+            r#"{"nested":{"deep":[1]}}"#
+        );
         assert_eq!(logged("{}"), "{}");
     }
 
@@ -10396,7 +10524,10 @@ mod tests {
     #[test]
     fn strings_are_not_quoted_and_primitives_read_plainly() {
         assert_eq!(logged("'plain'"), "plain");
-        assert_eq!(logged("null, undefined, 42, true"), "null undefined 42 true");
+        assert_eq!(
+            logged("null, undefined, 42, true"),
+            "null undefined 42 true"
+        );
         assert_eq!(logged("() => 1"), "() => 1");
         assert_eq!(logged("Symbol('s')"), "Symbol(s)");
     }
@@ -10495,8 +10626,8 @@ mod tests {
     fn the_console_surface_is_identical_in_prefix_and_run_code() {
         let at_run = get_default(&run_ok(&format!("export default {CONSOLE_SURFACE}")))
             .expect("run surface");
-        let err = evaluate_prefix(&format!("throw new Error({CONSOLE_SURFACE})"), &[], &[])
-            .unwrap_err();
+        let err =
+            evaluate_prefix(&format!("throw new Error({CONSOLE_SURFACE})"), &[], &[]).unwrap_err();
         let RunError::RuntimeError(data) = &err.error else {
             panic!("expected the probe to throw, got {:?}", err.error);
         };
@@ -10508,7 +10639,10 @@ mod tests {
     #[test]
     fn syntax_error_is_user_code() {
         let err = run_err("export default (((");
-        assert!(matches!(&err, RunError::RuntimeError(d) if d.name == "SyntaxError"), "got {err:?}");
+        assert!(
+            matches!(&err, RunError::RuntimeError(d) if d.name == "SyntaxError"),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -11899,8 +12033,7 @@ mod tests {
     fn a_stop_from_the_run_end_collection_retires_the_instance_of_a_successful_call() {
         init_platform();
         let mut core = create_instance_core(None, &[], 64).expect("warms up");
-        let data =
-            &core.alloc_state.near_heap as *const NearHeapData as *mut c_void;
+        let data = &core.alloc_state.near_heap as *const NearHeapData as *mut c_void;
         core.isolate.add_gc_epilogue_callback(
             fire_near_heap_limit,
             data,
@@ -11934,8 +12067,7 @@ mod tests {
     fn a_stop_from_the_run_end_collection_retires_the_instance_of_a_successful_run() {
         init_platform();
         let mut core = create_instance_core(None, &[], 64).expect("warms up");
-        let data =
-            &core.alloc_state.near_heap as *const NearHeapData as *mut c_void;
+        let data = &core.alloc_state.near_heap as *const NearHeapData as *mut c_void;
         core.isolate.add_gc_epilogue_callback(
             fire_near_heap_limit,
             data,
@@ -13111,9 +13243,13 @@ mod tests {
     fn a_flatten_past_the_cap_fails_one_off_and_warm() {
         for buffer in ["", "globalThis.b = new Uint8Array(1 << 20);\n"] {
             let flatten = format!("{buffer}{}", FLATTEN.replace("MB", "64"));
-            let err = run_code(&format!("{flatten}\nexport default 1"), "<test>", capped(32))
-                .map(|_| ())
-                .map_err(|f| f.error);
+            let err = run_code(
+                &format!("{flatten}\nexport default 1"),
+                "<test>",
+                capped(32),
+            )
+            .map(|_| ())
+            .map_err(|f| f.error);
             assert!(
                 matches!(err, Err(RunError::MemoryLimit)),
                 "one-off {buffer:?}: got {err:?}"
@@ -13149,7 +13285,11 @@ mod tests {
         assert!(heap > 48 << 20, "the setup must end past 1.5 lines: {heap}");
         let gcs = state.guard_gcs.load(Ordering::Relaxed);
         assert_eq!(memory_over_line(&mut isolate, &state), (true, false));
-        assert_eq!(state.guard_gcs.load(Ordering::Relaxed), gcs, "no collection");
+        assert_eq!(
+            state.guard_gcs.load(Ordering::Relaxed),
+            gcs,
+            "no collection"
+        );
         drop(isolate);
     }
 
@@ -13165,8 +13305,8 @@ mod tests {
             cpu_time_ms: 3_000,
             ..capped(32)
         };
-        let fail = run_code(&format!("{body}export default 1"), "<test>", limits)
-            .expect_err("fails");
+        let fail =
+            run_code(&format!("{body}export default 1"), "<test>", limits).expect_err("fails");
         assert!(
             matches!(fail.error, RunError::MemoryLimit),
             "got {:?}",
@@ -13898,7 +14038,11 @@ mod tests {
     #[test]
     fn prefix_syntax_error_is_user_code() {
         let err = evaluate_prefix("export default (((", &[], &[]).unwrap_err();
-        assert!(matches!(&err.error, RunError::RuntimeError(d) if d.name == "SyntaxError"), "got {:?}", err.error);
+        assert!(
+            matches!(&err.error, RunError::RuntimeError(d) if d.name == "SyntaxError"),
+            "got {:?}",
+            err.error
+        );
     }
 
     #[test]
@@ -14178,7 +14322,11 @@ mod tests {
         let bg = out.background.expect("grace phase ran");
         assert_eq!(bg.status, GraceStatus::Settled);
         assert_eq!(bg.stdout, vec!["bg:42".to_string()]);
-        assert_eq!(bg.bridge_calls.len(), 0, "the call was attempted pre-settle");
+        assert_eq!(
+            bg.bridge_calls.len(),
+            0,
+            "the call was attempted pre-settle"
+        );
     }
 
     #[test]
@@ -14218,14 +14366,20 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             None,
         );
-        let out = second.result.expect("instance reusable after clean truncation");
+        let out = second
+            .result
+            .expect("instance reusable after clean truncation");
         assert_eq!(get_default(&out).as_deref(), Some("function"));
         assert!(out.background.is_none());
     }
 
     #[test]
     fn prefix_code_may_use_codegen() {
-        evaluate_prefix("globalThis.f = new Function('return 1'); eval('2')", &[], &[])
+        evaluate_prefix(
+            "globalThis.f = new Function('return 1'); eval('2')",
+            &[],
+            &[],
+        )
         .unwrap();
     }
 
@@ -14334,8 +14488,12 @@ mod tests {
 
     #[test]
     fn prefix_rejected_top_level_await_is_runtime_error() {
-        let err = evaluate_prefix(r#"await Promise.reject(new Error("prefix rejected"))"#, &[], &[])
-            .unwrap_err();
+        let err = evaluate_prefix(
+            r#"await Promise.reject(new Error("prefix rejected"))"#,
+            &[],
+            &[],
+        )
+        .unwrap_err();
         assert!(matches!(err.error, RunError::RuntimeError(_)));
     }
 
@@ -14505,8 +14663,7 @@ mod tests {
             handler_name: "__iso4_fetch_h".to_string(),
             enumerable: true,
         }];
-        let err =
-            evaluate_prefix("await fetch('https://example.com')", &globals, &[]).unwrap_err();
+        let err = evaluate_prefix("await fetch('https://example.com')", &globals, &[]).unwrap_err();
         match err.error {
             // The placeholder sits under the handler name but reports the
             // public name — the user called `fetch`, not `__iso4_fetch_h`.
@@ -14523,7 +14680,11 @@ mod tests {
             "tools:search",
             vec![("query", HostModuleNode::Function)],
         )];
-        let err = evaluate_prefix("import { query } from 'tools:search'; await query('dogs')", &[], &imports)
+        let err = evaluate_prefix(
+            "import { query } from 'tools:search'; await query('dogs')",
+            &[],
+            &imports,
+        )
         .unwrap_err();
         assert!(matches!(err.error, RunError::PrefixBridgeCall(_)));
     }
@@ -15286,7 +15447,10 @@ mod tests {
         // (unsettled → ok=false), not dropped.
         assert_eq!(failure.bridge_calls.len(), 1);
         assert_eq!(failure.bridge_calls[0].name, "myTool");
-        assert_eq!(failure.bridge_calls[0].outcome, wire::BridgeCallOutcome::Unanswered);
+        assert_eq!(
+            failure.bridge_calls[0].outcome,
+            wire::BridgeCallOutcome::Unanswered
+        );
         // Timings are stamped from the shared run state, not left as zeros.
         assert!(failure.duration_ms >= 0.0);
         assert!(failure.cpu_time_ms >= 0.0);
@@ -16203,7 +16367,11 @@ mod tests {
         assert_eq!(out.bridge_calls.len(), 3);
         for record in &out.bridge_calls {
             assert_eq!(record.name, "myTool");
-            assert_eq!(record.outcome, wire::BridgeCallOutcome::Ok, "served call must settle ok");
+            assert_eq!(
+                record.outcome,
+                wire::BridgeCallOutcome::Ok,
+                "served call must settle ok"
+            );
             assert!(record.arg_bytes > 0, "call payload has at least the header");
             assert!(record.response_bytes > 0, "number response has bytes");
             assert!(record.duration_ms >= 0.0);
@@ -16250,7 +16418,9 @@ mod tests {
         handle.join().unwrap();
         assert!(matches!(failure.error, RunError::BridgeCallLimitExceeded));
         assert_eq!(failure.bridge_calls.len(), 4);
-        assert!(failure.bridge_calls[..3].iter().all(|r| r.outcome == wire::BridgeCallOutcome::Ok));
+        assert!(failure.bridge_calls[..3]
+            .iter()
+            .all(|r| r.outcome == wire::BridgeCallOutcome::Ok));
         let violating = &failure.bridge_calls[3];
         assert_eq!(violating.outcome, wire::BridgeCallOutcome::Blocked);
         assert_eq!(violating.response_bytes, 0);
@@ -16787,7 +16957,11 @@ mod tests {
         // importing `node:async_hooks` from a prefix does not resolve — a
         // contract kept from the snapshot era (see ResolverContext::
         // async_context_builtin). It returns a clean ModuleNotFound.
-        let err = evaluate_prefix("import { AsyncLocalStorage } from 'node:async_hooks'; export default 1;", &[], &[])
+        let err = evaluate_prefix(
+            "import { AsyncLocalStorage } from 'node:async_hooks'; export default 1;",
+            &[],
+            &[],
+        )
         .unwrap_err();
         assert!(
             matches!(err.error, RunError::ModuleNotFound(_)),
@@ -16801,7 +16975,11 @@ mod tests {
         // Regression (snapshot era): an unresolvable import used to segfault
         // (unconditional create_blob after a failed instantiate). The cold
         // start must return a clean ModuleNotFound.
-        let err = evaluate_prefix("import x from 'totally-nonexistent-xyz'; export default x;", &[], &[])
+        let err = evaluate_prefix(
+            "import x from 'totally-nonexistent-xyz'; export default x;",
+            &[],
+            &[],
+        )
         .unwrap_err();
         assert!(
             matches!(err.error, RunError::ModuleNotFound(_)),
@@ -16812,8 +16990,7 @@ mod tests {
 
     #[test]
     fn prefix_with_globalthis_state_evaluates() {
-        evaluate_prefix("globalThis.base = 100; export default 1;", &[], &[])
-        .unwrap();
+        evaluate_prefix("globalThis.base = 100; export default 1;", &[], &[]).unwrap();
     }
 
     // ── Host modules built natively from shape data ────────────────────
@@ -16826,9 +17003,7 @@ mod tests {
     /// Parse a BridgeCall payload: (callId, targetKind, specifier, name, args),
     /// where `name` is the global as one segment or the import leaf's segments.
     /// The leading runId (0 for direct-API runs) is validated and skipped.
-    fn parse_bridge_call(
-        payload: &[u8],
-    ) -> (u32, u8, Option<String>, Vec<String>, Vec<WireValue>) {
+    fn parse_bridge_call(payload: &[u8]) -> (u32, u8, Option<String>, Vec<String>, Vec<WireValue>) {
         let mut off = 0usize;
         let run_id = u32::from_be_bytes(payload[off..off + 4].try_into().unwrap());
         assert_eq!(run_id, 0, "direct-API BridgeCall frames carry runId 0");
@@ -17136,11 +17311,27 @@ mod tests {
 
     #[test]
     fn host_module_export_name_follows_unicode_identifier_rules() {
-        for name in ["café", "π", "$", "_", "a\u{200C}b", "a\u{200D}b", "\u{309B}", "\u{0E33}", "a\u{FE70}"] {
-            assert!(is_valid_export_identifier(name), "expected '{name}' to be valid");
+        for name in [
+            "café",
+            "π",
+            "$",
+            "_",
+            "a\u{200C}b",
+            "a\u{200D}b",
+            "\u{309B}",
+            "\u{0E33}",
+            "a\u{FE70}",
+        ] {
+            assert!(
+                is_valid_export_identifier(name),
+                "expected '{name}' to be valid"
+            );
         }
         for name in ["", "1abc", "my-tool", "\u{200C}a"] {
-            assert!(!is_valid_export_identifier(name), "expected '{name}' to be invalid");
+            assert!(
+                !is_valid_export_identifier(name),
+                "expected '{name}' to be invalid"
+            );
         }
     }
 
@@ -17175,7 +17366,10 @@ mod tests {
         );
         // One blocked record for the refused attempt.
         assert_eq!(out.bridge_calls.len(), 1);
-        assert_eq!(out.bridge_calls[0].outcome, wire::BridgeCallOutcome::Blocked);
+        assert_eq!(
+            out.bridge_calls[0].outcome,
+            wire::BridgeCallOutcome::Blocked
+        );
         // The responder thread never got a frame; drop it by closing our end.
         drop(h);
     }
@@ -18824,10 +19018,25 @@ mod tests {
 
     #[test]
     fn any_non_reserved_string_is_a_valid_global_name() {
-        for name in ["my-tool", "user.lookup", "class", "default", "1abc", "", "café", "eval"] {
-            assert!(check_not_reserved(name).is_ok(), "expected '{name}' to be allowed");
+        for name in [
+            "my-tool",
+            "user.lookup",
+            "class",
+            "default",
+            "1abc",
+            "",
+            "café",
+            "eval",
+        ] {
+            assert!(
+                check_not_reserved(name).is_ok(),
+                "expected '{name}' to be allowed"
+            );
         }
-        assert!(matches!(check_not_reserved("console"), Err(RunError::ReservedName(_))));
+        assert!(matches!(
+            check_not_reserved("console"),
+            Err(RunError::ReservedName(_))
+        ));
     }
 
     // ── Kills and bridge violations ──────────────────────────────────────
@@ -18870,8 +19079,16 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(failure.error, RunError::CpuTimeout), "got {:?}", failure.error);
-        assert!(failure.bridge_calls.is_empty(), "got {:?}", failure.bridge_calls);
+        assert!(
+            matches!(failure.error, RunError::CpuTimeout),
+            "got {:?}",
+            failure.error
+        );
+        assert!(
+            failure.bridge_calls.is_empty(),
+            "got {:?}",
+            failure.bridge_calls
+        );
     }
 
     #[test]
@@ -18884,7 +19101,11 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(failure.error, RunError::CpuTimeout), "got {:?}", failure.error);
+        assert!(
+            matches!(failure.error, RunError::CpuTimeout),
+            "got {:?}",
+            failure.error
+        );
     }
 
     #[test]
@@ -18900,7 +19121,11 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(matches!(failure.error, RunError::CpuTimeout), "got {:?}", failure.error);
+        assert!(
+            matches!(failure.error, RunError::CpuTimeout),
+            "got {:?}",
+            failure.error
+        );
         assert!(failure.stdout.is_empty(), "got {:?}", failure.stdout);
     }
 
@@ -18994,7 +19219,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let (name, message) = out.background.expect("grace ran").error.expect("error kept");
+        let (name, message) = out
+            .background
+            .expect("grace ran")
+            .error
+            .expect("error kept");
         assert_eq!(name, "€".repeat(85));
         assert_eq!(message, format!("{}… [truncated]", "€".repeat(682)));
     }
@@ -19039,14 +19268,20 @@ mod tests {
                 Arc::new(AtomicU32::new(0)),
                 Some(&call),
             );
-            assert!(outcome.tainted, "{export}: an interrupted instance is tainted");
+            assert!(
+                outcome.tainted,
+                "{export}: an interrupted instance is tainted"
+            );
             let error = outcome.result.expect_err(export).error;
             assert!(
                 matches!(error, RunError::FunctionArgumentNotSupported),
                 "{export}: got {error:?}"
             );
             let mut buf = [0u8; 1];
-            assert!(server.read(&mut buf).is_err(), "{export}: no bridge frame was sent");
+            assert!(
+                server.read(&mut buf).is_err(),
+                "{export}: no bridge frame was sent"
+            );
 
             // Even reused, the instance carries no terminate into the next call.
             let bump = call_spec("bump", &[]);
@@ -19106,10 +19341,16 @@ mod tests {
     fn a_missing_named_export_is_an_import_error() {
         let imports = [host_import(
             "tools",
-            vec![("yes", HostModuleNode::Data(testval::to_blob(&WireValue::Number(1.0))))],
+            vec![(
+                "yes",
+                HostModuleNode::Data(testval::to_blob(&WireValue::Number(1.0))),
+            )],
         )];
-        let err = run_with_source_imports("import { nope } from 'tools'; export default nope", &imports)
-            .unwrap_err();
+        let err = run_with_source_imports(
+            "import { nope } from 'tools'; export default nope",
+            &imports,
+        )
+        .unwrap_err();
         let m = expect_import(&err);
         assert!(
             m.contains("does not provide an export named 'nope'"),
@@ -19154,7 +19395,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(expect_import(&failure.error), DYN_IMPORT_MSG);
-        assert!(failure.stdout.is_empty(), "nothing runs after the import() call");
+        assert!(
+            failure.stdout.is_empty(),
+            "nothing runs after the import() call"
+        );
     }
 
     #[test]
@@ -19216,7 +19460,11 @@ mod tests {
 
     #[test]
     fn dynamic_import_in_a_prefix_fails_evaluation() {
-        let failure = evaluate_prefix("try { await import('lodash') } catch {}\nexport default 1", &[], &[])
+        let failure = evaluate_prefix(
+            "try { await import('lodash') } catch {}\nexport default 1",
+            &[],
+            &[],
+        )
         .unwrap_err();
         assert_eq!(expect_import(&failure.error), DYN_IMPORT_MSG);
     }
@@ -19265,7 +19513,10 @@ mod tests {
             Some(&call),
         );
         assert!(outcome.tainted, "an interrupted instance must be discarded");
-        assert_eq!(expect_import(&outcome.result.unwrap_err().error), DYN_IMPORT_MSG);
+        assert_eq!(
+            expect_import(&outcome.result.unwrap_err().error),
+            DYN_IMPORT_MSG
+        );
 
         let mut core = create_instance_core(None, &[], 0).expect("core");
         let outcome = run_call_on_core(
@@ -19281,7 +19532,10 @@ mod tests {
             None,
         );
         assert!(outcome.tainted);
-        assert_eq!(expect_import(&outcome.result.unwrap_err().error), DYN_IMPORT_MSG);
+        assert_eq!(
+            expect_import(&outcome.result.unwrap_err().error),
+            DYN_IMPORT_MSG
+        );
     }
 
     #[test]
@@ -19308,7 +19562,10 @@ mod tests {
         assert_eq!(get_default(&out).as_deref(), Some("early"));
         let bg = out.background.expect("grace ran");
         assert_eq!(bg.status, GraceStatus::Truncated);
-        assert_eq!(bg.error, Some(("Error".to_string(), DYN_IMPORT_MSG.to_string())));
+        assert_eq!(
+            bg.error,
+            Some(("Error".to_string(), DYN_IMPORT_MSG.to_string()))
+        );
     }
 
     #[test]
@@ -19337,7 +19594,11 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             None,
         );
-        let bg = outcome.result.expect("value settled").background.expect("grace ran");
+        let bg = outcome
+            .result
+            .expect("value settled")
+            .background
+            .expect("grace ran");
         let expected = format!("dynamic import() is not supported: '{}…'", "€".repeat(256));
         assert_eq!(bg.error, Some(("Error".to_string(), expected)));
     }
@@ -19364,7 +19625,11 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(expect_import(&failure.error), DYN_IMPORT_MSG);
-        assert!(failure.bridge_calls.is_empty(), "got {:?}", failure.bridge_calls);
+        assert!(
+            failure.bridge_calls.is_empty(),
+            "got {:?}",
+            failure.bridge_calls
+        );
     }
 
     #[test]
@@ -19445,14 +19710,26 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&payload);
         // Message and stack each carry exactly one marker, with the true length.
-        assert_eq!(text.matches("[truncated by iso4: ").count(), 2, "{}", text.len());
         assert_eq!(
-            text.matches("… [truncated by iso4: 67108864 UTF-16 units total]").count(),
+            text.matches("[truncated by iso4: ").count(),
+            2,
+            "{}",
+            text.len()
+        );
+        assert_eq!(
+            text.matches("… [truncated by iso4: 67108864 UTF-16 units total]")
+                .count(),
             1
         );
-        assert!(!text.contains("bytes total]"), "the wire clamp added no marker");
+        assert!(
+            !text.contains("bytes total]"),
+            "the wire clamp added no marker"
+        );
         assert!(payload.len() < 2 * wire::MAX_ERROR_TEXT_BYTES);
-        assert_eq!(get_default(&run_ok("export default 1")).as_deref(), Some("1"));
+        assert_eq!(
+            get_default(&run_ok("export default 1")).as_deref(),
+            Some("1")
+        );
     }
 
     #[test]
@@ -19462,7 +19739,9 @@ mod tests {
             panic!("expected RuntimeError, got {err:?}");
         };
         assert!(!data.message.contains('\u{FFFD}'));
-        assert!(data.message.ends_with("… [truncated by iso4: 81921 UTF-16 units total]"));
+        assert!(data
+            .message
+            .ends_with("… [truncated by iso4: 81921 UTF-16 units total]"));
         assert!(data.message.len() <= wire::MAX_ERROR_TEXT_BYTES);
     }
 

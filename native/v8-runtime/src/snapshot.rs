@@ -53,7 +53,9 @@ fn external_references() -> &'static [v8::ExternalReference] {
                     .map(|function| v8::ExternalReference { function })
                     .chain([
                         v8::ExternalReference {
-                            pointer: std::ptr::addr_of!(crate::webtypes::RUNTIME_JS).cast_mut().cast(),
+                            pointer: std::ptr::addr_of!(crate::webtypes::RUNTIME_JS)
+                                .cast_mut()
+                                .cast(),
                         },
                         v8::ExternalReference {
                             pointer: std::ptr::null_mut(),
