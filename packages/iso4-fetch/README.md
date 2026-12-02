@@ -88,13 +88,17 @@ const fetch = createSafeFetch({
 })
 ```
 
-Path patterns use [rou3](https://github.com/h3js/rou3) / URLPattern syntax:
+Path patterns use [rou3](https://github.com/h3js/rou3) 1.x / URLPattern syntax:
 
 | Pattern                 | Matches                                                        |
 | ----------------------- | -------------------------------------------------------------- |
 | `/users/:id`            | `/users/42` — named param, available as `ctx.req.params.id`    |
 | `/api/**`               | `/api`, `/api/users`, `/api/users/123` — zero-or-more segments |
+| `/files/*`              | `/files`, `/files/a`, `/files/a/b` — `*` spans segments too    |
 | `/files/:ext(png\|jpg)` | `/files/png` — constrained param                               |
+
+Use `:name` when a part must stay inside one segment. A pattern rou3 cannot
+read throws when the rules are created.
 
 An empty `routes: []` denies all paths on that origin.
 

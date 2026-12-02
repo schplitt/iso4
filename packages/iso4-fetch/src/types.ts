@@ -251,11 +251,13 @@ export type FetchMiddleware = (
 /**
  * A single route entry within a `FetchOriginRule`.
  *
- * Path patterns use URLPattern/rou3 syntax:
- *   `/users/:id`            — named parameter
+ * Path patterns use URLPattern/rou3 1.x syntax:
+ *   `/users/:id`            — named parameter, one segment
  *   `/v2/events`            — exact match
  *   `/reports/**`           — zero-or-more sub-path segments
+ *   `/files/*`              — catch-all; spans segments like `**`
  *   `/files/:ext(png|jpg)`  — constrained parameter
+ * Invalid patterns throw when the rules are created.
  */
 export interface FetchRouteRule {
   /**
