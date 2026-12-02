@@ -1,5 +1,25 @@
 # @iso4/sandbox
 
+## 0.10.0
+
+### Minor Changes
+
+- 50ba031: perf: faster one-off runs, and guest ArrayBuffers now count against `memoryMb`
+
+  `memoryMb` is now one limit for the JS heap and all buffer memory together (including `resize()` growth and streamed bodies): a guest buffer above it is a `RangeError` or ends the run with `ERR_MEMORY_LIMIT`, but one huge `JSON.parse` far past the limit can now end the child process where 0.9 gave `ERR_MEMORY_LIMIT`. Breaking for hosts that read them: `heapUsedBytes` is now `memoryBytes` and `stats().idleHeapBytes` is now `idleMemoryBytes`, both the JS heap plus buffer memory.
+
+### Patch Changes
+
+- cad564a: perf: CPU-bound runs no longer crowd each other; at most one per core computes at once
+
+  Runs waiting on host calls, imports, timers or streams still overlap. Waiting for a free CPU before a run starts is in none of `durationMs`, `wallTimeMs` or `cpuTimeMs`.
+
+- 0ade36a: perf: one-off runs at concurrency 1 no longer rebuild V8's read-only heap each time
+
+  The child now keeps one idle isolate alive for its whole life, at about 2 MB more idle memory per child.
+
+- 68fe481: chore(native): update Rust dependencies
+
 ## 0.9.0
 
 ### Minor Changes
