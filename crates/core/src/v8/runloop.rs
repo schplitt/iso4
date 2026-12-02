@@ -1079,7 +1079,7 @@ pub(super) fn handle_loop_event(
     }
 }
 
-/// End of a turn: a capped heap left over its line fails the turn's run and
+/// End of a turn: capped memory left over its line fails the turn's run and
 /// taints the instance (V8 never size-checks a young large object).
 pub(super) fn end_turn(
     isolate: &mut v8::Isolate,
@@ -2402,9 +2402,6 @@ pub struct CallOutcome {
     /// Objects plus buffers after the call (`MemoryReading::memory`):
     /// reported on the Result frame, eviction scoring and idle stats.
     pub memory_bytes: u64,
-    /// Temporary, heap only (`used_heap_size`): the soft line and admission
-    /// still compare it until one memory limit (plan 18.14 item 2).
-    pub heap_only_bytes: u64,
     /// True only for a cold start whose prefix failed deterministically:
     /// the store marks the prefix broken and the result says `prefix_stage`.
     pub prefix_failed: bool,
@@ -2595,7 +2592,6 @@ pub fn run_call_on_core(
         result,
         tainted,
         memory_bytes: finish.memory,
-        heap_only_bytes: finish.heap,
         prefix_failed: false,
     }
 }

@@ -210,6 +210,9 @@ impl NearHeapData {
 /// A capped isolate's hard line in bytes, in an isolate slot.
 pub(super) struct HeapLine(u64);
 
+/// A warm instance's soft line in bytes, in an isolate slot.
+pub(super) struct SoftLine(u64);
+
 /// The old-generation limit granted during teardown. Far above any real heap,
 /// and small enough that V8's `MaxReserved()` sum cannot overflow.
 const TEARDOWN_HEAP_LIMIT: usize = 1 << 40;
@@ -753,6 +756,8 @@ pub(crate) fn idle_settle_after() -> Option<Duration> {
 pub(super) struct MemoryReading {
     pub heap: u64,
     pub memory: u64,
+    /// Taken right after a full collection.
+    pub collected: bool,
 }
 
 pub(super) fn memory_reading(isolate: &mut v8::Isolate) -> MemoryReading {
@@ -761,29 +766,61 @@ pub(super) fn memory_reading(isolate: &mut v8::Isolate) -> MemoryReading {
     MemoryReading {
         heap,
         memory: heap + stats.external_memory() as u64,
+        collected: false,
     }
 }
 
+/// Sets a warm instance's soft line (`0`: none).
+pub(super) fn set_soft_line(isolate: &mut v8::Isolate, soft_memory_mb: u32) {
+    if soft_memory_mb > 0 {
+        isolate.set_slot(SoftLine(u64::from(soft_memory_mb) << 20));
+    }
+}
+
+/// The end-of-call reading and whether the call taints. Over the soft line
+/// only by buffers, one collection first: V8 leaves dropped buffers counted.
+pub(super) fn finish_reading(
+    isolate: &mut v8::Isolate,
+    read: Option<MemoryReading>,
+    tainted: bool,
+) -> (MemoryReading, bool) {
+    let read = read.unwrap_or_else(|| memory_reading(isolate));
+    let soft = isolate.get_slot::<SoftLine>().map_or(u64::MAX, |s| s.0);
+    if tainted || read.collected || read.memory <= soft || read.heap > soft {
+        return (read, tainted);
+    }
+    isolate.low_memory_notification();
+    // The collection can fire the near-heap callback: a terminate is pending.
+    let fired = isolate
+        .get_slot::<Arc<ReasonCell>>()
+        .is_some_and(|r| r.get().is_some());
+    (memory_reading(isolate), fired)
+}
+
 /// The reading after JS and whether its run fails (`None`: uncapped); the
-/// line is checked against `heap`. Over it, V8's low-memory collection
-/// decides, so garbage passes.
+/// line is checked against `memory`, objects plus buffers. Over it, V8's
+/// low-memory collection decides, so garbage passes.
 pub(super) fn heap_check(
     isolate: &mut v8::Isolate,
     reason: &ReasonCell,
 ) -> Option<(MemoryReading, bool)> {
     let line = isolate.get_slot::<HeapLine>()?.0;
     let read = memory_reading(isolate);
-    if read.heap <= line {
+    if read.memory <= line {
         return Some((read, false));
     }
     // Collecting promotes live young objects to the old generation; past 1.5
     // lines the callback's one raise (2 lines) might not hold them: V8 aborts.
+    // Heap only: dropped buffers stay in `external_memory` until collected.
     if read.heap > line + line / 2 {
         return Some((read, true));
     }
     isolate.low_memory_notification();
-    let read = memory_reading(isolate);
-    Some((read, reason.get().is_some() || read.heap > line))
+    let read = MemoryReading {
+        collected: true,
+        ..memory_reading(isolate)
+    };
+    Some((read, reason.get().is_some() || read.memory > line))
 }
 
 /// One full collection when an instance goes idle — V8's own memory reducer
@@ -1011,10 +1048,14 @@ mod tests {
                 .unwrap();
         }
         let line = 128 << 20;
-        let before = memory_reading(&mut core.isolate).heap;
+        let before = memory_reading(&mut core.isolate).memory;
         assert!(before > line, "the setup must end over the line: {before}");
         let (after, over) = heap_check(&mut core.isolate, &core.reason).unwrap();
-        assert!(!over && after.heap <= line, "{before} -> {}", after.heap);
+        assert!(
+            !over && after.memory <= line,
+            "{before} -> {}",
+            after.memory
+        );
         assert!(core.reason.get().is_none());
     }
 
@@ -1034,6 +1075,114 @@ mod tests {
             .map(|_| ())
             .map_err(|f| f.error);
         assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    // ── One limit: objects plus buffers (plan 18.14 item 2) ───────────────
+
+    /// 40 MB of flat string, held.
+    const OBJECTS_40: &str = "let s = 'x'.repeat(5 * 1024 * 1024)\n\
+        while (s.length < 40 * 1024 * 1024) s = s + s\n\
+        s.charCodeAt(s.length - 1)\n\
+        globalThis.objects = s\n";
+    /// 40 MB of ArrayBuffer, held.
+    const BUFFER_40: &str = "globalThis.buffer = new Uint8Array(40 << 20)\n";
+
+    fn one_off(code: &str, limits: Limits) -> Result<(), RunError> {
+        let code = format!("{code}export default 1");
+        run_code(&code, "<test>", limits)
+            .map(|_| ())
+            .map_err(|f| f.error)
+    }
+
+    #[test]
+    fn a_one_off_holding_objects_plus_buffers_over_the_cap_fails() {
+        assert!(one_off(OBJECTS_40, capped(64)).is_ok(), "objects alone fit");
+        assert!(one_off(BUFFER_40, capped(64)).is_ok(), "buffers alone fit");
+        let both = one_off(&format!("{OBJECTS_40}{BUFFER_40}"), capped(64));
+        assert!(matches!(both, Err(RunError::MemoryLimit)), "got {both:?}");
+    }
+
+    /// 64 MB warm prefix: hard line 87. 40 MB of objects plus 56 MB of
+    /// buffers is over it in total, under it each.
+    #[test]
+    fn a_warm_call_holding_objects_plus_buffers_over_the_hard_line_fails() {
+        init_platform();
+        let code = format!(
+            "export function hold() {{\n{OBJECTS_40}\
+             globalThis.buffer = new Uint8Array(56 << 20)\nreturn 1 }}"
+        );
+        let prefix = PrefixSpec {
+            code: &code,
+            filename: "<prefix>",
+            globals: &[],
+        };
+        let mut core = create_instance_core(prefix, &[], 87, crate::v8::OomRunLabel::NONE)
+            .expect("prefix warms up");
+        let out = call_on(&mut core, "hold");
+        assert!(out.tainted);
+        let err = out.result.map(|_| ()).map_err(|f| f.error);
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    /// Dropped buffers count in `external_memory` until collected: a turn
+    /// ending far over the line in total, with a small heap, collects first.
+    #[test]
+    fn dropped_buffers_over_the_cap_are_collected_not_failed() {
+        init_platform();
+        let prefix = PrefixSpec {
+            code: "export const ready = true",
+            filename: "<prefix>",
+            globals: &[],
+        };
+        let mut core = create_instance_core(prefix, &[], 64, crate::v8::OomRunLabel::NONE)
+            .expect("prefix warms up");
+        {
+            v8::scope!(let scope, &mut core.isolate);
+            let context = v8::Local::new(scope, &core.context);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let src = "let bufs = [new Uint8Array(30 << 20), new Uint8Array(30 << 20)]\n\
+                let g = 'y'.repeat(3 * 1024 * 1024)\n\
+                while (g.length < 48 * 1024 * 1024) g = g + g\n\
+                g.charCodeAt(g.length - 1)\n\
+                bufs = null\n\
+                g = null";
+            let src = v8::String::new(scope, src).unwrap();
+            v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+        }
+        let line = 64 << 20;
+        let before = memory_reading(&mut core.isolate);
+        assert!(
+            before.memory > line && before.heap <= line + line / 2,
+            "the setup must end over the line, its heap under the shortcut: {before:?}"
+        );
+        let (after, over) = heap_check(&mut core.isolate, &core.reason).unwrap();
+        assert!(!over && after.memory <= line, "{before:?} -> {after:?}");
+        assert!(core.reason.get().is_none());
+    }
+
+    /// A resized buffer counts at its new size: 40 MB of objects plus 20 MB
+    /// fits 64, plus 40 MB does not.
+    #[test]
+    fn a_resizable_buffer_grown_past_the_cap_fails() {
+        let grown = |mb: u32| {
+            format!(
+                "{OBJECTS_40}globalThis.grown = \
+                 new ArrayBuffer(1 << 20, {{ maxByteLength: 256 << 20 }})\n\
+                 grown.resize({mb} << 20)\n"
+            )
+        };
+        assert!(one_off(&grown(20), capped(64)).is_ok(), "20 + 40 fits");
+        let err = one_off(&grown(40), capped(64));
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    #[test]
+    fn an_uncapped_run_holding_large_buffers_passes() {
+        let code = "globalThis.big = [new Uint8Array(64 << 20), new Uint8Array(64 << 20)]\n";
+        assert!(one_off(code, capped(0)).is_ok());
     }
 
     #[test]
@@ -1279,12 +1428,12 @@ mod tests {
     }
 
     #[test]
-    fn warm_core_reports_heap_usage() {
+    fn warm_core_reports_memory_usage() {
         let mut core = counter_core();
         let outcome = bump(&mut core, Limits::default());
         assert!(outcome.result.is_ok());
         assert!(
-            outcome.memory_bytes > 0 && outcome.heap_only_bytes > 0,
+            outcome.memory_bytes > 0,
             "a live isolate has a non-empty heap"
         );
     }
@@ -1307,6 +1456,41 @@ mod tests {
         let read = memory_reading(&mut core.isolate);
         assert!(read.heap > 0);
         assert!(read.memory >= read.heap + MB16, "{read:?}");
+    }
+
+    /// A reason set by the time the soft-line collection ends taints the call.
+    #[test]
+    fn a_reason_after_the_soft_line_collection_taints() {
+        let mut core = counter_core();
+        set_soft_line(&mut core.isolate, 1);
+        let held = MemoryReading {
+            heap: 0,
+            memory: 2 << 20,
+            collected: false,
+        };
+        assert!(!finish_reading(&mut core.isolate, Some(held), false).1);
+        core.reason.set(TerminationReason::Memory);
+        assert!(finish_reading(&mut core.isolate, Some(held), false).1);
+    }
+
+    /// Objects alone over the soft line: the reading stands, no collection
+    /// (the soft line never collects objects, DESIGN §4.1).
+    #[test]
+    fn objects_over_the_soft_line_are_not_collected() {
+        let mut core = counter_core();
+        set_soft_line(&mut core.isolate, 1);
+        let held = MemoryReading {
+            heap: 2 << 20,
+            memory: 3 << 20,
+            collected: false,
+        };
+        let (read, tainted) = finish_reading(&mut core.isolate, Some(held), false);
+        assert!(!tainted);
+        assert_eq!(
+            (read.heap, read.memory),
+            (held.heap, held.memory),
+            "unchanged"
+        );
     }
 
     #[test]
@@ -1336,10 +1520,6 @@ mod tests {
         );
         assert!(outcome.result.is_ok());
         assert!(outcome.memory_bytes >= MB16, "{}", outcome.memory_bytes);
-        assert!(
-            outcome.heap_only_bytes < MB16,
-            "buffers stay out of the heap-only value"
-        );
     }
 
     #[test]
