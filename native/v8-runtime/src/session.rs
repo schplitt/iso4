@@ -1027,6 +1027,7 @@ fn dispatch_oneoff_run(
     let worker_conn_runs = Arc::clone(conn_runs);
     let call_id_counter = Arc::clone(call_id_counter);
     let brand_key = brand_key.to_string();
+    let permits = crate::permits::global();
     let spawned = std::thread::Builder::new()
         .name("iso4-oneoff-run".to_string())
         .spawn(move || {
@@ -1037,32 +1038,50 @@ fn dispatch_oneoff_run(
                 run_id,
                 report_heap: true,
             }));
-            let (result, memory_bytes) = sandbox::execute_with_io(
-                &payload.code,
-                payload.filename.as_deref(),
-                sandbox::Limits {
-                    wall_time_ms: payload.limits.wall_time_ms,
-                    cpu_time_ms: payload.limits.cpu_time_ms,
-                    soft_memory_mb: payload.limits.soft_memory_mb,
-                    hard_memory_mb: payload.limits.hard_memory_mb,
-                    max_export_bytes: payload.limits.max_export_bytes,
-                    max_stdout_bytes: payload.limits.max_stdout_bytes,
-                    max_stderr_bytes: payload.limits.max_stderr_bytes,
-                    max_bridge_call_bytes: payload.limits.max_bridge_call_bytes,
-                    max_bridge_calls: payload.limits.max_bridge_calls,
-                    grace_ms: payload.limits.grace_ms,
-                },
-                &payload.globals,
-                &payload.imports,
-                sandbox::RunIo::Session {
-                    events,
-                    sink: sink.clone(),
-                },
-                token,
-                call_id_counter,
-                payload.call.as_ref(),
-                Some(ctl),
-            );
+            // Covers isolate create, every turn and teardown; parks release it.
+            let permit = crate::permits::enroll(&permits);
+            let queued_end = queued_abort(&conn_runs, run_id, &events);
+            let (result, memory_bytes) = match queued_end {
+                Some(error) => (
+                    Err(sandbox::FailureOutput {
+                        error,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        duration_ms: 0.0,
+                        wall_time_ms: 0.0,
+                        cpu_time_ms: 0.0,
+                        bridge_calls: Vec::new(),
+                    }),
+                    None,
+                ),
+                None => sandbox::execute_with_io(
+                    &payload.code,
+                    payload.filename.as_deref(),
+                    sandbox::Limits {
+                        wall_time_ms: payload.limits.wall_time_ms,
+                        cpu_time_ms: payload.limits.cpu_time_ms,
+                        soft_memory_mb: payload.limits.soft_memory_mb,
+                        hard_memory_mb: payload.limits.hard_memory_mb,
+                        max_export_bytes: payload.limits.max_export_bytes,
+                        max_stdout_bytes: payload.limits.max_stdout_bytes,
+                        max_stderr_bytes: payload.limits.max_stderr_bytes,
+                        max_bridge_call_bytes: payload.limits.max_bridge_call_bytes,
+                        max_bridge_calls: payload.limits.max_bridge_calls,
+                        grace_ms: payload.limits.grace_ms,
+                    },
+                    &payload.globals,
+                    &payload.imports,
+                    sandbox::RunIo::Session {
+                        events,
+                        sink: sink.clone(),
+                    },
+                    token,
+                    call_id_counter,
+                    payload.call.as_ref(),
+                    Some(ctl),
+                ),
+            };
+            drop(permit);
             match &result {
                 Ok(output) => {
                     trace!("[iso4-v8] run succeeded in {:.3}ms", output.duration_ms)
@@ -1105,6 +1124,41 @@ fn dispatch_oneoff_run(
         };
         write_completion(sink, run_id, &Err(failure), None, false);
     }
+}
+
+/// The error a one-off ends with when an abort or connection loss reached it
+/// while it queued for its first permit. Other early frames stay queued.
+fn queued_abort(
+    conn_runs: &ConnRuns,
+    run_id: u32,
+    events: &crossbeam_channel::Receiver<sandbox::RoutedEvent>,
+) -> Option<sandbox::RunError> {
+    // Under the lock the demux cannot send, so a requeue keeps frame order.
+    let runs = conn_runs.lock().unwrap_or_else(|p| p.into_inner());
+    let pending: Vec<_> = events.try_iter().collect();
+    let closed = |detail: Option<&str>| {
+        sandbox::RunError::Internal(format!(
+            "poll loop socket read: {}",
+            detail.unwrap_or("connection closed")
+        ))
+    };
+    let Some(route) = runs.get(&run_id) else {
+        // The connection teardown took the route.
+        return Some(closed(None));
+    };
+    let end = pending.iter().find_map(|routed| match &routed.event {
+        sandbox::RunEvent::Frame(f) if f.message_type == ipc::TsToRustMessageType::Terminate => {
+            Some(sandbox::RunError::Aborted)
+        }
+        sandbox::RunEvent::ConnLost(detail) => Some(closed(detail.as_deref())),
+        _ => None,
+    });
+    if end.is_none() {
+        for routed in pending {
+            route.frames.send(routed).ok();
+        }
+    }
+    end
 }
 
 /// A `Precompile`: the prefix is stored, not evaluated — a broken prefix
@@ -2184,6 +2238,58 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the soft abort must land at the turn boundary, not the wall"
+        );
+    }
+
+    #[test]
+    fn an_abort_while_queued_for_a_permit_ends_the_run_before_it_starts() {
+        sandbox::init_platform();
+        let pool = crate::permits::Permits::new(1);
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let session_pool = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            crate::permits::set_test_pool(session_pool);
+            handle_client(runtime, Arc::new(SharedState::new(0, 0)));
+        });
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate(crate::blob::probe().to_vec()),
+        )
+        .unwrap();
+        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+
+        let held = pool.acquire(crate::permits::Class::New);
+        // Its sync body would send a BridgeCall if it ran.
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(1, "export default await tool()", 10_000),
+        )
+        .unwrap();
+        let mut terminate = 1u32.to_be_bytes().to_vec();
+        terminate.push(0); // soft
+        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Terminate, &terminate)
+            .unwrap();
+        // The demux answers Stats in order, so the Terminate is routed by now.
+        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Stats, &[]).unwrap();
+        let stats = ipc::read_rust_to_ts_frame(&mut host).expect("a StatsResult frame");
+        assert_eq!(stats.message_type, ipc::RustToTsMessageType::StatsResult);
+        drop(held);
+
+        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a Result frame");
+        assert_eq!(
+            frame.message_type,
+            ipc::RustToTsMessageType::Result,
+            "the queued run ran its body after the abort"
+        );
+        let p = &frame.payload;
+        assert_eq!(p[8], 0, "the aborted run must fail");
+        let text = String::from_utf8_lossy(p);
+        assert!(
+            text.contains("ERR_ABORTED"),
+            "unexpected failure shape: {text}"
         );
     }
 

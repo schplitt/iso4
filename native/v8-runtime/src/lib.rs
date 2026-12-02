@@ -10,6 +10,7 @@ pub mod container;
 pub mod cpuclock;
 pub mod ipc;
 pub mod oom;
+pub mod permits;
 pub mod policy;
 pub mod rss;
 pub mod session;

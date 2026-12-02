@@ -1412,9 +1412,11 @@ export interface CallSuccess {
   stdout: string[]
   stderr: string[]
   /**
-   * Complete wall-clock from dispatch to the processed conclusion — async
-   * waits, engine time for co-resident runs, machinery: everything. May
-   * exceed the `wallTimeMs` limit, which counts {@link wallTimeMs} instead.
+   * Complete wall-clock from when the run starts executing to the processed
+   * conclusion — async waits, engine time for co-resident runs, machinery:
+   * everything. May exceed the `wallTimeMs` limit, which counts
+   * {@link wallTimeMs} instead. Waiting for a free CPU before the run starts
+   * is in none of the three clocks.
    */
   durationMs: number
   /**
@@ -1609,11 +1611,12 @@ export interface RunSuccess {
    */
   stderr: string[]
   /**
-   * Complete wall-clock time of the run (dispatch to the processed
-   * conclusion), measured in the runtime — async waits, engine time for
-   * co-resident runs, machinery: everything. May exceed the `wallTimeMs`
-   * limit, which counts {@link wallTimeMs} instead. Milliseconds with
-   * microsecond resolution.
+   * Complete wall-clock time of the run (from when it starts executing to
+   * the processed conclusion), measured in the runtime — async waits, engine
+   * time for co-resident runs, machinery: everything. May exceed the
+   * `wallTimeMs` limit, which counts {@link wallTimeMs} instead. Waiting for
+   * a free CPU before the run starts is in none of the three clocks.
+   * Milliseconds with microsecond resolution.
    */
   durationMs: number
   /**
@@ -1636,9 +1639,12 @@ export interface RunSuccess {
    * resolution.
    *
    * The wait sits outside the other three clocks, which the runtime measures
-   * from dispatch onwards — end to end, a caller sees this plus
-   * {@link durationMs} plus frame transit. Rising `queueWaitMs` is the sign
-   * that admission, not the code, is the bottleneck.
+   * from when the run starts executing — end to end, a caller sees this plus
+   * {@link durationMs} plus frame transit plus the runtime's own wait for a
+   * free CPU before the run starts. That CPU wait is not counted in
+   * `queueWaitMs`, `durationMs`, `wallTimeMs` or `cpuTimeMs`; later CPU waits
+   * are inside {@link durationMs}. Rising `queueWaitMs` is the sign that
+   * admission, not the code, is the bottleneck.
    */
   queueWaitMs?: number
   /**

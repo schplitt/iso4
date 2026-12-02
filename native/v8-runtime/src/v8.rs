@@ -2921,7 +2921,9 @@ fn run_call_phase(
                 if let Some(at) = next_deadline(&rs) {
                     let now = std::time::Instant::now();
                     if at > now {
+                        crate::permits::park();
                         std::thread::sleep(at - now);
+                        crate::permits::resume(crate::permits::Class::Return);
                     }
                 }
                 if let Some(result) = deadline_hit(isolate, context, &facts, &mut rs) {
@@ -2938,9 +2940,15 @@ fn run_call_phase(
         let timeout = rs.next_timeout();
         let (event, woke_at) = {
             let source = rs.source.as_ref().expect("checked above");
-            wait_event(source, timeout, rs.frame_limit())
+            crate::permits::park();
+            let woke = wait_event(source, timeout, rs.frame_limit());
+            // Before enter_turn: the permit wait is not counted wall time.
+            crate::permits::resume(crate::permits::Class::Return);
+            woke
         };
-        let entered = matches!(event, LoopEvent::Frame(_));
+        // Cut the wait at the event's arrival, before any permit wait;
+        // deadline_hit cuts at the due instant itself.
+        let entered = !matches!(event, LoopEvent::DeadlineHit);
         if entered {
             enter_turn(&mut rs, woke_at);
         }
@@ -6048,6 +6056,7 @@ pub fn serve_instance(
                         .then(idle_settle_after)
                         .flatten()
                 });
+            crate::permits::park();
             let oper = match timeout {
                 Some(t) => sel.select_timeout(t).ok(),
                 None => Some(sel.select()),
@@ -6062,6 +6071,17 @@ pub fn serve_instance(
         if received.is_ok() {
             settled = false;
         }
+        let class = match &received {
+            Ok(RoutedEvent {
+                event: RunEvent::Job(_),
+                ..
+            }) => crate::permits::Class::New,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) if live.is_empty() => {
+                crate::permits::Class::New
+            }
+            _ => crate::permits::Class::Return,
+        };
+        crate::permits::resume(class);
 
         let turn_started = std::time::Instant::now();
         load.open_turn(load_now_ms());
@@ -15454,6 +15474,172 @@ mod tests {
         // Timings are stamped from the shared run state, not left as zeros.
         assert!(failure.duration_ms >= 0.0);
         assert!(failure.cpu_time_ms >= 0.0);
+    }
+
+    // ── CPU permits ───────────────────────────────────────────────────────
+
+    /// Run `code` on its own thread holding a permit from `pool`, with one
+    /// bridge global `myTool` on `fd` when given.
+    fn spawn_permit_run(
+        pool: &Arc<crate::permits::Permits>,
+        code: &'static str,
+        fd: Option<std::os::unix::net::UnixStream>,
+    ) -> std::sync::mpsc::Receiver<Result<Output, FailureOutput>> {
+        use std::os::unix::io::AsRawFd;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pool = Arc::clone(pool);
+        std::thread::spawn(move || {
+            let _enrolled = crate::permits::enroll(&pool);
+            let globals = if fd.is_some() {
+                vec![HostGlobalDef::bridge("myTool")]
+            } else {
+                Vec::new()
+            };
+            let result = execute(
+                code,
+                None,
+                Limits {
+                    cpu_time_ms: 5_000,
+                    wall_time_ms: 20_000,
+                    ..Default::default()
+                },
+                &globals,
+                &[],
+                fd.as_ref().map(|s| s.as_raw_fd()),
+                Arc::new(AtomicU32::new(0)),
+                None,
+            );
+            tx.send(result).ok();
+        });
+        rx
+    }
+
+    /// Read one BridgeCall from `server` and return its call id.
+    fn read_bridge_call_id(server: &mut std::os::unix::net::UnixStream) -> u32 {
+        let frame = ipc::read_rust_to_ts_frame(server).unwrap();
+        assert_eq!(frame.message_type, ipc::RustToTsMessageType::BridgeCall);
+        u32::from_be_bytes(frame.payload[4..8].try_into().unwrap())
+    }
+
+    const PERMIT_WAIT: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn cpu_permit_parked_bridge_run_lets_another_run_compute() {
+        let pool = crate::permits::Permits::new(1);
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let parked = spawn_permit_run(&pool, "export default await myTool()", Some(client));
+        let call_id = read_bridge_call_id(&mut server);
+
+        let compute = spawn_permit_run(
+            &pool,
+            "let n = 0; for (let i = 0; i < 100000; i++) n += i; export default n",
+            None,
+        );
+        let out = compute
+            .recv_timeout(PERMIT_WAIT)
+            .expect("the parked run kept its permit");
+        assert_eq!(get_default(&out.unwrap()).as_deref(), Some("4999950000"));
+
+        ipc::write_ts_to_rust_frame(
+            &mut server,
+            ipc::TsToRustMessageType::BridgeResponse,
+            &bridge_resp_ok(call_id, &WireValue::Number(42.0)),
+        )
+        .unwrap();
+        let out = parked.recv_timeout(PERMIT_WAIT).unwrap();
+        assert_eq!(get_default(&out.unwrap()).as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn cpu_permit_nested_host_calls_do_not_deadlock_on_one_permit() {
+        // outer → host → middle run → host → inner run, all on one permit.
+        let pool = crate::permits::Permits::new(1);
+        let (mut outer_server, outer_client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let outer = spawn_permit_run(
+            &pool,
+            "export default (await myTool()) + 1",
+            Some(outer_client),
+        );
+        let outer_call = read_bridge_call_id(&mut outer_server);
+
+        let (mut middle_server, middle_client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let middle = spawn_permit_run(
+            &pool,
+            "export default (await myTool()) * 10",
+            Some(middle_client),
+        );
+        let middle_call = read_bridge_call_id(&mut middle_server);
+
+        let inner = spawn_permit_run(&pool, "export default 4", None);
+        let inner_value = inner.recv_timeout(PERMIT_WAIT).expect("inner run starved");
+        assert_eq!(get_default(&inner_value.unwrap()).as_deref(), Some("4"));
+
+        ipc::write_ts_to_rust_frame(
+            &mut middle_server,
+            ipc::TsToRustMessageType::BridgeResponse,
+            &bridge_resp_ok(middle_call, &WireValue::Number(4.0)),
+        )
+        .unwrap();
+        let middle_value = middle
+            .recv_timeout(PERMIT_WAIT)
+            .expect("middle run starved");
+        assert_eq!(get_default(&middle_value.unwrap()).as_deref(), Some("40"));
+
+        ipc::write_ts_to_rust_frame(
+            &mut outer_server,
+            ipc::TsToRustMessageType::BridgeResponse,
+            &bridge_resp_ok(outer_call, &WireValue::Number(40.0)),
+        )
+        .unwrap();
+        let outer_value = outer.recv_timeout(PERMIT_WAIT).expect("outer run starved");
+        assert_eq!(get_default(&outer_value.unwrap()).as_deref(), Some("41"));
+    }
+
+    #[test]
+    fn cpu_permit_wait_after_a_source_close_is_not_wall_time() {
+        let pool = crate::permits::Permits::new(1);
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let parked = spawn_permit_run(&pool, "export default await myTool()", Some(client));
+        read_bridge_call_id(&mut server);
+
+        let held = pool.acquire(crate::permits::Class::New);
+        drop(server);
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+
+        let failure = parked.recv_timeout(PERMIT_WAIT).unwrap().unwrap_err();
+        assert!(
+            failure.duration_ms - failure.wall_time_ms >= 450.0,
+            "the permit wait was counted: wall {} ms, duration {} ms",
+            failure.wall_time_ms,
+            failure.duration_ms
+        );
+    }
+
+    #[test]
+    fn cpu_permit_abort_while_waiting_for_a_permit_lands_once_it_gets_one() {
+        let pool = crate::permits::Permits::new(1);
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
+        let parked = spawn_permit_run(&pool, "export default await myTool()", Some(client));
+        read_bridge_call_id(&mut server);
+
+        let held = pool.acquire(crate::permits::Class::New);
+        let mut payload = 7u32.to_be_bytes().to_vec();
+        payload.push(0); // soft
+        ipc::write_ts_to_rust_frame(&mut server, ipc::TsToRustMessageType::Terminate, &payload)
+            .unwrap();
+        assert!(
+            parked.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the abort ran without a permit"
+        );
+        drop(held);
+
+        let failure = parked.recv_timeout(PERMIT_WAIT).unwrap().unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::Aborted),
+            "expected Aborted, got {:?}",
+            failure.error
+        );
     }
 
     #[test]

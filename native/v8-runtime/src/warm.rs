@@ -174,9 +174,12 @@ pub fn spawn_instance(
     let (tx, rx) = crossbeam_channel::unbounded::<sandbox::RoutedEvent>();
     let load = Arc::new(sandbox::InstanceLoad::new());
     let thread_load = Arc::clone(&load);
+    let permits = crate::permits::global();
     std::thread::Builder::new()
         .name("iso4-warm-instance".to_string())
-        .spawn(move || instance_main(prefix, hard_memory_mb, brand_key, rx, thread_load))?;
+        .spawn(move || {
+            instance_main(prefix, hard_memory_mb, brand_key, rx, thread_load, permits)
+        })?;
     Ok(InstanceHandle {
         msgs: tx,
         last_used: Instant::now(),
@@ -191,6 +194,7 @@ fn instance_main(
     brand_key: String,
     events: crossbeam_channel::Receiver<sandbox::RoutedEvent>,
     load: Arc<sandbox::InstanceLoad>,
+    permits: Arc<crate::permits::Permits>,
 ) {
     // Host-type descriptors deserialized on this thread — call args, bridge
     // responses, and the cold-start replay of stored data globals — rehydrate
@@ -213,6 +217,8 @@ fn instance_main(
             Err(_) => return, // evicted before ever serving
         }
     };
+    // Covers isolate create, every turn and teardown; serve_instance parks it.
+    let permit = crate::permits::enroll(&permits);
     let spec = sandbox::PrefixSpec {
         code: &prefix.code,
         filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
@@ -250,6 +256,7 @@ fn instance_main(
                 } else if let Some(respond) = first_respond {
                     respond.send(outcome(&f)).ok();
                 }
+                drop(permit);
                 while let Ok(routed) = events.recv() {
                     if let sandbox::RunEvent::Job((mut job, respond)) = routed.event {
                         if let Some(complete) = job.complete.take() {
@@ -281,6 +288,7 @@ fn instance_main(
     // Disposal is where the memory actually comes back; glibc holds the
     // freed arenas until asked.
     trim_malloc_arenas();
+    drop(permit);
 }
 
 /// Return free malloc arenas to the OS so the container meter — the signal
@@ -630,7 +638,7 @@ impl RegistryInner {
 
 /// The per-prefix instance ceiling: more instances than cores can never
 /// execute in parallel.
-fn cores() -> usize {
+pub(crate) fn cores() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }
@@ -2142,6 +2150,52 @@ mod tests {
         // though both ran turns on one shared instance.
         assert_eq!(v1.stdout, vec!["run-1".to_string()]);
         assert_eq!(v2.stdout, vec!["run-2".to_string()]);
+    }
+
+    #[test]
+    fn a_warm_run_gives_its_permit_back_while_parked_and_waits_to_resume() {
+        sandbox::init_platform();
+        let pool = crate::permits::Permits::new(1);
+        crate::permits::set_test_pool(Arc::clone(&pool));
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
+        let handle =
+            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let counter = Arc::new(AtomicU32::new(0));
+        let run = submit_session_job(
+            &handle,
+            101,
+            "viaTool",
+            vec![TestValue::Number(1.0)],
+            sink,
+            &counter,
+            sandbox::Limits::default(),
+        );
+        let (_, call_id) = read_bridge_call(&mut server);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = Arc::clone(&pool);
+        std::thread::spawn(move || tx.send(other.acquire(crate::permits::Class::New)).ok());
+        let held = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the parked warm run did not release its permit");
+
+        run.send(bridge_response_event(101, call_id, 10.0));
+        assert!(
+            run.outcome
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the warm run resumed without a permit"
+        );
+        drop(held);
+        let out = run
+            .outcome
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the warm run never resumed");
+        assert_eq!(
+            testval::from_blob(&out.result.expect("run ok").exports),
+            TestValue::Array(vec![TestValue::Number(1.0), TestValue::Number(10.0)])
+        );
     }
 
     #[test]
