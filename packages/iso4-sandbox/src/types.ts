@@ -1099,17 +1099,30 @@ export interface Prefix<
 
   /**
    * Release this handle. Subsequent call() calls on it reject with
-   * `ERR_PREFIX_DISPOSED`. The runtime drops the prefix when the last handle
+   * `ERR_PREFIX_DISPOSED`, and so do this handle's calls that were not sent
+   * to the runtime yet: one queued for a slot or a connection at once, one
+   * still serializing its arguments once they have been read. This
+   * handle's calls already running finish (`mode: 'graceful'`, the default)
+   * or are hard-aborted like a fired `hardAbortSignal` (`mode: 'abort'`):
+   * they end with `status: 'aborted'` and the `ERR_PREFIX_DISPOSED` error
+   * as `reason`, and the `waitUntil` work of calls that already returned is
+   * cut too. Other handles of the same id are untouched. `dispose()` does
+   * not wait for running calls.
+   *
+   * The runtime drops the prefix when the last handle
    * to its id is disposed; that handle's `dispose()` resolves once the
    * runtime confirmed it, or once the connection or the runtime ended
    * first (the next `prepare()` of the id then disposes it again). It
    * rejects only when the request could not be sent, such as after
-   * `sandbox.dispose()`. Idempotent, and works on a broken prefix too.
+   * `sandbox.dispose()`. Idempotent, and works on a broken prefix too; a
+   * later `dispose({ mode: 'abort' })` still hard-aborts this handle's
+   * calls that are still running.
    */
-  dispose: () => Promise<void>
+  dispose: (options?: PrefixDisposeOptions) => Promise<void>
 
   /**
    * Enables `await using prefix = await sandbox.precompile(...)` syntax.
+   * Disposes gracefully.
    */
   [Symbol.asyncDispose]: () => Promise<void>
 
@@ -1146,6 +1159,21 @@ export interface Prefix<
  * `ERR_MEMORY_LIMIT`) never break a prefix — the next run cold-starts again.
  */
 export type PrefixStatus = 'ready' | 'broken' | 'disposed'
+
+/**
+ * Options for `prefix.dispose()`.
+ */
+export interface PrefixDisposeOptions {
+  /**
+   * What happens to this handle's calls already running in the runtime:
+   * `'graceful'` (default) lets them finish, `'abort'` hard-aborts them
+   * (`status: 'aborted'`, `reason` = the `ERR_PREFIX_DISPOSED` error) and
+   * cuts the `waitUntil` work of calls that already returned. Calls not sent
+   * yet reject with `ERR_PREFIX_DISPOSED` in both modes; one still
+   * serializing its arguments rejects once they have been read.
+   */
+  mode?: 'graceful' | 'abort'
+}
 
 /**
  * Options for `prefix.call()` — a {@link CallTarget} plus the per-call

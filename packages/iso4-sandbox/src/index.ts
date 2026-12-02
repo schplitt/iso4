@@ -31,6 +31,7 @@ import type {
   MemoryLimit,
   PrecompileOptions,
   PrefixCallOptions,
+  PrefixDisposeOptions,
   RebindGlobals,
   Prefix,
   PrefixStatus,
@@ -99,6 +100,7 @@ export type {
   PrecompileOptions,
   Prefix,
   PrefixCallOptions,
+  PrefixDisposeOptions,
   PrefixStatus,
   ReadExportsOptions,
   ReadExportsResult,
@@ -1157,6 +1159,11 @@ implements Prefix<G, M> {
    * result or refusal that reported it; later runs throw it without a round trip.
    */
   private _error: RunError | undefined
+  /**
+   * This handle's calls not settled yet. `dispose()` aborts a call's
+   * controller: before the send it dequeues the call, after it hard-aborts.
+   */
+  private readonly openCalls = new Set<{ controller: AbortController, sent: boolean }>()
 
   constructor(
     id: string,
@@ -1217,6 +1224,13 @@ implements Prefix<G, M> {
   }
 
   /**
+   * The `ERR_PREFIX_DISPOSED` refusal for a call after or cut by dispose.
+   */
+  private disposedError(): Error {
+    return setupError('ERR_PREFIX_DISPOSED', `prefix '${this.id}' has been disposed or never existed`)
+  }
+
+  /**
    * Call a function exported by this prefix's module. See {@link Prefix.call}.
    * Disposal/abort guards, bridge-global extraction and import-rebind merging
    * run first; the args are serialized only after those checks pass, so a
@@ -1225,7 +1239,7 @@ implements Prefix<G, M> {
    */
   async call(options: PrefixCallOptions<G, M>): Promise<CallResult> {
     if (this._status === 'disposed')
-      throw setupError('ERR_PREFIX_DISPOSED', `prefix '${this.id}' has been disposed or never existed`)
+      throw this.disposedError()
     if (this._status === 'broken')
       throw this.brokenError()
 
@@ -1263,6 +1277,13 @@ implements Prefix<G, M> {
       throw e
     }
     const streams = new StreamSourceRegistry()
+    const open = { controller: new AbortController(), sent: false }
+    this.openCalls.add(open)
+    // The handle's abort acts as a second hard-abort signal for this call.
+    const hardAbortSignal = options.hardAbortSignal === undefined
+      ? open.controller.signal
+      : AbortSignal.any([options.hardAbortSignal, open.controller.signal])
+    let epilogue: Promise<unknown> | undefined
     try {
       // Same host-type-aware args leg as SandboxImpl.run — a real `Request`
       // (async body drain) works at any depth, as one blob holding the array.
@@ -1273,6 +1294,10 @@ implements Prefix<G, M> {
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
       return await this.pool.withClient(async (client, queueWaitMs) => {
+        // Disposed while waiting for a connection: never sent.
+        if (open.controller.signal.aborted)
+          throw open.controller.signal.reason
+        open.sent = true
         const raw = await client.prefixRun({
           prefixId: this.id,
           hash: this.hash,
@@ -1282,7 +1307,7 @@ implements Prefix<G, M> {
           importRebinds: merged.rebinds,
           importDispatch: merged.handlers,
           signal: options.signal,
-          hardAbortSignal: options.hardAbortSignal,
+          hardAbortSignal,
           call,
           streams,
         })
@@ -1304,20 +1329,25 @@ implements Prefix<G, M> {
         if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
           throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
         // waitUntil — see the note in SandboxImpl.run.
-        if (raw.epilogue !== undefined && raw.graceWork && decoded.ok)
+        if (raw.epilogue !== undefined && raw.graceWork && decoded.ok) {
           decoded.waitUntil = raw.epilogue.then(waitUntilResultFrom)
+          epilogue = raw.epilogue
+        }
         // See the note in SandboxImpl.run — remap a graceful ERR_ABORTED Result
         // to `status: 'aborted'`, preserving the runtime's telemetry.
         if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
           if (options.signal?.aborted)
             return abortedResult(options.signal.reason, decoded)
-          if (options.hardAbortSignal?.aborted)
-            return abortedResult(options.hardAbortSignal.reason, decoded)
+          if (hardAbortSignal.aborted)
+            return abortedResult(hardAbortSignal.reason, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, options.hardAbortSignal)
+      }, options.signal, hardAbortSignal)
     } catch (error) {
       streams.releaseAll()
+      // Disposed before the send: the same refusal as a call after dispose.
+      if (!open.sent && open.controller.signal.aborted)
+        throw open.controller.signal.reason
       if (error instanceof RunAbortedError)
         return abortedResult(error.reason)
       if (error instanceof QueueFullError)
@@ -1325,13 +1355,29 @@ implements Prefix<G, M> {
       if (error instanceof ProtocolDesyncError)
         return desyncResult(error)
       throw error
+    } finally {
+      // A call with background work stays open, so an abort dispose can cut it.
+      const close = (): boolean => this.openCalls.delete(open)
+      if (epilogue === undefined)
+        close()
+      else
+        epilogue.then(close, close)
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this._status === 'disposed')
-      return
+  async dispose(options?: PrefixDisposeOptions): Promise<void> {
+    const mode = options?.mode ?? 'graceful'
+    if (mode !== 'graceful' && mode !== 'abort')
+      throw new TypeError(`dispose({ mode }) must be 'graceful' or 'abort', got ${String(mode)}`)
+    const first = this._status !== 'disposed'
     this._status = 'disposed'
+    // Calls not sent yet always end; sent ones only in abort mode.
+    for (const open of this.openCalls) {
+      if (!open.sent || mode === 'abort')
+        open.controller.abort(this.disposedError())
+    }
+    if (!first)
+      return
     this.declaredGlobals = new Map()
     this.defaultImportHandlers = new Map()
     this.declaredImports = []
