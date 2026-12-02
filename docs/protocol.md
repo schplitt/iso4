@@ -1141,31 +1141,31 @@ afterwards, so later calls report only their own lines.
 
 `RunSuccessPayload`:
 
-| Field             | Encoding                 | Notes                                                                                                                                                                                                                                       |
-| ----------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `exports`         | `ValueBlob`              | One blob holding a flat object: `default` plus named exports as direct properties. For a run that carried a `call` (§5.2) this is the called function's return value instead — the host knows which it asked for, so the slot needs no tag. |
-| `skippedExports`  | `List<String>`           | Export names absent from `exports` because their value cannot cross (a function, a Promise in any state — the export path never awaits — or a failed serialization). Skipping is never fatal. Always empty for a call run.                  |
-| `stdout`          | `List<String>`           | Captured stdout log lines.                                                                                                                                                                                                                  |
-| `stderr`          | `List<String>`           | Captured stderr log lines.                                                                                                                                                                                                                  |
-| `durationMs`      | `f64`                    | Complete wall-clock, dispatch → processed conclusion; engine time for co-resident runs counts too. May exceed the `wallTimeMs` limit, which caps `wallTimeMs` below instead (DESIGN.md §4.1).                                               |
-| `wallTimeMs`      | `f64`                    | The run's own logic time: execution + async waits, each wait counted until its answer arrived; engine time excluded. `cpuTimeMs ≤ wallTimeMs ≤ durationMs`.                                                                                 |
-| `cpuTimeMs`       | `f64`                    | CPU burned on the run's own thread; bridge waits excluded, as is time descheduled while co-resident runs hold the cores.                                                                                                                    |
-| `bridgeCalls`     | `List<BridgeCallRecord>` | One record per bridge call attempt, in attempt order.                                                                                                                                                                                       |
-| `heapUsedBytes`   | `Optional<u64>`          | `used_heap_size` of the isolate that served the run, measured after it settled. Present for `PrefixRun` (warm instances — feeds eviction); absent for one-off `Run`, whose isolate is already gone.                                         |
-| `backgroundFlags` | `u8`                     | Post-Result flags: bit 0 = `waitUntil` work pending, bit 1 = outbound stream bodies open. Nonzero = the run stays routed and a `RunComplete` (§5.8) follows. Wire-compatible with the former `backgroundPending` bool.                      |
+| Field             | Encoding                 | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `exports`         | `ValueBlob`              | One blob holding a flat object: `default` plus named exports as direct properties. For a run that carried a `call` (§5.2) this is the called function's return value instead — the host knows which it asked for, so the slot needs no tag.                                                                                                                                                                                                                 |
+| `skippedExports`  | `List<String>`           | Export names absent from `exports` because their value cannot cross (a function, a Promise in any state — the export path never awaits — or a failed serialization). Skipping is never fatal. Always empty for a call run.                                                                                                                                                                                                                                  |
+| `stdout`          | `List<String>`           | Captured stdout log lines.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `stderr`          | `List<String>`           | Captured stderr log lines.                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `durationMs`      | `f64`                    | Complete wall-clock, dispatch → processed conclusion; engine time for co-resident runs counts too. May exceed the `wallTimeMs` limit, which caps `wallTimeMs` below instead (DESIGN.md §4.1).                                                                                                                                                                                                                                                               |
+| `wallTimeMs`      | `f64`                    | The run's own logic time: execution + async waits, each wait counted until its answer arrived; engine time excluded. `cpuTimeMs ≤ wallTimeMs ≤ durationMs`.                                                                                                                                                                                                                                                                                                 |
+| `cpuTimeMs`       | `f64`                    | CPU burned on the run's own thread; bridge waits excluded, as is time descheduled while co-resident runs hold the cores.                                                                                                                                                                                                                                                                                                                                    |
+| `bridgeCalls`     | `List<BridgeCallRecord>` | One record per bridge call attempt, in attempt order.                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `memoryBytes`     | `Optional<u64>`          | Objects plus buffers the run's isolate holds after the run: `used_heap_size + external_memory`, read without a GC first, so it can include garbage, except when the heap ends over its memory line (then after that collection); excludes compiled code and V8 bookkeeping. Absent when the run was refused before it reached an isolate or its result was too large to send; `0` when no reading could be taken (the instance died or its warm-up failed). |
+| `backgroundFlags` | `u8`                     | Post-Result flags: bit 0 = `waitUntil` work pending, bit 1 = outbound stream bodies open. Nonzero = the run stays routed and a `RunComplete` (§5.8) follows. Wire-compatible with the former `backgroundPending` bool.                                                                                                                                                                                                                                      |
 
 `RunFailurePayload`:
 
-| Field           | Encoding                 |
-| --------------- | ------------------------ |
-| `error`         | `RunErrorPayload`        |
-| `stdout`        | `List<String>`           |
-| `stderr`        | `List<String>`           |
-| `durationMs`    | `f64`                    |
-| `wallTimeMs`    | `f64`                    |
-| `cpuTimeMs`     | `f64`                    |
-| `bridgeCalls`   | `List<BridgeCallRecord>` |
-| `heapUsedBytes` | `Optional<u64>`          |
+| Field         | Encoding                 |
+| ------------- | ------------------------ |
+| `error`       | `RunErrorPayload`        |
+| `stdout`      | `List<String>`           |
+| `stderr`      | `List<String>`           |
+| `durationMs`  | `f64`                    |
+| `wallTimeMs`  | `f64`                    |
+| `cpuTimeMs`   | `f64`                    |
+| `bridgeCalls` | `List<BridgeCallRecord>` |
+| `memoryBytes` | `Optional<u64>`          |
 
 `BridgeCallRecord` — per-call metadata (names, timing, sizes; never payloads):
 
@@ -1267,7 +1267,7 @@ snapshot answers even while every run slot is busy.
 | `warmBusy`        | `u32`               | Warm instances currently serving at least one run.                                                                                                                    |
 | `warmRuns`        | `u32`               | Runs in flight on warm instances — several may share one instance (#77).                                                                                              |
 | `warmIdle`        | `u32`               | Idle warm instances ready for reuse.                                                                                                                                  |
-| `idleHeapBytes`   | `u64`               | Summed `used_heap_size` of the idle instances, each measured after its last call.                                                                                     |
+| `idleMemoryBytes` | `u64`               | Summed `memoryBytes` of the idle instances, each measured after its last call (or after the idle settle).                                                             |
 | `warmBudgetBytes` | `u64`               | The mark the registry sheds against (`--warm-budget-bytes`). 0 = watermarks disabled.                                                                                 |
 | `rssBytes`        | `u64`               | The runtime process's own resident set size at snapshot time — its share of the container. 0 = unreadable.                                                            |
 | `usageBytes`      | `u64`               | Measured global container memory (cgroup working set incl. the host; child RSS where no cgroup exists) — the signal both capacity lines act on. 0 = neither readable. |
@@ -1414,12 +1414,12 @@ registry of resident isolates per prefix, each owned by a dedicated runtime
 thread. The first run cold-starts an instance (prefix evaluated under the
 warm-up budget, never billed to the triggering run); later runs reuse it and
 skip isolate boot and prefix evaluation entirely. This is invisible on the
-wire — the frames are identical warm or cold; only `heapUsedBytes` on the
-Result reports it. Instances are discarded on taint (any fired guard, a hard abort's
+wire — the frames are identical warm or cold; only `memoryBytes` on the
+Result reflects it. Instances are discarded on taint (any fired guard, a hard abort's
 mid-turn kill, fatal bridge error), on `DisposePrefix`, and by scored eviction
 under memory pressure: there is no instance-count cap, only the RSS mark
 (`--warm-budget-bytes`). At/above the mark the runtime evicts idle
-instances by `heapUsed × idleTime` and stops admitting new warmth until RSS
+instances by `memoryBytes × idleTime` and stops admitting new warmth until RSS
 falls back to 4/5 of the mark, so a `PrefixRun` with no idle instance
 available runs on a fresh one-off isolate instead of pooling another. Idle
 instances can therefore outnumber concurrent runs, and their number follows

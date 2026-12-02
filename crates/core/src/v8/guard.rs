@@ -559,7 +559,8 @@ mod tests {
                 None,
                 Arc::new(crate::link::NoopObserver),
                 None,
-            );
+            )
+            .0;
             let _ = tx.send(result);
         });
         rx.recv_timeout(Duration::from_secs(30))

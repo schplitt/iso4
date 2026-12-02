@@ -312,7 +312,7 @@ the container is genuinely too small for `maxConcurrentRuns × memoryMb` —
 `createSandbox` warns at startup when those two contradict each other.
 
 `sandbox.stats()` reports the live picture — active runs, queue depth, warm and
-idle instance counts, summed idle heap, `budgetBytes` / `rssBytes`, whether the
+idle instance counts, summed idle memory, `budgetBytes` / `rssBytes`, whether the
 runtime is currently `underPressure`, and per-prefix counts. It answers on a
 dedicated connection, so it works even when every run slot is busy.
 

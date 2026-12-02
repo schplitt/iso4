@@ -158,7 +158,7 @@ fn reset_cause_byte(cause: iso4_core::ResetCause) -> u8 {
 ///   f64  wallTimeMs
 ///   f64  cpuTimeMs
 ///   List<BridgeCallRecord>  bridgeCalls
-///   Optional<u64>  heapUsedBytes   (present for prefix runs)
+///   Optional<u64>  memoryBytes     (absent: refused before it ran; 0: no reading)
 ///   u8   backgroundFlags            (bit0 waitUntil, bit1 streams; nonzero
 ///                                    = a RunComplete frame follows)
 /// u8    failurePresent  (1 when ok = 0)
@@ -169,7 +169,7 @@ fn reset_cause_byte(cause: iso4_core::ResetCause) -> u8 {
 ///   f64  wallTimeMs
 ///   f64  cpuTimeMs
 ///   List<BridgeCallRecord>  bridgeCalls
-///   Optional<u64>  heapUsedBytes   (present for prefix runs)
+///   Optional<u64>  memoryBytes     (absent: refused before it ran; 0: no reading)
 /// ```
 pub fn encode_run_completion_payload(
     run_id: u32,
@@ -195,7 +195,7 @@ pub fn encode_run_completion_payload(
             encode_f64(s.wall_time_ms, &mut out);
             encode_f64(s.cpu_time_ms, &mut out);
             encode_bridge_call_records(&s.bridge_calls, &mut out);
-            encode_optional_u64(s.heap_used_bytes, &mut out);
+            encode_optional_u64(s.memory_bytes, &mut out);
             out.push(s.background_flags);
             out.push(0); // Optional<RunFailurePayload> absent
         }
@@ -210,7 +210,7 @@ pub fn encode_run_completion_payload(
             encode_f64(f.wall_time_ms, &mut out);
             encode_f64(f.cpu_time_ms, &mut out);
             encode_bridge_call_records(&f.bridge_calls, &mut out);
-            encode_optional_u64(f.heap_used_bytes, &mut out);
+            encode_optional_u64(f.memory_bytes, &mut out);
         }
     }
 
@@ -458,7 +458,7 @@ pub fn encode_list_prefixes_result_payload(
 /// u32   oneoffRunning
 /// u32   warmBusy
 /// u32   warmIdle
-/// u64   idleHeapBytes
+/// u64   idleMemoryBytes
 /// u64   warmBudgetBytes (the RSS mark; 0 = watermarks disabled)
 /// u64   rssBytes        (0 = unreadable)
 /// u8    underPressure   (1 = shedding latch is held)
@@ -479,7 +479,7 @@ pub fn encode_stats_payload(stats: &iso4_core::RegistryStats) -> Vec<u8> {
     encode_count(stats.warm_busy, &mut out);
     encode_count(stats.warm_runs, &mut out);
     encode_count(stats.warm_idle, &mut out);
-    encode_u64(stats.idle_heap_bytes, &mut out);
+    encode_u64(stats.idle_memory_bytes, &mut out);
     encode_u64(stats.warm_budget_bytes, &mut out);
     encode_u64(stats.rss_bytes, &mut out);
     encode_u64(stats.usage_bytes, &mut out);
@@ -655,7 +655,7 @@ mod tests {
                 wall_time_ms: 1.0,
                 cpu_time_ms: 1.0,
                 bridge_calls: Vec::new(),
-                heap_used_bytes: None,
+                memory_bytes: None,
             }),
             0,
         )
