@@ -418,9 +418,9 @@ array, so an oversized batch turns a per-event cost into a per-run timeout.
 ## Result shape
 
 ```ts
-type RunResult
-  = | { ok: true, exports: SandboxExports, skippedExports: string[], stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
-    | { ok: false, error: RunError, stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
+type RunResult =
+  | { ok: true, exports: SandboxExports, skippedExports: string[], stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
+  | { ok: false, error: RunError, stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
 
 // prefix.call() / run({ code, call }) resolve to a CallResult instead:
 // the success arm carries `value` (the function's return value) in place of

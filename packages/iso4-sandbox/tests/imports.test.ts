@@ -245,8 +245,7 @@ describe('processImports — data leaves cross uninspected', () => {
     // Registration no longer throws — the function reaches `serializeValue`,
     // which is where the boundary is actually enforced.
     expect(() =>
-      processImports({ 'host:bad': { list: [() => 1] as unknown as never } }),
-    ).not.toThrow()
+      processImports({ 'host:bad': { list: [() => 1] as unknown as never } })).not.toThrow()
     expect(() => serializeValue([() => 1])).toThrow()
   })
 })
@@ -258,14 +257,12 @@ describe('processImports — data leaves cross uninspected', () => {
 describe('processImports — rejected configurations', () => {
   it('rejects an array as a top-level specifier value', () => {
     expect(() =>
-      processImports({ bad: [1, 2, 3] as unknown as never }),
-    ).toThrow(/must be a string \(source module\) or a plain object/)
+      processImports({ bad: [1, 2, 3] as unknown as never })).toThrow(/must be a string \(source module\) or a plain object/)
   })
 
   it('rejects null as a top-level specifier value', () => {
     expect(() =>
-      processImports({ bad: null as unknown as never }),
-    ).toThrow(/must be a string/)
+      processImports({ bad: null as unknown as never })).toThrow(/must be a string/)
   })
 
   it('rejects circular references in host-module shapes', () => {
@@ -274,8 +271,7 @@ describe('processImports — rejected configurations', () => {
     expect(() =>
       processImports({
         'host:bad': { cfg: cyclic as unknown as never },
-      }),
-    ).toThrow(/circular references/)
+      })).toThrow(/circular references/)
   })
 
   it('accepts a host-module shape nested exactly at the depth limit', () => {
@@ -293,24 +289,21 @@ describe('processImports — rejected configurations', () => {
     for (let i = 1; i < MAX_HOST_MODULE_DEPTH + 1; i++)
       node = { c: node }
     expect(() =>
-      processImports({ 'host:deep': node as never }),
-    ).toThrow(/imports\['host:deep'\]\.c\.c\..*\.leaf: host-module shapes may nest at most 64 levels deep/)
+      processImports({ 'host:deep': node as never })).toThrow(/imports\['host:deep'\]\.c\.c\..*\.leaf: host-module shapes may nest at most 64 levels deep/)
   })
 
   it('rejects a top-level key that is not a valid identifier', () => {
     expect(() =>
       processImports({
         'host:bad': { 'not a valid name': 1 },
-      }),
-    ).toThrow(/not a valid JavaScript identifier/)
+      })).toThrow(/not a valid JavaScript identifier/)
   })
 
   it('rejects a reserved word as a top-level key', () => {
     expect(() =>
       processImports({
         'host:bad': { class: 1 },
-      }),
-    ).toThrow(/not a valid JavaScript identifier/)
+      })).toThrow(/not a valid JavaScript identifier/)
   })
 
   it.each(['café', 'π', '$', '_', 'a\u200Cb', 'a\u200Db', '\u309B'])('accepts the Unicode identifier %s as a top-level key', (name) => {
@@ -320,16 +313,14 @@ describe('processImports — rejected configurations', () => {
 
   it.each(['', '1abc', 'my-tool', '\u200Ca'])('rejects %j as a top-level key', (name) => {
     expect(() =>
-      processImports({ 'host:bad': { [name]: 1 } }),
-    ).toThrow(/not a valid JavaScript identifier/)
+      processImports({ 'host:bad': { [name]: 1 } })).toThrow(/not a valid JavaScript identifier/)
   })
 
   it.each(['eval', 'arguments'])('rejects strict-mode-restricted %s as a top-level key', (name) => {
     expect(() =>
       processImports({
         'host:bad': { [name]: () => 1 },
-      }),
-    ).toThrow(/not a valid JavaScript identifier/)
+      })).toThrow(/not a valid JavaScript identifier/)
   })
 })
 

@@ -712,8 +712,7 @@ describe('decodeRunCompletionPayload — instance reset', () => {
           message: 'reset',
           reset: { causeByte: 9, culpritRunId: 7 },
         }),
-      ),
-    ).toThrow(/invalid instance-reset cause/)
+      )).toThrow(/invalid instance-reset cause/)
   })
 
   test('plain failures carry no reset properties', () => {
