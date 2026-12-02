@@ -170,16 +170,14 @@ pub fn spawn_instance(
     prefix: Arc<PrefixData>,
     hard_memory_mb: u32,
     brand_key: String,
+    waiter: crate::permits::Waiter,
 ) -> std::io::Result<InstanceHandle> {
     let (tx, rx) = crossbeam_channel::unbounded::<sandbox::RoutedEvent>();
     let load = Arc::new(sandbox::InstanceLoad::new());
     let thread_load = Arc::clone(&load);
-    let permits = crate::permits::global();
     std::thread::Builder::new()
         .name("iso4-warm-instance".to_string())
-        .spawn(move || {
-            instance_main(prefix, hard_memory_mb, brand_key, rx, thread_load, permits)
-        })?;
+        .spawn(move || instance_main(prefix, hard_memory_mb, brand_key, rx, thread_load, waiter))?;
     Ok(InstanceHandle {
         msgs: tx,
         last_used: Instant::now(),
@@ -194,7 +192,7 @@ fn instance_main(
     brand_key: String,
     events: crossbeam_channel::Receiver<sandbox::RoutedEvent>,
     load: Arc<sandbox::InstanceLoad>,
-    permits: Arc<crate::permits::Permits>,
+    waiter: crate::permits::Waiter,
 ) {
     // Host-type descriptors deserialized on this thread — call args, bridge
     // responses, and the cold-start replay of stored data globals — rehydrate
@@ -218,7 +216,7 @@ fn instance_main(
         }
     };
     // Covers isolate create, every turn and teardown; serve_instance parks it.
-    let permit = crate::permits::enroll(&permits);
+    let permit = waiter.enroll();
     let spec = sandbox::PrefixSpec {
         code: &prefix.code,
         filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
@@ -316,6 +314,10 @@ pub enum Acquired {
     /// nothing is joinable. Fail the run with `ERR_CAPACITY_MEMORY` carrying this
     /// message; no registry state was taken.
     Refused(String),
+    /// A new instance thread is needed, nothing is joinable, and too many
+    /// runs already wait for a CPU permit. Fail the run with
+    /// `ERR_CAPACITY_CPU`; no registry state was taken.
+    CpuRefused,
     /// The instance thread could not be spawned (process resource
     /// exhaustion). Fail the run as internal; no registry state was taken.
     SpawnFailed(std::io::Error),
@@ -777,15 +779,15 @@ impl WarmRegistry {
     /// join-or-spawn from the prefix's demand EWMAs (spawn on CPU demand,
     /// ceiling at cores; routing packs onto the fullest non-saturated
     /// instance, spilling over to a spawn and then to the least-utilized).
-    /// Spawns are gated by the shedding latch and the admission line —
-    /// joins never are (they add no memory). `spawn` runs under the
+    /// Spawns are gated by the shedding latch, the admission line and the
+    /// CPU waiter bound; joins never are. `spawn` runs under the
     /// registry lock: thread creation only, the isolate boots lazily on
     /// the owner thread.
     pub fn acquire(
         &self,
         prefix_id: &str,
         caps: HeapCaps,
-        spawn: &dyn Fn() -> std::io::Result<InstanceHandle>,
+        spawn: &dyn Fn(crate::permits::Waiter) -> std::io::Result<InstanceHandle>,
     ) -> Acquired {
         let run_cap_bytes = caps.hard_bytes;
         let usage = self.sample_usage();
@@ -831,7 +833,10 @@ impl WarmRegistry {
             if let Err(refusal) = self.admit(usage, run_cap_bytes) {
                 return Acquired::Refused(refusal);
             }
-            let handle = match spawn() {
+            let Some(waiter) = crate::permits::global().reserve() else {
+                return Acquired::CpuRefused;
+            };
+            let handle = match spawn(waiter) {
                 Ok(h) => h,
                 Err(e) => return Acquired::SpawnFailed(e),
             };
@@ -861,6 +866,7 @@ impl WarmRegistry {
             .memory_bytes
             .get()
             .map_or(run_cap_bytes, |h| h as u64);
+        let permits = crate::permits::global();
         let can_spawn = admit_warm && live < cores() && self.admit(usage, spawn_cap).is_ok();
         let facts: Vec<policy::JoinFact> = joinable
             .iter()
@@ -880,19 +886,24 @@ impl WarmRegistry {
             cores: cores(),
         });
 
-        let join = if (wants_spawn || target.is_none()) && can_spawn {
-            None // spawn: demanded, or spillover past saturated targets
+        // spawn: demanded, or spillover past saturated targets
+        let waiter = if (wants_spawn || target.is_none()) && can_spawn {
+            permits.reserve()
         } else {
-            target.or_else(|| policy::join_fallback(&facts))
+            None
         };
-        match join {
-            Some(fact_idx) => {
+        match waiter {
+            None => {
+                // A full waiter pool joins too: joinable is non-empty, so this is Some.
+                let fact_idx = target
+                    .or_else(|| policy::join_fallback(&facts))
+                    .expect("a non-empty joinable always has a fallback");
                 let inst = &mut entry.instances[joinable[fact_idx]];
                 inst.in_flight += 1;
                 Acquired::Attached(attachment(inst))
             }
-            None => {
-                let handle = match spawn() {
+            Some(waiter) => {
+                let handle = match spawn(waiter) {
                     Ok(h) => h,
                     Err(e) => return Acquired::SpawnFailed(e),
                 };
@@ -1165,6 +1176,12 @@ mod tests {
         crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN])
     }
 
+    fn test_waiter() -> crate::permits::Waiter {
+        crate::permits::global()
+            .reserve()
+            .expect("room to wait for a permit")
+    }
+
     /// A soft Terminate payload: `u32 runId, u8 mode = 0`.
     fn terminate_payload(run_id: u32) -> Vec<u8> {
         let mut p = run_id.to_be_bytes().to_vec();
@@ -1202,7 +1219,8 @@ mod tests {
     #[test]
     fn instance_thread_serves_calls_and_keeps_state() {
         sandbox::init_platform();
-        let handle = spawn_instance(counter_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(counter_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         for expected in 1..=3 {
             let outcome = handle.call(bump_job());
             assert!(!outcome.tainted);
@@ -1229,8 +1247,8 @@ mod tests {
     }
 
     fn acquire_caps(reg: &WarmRegistry, prefix: &str, caps: HeapCaps) -> Acquired {
-        reg.acquire(prefix, caps, &|| {
-            spawn_instance(counter_prefix(), 0, test_brand_key())
+        reg.acquire(prefix, caps, &|waiter| {
+            spawn_instance(counter_prefix(), 0, test_brand_key(), waiter)
         })
     }
 
@@ -1239,6 +1257,7 @@ mod tests {
             Acquired::Attached(a) => a,
             Acquired::Cold(_) => panic!("expected Attached, got Cold"),
             Acquired::Refused(msg) => panic!("expected Attached, got Refused: {msg}"),
+            Acquired::CpuRefused => panic!("expected Attached, got CpuRefused"),
             Acquired::SpawnFailed(e) => panic!("expected Attached, got SpawnFailed: {e}"),
         }
     }
@@ -1893,8 +1912,8 @@ mod tests {
             job
         };
         let registry = WarmRegistry::new(0, 0);
-        let a = att(registry.acquire("p0", caps(TEST_CAP), &|| {
-            spawn_instance(Arc::clone(&garbage), 0, test_brand_key())
+        let a = att(registry.acquire("p0", caps(TEST_CAP), &|waiter| {
+            spawn_instance(Arc::clone(&garbage), 0, test_brand_key(), waiter)
         }));
         let outcome = call_via(&a, churn_job());
         assert!(!outcome.tainted);
@@ -1916,7 +1935,7 @@ mod tests {
         );
 
         // The instance is still the same warm one, with its state intact.
-        let a2 = att(registry.acquire("p0", caps(TEST_CAP), &|| {
+        let a2 = att(registry.acquire("p0", caps(TEST_CAP), &|_| {
             panic!("the settled instance must be reused, not respawned")
         }));
         assert_eq!(a2.id, a.id);
@@ -2155,8 +2174,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // Two runs, both suspended awaiting their bridge response.
@@ -2213,14 +2232,44 @@ mod tests {
     }
 
     #[test]
+    fn a_new_instance_is_refused_when_too_many_wait_for_a_cpu_but_reuse_and_join_are_not() {
+        sandbox::init_platform();
+        let pool = crate::permits::Permits::with_max_waiting(1, 1);
+        crate::permits::set_test_pool(Arc::clone(&pool));
+        let registry = WarmRegistry::new(0, 0);
+
+        // "p"'s new instance waits for its first job: it holds the one place.
+        let p = att(acquire(&registry, "p", TEST_CAP));
+        assert!(matches!(
+            acquire(&registry, "q", TEST_CAP),
+            Acquired::CpuRefused
+        ));
+        let joined = att(acquire(&registry, "p", TEST_CAP));
+        assert_eq!(
+            joined.id, p.id,
+            "a join starts no thread and is not refused"
+        );
+
+        // The job gets "p" its permit, which frees the place.
+        let out = call_via(&p, bump_job());
+        release_outcome(&registry, "p", &p, &out);
+        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
+        let q = att(acquire(&registry, "q", TEST_CAP));
+        // "q" now holds the place; reusing "p"'s idle instance is still allowed.
+        let reused = att(acquire(&registry, "p", TEST_CAP));
+        assert_eq!(reused.id, p.id);
+        assert_ne!(q.id, p.id);
+    }
+
+    #[test]
     fn a_warm_run_gives_its_permit_back_while_parked_and_waits_to_resume() {
         sandbox::init_platform();
         let pool = crate::permits::Permits::new(1);
         crate::permits::set_test_pool(Arc::clone(&pool));
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
         let run = submit_session_job(
             &handle,
@@ -2263,8 +2312,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // The innocent victim: suspended awaiting a bridge response.
@@ -2320,8 +2369,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let victim = submit_session_job(
@@ -2376,7 +2425,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(stream_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2433,7 +2483,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(stream_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         const TOTAL: usize = 300_000;
@@ -2503,7 +2554,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(stream_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2538,7 +2590,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(stream_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2592,7 +2645,8 @@ mod tests {
         let _reset = scopeguard(|| sandbox::OUT_IDLE_OVERRIDE_MS.store(0, Ordering::Relaxed));
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(stream_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2661,8 +2715,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // The innocent victim: suspended awaiting a bridge response.
@@ -2732,8 +2786,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // Suspend a run mid-bridge after it bumped the counter, then abort.
@@ -2777,8 +2831,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2838,8 +2892,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let b = submit_session_job(
@@ -2931,8 +2985,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let started = Instant::now();
@@ -3012,8 +3066,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let started = Instant::now();
@@ -3088,8 +3142,8 @@ mod tests {
         sandbox::init_platform();
         let (_server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(timer_order_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(timer_order_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let started = Instant::now();
@@ -3191,8 +3245,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // Park the loop on a first run so the instance is live.
@@ -3253,8 +3307,8 @@ mod tests {
         // invariant (its run concluded); the loop discards it loudly and
         // stays healthy — nothing is remembered, nothing leaks.
         sandbox::init_platform();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let outcome = handle.call(bump_job());
         assert_eq!(bump_value(&outcome), 1.0);
 
@@ -3299,8 +3353,8 @@ mod tests {
         sandbox::init_platform();
         let (mut server, client) = UnixStream::pair().unwrap();
         let sink = crate::ipc::FrameSink::Shared(crate::ipc::Outbox::spawn(&client).unwrap());
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_instance(interleave_prefix(), 0, test_brand_key(), test_waiter())
+            .expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // One settled probe fixes the call-id sequence: viaTool consumes
@@ -3372,7 +3426,8 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let dead = spawn_instance(throwing, 0, test_brand_key()).expect("spawn instance");
+        let dead =
+            spawn_instance(throwing, 0, test_brand_key(), test_waiter()).expect("spawn instance");
         let first = dead.call(bump_job());
         assert!(first.tainted);
         assert!(first.prefix_failed);
@@ -3399,7 +3454,8 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let dead = spawn_instance(looping, 0, test_brand_key()).expect("spawn instance");
+        let dead =
+            spawn_instance(looping, 0, test_brand_key(), test_waiter()).expect("spawn instance");
         let first = dead.call(bump_job());
         assert!(first.tainted);
         // The budget is load-dependent: it never marks the prefix broken.

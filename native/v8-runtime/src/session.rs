@@ -383,11 +383,11 @@ fn write_run_complete_frame(
     }
 }
 
-/// The failure a run refused by the memory admission reports: nothing ran,
-/// so every telemetry field is genuinely zero.
-fn capacity_failure(refusal: String) -> sandbox::FailureOutput {
+/// The failure a run refused for memory or CPU capacity reports: nothing
+/// ran, so every telemetry field is genuinely zero.
+fn capacity_failure(error: sandbox::RunError) -> sandbox::FailureOutput {
     sandbox::FailureOutput {
-        error: sandbox::RunError::Capacity(refusal),
+        error,
         stdout: Vec::new(),
         stderr: Vec::new(),
         duration_ms: 0.0,
@@ -1001,11 +1001,17 @@ fn dispatch_oneoff_run(
         refuse_duplicate_run(sink, run_id);
         return;
     }
+    let Some(waiter) = crate::permits::global().reserve() else {
+        let failure = capacity_failure(sandbox::RunError::CapacityCpu);
+        write_completion(sink, run_id, &Err(failure), None, false);
+        return;
+    };
     // Fresh isolate per one-off, shared ledger; admission-checked before
     // the route exists so a refusal leaves nothing to unwind.
     let run_cap_bytes = u64::from(payload.limits.hard_memory_mb) * 1024 * 1024;
     if let Err(refusal) = shared.warm.reserve_oneoff(run_cap_bytes) {
-        write_completion(sink, run_id, &Err(capacity_failure(refusal)), None, false);
+        let failure = capacity_failure(sandbox::RunError::Capacity(refusal));
+        write_completion(sink, run_id, &Err(failure), None, false);
         return;
     }
 
@@ -1027,7 +1033,6 @@ fn dispatch_oneoff_run(
     let worker_conn_runs = Arc::clone(conn_runs);
     let call_id_counter = Arc::clone(call_id_counter);
     let brand_key = brand_key.to_string();
-    let permits = crate::permits::global();
     let spawned = std::thread::Builder::new()
         .name("iso4-oneoff-run".to_string())
         .spawn(move || {
@@ -1039,7 +1044,7 @@ fn dispatch_oneoff_run(
                 report_heap: true,
             }));
             // Covers isolate create, every turn and teardown; parks release it.
-            let permit = crate::permits::enroll(&permits);
+            let permit = waiter.enroll();
             let queued_end = queued_abort(&conn_runs, run_id, &events);
             let (result, memory_bytes) = match queued_end {
                 Some(error) => (
@@ -1349,12 +1354,13 @@ fn dispatch_prefix_run(
     // ── Warm instance flow ───────────────────────────────────────────────
     // The registry decides (#77): reuse idle, join a busy instance, or
     // spawn — Cold = shedding with nothing to join; Refused = the
-    // admission line.
-    let spawn = || {
+    // admission line; CpuRefused = too many runs wait for a CPU.
+    let spawn = |waiter| {
         crate::warm::spawn_instance(
             Arc::clone(&prefix_data),
             payload.limits.hard_memory_mb,
             brand_key.to_string(),
+            waiter,
         )
     };
     let caps = crate::warm::HeapCaps {
@@ -1370,7 +1376,13 @@ fn dispatch_prefix_run(
         crate::warm::Acquired::Cold(handle) => Taken::Cold(handle),
         crate::warm::Acquired::Refused(refusal) => {
             // No registry state taken, no route inserted — just answer.
-            write_completion(sink, run_id, &Err(capacity_failure(refusal)), None, false);
+            let failure = capacity_failure(sandbox::RunError::Capacity(refusal));
+            write_completion(sink, run_id, &Err(failure), None, false);
+            return;
+        }
+        crate::warm::Acquired::CpuRefused => {
+            let failure = capacity_failure(sandbox::RunError::CapacityCpu);
+            write_completion(sink, run_id, &Err(failure), None, false);
             return;
         }
         crate::warm::Acquired::SpawnFailed(e) => {
@@ -2291,6 +2303,58 @@ mod tests {
             text.contains("ERR_ABORTED"),
             "unexpected failure shape: {text}"
         );
+    }
+
+    #[test]
+    fn a_oneoff_is_refused_with_err_capacity_cpu_once_too_many_wait_for_a_permit() {
+        sandbox::init_platform();
+        let pool = crate::permits::Permits::with_max_waiting(1, 1);
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let session_pool = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            crate::permits::set_test_pool(session_pool);
+            handle_client(runtime, Arc::new(SharedState::new(0, 0)));
+        });
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate(crate::blob::probe().to_vec()),
+        )
+        .unwrap();
+        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+
+        let held = pool.acquire(crate::permits::Class::New);
+        for run_id in [1, 2] {
+            ipc::write_ts_to_rust_frame(
+                &mut host,
+                ipc::TsToRustMessageType::Run,
+                &run_payload(run_id, "export default 7", 10_000),
+            )
+            .unwrap();
+        }
+        // Run 1 waits for the held permit; run 2 is past the bound.
+        let refusal = ipc::read_rust_to_ts_frame(&mut host).expect("a refusal Result");
+        assert_eq!(refusal.message_type, ipc::RustToTsMessageType::Result);
+        let p = &refusal.payload;
+        assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 2);
+        assert_eq!(p[8], 0, "the run past the bound must fail");
+        let text = String::from_utf8_lossy(p);
+        assert!(
+            text.contains("ERR_CAPACITY_CPU"),
+            "unexpected refusal shape: {text}"
+        );
+
+        drop(held);
+        assert_eq!(read_success_result(&mut host).0, 1);
+        // Run 1 got its permit, so its place is free again.
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(3, "export default 7", 10_000),
+        )
+        .unwrap();
+        assert_eq!(read_success_result(&mut host).0, 3);
     }
 
     #[test]
