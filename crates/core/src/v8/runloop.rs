@@ -397,7 +397,7 @@ fn run_module_inner(
     });
     let near_heap = NearHeapData::new(&reason, limits.hard_memory_mb);
 
-    let (mut isolate, _alloc_state) =
+    let (mut isolate, alloc_state) =
         new_capped_isolate(limits.hard_memory_mb, &reason, &oom, &near_heap);
 
     // ── The limit guard ──────────────────────────────────────────────────
@@ -409,7 +409,7 @@ fn run_module_inner(
     // per-call guard threads covered it.
     let handle = isolate.thread_safe_handle();
     let cancel_handle = handle.clone(); // for cancel_terminate_execution on success
-    let guard = InstanceGuard::new(handle, Arc::clone(&reason));
+    let guard = InstanceGuard::new(handle, Arc::clone(&reason), &alloc_state);
     if let Some(slot) = &ctl_slot {
         slot.set(guard.ctl()).ok();
     }
@@ -1663,7 +1663,7 @@ fn frame_turn(
                             None => Some(v8::undefined(scope).into()),
                             // Web-aware: a bridge handler may
                             // return a Request/Response.
-                            Some(bytes) => blob::deserialize_value_with_web_types(scope, bytes),
+                            Some(bytes) => crate::v8::isolate::deserialize_host_value(scope, bytes),
                         };
                         let Some(v8_val) = decoded else {
                             // Same outcome as a data global or call
@@ -1687,6 +1687,10 @@ fn frame_turn(
                         // continue — host handler errors are not
                         // run-fatal.
                         let error_obj = host_bridge_error_to_v8(scope, &bridge_err);
+                        // Fields too big for the cap end the run for memory.
+                        if facts.reason.get().is_some() {
+                            return finished(Err(rs.fail(reason_error(facts.reason))));
+                        }
                         resolver.reject(scope, error_obj);
                     }
                 }
@@ -4176,8 +4180,8 @@ mod tests {
         init_platform();
         let result = create_instance_core(
             PrefixSpec {
-                // ~64 MB backing store under an 8 MB cap.
-                code: "globalThis.hog = new Uint8Array(64 * 1024 * 1024)",
+                // Two 6 MB backing stores under an 8 MB cap (each fits the size cap).
+                code: "globalThis.hog = [new Uint8Array(6 << 20), new Uint8Array(6 << 20)]",
                 filename: "<prefix>",
                 globals: &[],
             },
@@ -4193,6 +4197,35 @@ mod tests {
             "expected MemoryLimit, got {:?}",
             failure.error
         );
+    }
+
+    /// The size cap holds during warm-up too: one buffer above it is the
+    /// guest's RangeError, not MemoryLimit, and a caught one warms up fine.
+    #[test]
+    fn warmup_buffer_above_the_cap_is_a_range_error() {
+        init_platform();
+        let warm = |code| {
+            create_instance_core(
+                PrefixSpec {
+                    code,
+                    filename: "<prefix>",
+                    globals: &[],
+                },
+                &[],
+                32,
+                crate::v8::OomRunLabel::NONE,
+            )
+        };
+        let Err(failure) = warm("globalThis.big = new Uint8Array(64 << 20)") else {
+            panic!("a buffer above the cap warmed up");
+        };
+        assert!(
+            matches!(&failure.error, RunError::RuntimeError(d) if d.name == "RangeError"),
+            "expected RangeError, got {:?}",
+            failure.error
+        );
+        let caught = "try { globalThis.big = new Uint8Array(64 << 20) } catch {}";
+        assert!(warm(caught).is_ok(), "a caught refusal warms up");
     }
 
     /// Finding 6: prefix `console.log` output is delivered on the cold-start call's

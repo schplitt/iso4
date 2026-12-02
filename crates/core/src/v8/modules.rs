@@ -656,11 +656,12 @@ fn build_host_value<'s>(
                 ))
             })
         }
-        HostModuleNode::Data(bytes) => blob::deserialize_value(scope, bytes).ok_or_else(|| {
-            RunError::Internal(format!(
-                "failed to materialise data leaf in host module '{specifier}'"
-            ))
-        }),
+        HostModuleNode::Data(bytes) => crate::v8::isolate::deserialize_host_bytes(scope, bytes)
+            .ok_or_else(|| {
+                RunError::Internal(format!(
+                    "failed to materialise data leaf in host module '{specifier}'"
+                ))
+            }),
         HostModuleNode::Object(entries) => {
             let obj = v8::Object::new(scope);
             for (key, child) in entries {

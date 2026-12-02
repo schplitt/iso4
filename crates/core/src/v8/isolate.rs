@@ -3,7 +3,7 @@
 //! `InstanceCore` with its idle settle.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
@@ -57,6 +57,11 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
     INIT.call_once(|| {
         settings();
         ran = true;
+        // No abort on one external change of 32 GiB or more (Node and Deno set it too).
+        v8::V8::set_flags_from_string("--external-memory-max-reasonable-size=0");
+        // Buffers freed in the collection, so a refused request's retry sees them.
+        // Remove with our own V8 build (Cloudflare external-memory patch).
+        v8::V8::set_flags_from_string("--no-concurrent-array-buffer-sweeping");
         // Before initialize: V8 can run out of memory before any isolate exists.
         crate::native::set_fatal_callbacks();
         // ICU data comes with the prebuilt V8, statically linked. Nothing to
@@ -221,61 +226,171 @@ const TEARDOWN_HEAP_LIMIT: usize = 1 << 40;
 //
 // V8's `heap_limits` only caps the JS heap (strings, plain objects, closures).
 // TypedArray / ArrayBuffer backing stores are allocated through a separate
-// allocator interface and would otherwise bypass the cap entirely.  This
-// custom allocator tracks every backing-store byte and fires
-// `terminate_execution()` the moment the cumulative total exceeds the budget.
+// allocator interface and would otherwise bypass the cap entirely. This
+// allocator counts the backing stores V8 allocates (not host-made ones such as
+// stream chunks), refuses a request that cannot fit the budget, and asks for a
+// collection after every `COLLECT_EVERY_BYTES` of new buffers. Into V8 it only
+// calls the thread-safe `request_interrupt`.
 //
 // The state is heap-allocated via `Arc` so it can be shared between the
 // allocator (which is registered in `CreateParams` *before* the isolate
 // exists) and the run context (which sets the `IsolateHandle` *after* the
 // isolate is created via the `OnceLock<IsolateHandle>` field).
 
+/// New buffer bytes after which the allocator asks for a collection
+/// ("EXT64", `internal/V8_FLAGS.md` 5.5): V8 marks for buffers only near its heap
+/// limits and does not free dropped buffers in time.
+/// Remove with our own V8 build (Cloudflare external-memory patch).
+const COLLECT_EVERY_BYTES: usize = 64 << 20;
+
+/// The largest buffer, `maxByteLength` or `transfer()` length when uncapped
+/// (capped: the hard line); V8 throws a RangeError above it before reserving.
+/// Remove with our own V8 build (Cloudflare external-memory patch).
+const UNCAPPED_MAX_BUFFER: usize = (32 << 30) - 1;
+
+/// Work for [`memory_interrupt`]: a collection.
+const WORK_COLLECT: u8 = 1;
+/// Work for [`memory_interrupt`]: the memory check (`heap_check`).
+pub(super) const WORK_CHECK: u8 = 2;
+
 pub(super) struct BudgetAllocState {
-    /// Currently allocated ArrayBuffer bytes (may briefly exceed budget while
-    /// terminate_execution propagates to the next JS safepoint).
+    /// Currently allocated ArrayBuffer bytes. Only isolate boot (no handle
+    /// yet) can push it past `budget`; later requests that would are refused.
     pub(super) used: AtomicUsize,
-    /// Hard cap in bytes.  Always > 0 when the allocator is active.
+    /// Hard cap in bytes; `usize::MAX` when uncapped.
     pub(super) budget: usize,
     /// Set once, immediately after `Isolate::new` returns.
     pub(super) handle: OnceLock<v8::IsolateHandle>,
     /// Shared with wall / cpu guards — first writer wins.
     pub(super) reason: Arc<ReasonCell>,
+    /// New buffer bytes since the last requested collection.
+    since_collect: AtomicUsize,
+    /// `WORK_*` bits for the next [`memory_interrupt`].
+    work: AtomicU8,
+    /// A [`memory_interrupt`] is queued; at most one at a time.
+    pending: AtomicBool,
+    /// V8's `MaxAllocationSize()`; lifted while a host value's bytes are read.
+    max: AtomicUsize,
+    /// The last request was refused.
+    refused: AtomicBool,
 }
 
 impl BudgetAllocState {
-    /// Called on every allocation path: if adding `n` bytes would exceed the
-    /// budget, fire termination.  We always service the allocation so V8 does
-    /// not crash — JS stops at the next safepoint.
+    fn new(hard_memory_mb: u32, reason: &Arc<ReasonCell>) -> Self {
+        let budget = match hard_memory_mb {
+            0 => usize::MAX,
+            mb => mb as usize * 1024 * 1024,
+        };
+        Self {
+            used: AtomicUsize::new(0),
+            budget,
+            handle: OnceLock::new(),
+            reason: Arc::clone(reason),
+            since_collect: AtomicUsize::new(0),
+            work: AtomicU8::new(0),
+            pending: AtomicBool::new(false),
+            max: AtomicUsize::new(budget.min(UNCAPPED_MAX_BUFFER)),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn capped(&self) -> bool {
+        self.budget != usize::MAX
+    }
+
+    /// Counts `n` bytes, or refuses them when they cannot fit (never at boot).
+    /// V8 collects and retries a refused request before it throws a RangeError.
     #[inline]
-    fn check_and_maybe_terminate(&self, n: usize) {
-        let prev = self.used.fetch_add(n, Ordering::Relaxed);
-        if prev.saturating_add(n) > self.budget {
-            if let Some(h) = self.handle.get() {
-                self.reason.set(TerminationReason::Memory);
-                h.terminate_execution();
-            }
+    fn reserve(&self, n: usize) -> bool {
+        let booting = self.handle.get().is_none();
+        let counted = self
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(n)
+                    .filter(|&total| booting || total <= self.budget)
+            });
+        if counted.is_err() {
+            self.refused.store(true, Ordering::Relaxed);
+            return false;
+        }
+        // Only the last request counts: V8's retry after a collect may succeed.
+        self.refused.store(false, Ordering::Relaxed);
+        let since = self.since_collect.fetch_add(n, Ordering::Relaxed);
+        if since.saturating_add(n) >= COLLECT_EVERY_BYTES {
+            self.since_collect.store(0, Ordering::Relaxed);
+            self.request(WORK_COLLECT);
+        }
+        true
+    }
+
+    /// Any thread: queue `work` for [`memory_interrupt`] on the isolate thread.
+    pub(super) fn request(&self, work: u8) {
+        self.work.fetch_or(work, Ordering::SeqCst);
+        if self.pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let data = self as *const Self as *mut c_void;
+        let queued = self
+            .handle
+            .get()
+            .is_some_and(|h| h.request_interrupt(memory_interrupt, data));
+        if !queued {
+            self.pending.store(false, Ordering::SeqCst);
         }
     }
 }
 
-/// Vtable functions must be `unsafe extern "C"` free functions.
-unsafe extern "C" fn budget_alloc_alloc(state: &BudgetAllocState, n: usize) -> *mut c_void {
-    if n == 0 {
+/// Runs the queued `WORK_*` on the isolate thread. A stale one is harmless: a
+/// collection, or a check of the memory the isolate holds right now.
+unsafe extern "C" fn memory_interrupt(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: `data` is the isolate's allocator state. The allocator holds a
+    // reference until V8 disposes the isolate; interrupts only run before.
+    let state = unsafe { &*(data as *const BudgetAllocState) };
+    state.pending.store(false, Ordering::SeqCst);
+    let work = state.work.swap(0, Ordering::SeqCst);
+    // SAFETY: V8 passes the isolate this interrupt runs on, on its thread.
+    let isolate = unsafe { v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate) };
+    if work & WORK_COLLECT != 0 {
+        // Remove with our own V8 build (Cloudflare external-memory patch).
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+    }
+    if work & WORK_CHECK != 0
+        && state.reason.get().is_none()
+        && heap_check(isolate, &state.reason).is_some_and(|(_, over)| over)
+    {
+        state.reason.set(TerminationReason::Memory);
+        isolate.terminate_execution();
+    }
+}
+
+/// Counts, then allocates; a refusal or a failed allocation returns null.
+fn budget_alloc(state: &BudgetAllocState, n: usize, zeroed: bool) -> *mut c_void {
+    if n == 0 || !state.reserve(n) {
         return std::ptr::null_mut();
     }
-    state.check_and_maybe_terminate(n);
-    Box::into_raw(vec![0u8; n].into_boxed_slice()) as *mut c_void
+    let p = std::alloc::Layout::array::<u8>(n).map_or(std::ptr::null_mut(), |l| {
+        // SAFETY: the layout has a non-zero size (n > 0).
+        unsafe {
+            if zeroed {
+                std::alloc::alloc_zeroed(l)
+            } else {
+                std::alloc::alloc(l)
+            }
+        }
+    });
+    if p.is_null() {
+        state.used.fetch_sub(n, Ordering::Relaxed);
+    }
+    p as *mut c_void
+}
+
+/// Vtable functions must be `unsafe extern "C"` free functions.
+unsafe extern "C" fn budget_alloc_alloc(state: &BudgetAllocState, n: usize) -> *mut c_void {
+    budget_alloc(state, n, true)
 }
 
 unsafe extern "C" fn budget_alloc_alloc_uninit(state: &BudgetAllocState, n: usize) -> *mut c_void {
-    if n == 0 {
-        return std::ptr::null_mut();
-    }
-    state.check_and_maybe_terminate(n);
-    let mut v: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(n);
-    // SAFETY: MaybeUninit<u8> requires no initialization.
-    v.set_len(n);
-    Box::into_raw(v.into_boxed_slice()) as *mut c_void
+    budget_alloc(state, n, false)
 }
 
 unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_void, n: usize) {
@@ -283,8 +398,14 @@ unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_vo
         return;
     }
     state.used.fetch_sub(n, Ordering::Relaxed);
-    let slice = std::ptr::slice_from_raw_parts_mut(data as *mut u8, n);
-    drop(Box::from_raw(slice));
+    // SAFETY: V8 frees only what `allocate` returned for this same `n`, with
+    // the layout `Layout::array::<u8>(n)`, which is `(n, 1)`.
+    unsafe {
+        std::alloc::dealloc(
+            data as *mut u8,
+            std::alloc::Layout::from_size_align_unchecked(n, 1),
+        )
+    };
 }
 
 unsafe extern "C" fn budget_alloc_drop(state: *const BudgetAllocState) {
@@ -292,14 +413,12 @@ unsafe extern "C" fn budget_alloc_drop(state: *const BudgetAllocState) {
     drop(Arc::from_raw(state));
 }
 
-/// The allocator V8 uses for ArrayBuffer backing stores, so growth is charged
-/// against the run's memory budget.
+/// The allocator V8 uses for ArrayBuffer backing stores, so new buffers are
+/// charged against the run's memory budget.
 ///
-/// There is deliberately no `reallocate` hook: V8 dropped
-/// `ArrayBuffer::Allocator::Reallocate` and `rusty_v8` removed the vtable slot
-/// with it. Resizes now run through `allocate` + copy + `free`, so every byte
-/// still passes `check_and_maybe_terminate` — the budget sees the new size
-/// before the old one is released, which is the conservative direction.
+/// There is no `reallocate` hook (V8 dropped it): a copy-resize is
+/// `allocate` + copy + `free`. Resizable buffers grow in reserved pages,
+/// past this allocator; the check while a step runs covers them.
 pub(super) static BUDGET_ALLOC_VTABLE: v8::RustAllocatorVtable<BudgetAllocState> =
     v8::RustAllocatorVtable {
         allocate: budget_alloc_alloc,
@@ -371,19 +490,157 @@ fn dynamic_import_callback<'s>(
     if let Some(reason) = scope.get_slot::<Arc<ReasonCell>>() {
         reason.set(TerminationReason::Import(message.into()));
     }
-    scope.terminate_execution();
-    // A little JS lands the terminate inside this call (a TryCatch would eat it).
-    if let Some(script) = v8::String::new(scope, "for (let i = 0; i < 2; i++) {}")
-        .and_then(|src| v8::Script::compile(scope, src, None))
-    {
-        script.run(scope);
-    }
-    if scope.is_execution_terminating() {
+    if terminate_here(scope) {
         return None;
     }
     // Not delivered yet: a never-settling promise; the pending terminate and
     // the reason end the run at the next check.
     v8::PromiseResolver::new(scope).map(|r| r.get_promise(scope))
+}
+
+/// Terminates and lands it inside the current native call (a TryCatch would eat
+/// it); `true` once it landed.
+fn terminate_here(scope: &mut v8::PinScope) -> bool {
+    scope.terminate_execution();
+    if let Some(script) = v8::String::new(scope, "for (let i = 0; i < 2; i++) {}")
+        .and_then(|src| v8::Script::compile(scope, src, None))
+    {
+        script.run(scope);
+    }
+    scope.is_execution_terminating()
+}
+
+/// Replaces `ArrayBuffer.prototype.resize` (snapshot build): growth commits
+/// pages past the allocator.
+/// Remove with our own V8 build (Cloudflare external-memory patch).
+pub(crate) fn install_resize_check(scope: &mut v8::PinScope) -> Result<(), RunError> {
+    fn get<'s>(
+        scope: &mut v8::PinScope<'s, '_>,
+        obj: v8::Local<'s, v8::Object>,
+        name: &str,
+    ) -> Option<v8::Local<'s, v8::Value>> {
+        let key = v8::String::new(scope, name)?;
+        obj.get(scope, key.into())
+    }
+    let fail = || RunError::Internal("failed to install ArrayBuffer resize".to_string());
+    let global = scope.get_current_context().global(scope);
+    let proto = get(scope, global, "ArrayBuffer")
+        .and_then(|c| v8::Local::<v8::Object>::try_from(c).ok())
+        .and_then(|c| get(scope, c, "prototype"))
+        .and_then(|p| v8::Local::<v8::Object>::try_from(p).ok())
+        .ok_or_else(fail)?;
+    let original = get(scope, proto, "resize")
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+        .ok_or_else(fail)?;
+    let name = v8::String::new(scope, "resize").ok_or_else(fail)?;
+    // Kept under a private key: as the wrapper's data it made every isolate boot slower.
+    let private_name = v8::String::new(scope, "iso4.resize").ok_or_else(fail)?;
+    let private = v8::Private::for_api(scope, Some(private_name));
+    global
+        .set_private(scope, private, original.into())
+        .filter(|ok| *ok)
+        .ok_or_else(fail)?;
+    let wrapper = v8::Function::builder(resize_callback)
+        .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+        .ok_or_else(fail)?;
+    wrapper.set_name(name);
+    proto
+        .define_own_property(
+            scope,
+            name.into(),
+            wrapper.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        )
+        .filter(|ok| *ok)
+        .ok_or_else(fail)?;
+    Ok(())
+}
+
+/// The original `resize`, then the hard-line check before the guest can
+/// write into the new pages: over it, the run ends here.
+pub(crate) fn resize_callback(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let global = scope.get_current_context().global(scope);
+    let original = v8::String::new(scope, "iso4.resize")
+        .map(|name| v8::Private::for_api(scope, Some(name)))
+        .and_then(|private| global.get_private(scope, private))
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
+    let reason = scope.get_slot::<Arc<ReasonCell>>().cloned();
+    // Fails closed: without the original or the reason slot, nothing is resized.
+    let (Some(original), Some(reason)) = (original, reason) else {
+        match v8::String::new(scope, "[iso4] ArrayBuffer resize is unavailable") {
+            Some(message) => {
+                let error = v8::Exception::error(scope, message);
+                scope.throw_exception(error);
+            }
+            None => {
+                terminate_here(scope);
+            }
+        }
+        return;
+    };
+    let Some(result) = original.call(scope, args.this().into(), &[args.get(0)]) else {
+        return;
+    };
+    rv.set(result);
+    if reason.get().is_none() && heap_check(scope, &reason).is_some_and(|(_, over)| over) {
+        reason.set(TerminationReason::Memory);
+        terminate_here(scope);
+    }
+}
+
+/// Reads a value the host sent. A buffer above the cap goes to the allocator,
+/// which refuses it: the run fails for memory, not "failed to deserialize".
+pub(super) fn deserialize_host_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let value = deserialize_host_bytes(scope, bytes)?;
+    // Runs guest-patchable JS, so only after the cap is back.
+    crate::blob::rehydrate_web_types(scope, bytes, value)
+}
+
+/// [`deserialize_host_value`] without web types. The cap is lifted only for
+/// the V8 read, which runs no JS.
+pub(super) fn deserialize_host_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: &[u8],
+) -> Option<v8::Local<'s, v8::Value>> {
+    let state = scope.get_slot::<Arc<BudgetAllocState>>().cloned();
+    let Some(state) = state.filter(|s| s.capped()) else {
+        return crate::blob::deserialize_value(scope, bytes);
+    };
+    let value = {
+        let _lift = LiftedCap::new(&state);
+        crate::blob::deserialize_value(scope, bytes)
+    };
+    if value.is_none() && state.refused.load(Ordering::Relaxed) {
+        state.reason.set(TerminationReason::Memory);
+    }
+    value
+}
+
+/// Lifts the size cap; restores it on drop.
+struct LiftedCap<'a>(&'a BudgetAllocState);
+
+impl<'a> LiftedCap<'a> {
+    fn new(state: &'a BudgetAllocState) -> Self {
+        state.max.store(UNCAPPED_MAX_BUFFER, Ordering::Relaxed);
+        state.refused.store(false, Ordering::Relaxed);
+        Self(state)
+    }
+}
+
+impl Drop for LiftedCap<'_> {
+    fn drop(&mut self) {
+        let max = self.0.budget.min(UNCAPPED_MAX_BUFFER);
+        self.0.max.store(max, Ordering::Relaxed);
+    }
 }
 
 /// Wire the dynamic `import()` handler and the reason slot it reports into.
@@ -498,12 +755,10 @@ pub struct InstanceCore {
     /// ArrayBuffer allocator, which are registered once per isolate. Reset
     /// per call — the reason a [`ReasonCell`] replaced the old `OnceLock`.
     pub(super) reason: Arc<ReasonCell>,
-    /// Keeps the identity of the allocator state visible to the core. The
-    /// allocator holds its own Arc reference (via `Arc::into_raw`), and its
-    /// `used` counter deliberately accumulates across calls: the heap cap is
-    /// per instance, not per call.
+    /// The allocator state; the allocator holds its own reference too. Its
+    /// `used` counter accumulates across calls: the cap is per instance.
     #[allow(dead_code)]
-    alloc_state: Option<Arc<BudgetAllocState>>,
+    alloc_state: Arc<BudgetAllocState>,
     /// The near-heap callback's data; declared after `isolate` so it drops after it.
     #[allow(dead_code)]
     near_heap: Box<NearHeapData>,
@@ -532,17 +787,9 @@ pub(super) fn new_capped_isolate(
     reason: &Arc<ReasonCell>,
     oom: &OomRecord,
     near_heap: &NearHeapData,
-) -> (v8::OwnedIsolate, Option<Arc<BudgetAllocState>>) {
-    let alloc_state: Option<Arc<BudgetAllocState>> = if hard_memory_mb > 0 {
-        Some(Arc::new(BudgetAllocState {
-            used: AtomicUsize::new(0),
-            budget: hard_memory_mb as usize * 1024 * 1024,
-            handle: OnceLock::new(),
-            reason: Arc::clone(reason),
-        }))
-    } else {
-        None
-    };
+) -> (v8::OwnedIsolate, Arc<BudgetAllocState>) {
+    // Uncapped too: the allocator's collections keep dropped buffers from piling up.
+    let alloc_state = Arc::new(BudgetAllocState::new(hard_memory_mb, reason));
 
     let mut isolate = {
         let params = crate::snapshot::create_params();
@@ -551,20 +798,20 @@ pub(super) fn new_capped_isolate(
         } else {
             params
         };
-        let params = match &alloc_state {
-            Some(state) => {
-                let raw = Arc::into_raw(Arc::clone(state));
-                unsafe {
-                    params.array_buffer_allocator(v8::new_rust_allocator(raw, &BUDGET_ALLOC_VTABLE))
-                }
-            }
-            None => params,
+        let raw = Arc::into_raw(Arc::clone(&alloc_state));
+        // SAFETY: the allocator owns the leaked reference until `budget_alloc_drop`;
+        // `max` lives in that state.
+        let params = unsafe {
+            params.array_buffer_allocator(crate::native::new_budget_allocator(
+                raw,
+                &BUDGET_ALLOC_VTABLE,
+                alloc_state.max.as_ptr(),
+            ))
         };
         v8::Isolate::new(params)
     };
-    if let Some(state) = &alloc_state {
-        state.handle.set(isolate.thread_safe_handle()).ok();
-    }
+    alloc_state.handle.set(isolate.thread_safe_handle()).ok();
+    isolate.set_slot(Arc::clone(&alloc_state));
     // Sent once at creation (workerd does too); in this V8 it starts one
     // memory-reducing incremental marking, and the level does not persist.
     isolate.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
@@ -649,7 +896,7 @@ pub fn create_instance_core(
     let warmup_budget = Arc::new(CpuBudget::new());
     // The instance's watchdog registration, reused by every later call.
     // Warm-up runs under the fixed warm-up target.
-    let guard = InstanceGuard::new(handle.clone(), Arc::clone(&reason));
+    let guard = InstanceGuard::new(handle.clone(), Arc::clone(&reason), &alloc_state);
     guard.set(GuardTarget {
         budget: Arc::clone(&warmup_budget),
         cpu_cap_ms: WARMUP_CPU_MS,
@@ -779,6 +1026,7 @@ pub(super) fn set_soft_line(isolate: &mut v8::Isolate, soft_memory_mb: u32) {
 
 /// The end-of-call reading and whether the call taints. Over the soft line
 /// only by buffers, one collection first: V8 leaves dropped buffers counted.
+/// Remove with our own V8 build (Cloudflare external-memory patch).
 pub(super) fn finish_reading(
     isolate: &mut v8::Isolate,
     read: Option<MemoryReading>,
@@ -789,7 +1037,7 @@ pub(super) fn finish_reading(
     if tainted || read.collected || read.memory <= soft || read.heap > soft {
         return (read, tainted);
     }
-    isolate.low_memory_notification();
+    isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
     // The collection can fire the near-heap callback: a terminate is pending.
     let fired = isolate
         .get_slot::<Arc<ReasonCell>>()
@@ -836,7 +1084,10 @@ mod tests {
     use super::*;
     use crate::testval::TestValue as WireValue;
     use crate::types::HostGlobalDef;
-    use crate::v8::testsupport::{bridge_resp_ok, call_spec, run_code, test_io, value_of};
+    use crate::v8::testsupport::{
+        bridge_resp_err_full, bridge_resp_ok, call_spec, get_default, host_import, run_code,
+        test_io, value_of,
+    };
     use crate::v8::{execute, run_call_on_core, CallOutcome, RunIo};
 
     // ── Memory limits ─────────────────────────────────────────────────────
@@ -1170,7 +1421,7 @@ mod tests {
         let grown = |mb: u32| {
             format!(
                 "{OBJECTS_40}globalThis.grown = \
-                 new ArrayBuffer(1 << 20, {{ maxByteLength: 256 << 20 }})\n\
+                 new ArrayBuffer(1 << 20, {{ maxByteLength: 64 << 20 }})\n\
                  grown.resize({mb} << 20)\n"
             )
         };
@@ -1183,6 +1434,577 @@ mod tests {
     fn an_uncapped_run_holding_large_buffers_passes() {
         let code = "globalThis.big = [new Uint8Array(64 << 20), new Uint8Array(64 << 20)]\n";
         assert!(one_off(code, capped(0)).is_ok());
+    }
+
+    // ── Buffer holes (plan 18.15) ─────────────────────────────────────────
+
+    fn buffer_core(code: &str, hard_memory_mb: u32) -> InstanceCore {
+        init_platform();
+        let prefix = PrefixSpec {
+            code,
+            filename: "<prefix>",
+            globals: &[],
+        };
+        create_instance_core(prefix, &[], hard_memory_mb, crate::v8::OomRunLabel::NONE)
+            .expect("prefix warms up")
+    }
+
+    fn call_fails_for_memory(out: CallOutcome) {
+        assert!(out.tainted);
+        let err = out.result.map(|_| ()).map_err(|f| f.error);
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    /// Used to abort the process: V8's CHECK on a 32 GiB external change. Now
+    /// above the cap: a catchable RangeError, capped (hard line) and uncapped
+    /// (32 GiB - 1).
+    #[test]
+    fn a_40_gib_buffer_is_a_range_error_not_a_crash() {
+        let code = "let r = 'none'\n\
+                    try { globalThis.b = new ArrayBuffer(40 * 1024 ** 3); r = 'ok' }\n\
+                    catch (e) { r = e.name }\n\
+                    export default r";
+        for mb in [128, 0] {
+            let out = run_code(code, "<test>", capped(mb)).expect("runs");
+            assert_eq!(
+                get_default(&out).as_deref(),
+                Some("RangeError"),
+                "memoryMb {mb}"
+            );
+        }
+        let after = run_code("export default 1 + 1", "<test>", Limits::default());
+        assert!(after.is_ok(), "the process keeps serving");
+    }
+
+    /// Above the cap, a length, `maxByteLength` or `transfer()` length throws
+    /// before anything is reserved; the run goes on. Measured before the cap:
+    /// the resizable buffer and `transfer()` got the memory and wrote it.
+    #[test]
+    fn a_buffer_above_the_cap_is_a_catchable_range_error() {
+        let code = "const t = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }\n\
+            export default [\n\
+              t(() => new ArrayBuffer(1 << 30)),\n\
+              t(() => new Uint8Array(new ArrayBuffer(1 << 30, { maxByteLength: 1 << 30 })).fill(1)),\n\
+              t(() => new Uint8Array(new ArrayBuffer(0, { maxByteLength: 1 << 30 })).fill(1)),\n\
+              t(() => new Uint8Array(new ArrayBuffer(0, { maxByteLength: 1 << 20 }).transfer(1 << 30)).fill(1)),\n\
+              t(() => new ArrayBuffer(8).transfer(1 << 30)),\n\
+              t(() => new Uint8Array(new ArrayBuffer(8, { maxByteLength: 1 << 20 })).fill(1)),\n\
+            ].join()";
+        for mb in [32, 128] {
+            let before = crate::rss::process_rss_bytes().unwrap_or(0);
+            let out = run_code(code, "<test>", capped(mb));
+            let grew = crate::rss::process_rss_bytes()
+                .unwrap_or(0)
+                .saturating_sub(before);
+            let out = out.map_err(|f| f.error).expect("runs");
+            assert_eq!(
+                get_default(&out).as_deref(),
+                Some("RangeError,RangeError,RangeError,RangeError,RangeError,ok"),
+                "memoryMb {mb}"
+            );
+            assert!(grew < 512 << 20, "memoryMb {mb}: RSS grew by {grew} bytes");
+        }
+    }
+
+    /// Growth bypasses the allocator; the check while a step runs stops it.
+    #[test]
+    fn a_resizable_buffer_grown_in_one_step_is_stopped() {
+        let mut core = buffer_core(
+            "export function grow() {\n\
+                 globalThis.keep = new Uint8Array(100 << 20)\n\
+                 let ab = new ArrayBuffer(1 << 20, { maxByteLength: 150 << 20 })\n\
+                 ab.resize(150 << 20)\n\
+                 const u = new Uint8Array(ab)\n\
+                 for (let i = 0; i < u.length; i++) u[i] = 1\n\
+                 ab = null\n\
+                 return u.length\n\
+             }",
+            160,
+        );
+        call_fails_for_memory(call_on(&mut core, "grow"));
+    }
+
+    /// The write after a resize never runs: the run ends inside `resize`.
+    /// Proof: the log line right before the write is missing.
+    #[test]
+    fn a_write_after_a_big_resize_is_never_reached() {
+        for write in [
+            "u.fill(1)",
+            "u.copyWithin(1, 0)",
+            "u.set(u.subarray(0, u.length / 2), u.length / 2)",
+        ] {
+            let code = format!(
+                "console.log('start')\n\
+                 globalThis.keep = new Uint8Array(100 << 20)\n\
+                 const ab = new ArrayBuffer(0, {{ maxByteLength: 128 << 20 }})\n\
+                 ab.resize(128 << 20)\n\
+                 const u = new Uint8Array(ab)\n\
+                 console.log('write')\n{write}\n\
+                 export default 1"
+            );
+            let fail = run_code(&code, "<test>", capped(128)).expect_err("fails");
+            assert!(
+                matches!(fail.error, RunError::MemoryLimit),
+                "{write}: got {:?}",
+                fail.error
+            );
+            assert_eq!(fail.stdout, ["start"], "{write}");
+        }
+    }
+
+    /// Pins the wrapper's name, length, source text, attributes, results and
+    /// error texts; bad receivers read `[object Number]` and `#<Object>`.
+    #[test]
+    fn resize_behaves_like_the_original() {
+        let code = "const r = ArrayBuffer.prototype.resize\n\
+            const d = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resize')\n\
+            const err = (f) => { try { f(); return 'none' } catch (e) { return e.constructor.name + ': ' + e.message } }\n\
+            const ab = new ArrayBuffer(8, { maxByteLength: 16 })\n\
+            ab.resize(12)\n\
+            const grown = ab.byteLength\n\
+            ab.resize()\n\
+            const detached = new ArrayBuffer(8, { maxByteLength: 16 }); detached.transfer()\n\
+            export default JSON.stringify([\n\
+              r.name, r.length, String(r), d.writable, d.enumerable, d.configurable,\n\
+              Object.hasOwn(r, 'prototype'), grown, ab.byteLength,\n\
+              err(() => new r()), err(() => r.call(42, 1)), err(() => r.call(undefined, 1)),\n\
+              err(() => new ArrayBuffer(8).resize(4)),\n\
+              err(() => ab.resize(17)), err(() => detached.resize(1)), err(() => ab.resize(-1)),\n\
+            ])";
+        let expected = r#"["resize",1,"function resize() { [native code] }",true,false,true,false,12,0,"TypeError: r is not a constructor","TypeError: Method ArrayBuffer.prototype.resize called on incompatible receiver [object Number]","TypeError: Method ArrayBuffer.prototype.resize called on incompatible receiver #<Object>","TypeError: Method ArrayBuffer.prototype.resize called on incompatible receiver #<ArrayBuffer>","RangeError: ArrayBuffer.prototype.resize: Invalid length parameter","TypeError: Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer","RangeError: ArrayBuffer.prototype.resize: Invalid length parameter"]"#;
+        for mb in [128, 0] {
+            let out = run_code(code, "<test>", capped(mb)).expect("runs");
+            assert_eq!(
+                get_default(&out).as_deref(),
+                Some(expected),
+                "memoryMb {mb}"
+            );
+        }
+    }
+
+    /// Without the flag, V8 aborts on a 40 GiB resize as well. Now the
+    /// `maxByteLength` is above the cap, capped and uncapped.
+    #[test]
+    fn a_40_gib_resizable_buffer_is_a_range_error_not_a_crash() {
+        let code = "let r = 'none'\n\
+                    try {\n\
+                      globalThis.b = new ArrayBuffer(0, { maxByteLength: 40 * 1024 ** 3 })\n\
+                      b.resize(40 * 1024 ** 3); r = 'ok'\n\
+                    } catch (e) { r = e.name }\n\
+                    export default r";
+        for mb in [128, 0] {
+            let out = run_code(code, "<test>", capped(mb)).expect("runs");
+            assert_eq!(
+                get_default(&out).as_deref(),
+                Some("RangeError"),
+                "memoryMb {mb}"
+            );
+        }
+    }
+
+    /// The guest cannot catch its way past a refused buffer.
+    #[test]
+    fn catching_the_refusal_in_a_loop_still_fails_for_memory() {
+        let code = "globalThis.keep = new Uint8Array(20 << 20)\n\
+                    for (;;) { try { new ArrayBuffer(20 << 20) } catch {} }\n";
+        let limits = Limits {
+            cpu_time_ms: 5_000,
+            ..capped(32)
+        };
+        let err = one_off(code, limits);
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    /// Requests that each fit, held: the one that does not fit fails the run.
+    #[test]
+    fn many_buffers_just_under_the_cap_fail_at_the_cap() {
+        let code = "const kept = []\n\
+                    for (;;) kept.push(new Uint8Array((32 << 20) - 1))\n";
+        let err = one_off(code, capped(64));
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+        let code = "const kept = []\n\
+                    for (;;) { try { kept.push(new Uint8Array(4 << 20)) } catch {} }\n";
+        let err = one_off(code, capped(64));
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    /// Small steps, each written, are stopped while the step runs.
+    #[test]
+    fn a_resizable_buffer_grown_in_steps_is_stopped() {
+        let code = "const ab = new ArrayBuffer(0, { maxByteLength: 64 << 20 })\n\
+                    for (let n = 1; ; n++) {\n\
+                        ab.resize(n << 20)\n\
+                        new Uint8Array(ab, (n - 1) << 20).fill(1)\n\
+                    }\n";
+        let limits = Limits {
+            cpu_time_ms: 10_000,
+            ..capped(64)
+        };
+        let err = one_off(code, limits);
+        assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
+    }
+
+    /// `value` sent on the three host-to-sandbox paths at memoryMb 32:
+    /// (call argument, bridge return, data global), each as (error, tainted);
+    /// only the call argument reports taint, the other two are always false.
+    fn host_value_outcomes(value: &WireValue) -> [(Result<(), RunError>, bool); 3] {
+        let mut core = buffer_core("export function f(u) { return 1 }", 32);
+        let out = run_call_on_core(
+            &mut core,
+            &[],
+            capped(32),
+            &[],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            &call_spec("f", std::slice::from_ref(value)),
+        );
+        let arg = (out.result.map(|_| ()).map_err(|f| f.error), out.tainted);
+        let sent = value.clone();
+        let (result, responder) = crate::v8::testsupport::run_with_bridge(
+            "export default (await host(), 1)",
+            "host",
+            capped(32),
+            move |h| h.send(bridge_resp_ok(0, &sent)),
+        );
+        responder.join().unwrap();
+        let bridge = (result.map(|_| ()).map_err(|f| f.error), false);
+        let global = HostGlobalDef::Data {
+            name: "data".to_string(),
+            blob: crate::testval::to_blob(value),
+            enumerable: false,
+        };
+        let result = execute(
+            "export default typeof data",
+            None,
+            capped(32),
+            &[global],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            None,
+        );
+        let data = (result.map(|_| ()).map_err(|f| f.error), false);
+        [arg, bridge, data]
+    }
+
+    /// A host buffer above the cap fails the run for memory, as before the
+    /// cap; the call is tainted. Other bad blobs stay `Internal`.
+    #[test]
+    fn a_host_buffer_over_the_cap_is_a_memory_limit() {
+        let outcomes = host_value_outcomes(&WireValue::Bytes(vec![1; 40 << 20]));
+        for (path, (err, _)) in ["argument", "bridge", "data global"].iter().zip(&outcomes) {
+            assert!(
+                matches!(err, Err(RunError::MemoryLimit)),
+                "{path}: got {err:?}"
+            );
+        }
+        assert!(outcomes[0].1, "the call is tainted");
+        // Cut inside the buffer's bytes, a blob this size is still Internal.
+        let mut blob = crate::testval::to_blob(&WireValue::Bytes(vec![1; 40 << 20]));
+        blob.truncate(blob.len() - (1 << 20));
+        let global = HostGlobalDef::Data {
+            name: "data".to_string(),
+            blob,
+            enumerable: false,
+        };
+        let err = execute(
+            "export default typeof data",
+            None,
+            capped(32),
+            &[global],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            None,
+        )
+        .map(|_| ())
+        .map_err(|f| f.error);
+        assert!(
+            matches!(err, Err(RunError::Internal(_))),
+            "corrupt: got {err:?}"
+        );
+    }
+
+    /// The host-value paths that skip web types: bridge error fields and host
+    /// module data leaves.
+    #[test]
+    fn a_host_buffer_over_the_cap_in_fields_or_a_module_is_a_memory_limit() {
+        let big = WireValue::Object(vec![("b".to_string(), WireValue::Bytes(vec![1; 40 << 20]))]);
+        let big_fields = big.clone();
+        let (result, responder) = crate::v8::testsupport::run_with_bridge(
+            "try { await host() } catch {}\nexport default 1",
+            "host",
+            capped(32),
+            move |h| h.send(bridge_resp_err_full(0, "Error", "no", Some(&big_fields))),
+        );
+        responder.join().unwrap();
+        let err = result.map(|_| ()).map_err(|f| f.error);
+        assert!(
+            matches!(err, Err(RunError::MemoryLimit)),
+            "fields: got {err:?}"
+        );
+
+        let leaf = crate::types::HostModuleNode::Data(crate::testval::to_blob(&big));
+        let imports = [host_import("conf:big", vec![("b", leaf)])];
+        let code = "import { b } from 'conf:big'\nexport default 1";
+        let err = execute(
+            code,
+            None,
+            capped(32),
+            &[],
+            &imports,
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            None,
+        )
+        .map(|_| ())
+        .map_err(|f| f.error);
+        assert!(
+            matches!(err, Err(RunError::MemoryLimit)),
+            "one-off module: got {err:?}"
+        );
+        init_platform();
+        let prefix = PrefixSpec {
+            code,
+            filename: "<prefix>",
+            globals: &[],
+        };
+        let err = create_instance_core(prefix, &imports, 32, crate::v8::OomRunLabel::NONE)
+            .map(|_| ())
+            .map_err(|f| f.error);
+        assert!(
+            matches!(err, Err(RunError::MemoryLimit)),
+            "prefix module: got {err:?}"
+        );
+    }
+
+    /// Guest JS that rehydration runs (here `Object.defineProperty`, patched
+    /// by an earlier call) must see the normal cap, not the lifted one.
+    #[test]
+    fn rehydrating_a_host_value_runs_with_the_cap_in_force() {
+        let mut core = buffer_core(
+            "let r = 'not run'\n\
+             export function patch() {\n\
+                 const orig = Object.defineProperty\n\
+                 Object.defineProperty = function (...a) {\n\
+                     if (r === 'not run') {\n\
+                         try { new ArrayBuffer(0, { maxByteLength: 1 << 30 }); r = 'ok' }\n\
+                         catch (e) { r = e.name }\n\
+                     }\n\
+                     return orig.apply(this, a)\n\
+                 }\n\
+                 return 1\n\
+             }\n\
+             export function probe(res) { return [r, res instanceof Response] }",
+            32,
+        );
+        let key =
+            crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
+        crate::webcodec::set_thread_brand_key(key.clone());
+        assert!(!call_on(&mut core, "patch").tainted);
+        let streamed = WireValue::Object(vec![
+            (key, WireValue::Number(crate::webcodec::TAG_RESPONSE as f64)),
+            ("status".to_string(), WireValue::Number(200.0)),
+            ("statusText".to_string(), WireValue::String(String::new())),
+            ("headers".to_string(), WireValue::Array(Vec::new())),
+            ("body".to_string(), WireValue::Null),
+            ("bodyStream".to_string(), WireValue::Number(1.0)),
+        ]);
+        let out = run_call_on_core(
+            &mut core,
+            &[],
+            capped(32),
+            &[],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            &call_spec("probe", &[streamed]),
+        );
+        let exports = out.result.map_err(|f| f.error).expect("probe runs").exports;
+        assert_eq!(
+            crate::testval::from_blob(&exports),
+            WireValue::Array(vec![
+                WireValue::String("RangeError".to_string()),
+                WireValue::Bool(true)
+            ])
+        );
+    }
+
+    /// After a host value was read, fitting or refused, the cap is back.
+    #[test]
+    fn the_cap_is_back_after_a_host_value_was_read() {
+        let mut core = buffer_core(
+            "export function f(u) { return 1 }\n\
+             export function big() {\n\
+                 try { new Uint8Array(64 << 20); return 'ok' } catch (e) { return e.name }\n\
+             }",
+            32,
+        );
+        for bytes in [1 << 20, 40 << 20] {
+            run_call_on_core(
+                &mut core,
+                &[],
+                capped(32),
+                &[],
+                &[],
+                RunIo::None,
+                Arc::new(AtomicU32::new(0)),
+                &call_spec("f", &[WireValue::Bytes(vec![1; bytes])]),
+            );
+            let out = run_call_on_core(
+                &mut core,
+                &[],
+                capped(32),
+                &[],
+                &[],
+                RunIo::None,
+                Arc::new(AtomicU32::new(0)),
+                &call_spec("big", &[]),
+            );
+            let exports = out.result.map_err(|f| f.error).expect("big runs").exports;
+            assert_eq!(
+                crate::testval::from_blob(&exports),
+                WireValue::String("RangeError".to_string()),
+                "after a {bytes}-byte host value"
+            );
+        }
+    }
+
+    /// A buffer refused once, then taken after V8 collected, is not a memory
+    /// failure: a later corrupt byte still reads as Internal.
+    #[test]
+    fn a_refusal_that_a_collect_cured_does_not_mark_a_later_failure() {
+        let mut core = buffer_core(
+            "export function garbage() { new Uint8Array(24 << 20).fill(1); return 1 }\n\
+             export function f(...a) { return 1 }",
+            32,
+        );
+        assert!(!call_on(&mut core, "garbage").tainted);
+        let mut args_blob = crate::testval::to_blob(&WireValue::Array(vec![
+            WireValue::Bytes(vec![1; 16 << 20]),
+            WireValue::String("x".repeat(1000)),
+        ]));
+        args_blob.truncate(args_blob.len() - 500);
+        let out = run_call_on_core(
+            &mut core,
+            &[],
+            capped(32),
+            &[],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            &crate::types::CallSpec {
+                export_path: "f".to_string(),
+                args_blob,
+            },
+        );
+        let err = out.result.map(|_| ()).map_err(|f| f.error);
+        assert!(matches!(err, Err(RunError::Internal(_))), "got {err:?}");
+    }
+
+    /// Dropped buffers do not pile up across warm calls, and the interrupt
+    /// state settles.
+    #[test]
+    fn buffer_churn_across_warm_calls_does_not_leak() {
+        let mut core = buffer_core(
+            "export function churn() {\n\
+                 for (let i = 0; i < 20; i++) new Uint8Array(8 << 20).fill(i)\n\
+                 return 1\n\
+             }\n\
+             export function idle() { let x = 0; for (let i = 0; i < 1e5; i++) x += i; return x }",
+            64,
+        );
+        for i in 0..100 {
+            let out = call_on(&mut core, "churn");
+            assert!(!out.tainted, "call {i} failed: {:?}", out.result.err());
+            assert!(out.memory_bytes <= 64 << 20, "{}", out.memory_bytes);
+        }
+        core.isolate.low_memory_notification();
+        let state = Arc::clone(&core.alloc_state);
+        assert!(state.used.load(Ordering::Relaxed) <= 8 << 20);
+        // A call without buffers lets any queued interrupt run.
+        assert!(!call_on(&mut core, "idle").tainted);
+        assert!(!state.pending.load(Ordering::SeqCst));
+        assert_eq!(state.work.load(Ordering::SeqCst), 0);
+    }
+
+    /// An interrupt queued when the isolate dies never runs; the watchdog's
+    /// entries for a dropped instance go stale.
+    #[test]
+    fn teardown_with_a_pending_interrupt_and_a_ticking_watchdog() {
+        for _ in 0..20 {
+            let mut core = buffer_core(
+                "export function spin() { const b = new Uint8Array(8 << 20); for (;;) b[0]++ }",
+                64,
+            );
+            core.alloc_state.request(WORK_CHECK | WORK_COLLECT);
+            let limits = Limits {
+                cpu_time_ms: 30,
+                ..capped(64)
+            };
+            let out = run_call_on_core(
+                &mut core,
+                &[],
+                limits,
+                &[],
+                &[],
+                RunIo::None,
+                Arc::new(AtomicU32::new(0)),
+                &call_spec("spin", &[]),
+            );
+            assert!(out.tainted);
+            core.alloc_state.request(WORK_CHECK | WORK_COLLECT);
+            drop(core);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(run_code("export default 1", "<test>", Limits::default()).is_ok());
+    }
+
+    /// Without synchronous buffer sweeping, V8's retries after a refusal missed
+    /// the frees: up to 28 of 40 failed on Linux under load.
+    #[test]
+    fn fresh_instances_churning_buffers_never_fail_on_garbage() {
+        let failed = (0..40)
+            .filter(|_| {
+                let mut core = buffer_core(
+                    "export function churn() {\n\
+                         for (let i = 0; i < 10; i++) new Uint8Array(8 << 20).fill(i)\n\
+                         return 1\n\
+                     }",
+                    48,
+                );
+                (0..10).any(|_| call_on(&mut core, "churn").tainted)
+            })
+            .count();
+        assert_eq!(failed, 0, "instances failed on garbage");
+    }
+
+    #[test]
+    fn many_isolates_churning_buffers_in_parallel() {
+        init_platform();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let code = "for (let i = 0; i < 40; i++) new Uint8Array(8 << 20).fill(i)\n";
+                    let one = one_off(code, capped(if t % 2 == 0 { 64 } else { 0 }));
+                    let mut core = buffer_core(
+                        "export function churn() {\n\
+                             for (let i = 0; i < 10; i++) new Uint8Array(8 << 20).fill(i)\n\
+                             return 1\n\
+                         }",
+                        48,
+                    );
+                    let warm = (0..10).all(|_| !call_on(&mut core, "churn").tainted);
+                    (one, warm)
+                })
+            })
+            .collect();
+        for t in threads {
+            let (one, warm) = t.join().unwrap();
+            assert!(one.is_ok(), "{one:?}");
+            assert!(warm, "a warm instance failed on garbage");
+        }
     }
 
     #[test]

@@ -181,22 +181,22 @@ pub fn serialize_value(
     Err(message)
 }
 
-/// Read one V8 value back from a blob, materialising any host types the host
-/// sent as stamped descriptors.
+/// Materialise any host types the host sent as stamped descriptors in
+/// `value`, just read from `bytes`. Runs JS (the web runtime's constructors).
 ///
 /// Use this on host → sandbox legs (data globals, bridge responses, call
-/// args). Ordinary `deserialize_value` is for everything else and never walks.
+/// args), through `v8::isolate::deserialize_host_value`.
 ///
 /// Only descriptors carrying this session's brand key rehydrate (the key is
 /// installed per thread from the handshake token — `webcodec`); anything else,
 /// including data that merely looks branded, passes through as plain data.
 /// The walk is guarded by a byte scan for the session key, so a payload with
 /// no stamped descriptors pays only that scan.
-pub fn deserialize_value_with_web_types<'s>(
+pub fn rehydrate_web_types<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     bytes: &[u8],
+    value: v8::Local<'s, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let value = deserialize_value(scope, bytes)?;
     let Some(brand_key) = webcodec::thread_brand_key() else {
         return Some(value);
     };
@@ -692,7 +692,8 @@ mod tests {
         let value = eval(scope, &format!("({{ '{key}': 1, headers: ['x-a','1'] }})"));
         let bytes = serialize_value(scope, value).expect("serialize");
 
-        let plain = deserialize_value_with_web_types(scope, &bytes).expect("deserialize");
+        let plain = deserialize_value(scope, &bytes).expect("deserialize");
+        let plain = rehydrate_web_types(scope, &bytes, plain).expect("rehydrate");
         let global = scope.get_current_context().global(scope);
         let name = v8::String::new(scope, "__rt").unwrap();
         global.set(scope, name.into(), plain);
@@ -700,7 +701,8 @@ mod tests {
         assert_eq!(probe.to_rust_string_lossy(scope), "false");
 
         webcodec::set_thread_brand_key(key);
-        let instance = deserialize_value_with_web_types(scope, &bytes).expect("deserialize");
+        let instance = deserialize_value(scope, &bytes).expect("deserialize");
+        let instance = rehydrate_web_types(scope, &bytes, instance).expect("rehydrate");
         global.set(scope, name.into(), instance);
         let probe = eval(
             scope,

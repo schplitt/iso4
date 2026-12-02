@@ -20,8 +20,8 @@ pub use instance::{completion_message, finish_job, finish_run, send_completion, 
 #[cfg(test)]
 pub(crate) use isolate::idle_settle_after;
 pub(crate) use isolate::{
-    cores_option, elapsed_ms, init_platform_with, set_cores, set_idle_settle_secs, LogBuffers,
-    ReasonCell, TerminationReason, WARMUP_CPU_MS, WARMUP_WALL_MS,
+    cores_option, elapsed_ms, init_platform_with, install_resize_check, resize_callback, set_cores,
+    set_idle_settle_secs, LogBuffers, ReasonCell, TerminationReason, WARMUP_CPU_MS, WARMUP_WALL_MS,
 };
 pub use isolate::{
     create_instance_core, init_platform, CpuBudget, InstanceCore, Limits, PrefixSpec,
