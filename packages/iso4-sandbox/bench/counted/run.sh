@@ -11,6 +11,7 @@ pnpm --dir "$ROOT/packages/iso4-sandbox" build
 
 docker run --rm -v "$ROOT":/src -w /src \
   -v iso4-counted-cargo-target:/cargo-target \
+  -e ISO4_VERSION="$(node -p "require('$ROOT/packages/iso4-sandbox/package.json').version")" \
   -v iso4-counted-cargo-registry:/usr/local/cargo/registry \
   -e CARGO_TARGET_DIR=/cargo-target \
   "$IMAGE" sh -euc 'node scripts/prepare-v8.ts && cargo build --release --manifest-path crates/Cargo.toml --package iso4-server'

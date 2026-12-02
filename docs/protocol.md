@@ -50,9 +50,9 @@ Frame readers MUST reject:
 EOF before the first byte of a frame is not a framing error, but a host
 that closes in order sends `Close` first (§6).
 
-Current protocol version: **`1`**. There is no compatibility handling: both
-sides must speak exactly this version, and the handshake hard-fails otherwise
-(§8).
+The wire is versioned by the npm package version (§8). There is no
+compatibility handling: both sides must carry exactly the same version, and
+the handshake hard-fails otherwise.
 
 ---
 
@@ -530,12 +530,21 @@ it. Additive fields go in `extras` and need no tag at all.
 
 `AuthenticatePayload` (TS → Rust, MUST be the first frame on every connection):
 
-| Field             | Encoding                 | Notes                                             |
-| ----------------- | ------------------------ | ------------------------------------------------- |
-| `protocolVersion` | `u16`                    | Must equal the runtime's `PROTOCOL_VERSION`.      |
-| `role`            | `u8`                     | `0 = node`, `1 = supervisor` — see below.         |
-| `probe`           | `u32 byteLength` + bytes | A serialized `null` — see below.                  |
-| `descriptorToken` | `u32 byteLength` + bytes | Exactly **16 random bytes** — see below (§4.4.6). |
+| Field             | Encoding                 | Notes                                                                                          |
+| ----------------- | ------------------------ | ---------------------------------------------------------------------------------------------- |
+| `version`         | `String`                 | The host's npm package version; must equal the runtime's.                                      |
+| `role`            | `u8`                     | `0 = node`, `1 = supervisor` — see below.                                                      |
+| `incarnation`     | `Optional<u64>`          | Read for the supervisor fence; ignored with role `node`. Node always sends absent — see below. |
+| `probe`           | `u32 byteLength` + bytes | A serialized `null` — see below.                                                               |
+| `descriptorToken` | `u32 byteLength` + bytes | Exactly **16 random bytes** — see below (§4.4.6).                                              |
+
+**The version is the frozen front.** It never moves; new fields go behind
+it. The runtime reads it alone first, so a peer of another version gets a
+`Hello` with status `1` even when the rest of its payload has another layout.
+The runtime's `Hello` starts with `status` and then its own `version`, also
+frozen. Both sides carry the npm version of `@iso4/sandbox`:
+`scripts/build-native.ts` hands it to cargo as `ISO4_VERSION`, and a binary
+built without it carries `0.0.0-dev`.
 
 The payload ends with the token; a wrong-size token, a `role` other than 0 or
 1, and trailing bytes are rejected as malformed. There is no auth token —
@@ -546,8 +555,15 @@ directory the host creates it in, which the kernel checks on every
 **The role.** The runtime believes the role as sent; the socket directory
 stays the only access control. Node always sends `0`. A `supervisor` peer
 skips only the V8 probe comparison below: its `probe` is still parsed and may
-hold any bytes, and the protocol version check and everything else apply as
+hold any bytes, and the version check and everything else apply as
 for `node`. The runtime's `Hello` to a supervisor still carries its own probe.
+
+**The incarnation fence.** The runtime remembers the highest `incarnation` it
+accepted from a supervisor. A supervisor with a lower one gets a `Hello` with
+status `3` and the connection closes. An equal or higher one is accepted;
+a higher one also closes every open supervisor connection that authenticated
+with a lower one. A supervisor without an `incarnation` takes no part in the
+fence. `node` connections are never fenced.
 
 **The descriptor token** is not an authentication secret; it authenticates
 **data**, not peers. The host draws 16 random bytes once per sandbox and sends
@@ -562,7 +578,8 @@ and all, before a value is handed to guest JS.
 
 | Field     | Encoding                 | Notes                                                                                           |
 | --------- | ------------------------ | ----------------------------------------------------------------------------------------------- |
-| `status`  | `u8`                     | `0 = ok`, `1 = protocol version mismatch`, `2 = V8 format mismatch`.                            |
+| `status`  | `u8`                     | `0 = ok`, `1 = version mismatch`, `2 = V8 format mismatch`, `3 = stale incarnation`.            |
+| `version` | `String`                 | The runtime's npm package version.                                                              |
 | `childId` | `u64`                    | The runtime's `--id`.                                                                           |
 | `kind`    | `u8`                     | The runtime's `--kind`: `0 = none` (flag absent), `1 = prefix`, `2 = oneoff`, `3 = quarantine`. |
 | `key`     | `Optional<String>`       | The runtime's `--key`; absent without it.                                                       |
@@ -581,7 +598,7 @@ rejects trailing bytes after `message`.
 **The `Authenticate` frame is read on its own terms.** It arrives from a peer
 that has shown nothing yet, so it does not get the frame ceiling the rest of
 the connection uses (§2): the runtime caps it at **4 KiB**, which is ample for
-a `u16`, a role byte and a short probe, and it MUST arrive complete within **2
+a version string, a role byte and a short probe, and it MUST arrive complete within **2
 seconds** of the connection being accepted. The deadline covers the frame as a
 whole rather than each read within it, so a peer that sends its bytes slowly is
 bounded by the same budget as one that sends nothing. Both are enforced only
@@ -612,7 +629,7 @@ negotiation and no fallback codec:
 1. The runtime computes its own probe once at process start, in a throwaway
    isolate. At handshake time the check is a byte comparison — no isolate
    plumbing reaches the session layer, and no per-connection V8 work happens.
-2. On a protocol-version or format-version mismatch the runtime sends a
+2. On a version or format-version mismatch the runtime sends a
    `Hello` carrying the error status and an actionable message, then closes.
    (On a **malformed payload**, an unknown role included, it logs one line
    and closes without a `Hello` — that peer is not speaking this protocol at
@@ -620,7 +637,9 @@ negotiation and no fallback codec:
 3. The host awaits the `Hello`, and empirically `v8.deserialize`s the
    runtime's probe rather than trusting the version byte alone. Any failure
    rejects `createSandbox()` with a typed error naming the remedy: update
-   `@iso4/sandbox` and `@iso4/v8-*` together (§8).
+   `@iso4/sandbox` and `@iso4/v8-*` together (§8). On status `1` the host
+   reads only `status` and `version` and throws `ERR_VERSION_MISMATCH`,
+   naming both versions.
 
 Cost: one small frame each way, once per connection at `createSandbox()`
 time. Never per run, never per value.
@@ -1460,6 +1479,7 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, or a frame with no place in the run protocol, so the two sides lost frame alignment. The displaced run never reached an isolate: telemetry is zero rather than partial, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                                                                                                               |
 | `ERR_CAPACITY_MEMORY`                 | The memory admission refused the run: it needed a NEW isolate and measured global container memory plus the run's own hard line (band included) would cross the admission line (90% of container limit − host reserve) — or the run is uncapped (`memoryMb: 0`) while usage is at/above the budget. Nothing ran, telemetry is zero; retry when memory frees. Reuse of an existing warm instance is never refused for capacity.                                                                                                                                                                                                                                                                   |
 | `ERR_QUEUE_FULL`                      | **Host-detected, never sent by the runtime.** The run was shed at the host's `maxQueuedRuns` bound — that many callers were already waiting for a run slot. Never reached the runtime; telemetry is zero.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `ERR_VERSION_MISMATCH`                | **Host-detected, never a run result.** The runtime answered `Authenticate` with `Hello` status `1`: it carries another package version (§5.1, §8). The host throws an `Error` with this `code` (name `Iso4HandshakeError`) from `createSandbox()`, naming both versions. Install `@iso4/sandbox` and `@iso4/v8-*` at the same version.                                                                                                                                                                                                                                                                                                                                                           |
 | `ERR_INTERNAL`                        | Runtime bug or unexpected host/runtime failure; also answers a call that reached an instance whose thread had already exited, and a `Run` or `Precompile` whose key does not match the runtime's `--key` (§5.2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 ---
@@ -1468,11 +1488,12 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 
 Two independent versions are checked at handshake time (§5.1), both fatal:
 
-1. **The iso4 protocol version** — the `u16` in the `Authenticate` frame.
-   Bump it whenever the frame envelope, message tables, or payload layouts
-   change incompatibly. Before 1.0 the version stays `1`, because
-   `@iso4/sandbox` and the `@iso4/v8-*` binaries are released together as a
-   fixed group.
+1. **The package version** — the `String` at the front of `Authenticate`
+   and, behind the status, of `Hello`. It is the npm version of
+   `@iso4/sandbox`, baked into the binary at build time; the two must be
+   equal. `@iso4/sandbox` pins its `@iso4/v8-*` packages to the exact same
+   version, and they are released together as a fixed group, so any wire
+   change ships under a new version with no separate number to bump.
 2. **The V8 serialization format version** — carried in each side's probe.
    Not ours to bump: V8 changes it, and neither Node nor rusty_v8 lets an
    embedder pin what it writes — the runtime instead relabels its emitted

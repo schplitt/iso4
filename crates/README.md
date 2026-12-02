@@ -46,6 +46,9 @@ Plain `cargo` works too once `pnpm prepare:v8` has run:
 cargo build --manifest-path crates/Cargo.toml --package iso4-server
 ```
 
+Such a binary carries version `0.0.0-dev`, which `@iso4/sandbox` refuses.
+For one Node connects to, use `pnpm build:native:dev` or set `ISO4_VERSION`.
+
 The first build downloads a prebuilt `librusty_v8.a` (about 100 MB). On
 Linux, `core/build.rs` needs `clang++` to compile `clock_platform.cc` and
 `oom_handler.cc` against the vendored V8 headers.

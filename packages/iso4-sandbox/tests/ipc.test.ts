@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import {
   FrameReader,
-  PROTOCOL_VERSION,
+  VERSION,
   RustToTsMessageTypes,
   TsToRustMessageTypes,
   decodeAuthenticatePayload,
@@ -22,6 +22,7 @@ import {
   decodeHelloPayload,
   encodeBridgeResponsePayload,
   encodeHelloPayload,
+  decodeHelloFront,
   HelloStatus,
   PeerRole,
 } from '../src/ipc'
@@ -238,17 +239,17 @@ describe('buffered frame reader', () => {
 describe('Authenticate payload', () => {
   const descriptorToken = new Uint8Array(16).fill(0xAB)
 
-  test('auth payload roundtrip preserves protocol version, probe and token', () => {
+  test('auth payload roundtrip preserves version, probe and token', () => {
     const probe = serializationProbe()
     const payload = encodeAuthenticatePayload({
-      protocolVersion: PROTOCOL_VERSION,
+      version: VERSION,
       role: PeerRole.Node,
       probe,
       descriptorToken,
     })
     const auth = decodeAuthenticatePayload(payload)
 
-    expect(auth.protocolVersion).toBe(PROTOCOL_VERSION)
+    expect(auth.version).toBe(VERSION)
     expect(auth.role).toBe(PeerRole.Node)
     expect(Buffer.from(auth.probe)).toEqual(probe)
     expect(Buffer.from(auth.descriptorToken)).toEqual(Buffer.from(descriptorToken))
@@ -256,7 +257,7 @@ describe('Authenticate payload', () => {
 
   test('auth payload rejects a wrong-size descriptor token', () => {
     expect(() => encodeAuthenticatePayload({
-      protocolVersion: PROTOCOL_VERSION,
+      version: VERSION,
       role: PeerRole.Node,
       probe: serializationProbe(),
       descriptorToken: new Uint8Array(8),
@@ -277,33 +278,36 @@ describe('Authenticate payload', () => {
   })
 
   test('auth payload rejects a probe length past the end', () => {
-    const payload = Buffer.from([0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x63, 0xFF])
+    // version "1", role node, no incarnation, probe length 99, one byte.
+    const payload = Buffer.from([0, 0, 0, 1, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x63, 0xFF])
     expect(() => decodeAuthenticatePayload(payload)).toThrow(
       /Authenticate payload truncated/,
     )
   })
 
-  test('the role byte sits right after the version', () => {
+  test('the role byte sits right after the version, then an absent incarnation', () => {
     const payload = encodeAuthenticatePayload({
-      protocolVersion: PROTOCOL_VERSION,
+      version: '1.2.3-next.4',
       role: PeerRole.Supervisor,
       probe: serializationProbe(),
       descriptorToken,
     })
-    expect(payload.readUInt16BE(0)).toBe(PROTOCOL_VERSION)
-    expect(payload[2]).toBe(1)
-    expect(payload.readUInt32BE(3)).toBe(serializationProbe().byteLength)
+    expect(payload.readUInt32BE(0)).toBe(12)
+    expect(payload.subarray(4, 16).toString()).toBe('1.2.3-next.4')
+    expect(payload[16]).toBe(1)
+    expect(payload[17]).toBe(0) // incarnation absent
+    expect(payload.readUInt32BE(18)).toBe(serializationProbe().byteLength)
     expect(decodeAuthenticatePayload(payload).role).toBe(PeerRole.Supervisor)
   })
 
   test('auth payload rejects an unknown role', () => {
     const payload = encodeAuthenticatePayload({
-      protocolVersion: PROTOCOL_VERSION,
+      version: VERSION,
       role: PeerRole.Node,
       probe: serializationProbe(),
       descriptorToken,
     })
-    payload[2] = 2
+    payload[4 + VERSION.length] = 2
     expect(() => decodeAuthenticatePayload(payload)).toThrow(/unknown peer role 2/)
   })
 })
@@ -314,6 +318,7 @@ describe('Hello payload', () => {
     const hello = decodeHelloPayload(
       encodeHelloPayload({
         status: HelloStatus.V8FormatMismatch,
+        version: '1.2.3',
         childId: 2n ** 64n - 1n,
         kind: 3,
         key: 'tenant-a',
@@ -322,6 +327,7 @@ describe('Hello payload', () => {
       }),
     )
     expect(hello.status).toBe(HelloStatus.V8FormatMismatch)
+    expect(hello.version).toBe('1.2.3')
     expect(hello.childId).toBe(2n ** 64n - 1n)
     expect(hello.kind).toBe(3)
     expect(hello.key).toBe('tenant-a')
@@ -331,7 +337,7 @@ describe('Hello payload', () => {
 
   test('an accepting Hello carries an empty message', () => {
     const hello = decodeHelloPayload(
-      encodeHelloPayload({ status: HelloStatus.Ok, childId: 1n, kind: 0, probe: serializationProbe(), message: '' }),
+      encodeHelloPayload({ status: HelloStatus.Ok, version: VERSION, childId: 1n, kind: 0, probe: serializationProbe(), message: '' }),
     )
     expect(hello.status).toBe(HelloStatus.Ok)
     expect(hello.message).toBe('')
@@ -341,6 +347,8 @@ describe('Hello payload', () => {
     const probe = serializationProbe()
     const bytes = Buffer.concat([
       Buffer.from([0x00]), // status ok
+      Buffer.from([0, 0, 0, 5]), // version
+      Buffer.from('1.2.3'),
       Buffer.from([0, 0, 0, 0, 0, 0, 0, 7]), // childId
       Buffer.from([0x01]), // kind prefix
       Buffer.from([0x00]), // key absent
@@ -349,6 +357,7 @@ describe('Hello payload', () => {
       Buffer.from([0, 0, 0, 0]), // empty message
     ])
     const hello = decodeHelloPayload(bytes)
+    expect(hello.version).toBe('1.2.3')
     expect(hello.childId).toBe(7n)
     expect(hello.kind).toBe(1)
     expect('key' in hello).toBe(false)
@@ -357,14 +366,28 @@ describe('Hello payload', () => {
   })
 
   test('rejects trailing bytes', () => {
-    const bytes = encodeHelloPayload({ status: HelloStatus.Ok, childId: 1n, kind: 0, probe: serializationProbe(), message: '' })
+    const bytes = encodeHelloPayload({ status: HelloStatus.Ok, version: VERSION, childId: 1n, kind: 0, probe: serializationProbe(), message: '' })
     expect(() => decodeHelloPayload(Buffer.concat([bytes, Buffer.from([0])]))).toThrow(/trailing bytes/)
   })
 
   test('rejects a truncated payload', () => {
     expect(() => decodeHelloPayload(Buffer.from([0x00, 0x00]))).toThrow(
-      /payload too short for Hello/,
+      /unexpected end of payload/,
     )
+  })
+
+  test('the front decodes alone, whatever follows it', () => {
+    const bytes = Buffer.concat([
+      Buffer.from([HelloStatus.VersionMismatch, 0, 0, 0, 5]),
+      Buffer.from('9.9.9'),
+      Buffer.from([0xEE]),
+    ])
+    expect(decodeHelloFront(bytes)).toEqual({ status: HelloStatus.VersionMismatch, version: '9.9.9' })
+    expect(() => decodeHelloPayload(bytes)).toThrow()
+  })
+
+  test('status values match the runtime', () => {
+    expect(HelloStatus).toEqual({ Ok: 0, VersionMismatch: 1, V8FormatMismatch: 2, StaleIncarnation: 3 })
   })
 })
 
