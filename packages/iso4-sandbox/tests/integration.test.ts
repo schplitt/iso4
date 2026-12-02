@@ -344,8 +344,7 @@ describe('prepare + prefix.call()', () => {
     })
     const results = await Promise.all(
       [1, 2, 3, 4, 5].map((n) =>
-        prefix.call({ export: 'default', args: [n] }),
-      ),
+        prefix.call({ export: 'default', args: [n] })),
     )
     for (const [i, result] of results.entries()) {
       expect(result.ok).toBe(true)
@@ -521,8 +520,7 @@ describe('fetch bridge — real HTTP server (Phase 4)', () => {
   afterAll(async () => {
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err != null ? reject(err) : resolve()))
-    },
-    )
+    })
   })
 
   test('fetch values from server, sum with for-loop, verify against main thread', async () => {
@@ -1563,7 +1561,7 @@ describe('imports failure paths', () => {
       imports: {
         'host:tools': {
           // Override the inferred return type so TS lets us return a function.
-          broken: ((() => () => 1) as unknown as (...args: unknown[]) => unknown),
+          broken: (() => () => 1) as unknown as (...args: unknown[]) => unknown,
         },
       },
     })

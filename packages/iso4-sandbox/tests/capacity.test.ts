@@ -376,8 +376,7 @@ describe('per-workload heap caps (#77)', () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await expect(async () =>
-      prefix.call({ export: 'bump', limits: { memoryMb: 64 } as never }),
-    ).rejects.toThrow(/prepare\(\{ memoryMb \}\)/)
+      prefix.call({ export: 'bump', limits: { memoryMb: 64 } as never })).rejects.toThrow(/prepare\(\{ memoryMb \}\)/)
     await expect(sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER, memoryMb: 1.5 })).rejects.toThrow(/memoryMb/)
     await expect(sandbox.run({ code: '1', limits: { memoryMb: -1 } })).rejects.toThrow(/memoryMb/)
   })
