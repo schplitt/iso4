@@ -1502,9 +1502,13 @@ arrival-weighted mean, so the busiest decides most of the number; a mixed
 workload therefore lands between what its halves would each ask for, which
 is a known compromise (#142).
 
-**Recomputed every 32 completions, not on a timer.** New information *is* a
-completed run, so the number tracks fast under load and costs nothing idle,
-where a stale figure cannot hurt because nothing is arriving to spend it.
+**Recomputed after completions 1, 2, 4, 8 and 16, then every 32, not on a
+timer.** New information *is* a completed run, so the number tracks fast under
+load and costs nothing idle, where a stale figure cannot hurt because nothing
+is arriving to spend it. The early recomputes let a fresh runtime leave its
+cold-start value within a few runs; before completion 32 one recompute may
+grow the number to at most 50x the larger of the current number and the core
+count, while shrinking is never capped.
 
 **The runtime grants, the host enforces.** Every `Result` frame carries the
 current number, so the host is at most one run behind for four bytes on a

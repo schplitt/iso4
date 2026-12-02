@@ -491,10 +491,23 @@ impl PrefixDemand {
 /// arrival EWMA does not decay, so it would hold a share forever.
 const DEMAND_STALE_AFTER: Duration = Duration::from_secs(30);
 
-/// Completed runs between recomputations. A counter, not a timer: new
-/// information IS a completed run, so the allowance tracks fast under load
-/// and costs nothing idle.
+/// Completed runs between recomputations, after early ones at 1, 2, 4, 8
+/// and 16. A counter, not a timer: new information IS a completed run.
 const RECOMPUTE_EVERY: u32 = 32;
+
+/// Before completion [`RECOMPUTE_EVERY`], one recompute grows the allowance
+/// at most this many times over; shrinking is never capped.
+const EARLY_GROWTH_CAP: u32 = 50;
+
+/// The allowance a recompute may set: `target`, with early growth capped
+/// over the larger of `in_force` and `cores`.
+fn early_capped(target: u32, in_force: u32, cores: usize, completions: u32) -> u32 {
+    if completions >= RECOMPUTE_EVERY {
+        return target;
+    }
+    let base = in_force.max(u32::try_from(cores).unwrap_or(u32::MAX));
+    target.min(base.saturating_mul(EARLY_GROWTH_CAP))
+}
 
 /// Runs the host may keep in flight — an allowance it holds, not tickets it
 /// spends, so a completing run frees its own share with no message. Every
@@ -562,13 +575,15 @@ struct RegistryInner {
     oneoff_demand: PrefixDemand,
     /// Completions since the allowance was last recomputed.
     releases_since_recompute: u32,
+    /// Clean completions since start; saturates.
+    completions: u32,
     /// Cores — the formula's input and the floor under it.
     cores: usize,
 }
 
 impl RegistryInner {
-    /// Fold one completed run into the slot allowance, recomputing every
-    /// [`RECOMPUTE_EVERY`] completions.
+    /// Fold one completed run into the slot allowance, recomputing after
+    /// completions 1, 2, 4, 8, 16, then every [`RECOMPUTE_EVERY`].
     fn note_slot_sample(&mut self, prefix_id: Option<&str>, wall_ms: f64, cpu_ms: f64) {
         let now = Instant::now();
         match prefix_id {
@@ -579,8 +594,14 @@ impl RegistryInner {
             }
             None => self.oneoff_demand.note_completion(wall_ms, cpu_ms, now),
         }
+        self.completions = self.completions.saturating_add(1);
         self.releases_since_recompute += 1;
-        if self.releases_since_recompute < RECOMPUTE_EVERY {
+        let due = if self.completions <= RECOMPUTE_EVERY {
+            self.completions.is_power_of_two()
+        } else {
+            self.releases_since_recompute >= RECOMPUTE_EVERY
+        };
+        if !due {
             return;
         }
         self.releases_since_recompute = 0;
@@ -591,8 +612,10 @@ impl RegistryInner {
             .chain(std::iter::once(&self.oneoff_demand))
             .filter_map(|d| d.slot_facts(now))
             .collect();
-        let slots = policy::target_slots(&facts, self.cores);
-        SLOT_ALLOWANCE.store(u32::try_from(slots).unwrap_or(u32::MAX), Ordering::Relaxed);
+        let target = u32::try_from(policy::target_slots(&facts, self.cores)).unwrap_or(u32::MAX);
+        let in_force = SLOT_ALLOWANCE.load(Ordering::Relaxed);
+        let slots = early_capped(target, in_force, self.cores, self.completions);
+        SLOT_ALLOWANCE.store(slots, Ordering::Relaxed);
     }
 
     /// Fold one RSS sample through the watermark policy and perform the
@@ -656,6 +679,7 @@ impl WarmRegistry {
                 last_pass: None,
                 oneoff_demand: PrefixDemand::default(),
                 releases_since_recompute: 0,
+                completions: 0,
                 cores: cores(),
             }),
             warm_budget_bytes,
@@ -1263,6 +1287,41 @@ mod tests {
             Err(f) => f.cpu_time_ms,
         };
         reg.release(prefix, a.id, out.tainted, out.memory_bytes, 0.0, cpu, true);
+    }
+
+    #[test]
+    fn slot_allowance_recomputes_early_then_every_32() {
+        let registry = WarmRegistry::new(0, 0);
+        let mut inner = registry.inner.lock().unwrap();
+        let mut recomputed = Vec::new();
+        for n in 1..=96 {
+            inner.note_slot_sample(None, 100.0, 1.0);
+            if inner.releases_since_recompute == 0 {
+                recomputed.push(n);
+            }
+        }
+        assert_eq!(recomputed, [1, 2, 4, 8, 16, 32, 64, 96]);
+    }
+
+    #[test]
+    fn early_recompute_grows_the_allowance_at_most_50x() {
+        assert_eq!(early_capped(5000, 2, 1, 1), 100);
+    }
+
+    #[test]
+    fn early_cap_base_is_at_least_cores() {
+        assert_eq!(early_capped(5000, 0, 1, 1), 50);
+    }
+
+    #[test]
+    fn early_recompute_shrinks_without_a_cap() {
+        assert_eq!(early_capped(3, 100_000, 1, 1), 3);
+    }
+
+    #[test]
+    fn recompute_from_completion_32_is_not_capped() {
+        assert_eq!(early_capped(5000, 1, 1, RECOMPUTE_EVERY - 1), 50);
+        assert_eq!(early_capped(5000, 1, 1, RECOMPUTE_EVERY), 5000);
     }
 
     #[test]
