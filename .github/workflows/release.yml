@@ -74,12 +74,19 @@ jobs:
         run: |
           brew install llvm@21
           echo "$(brew --prefix llvm@21)/bin" >> "$GITHUB_PATH"
+      # Official LLVM release tarball, pinned by sha256.
       - if: matrix.platform == 'linux-arm64-gnu'
+        env:
+          LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-ARM64.tar.xz
+          LLVM_SHA256: 65ce0b329514e5643407db2d02a5bd34bf33d159055dafa82825c8385bd01993
         run: |
-          curl -fsSL --retry 5 https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
-          sudo bash "$RUNNER_TEMP/llvm.sh" 21
-          /usr/lib/llvm-21/bin/clang++ --version
-          echo /usr/lib/llvm-21/bin >> "$GITHUB_PATH"
+          curl -fsSL --retry 5 "$LLVM_URL" -o "$RUNNER_TEMP/llvm.tar.xz"
+          echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/llvm"
+          tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          rm "$RUNNER_TEMP/llvm.tar.xz"
+          "$RUNNER_TEMP/llvm/bin/clang++" --version
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
       - run: |
           cargo build --release \
             --manifest-path crates/Cargo.toml --package iso4-server
