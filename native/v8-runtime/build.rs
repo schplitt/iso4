@@ -15,6 +15,8 @@ mod cpuclock;
 mod ipc;
 #[path = "src/oom.rs"]
 mod oom;
+#[path = "src/permits.rs"]
+mod permits;
 #[path = "src/policy.rs"]
 mod policy;
 #[path = "src/rss.rs"]

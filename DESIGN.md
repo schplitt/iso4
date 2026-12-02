@@ -230,7 +230,7 @@ public API is engine-agnostic enough to swap implementations behind it.
 Every call to `runtime.run(opts)`:
 
 1. Host opens a fresh isolate session in the Rust process.
-2. Rust spawns a thread, acquires a concurrency slot, creates a
+2. Rust spawns a thread, takes a CPU permit (§6.4), creates a
    `v8::Isolate` with the configured heap limit and custom array-buffer
    allocator.
 3. Rust creates a fresh `v8::Context`. Installs only deliberate runtime-owned
@@ -577,10 +577,12 @@ not counted │ turn │ bridge│ runs'  │ turn │ timer │ turn │  Resul
   engine runs other code meanwhile, so co-resident runs' wall times
   overlap; the excluded "other runs'" slice is only engine time after the
   answer was already in.
-- `durationMs` — the full picture, dispatch to the processed conclusion:
-  wall plus the engine's time (co-resident runs' turns, backlog drain).
-  Time queued before dispatch counts in none of the three; the host-side
-  wait for a run slot is reported beside them as `queueWaitMs` (§6.4).
+- `durationMs` — the full picture, from when the run starts executing to
+  the processed conclusion: wall plus the engine's time (co-resident runs'
+  turns, backlog drain). Time queued before that counts in none of the
+  three, including the child's wait for a CPU permit (§6.4); a mid-run
+  permit wait lands in `durationMs - wallTimeMs`. The host-side wait for a
+  run slot is reported beside them as `queueWaitMs` (§6.4).
 - The wall deadline fires in **arrival order**: an answer that reached the
   runtime while budget remained is always delivered, even when the loop only
   processes it later; arrivals after the deadline can never delay it. Since
@@ -1437,7 +1439,8 @@ When `prefix.execute()` or `sandbox.run()` is called:
 
 This means five agents calling `prefix.execute()` simultaneously each get
 their own run slot and run truly in parallel on separate isolate
-threads inside the Rust process — the fifth call does not wait on the first.
+threads inside the Rust process — the fifth call does not wait on the first
+(beyond one computing run per core, see CPU permits below).
 
 `maxConcurrentRuns` in `SandboxOptions` **pins** admission; left unset, the
 number follows the workload (§6.4.1). Additional callers queue behind it
@@ -1454,6 +1457,20 @@ A run that had to queue reports the wait on its own result as
 immediate path reads no clock. The wait happens before the frame is sent,
 so it is outside `durationMs` and the two budgets inside it (§4.1) — it is
 the number that separates "the code got slower" from "admission is full".
+
+**CPU permits.** Admission caps runs in flight; the child caps how many of
+them compute at once. It holds one permit per core (the same quota-aware
+`available_parallelism` the allowance seed uses). A run thread holds a
+permit while it creates its isolate, runs a turn (a warm instance's settle
+GC included), or tears down; it gives the permit back whenever the run
+parks on a bridge call, import, timer or stream, and takes one again
+before its next turn. Runs coming back from a wait go before new ones;
+otherwise first come, first served. A long CPU run keeps its permit until
+it ends or hits its CPU limit, as on Cloudflare: with every core busy,
+other runs queue and more pods take the load; there is no time-slicing. A
+run without a CPU limit can therefore hold a core indefinitely — an open
+question, not handled yet. The wait for a permit before a run starts is in
+none of the three clocks (§4.1).
 
 #### 6.4.1 The concurrency number is derived, not configured
 
