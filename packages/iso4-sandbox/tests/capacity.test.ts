@@ -137,12 +137,23 @@ describe('memory budget → live-isolate cap', () => {
     ).rejects.toThrow(/memoryBudgetMb must be a finite number/)
   })
 
+  test('a memoryBudgetMb of zero, negative, or under one byte is rejected', async () => {
+    await expect(
+      createSandbox({ memoryBudgetMb: 0 }),
+    ).rejects.toThrow(/memoryBudgetMb must be a number of megabytes > 0/)
+    await expect(
+      createSandbox({ memoryBudgetMb: -5 }),
+    ).rejects.toThrow(/memoryBudgetMb must be a number of megabytes > 0/)
+    await expect(
+      createSandbox({ memoryBudgetMb: 1e-7 }),
+    ).rejects.toThrow(/memoryBudgetMb must be a number of megabytes > 0/)
+  })
+
   test('a small-memory host floors the default budget instead of disabling it', async () => {
     // On a host at or below the 128 MB host reserve the derived default
     // goes to zero or negative — which must NOT silently disable the
     // watermarks on exactly the machines that need them (the count cap that
-    // used to backstop this case is gone). The default floors at 64 MB;
-    // explicit memoryBudgetMb: 0 stays the only opt-out.
+    // used to backstop this case is gone). The default floors at 64 MB.
     const constrained = vi
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(128 * 1024 * 1024)

@@ -21,14 +21,10 @@ fn main() {
     container::set_host_reserve_bytes(host_reserve_bytes);
     sandbox::set_idle_settle_secs(idle_settle_secs);
 
-    // A budget with no readable meter would silently never be enforced —
-    // fail at startup instead (rationale: DESIGN.md §13.2.1).
-    if warm_budget_bytes > 0 && rss::process_rss_bytes().is_none() {
+    // No readable RSS means no memory lines: fail at startup (DESIGN.md §13.2.1).
+    if rss::process_rss_bytes().is_none() {
         eprintln!(
-            "[iso4-v8] cannot read this process's resident memory, so the \
-             {warm_budget_bytes}-byte memory budget could never be enforced. \
-             This OS has no resident-memory reader, or /proc is not readable. \
-             Mount it, or pass memoryBudgetMb: 0 to run without a budget."
+            "[iso4-v8] cannot read this process's resident memory (/proc/self/statm). Mount /proc."
         );
         std::process::exit(1);
     }
@@ -36,19 +32,10 @@ fn main() {
     // 0 when no container limit is readable (line disabled).
     let hard_line_bytes = container::admission_line_bytes();
 
-    // Before the file rules: the RSS meter keeps the fd it opens now, and the
-    // core count is read once. A missing statm is the documented fallback.
-    #[cfg(target_os = "linux")]
-    let rss_unread =
-        rss::process_rss_bytes().is_none() && std::path::Path::new("/proc/self/statm").exists();
+    // Before the file rules: the RSS meter opened its fd in the check above,
+    // and the core count is read once.
     let cores = warm::cores();
     let sandbox = hardening::lock_files(&socket_path);
-    #[cfg(target_os = "linux")]
-    if rss_unread && matches!(sandbox, hardening::Sandbox::On { .. }) {
-        eprintln!(
-            "[iso4-v8] process RSS unreadable at startup; it stays unread under the OS sandbox"
-        );
-    }
 
     // A live isolate keeps V8's shared read-only heap, which V8 frees with the
     // last isolate; without it every one-off at concurrency 1 rebuilds it.

@@ -249,12 +249,11 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
 
 /**
  * The warm budget in bytes — the ONE capacity fact the runtime needs
- * (celld's model): the RSS mark it sheds against, `0` = disabled.
+ * (celld's model): the RSS mark it sheds against.
  * Independent of `memoryMb`: RSS is measured, not derived from per-isolate
  * caps, so an uncapped-heap sandbox is budgeted all the same.
- * @param memoryBudgetMb the explicit budget knob (`0` opts out of
- * watermarks entirely, like celld's `CELLD_MAX_RSS_MB=0`), or undefined
- * for the container-aware default
+ * @param memoryBudgetMb the explicit budget knob (> 0), or undefined for
+ * the container-aware default
  * @param hostReserveMb what the default subtracts from the container limit
  */
 function resolveWarmBudgetBytes(
@@ -268,16 +267,15 @@ function resolveWarmBudgetBytes(
       '[@iso4/sandbox] memoryBudgetMb must be a finite number of megabytes',
     )
   }
+  if (memoryBudgetMb !== undefined && Math.floor(memoryBudgetMb * 1024 * 1024) < 1) {
+    throw new TypeError(
+      '[@iso4/sandbox] memoryBudgetMb must be a number of megabytes > 0',
+    )
+  }
   const budgetMb = memoryBudgetMb ?? defaultMemoryBudgetMb(hostReserveMb)
-  // Clamp both ends: negatives (a nonsense budget) to 0 = disabled, and
-  // huge budgets to the JS safe-integer range — beyond it the byte math
-  // rounds (wrong mark enforced) and ≥ 1e21 even stringifies to
-  // exponential notation, which kills the child at arg parsing and
-  // surfaces as an unrelated socket timeout.
-  return Math.min(
-    Math.max(0, Math.floor(budgetMb * 1024 * 1024)),
-    Number.MAX_SAFE_INTEGER,
-  )
+  // Clamp to the JS safe-integer range: beyond it the byte math rounds and
+  // ≥ 1e21 stringifies to exponential notation, which kills the child.
+  return Math.min(Math.floor(budgetMb * 1024 * 1024), Number.MAX_SAFE_INTEGER)
 }
 
 /**
@@ -319,10 +317,9 @@ function resolveHostReserveMb(hostReserveMb: number | undefined): number {
  *
  * Floored at 64 MB: on a host at or below the reserve the subtraction goes
  * to zero or negative, and a zero DEFAULT would silently disable the
- * watermarks on exactly the memory-starved machines that need them most
- * (`memoryBudgetMb: 0` stays the only deliberate opt-out). The floor makes
- * such a host shed warmth aggressively instead — degraded, never
- * unprotected — and says so on stderr.
+ * watermarks on exactly the memory-starved machines that need them most.
+ * The floor makes such a host shed warmth aggressively instead — degraded,
+ * never unprotected — and says so on stderr.
  * @param hostReserveMb the reserve both lines are drawn from
  */
 function defaultMemoryBudgetMb(hostReserveMb: number): number {
@@ -333,7 +330,7 @@ function defaultMemoryBudgetMb(hostReserveMb: number): number {
       `[@iso4/sandbox] host memory (${Math.floor(totalMb)} MB) leaves no room `
       + `for a warm budget after the ${hostReserveMb} MB host reserve — `
       + `flooring the budget at 64 MB (expect aggressive eviction); `
-      + `set memoryBudgetMb explicitly to tune or 0 to disable\n`,
+      + `set memoryBudgetMb explicitly to tune\n`,
     )
     return 64
   }
@@ -382,8 +379,7 @@ function warnIfSlotsOutrunMemory(
 ): void {
   const ceilingMb = runCeilingMb(memoryMb)
   const budgetMb = Math.floor(warmBudgetBytes / (1024 * 1024))
-  // memoryMb: 0 and memoryBudgetMb: 0 opt out — neither has a number to
-  // contradict.
+  // memoryMb: 0 (uncapped) has no ceiling; a sub-megabyte budget floors to 0.
   if (ceilingMb <= 0 || budgetMb <= 0)
     return
   const wantMb = maxConcurrentRuns * ceilingMb

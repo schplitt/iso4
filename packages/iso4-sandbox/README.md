@@ -239,7 +239,7 @@ Residency is bounded by memory, not by a count:
 ```ts
 const sandbox = await createSandbox({
   memoryMb: 128, // default memory cap per isolate, JS heap + buffers (override per prefix at prepare())
-  memoryBudgetMb: 2048, // RSS mark for the whole runtime process (0 = off)
+  memoryBudgetMb: 2048, // RSS mark for the whole runtime process (> 0)
   hostReserveMb: 128, // container memory held back for this host process (what Node uses)
 })
 ```
