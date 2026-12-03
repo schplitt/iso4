@@ -93,9 +93,8 @@ the child, so on Linux the child locks itself down at startup
   existence, type and size of any path and the process's own link targets
   stay visible: Landlock at this level does not cover `stat`, `readlink` or
   path-only opens. The container limit, the process RSS meter's
-  `/proc/self/statm` fd and the core count are read before the lock; if
-  `statm` exists but did not read, RSS stays unread and one startup line
-  says so.
+  `/proc/self/statm` fd and the core count are read before the lock; a
+  child that cannot read `statm` has already exited (§13.2.1).
 - **seccomp allow list** on all threads, installed just before the accept
   loop: the calls a recording of the test suite shows, with argument checks
   on `mmap` (anonymous only), `mprotect`, `pkey_mprotect` (x86_64 only),
@@ -2627,7 +2626,7 @@ never promises more concurrent heaps than the budget holds — with
 past the bound, runs fail with `ERR_QUEUE_FULL` instead of growing an
 unbounded queue (each waiter holds memory — overload must shed, not
 accumulate). The **memory budget** (`memoryBudgetMb` on `createSandbox`,
-passed as `--warm-budget-bytes`, `0` = disabled) is the shedding mark,
+must be > 0; passed as `--warm-budget-bytes`) is the shedding mark,
 enforced against **the runtime child's own RSS**. The Node host is not
 measured: the lines are drawn from the container limit minus
 `hostReserveMb`, the share Node is assumed to use, so metering container
@@ -2711,17 +2710,17 @@ the same ledger and pressure checks; shedding never refuses them —
 transient work gives its memory back on its own — but the admission line
 gates them like any other isolate creation.
 
-**A budget that cannot be measured is refused at startup.** The mark is
+**A runtime that cannot measure its RSS is refused at startup.** The mark is
 enforced by reading the child's RSS, so an environment where that read
 fails (a container without a readable `/proc` is the realistic case) would
 leave the budget declared but never applied: nothing evicted, warm
 instances accumulating for the life of the process, and `stats()`
 reporting `rssBytes: 0, underPressure: false` throughout, which reads
 exactly like a healthy idle runtime. The runtime therefore samples once at startup and
-exits with a diagnostic if a non-zero budget has no reading behind it, so
-the deployment fails on the first `createSandbox()` rather than silently
-running without the ceiling. `memoryBudgetMb: 0` disables
-the watermarks by request and skips the check with them.
+exits with a diagnostic if there is no reading, so the deployment fails on
+the first `createSandbox()` rather than silently running without the
+ceiling. There is no opt-out: `memoryBudgetMb` must be > 0 (to never evict,
+pass a large number; a budget above the container limit works).
 
 **Saturation and stats.** Saturated run slots always queue FIFO —
 deliberately no per-call policy knobs (fail-fast / max-wait were built and
