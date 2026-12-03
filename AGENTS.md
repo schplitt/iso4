@@ -67,6 +67,7 @@ iso4/                              ← workspace root
         clock_platform.cc          ← V8 platform whose wall clock is the isolate's frozen clock
         budget_allocator.cc        ← ArrayBuffer allocator: rusty_v8's vtable + MaxAllocationSize cap
         policy.rs, rss.rs          ← eviction/pressure decisions + RSS reader
+        hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         ipc.rs, wire.rs, blob.rs   ← frames, payload codecs, V8 serialization
 ```
 
@@ -404,6 +405,13 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
   shared read-only heap. A new native callback installed into the snapshot
   context must be added to `snapshot.rs`'s external-references table, and it
   reads per-instance state from an isolate slot, never from a baked `External`.
+- Do not add a syscall to the child's work after startup without adding it
+  to the seccomp list in `hardening.rs` for both x86_64 and aarch64,
+  including calls the vDSO normally answers (`gettimeofday` on both, `time`
+  on x86_64 only, which aarch64 does not have) and calls a std or libc call
+  makes (`fs::metadata`/`read_to_string` = `statx`, `set_nonblocking` =
+  `ioctl`, `peer_addr` = `getpeername`, none on the list): on Linux anything
+  off the list ends the child.
 - Do not forget to run `pnpm changeset` when a PR changes user-visible
   behavior in a published package. Internal-only changes (refactors,
   tests, docs) do not need one.

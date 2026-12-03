@@ -146,6 +146,9 @@ model, one step stricter. `Date`, `Intl.DateTimeFormat` and `Temporal.Now`
 are V8's own builtins (`[native code]`, native names and property
 attributes); the freeze sits in the wall clock V8 reads from its platform.
 
+With the OS sandbox on (Linux), time zone data is read only from
+`/etc/localtime` and `/usr/share/zoneinfo`.
+
 ---
 
 ## Encoding and URLs

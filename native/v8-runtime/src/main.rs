@@ -3,7 +3,9 @@
 //! See DESIGN.md §8 for the planned module layout and §9 for the phased
 //! build plan.
 
-use iso4_v8_runtime::{blob, container, ipc, oom, policy, rss, session, v8 as sandbox, warm};
+use iso4_v8_runtime::{
+    blob, container, hardening, ipc, oom, policy, rss, session, v8 as sandbox, warm,
+};
 
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
@@ -33,6 +35,20 @@ fn main() {
 
     // 0 when no container limit is readable (line disabled).
     let hard_line_bytes = container::admission_line_bytes();
+
+    // Before the file rules: the RSS meter keeps the fd it opens now, and the
+    // core count is read once. A missing statm is the documented fallback.
+    #[cfg(target_os = "linux")]
+    let rss_unread =
+        rss::process_rss_bytes().is_none() && std::path::Path::new("/proc/self/statm").exists();
+    let cores = warm::cores();
+    let sandbox = hardening::lock_files(&socket_path);
+    #[cfg(target_os = "linux")]
+    if rss_unread && matches!(sandbox, hardening::Sandbox::On { .. }) {
+        eprintln!(
+            "[iso4-v8] process RSS unreadable at startup; it stays unread under the OS sandbox"
+        );
+    }
 
     // A live isolate keeps V8's shared read-only heap, which V8 frees with the
     // last isolate; without it every one-off at concurrency 1 rebuilds it.
@@ -106,7 +122,9 @@ fn main() {
     ));
 
     // Cold start: one run per core until a completed run reports its shape.
-    warm::seed_slot_allowance(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    warm::seed_slot_allowance(cores);
+
+    hardening::lock_syscalls(sandbox);
 
     for stream in listener.incoming() {
         match stream {

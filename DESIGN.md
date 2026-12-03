@@ -81,6 +81,56 @@ where the code is not fully trusted or where crash isolation matters.
 The child does not inherit the host environment: only `TZ`, `LANG`,
 `RUST_BACKTRACE`, `LC_*` and `ISO4_*` are passed on.
 
+**OS sandbox (Linux).** After a V8 escape the attacker runs native code in
+the child, so on Linux the child locks itself down at startup
+(`native/v8-runtime/src/hardening.rs`):
+
+- **Landlock** (ABI 1 rights, Linux 5.13+), before any thread starts: no
+  access to file contents except creating the socket in its own directory
+  and reading `/sys/devices/system/cpu/online`,
+  `/proc/sys/vm/overcommit_memory`, `/etc/localtime` and
+  `/usr/share/zoneinfo` (a path missing on the system is skipped). The
+  existence, type and size of any path and the process's own link targets
+  stay visible: Landlock at this level does not cover `stat`, `readlink` or
+  path-only opens. The container limit, the process RSS meter's
+  `/proc/self/statm` fd and the core count are read before the lock; if
+  `statm` exists but did not read, RSS stays unread and one startup line
+  says so.
+- **seccomp allow list** on all threads, installed just before the accept
+  loop: the calls a recording of the test suite shows, with argument checks
+  on `mmap` (anonymous only), `mprotect`, `pkey_mprotect` (x86_64 only),
+  `madvise`, `clone` (glibc's thread
+  flags only), `tgkill` (this process only), `fcntl`, `rt_sigaction` (never `SIGSYS`),
+  `openat` (read-only), `prctl` and `setsockopt`. `clone3` returns `ENOSYS`,
+  so glibc falls back to `clone`, and a `madvise` advice off the list
+  returns `EINVAL`; nothing in the child issues one today. Any other call ends the
+  child with `[iso4-v8] fatal: seccomp syscall=<n> arch=<arch>`, which the
+  host sees as an ordinary child crash. The CI job `Child syscalls` runs the
+  suite with the release-build child under strace on x64 and arm64 and fails
+  on a failing suite, a blocked call, a refused file open (except glibc's
+  `/proc/self/maps` lookup), or an open of `/dev/urandom`. The
+  list must also cover calls a recording cannot see: vDSO fallbacks, V8
+  paths that depend on the CPU, and newer glibc versions.
+- **No new privileges**, and `RLIMIT_CORE` 1: the kernel skips a piped core
+  dump only at exactly 1, and 1 byte is below any file dump. A hard limit of
+  0 is left as it is (it cannot be raised): it still stops file dumps, but a
+  piped dump handler (`core_pattern` starting with `|`, such as
+  systemd-coredump or apport) still runs, since the kernel skips the pipe
+  only at exactly 1. A `core_pattern` that sends dumps to a socket (`@`,
+  Linux 6.16+) ignores the limit.
+- V8 seeds its random numbers from `getrandom` (`getentropy`, on Linux and
+  macOS), since `/dev/urandom` is not readable.
+
+Landlock and seccomp are both required: on a kernel without either, the
+child prints one `[iso4-v8] fatal: …` line naming the part and exits 1.
+`ISO4_NO_OS_SANDBOX=1` (exactly `1`) skips the sandbox steps above; it is
+an emergency switch, not an option. The random seed is not part of the
+sandbox and always applies. One startup line says which:
+`[iso4-v8] sandbox landlock=abi<N> seccomp=on` (the kernel's Landlock ABI),
+`[iso4-v8] sandbox off (ISO4_NO_OS_SANDBOX)`, or
+`[iso4-v8] sandbox off (not linux)`. The host is not told which parts are
+on.
+
 An in-process embedding (V8 inside the host process via NAPI / napi-rs)
 for sub-µs call overhead is the analytics product's concern, not this
 product's. See §9.1.

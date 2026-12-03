@@ -27,6 +27,13 @@ images such as Alpine (`node:*-alpine`) are **not supported** — the binary
 won't start there; use a `node:*-slim` image instead ([#186](https://github.com/schplitt/iso4/issues/186)
 tracks musl support).
 
+On Linux the V8 child sandboxes itself with Landlock and a seccomp syscall
+filter, so it needs Linux 5.13 or newer with `landlock` in the kernel's LSM
+list, and, in a container, a seccomp profile that allows the `landlock_*` and
+`seccomp` calls. Where Landlock or seccomp is unavailable the child
+refuses to start and says why on stderr. `ISO4_NO_OS_SANDBOX=1` in the host's
+environment turns this OS sandbox off; use it only as an emergency switch.
+
 ## Quick start
 
 ```ts
