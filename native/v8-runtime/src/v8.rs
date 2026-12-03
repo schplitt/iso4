@@ -1508,18 +1508,20 @@ struct TimerEntry {
     /// What the clock advances to at fire (frozen-at-registration + delay):
     /// the callback sees the scheduled time, never real wall (S0 freeze).
     virtual_ms: f64,
+    /// Creation order; also tells a live heap node from a stale one.
+    seq: u64,
 }
 
-/// A run's pending timers: id map + fire-order heap (deadline, then `seq`
-/// = creation order). Lazily deleted — `clearTimeout` removes only the map
-/// entry.
+/// A run's pending timers: id map + fire-order heap (`virtual_ms`, then
+/// `seq` = creation order). Lazily deleted — `clearTimeout` removes only
+/// the map entry.
 #[derive(Default)]
 pub struct TimerTable {
     /// Ids start at 1; wrapping needs 2^32 registrations in one run.
     last_id: u32,
     next_seq: u64,
     entries: HashMap<u32, TimerEntry>,
-    order: BinaryHeap<std::cmp::Reverse<(std::time::Instant, u64, u32)>>,
+    order: BinaryHeap<std::cmp::Reverse<(u64, u64, u32)>>,
 }
 
 impl TimerTable {
@@ -1527,13 +1529,13 @@ impl TimerTable {
         Box::new(RefCell::new(Self::default()))
     }
 
-    /// The earliest pending deadline, discarding cleared heap tops (the
-    /// deadline match also guards id reuse).
+    /// The deadline of the next timer to fire, discarding cleared heap tops
+    /// (the `seq` match also guards id reuse).
     fn peek_deadline(&mut self) -> Option<std::time::Instant> {
         loop {
-            let std::cmp::Reverse((at, _, id)) = *self.order.peek()?;
-            if self.entries.get(&id).is_some_and(|e| e.deadline == at) {
-                return Some(at);
+            let std::cmp::Reverse((_, seq, id)) = *self.order.peek()?;
+            if let Some(e) = self.entries.get(&id).filter(|e| e.seq == seq) {
+                return Some(e.deadline);
             }
             self.order.pop();
         }
@@ -1542,8 +1544,8 @@ impl TimerTable {
     /// Remove and return the earliest pending timer (a fire).
     fn pop_earliest(&mut self) -> Option<TimerEntry> {
         loop {
-            let std::cmp::Reverse((at, _, id)) = self.order.pop()?;
-            if self.entries.get(&id).is_some_and(|e| e.deadline == at) {
+            let std::cmp::Reverse((_, seq, id)) = self.order.pop()?;
+            if self.entries.get(&id).is_some_and(|e| e.seq == seq) {
                 return self.entries.remove(&id);
             }
         }
@@ -9334,9 +9336,14 @@ pub(crate) fn set_timeout_callback(
             args: extra,
             deadline,
             virtual_ms,
+            seq,
         },
     );
-    timers.order.push(std::cmp::Reverse((deadline, seq, id)));
+    // Ordered by the virtual time (whole ms), not `deadline`: the wall ms can
+    // tick between two same-delay calls in one turn.
+    timers
+        .order
+        .push(std::cmp::Reverse((virtual_ms as u64, seq, id)));
     drop(timers);
     TIMERS_TOUCHED.with(|v| v.borrow_mut().push(token));
     rv.set(v8::Number::new(scope, id as f64).into());
@@ -18913,6 +18920,18 @@ mod tests {
             Some("early,tie1,tie2,late"),
             "deadline order, creation order on equal deadlines"
         );
+    }
+
+    #[test]
+    fn same_delay_timers_fire_in_creation_order_across_ms_ticks() {
+        // Thousands of calls in one turn span several wall-ms ticks.
+        let out = run_ok(
+            "const seen = []\n\
+             for (let i = 0; i < 5000; i++) setTimeout(() => seen.push(i), 20)\n\
+             await new Promise(r => setTimeout(r, 40))\n\
+             export default String(seen.length === 5000 && seen.every((v, i) => v === i))",
+        );
+        assert_eq!(get_default(&out).as_deref(), Some("true"));
     }
 
     #[test]
