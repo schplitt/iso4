@@ -78,6 +78,9 @@ subprocess; the host process and all other concurrent runs are
 unaffected. Adds ~30–100 µs per bridge call. Right for any deployment
 where the code is not fully trusted or where crash isolation matters.
 
+The child does not inherit the host environment: only `TZ`, `LANG`,
+`RUST_BACKTRACE`, `LC_*` and `ISO4_*` are passed on.
+
 An in-process embedding (V8 inside the host process via NAPI / napi-rs)
 for sub-µs call overhead is the analytics product's concern, not this
 product's. See §9.1.
