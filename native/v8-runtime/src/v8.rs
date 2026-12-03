@@ -2003,6 +2003,9 @@ pub enum RunError {
     /// The message carries the measured numbers. Failed cleanly, never
     /// queued — the caller may retry when load falls.
     Capacity(String),
+    /// The run needed a new thread and `permits::MAX_WAITING` runs already
+    /// wait for a CPU permit. Nothing ran; the caller may retry later.
+    CapacityCpu,
     /// A requested host → sandbox call's export path does not resolve against
     /// the module's exports, or resolves to something that is not callable
     ///. The message says which, and names the path.

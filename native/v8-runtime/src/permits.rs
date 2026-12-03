@@ -3,7 +3,11 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// Runs that may wait for a permit before new ones are refused.
+pub const MAX_WAITING: usize = 1024;
 
 /// Who is waiting: runs coming back from a wait go before new work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +20,8 @@ pub enum Class {
 pub struct Permits {
     state: Mutex<State>,
     changed: Condvar,
+    waiting: AtomicUsize,
+    max_waiting: usize,
 }
 
 struct State {
@@ -31,8 +37,18 @@ pub struct Permit {
     pool: Arc<Permits>,
 }
 
+/// A run counted as waiting for its first permit, from dispatch until
+/// [`Waiter::enroll`] gets one; dropping it uncounts the run.
+pub struct Waiter {
+    pool: Arc<Permits>,
+}
+
 impl Permits {
     pub fn new(count: usize) -> Arc<Self> {
+        Self::with_max_waiting(count, MAX_WAITING)
+    }
+
+    pub fn with_max_waiting(count: usize, max_waiting: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 free: count.max(1),
@@ -42,6 +58,20 @@ impl Permits {
                 return_serving: 0,
             }),
             changed: Condvar::new(),
+            waiting: AtomicUsize::new(0),
+            max_waiting,
+        })
+    }
+
+    /// Count one more run waiting for a permit; `None` once `max_waiting` wait.
+    pub fn reserve(self: &Arc<Self>) -> Option<Waiter> {
+        self.waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.max_waiting).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Waiter {
+            pool: Arc::clone(self),
         })
     }
 
@@ -99,6 +129,19 @@ impl Drop for Permit {
         s.free += 1;
         drop(s);
         self.pool.changed.notify_all();
+    }
+}
+
+impl Waiter {
+    /// Take this thread's permit, as [`enroll`]; the run stops counting as waiting.
+    pub fn enroll(self) -> Enrolled {
+        enroll(&self.pool)
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.pool.waiting.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -299,6 +342,28 @@ mod tests {
         })
         .join();
         assert!(panicked.is_err());
+        assert_eq!(pool.free(), 1);
+    }
+
+    #[test]
+    fn waiters_are_refused_past_the_bound_until_one_leaves() {
+        let pool = Permits::with_max_waiting(1, 2);
+        let held = pool.acquire(Class::New);
+        let first = pool.reserve().expect("first waiter fits");
+        let second = pool.reserve().expect("second waiter fits");
+        assert!(pool.reserve().is_none(), "a third waiter must be refused");
+
+        // Early exit: a waiter dropped without a permit frees its place.
+        drop(second);
+        let second = pool.reserve().expect("room again after an early exit");
+        assert!(pool.reserve().is_none());
+
+        // Grant: a waiter stops counting once it holds its permit.
+        drop(held);
+        let enrolled = first.enroll();
+        let third = pool.reserve().expect("room again after a grant");
+        drop((enrolled, second, third));
+        assert_eq!(pool.waiting.load(Ordering::SeqCst), 0);
         assert_eq!(pool.free(), 1);
     }
 

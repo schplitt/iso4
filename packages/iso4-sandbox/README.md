@@ -285,6 +285,10 @@ operating system on its own. If refusals are routine rather than occasional,
 the container is genuinely too small for `maxConcurrentRuns × memoryMb` —
 `createSandbox` warns at startup when those two contradict each other.
 
+CPU has a similar refusal. A run that needs a new thread fails with
+`ERR_CAPACITY_CPU` when 1,024 runs are already waiting for a CPU. Nothing ran,
+so retry it later. A run that reuses or joins a warm instance is never refused.
+
 `sandbox.stats()` reports the live picture — active runs, queue depth, warm and
 idle instance counts, summed idle memory, `budgetBytes` / `rssBytes`, whether the
 runtime is currently `underPressure`, and per-prefix counts. It answers on a

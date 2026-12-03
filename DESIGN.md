@@ -1250,8 +1250,8 @@ aborted, except disposal: using a disposed prefix always throws
 `ERR_PREFIX_BROKEN`. Everything else — user code, limits,
 bridge failures, abort, capacity and queue refusals — stays a result. That
 includes `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`,
-`ERR_CALL_TARGET_NOT_FOUND`, `ERR_CAPACITY_MEMORY`, `ERR_QUEUE_FULL` and
-`ERR_TYPE_NOT_SERIALIZABLE`.
+`ERR_CALL_TARGET_NOT_FOUND`, `ERR_CAPACITY_MEMORY`, `ERR_CAPACITY_CPU`,
+`ERR_QUEUE_FULL` and `ERR_TYPE_NOT_SERIALIZABLE`.
 
 ### 5.3 Host → sandbox calls
 
@@ -1473,7 +1473,12 @@ it ends or hits its CPU limit, as on Cloudflare: with every core busy,
 other runs queue and more pods take the load; there is no time-slicing. A
 run without a CPU limit can therefore hold a core indefinitely — an open
 question, not handled yet. The wait for a permit before a run starts is in
-none of the three clocks (§4.1).
+none of the three clocks (§4.1). The child bounds that wait: a run that
+needs a new thread (a one-off, or a new warm instance with nothing to join)
+is counted from dispatch until it gets its first permit, and once 1,024 runs
+are counted the next one is refused with `ERR_CAPACITY_CPU` before its
+thread starts. Nothing ran; the caller may retry later. Reuse of and joining
+an existing warm instance start no thread and are never refused.
 
 #### 6.4.1 The concurrency number is derived, not configured
 

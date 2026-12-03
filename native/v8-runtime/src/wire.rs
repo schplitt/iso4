@@ -686,6 +686,14 @@ pub fn run_error_to_payload(error: &RunError) -> RunErrorPayload {
             ),
         ),
         RunError::Capacity(msg) => plain("ERR_CAPACITY_MEMORY", "Error", msg.clone()),
+        RunError::CapacityCpu => plain(
+            "ERR_CAPACITY_CPU",
+            "Error",
+            format!(
+                "{} runs already wait for a CPU; nothing ran, retry when load falls",
+                crate::permits::MAX_WAITING,
+            ),
+        ),
         RunError::Internal(msg) => plain("ERR_INTERNAL", "Error", msg.clone()),
     }
 }

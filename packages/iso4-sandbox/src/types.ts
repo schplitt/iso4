@@ -1914,10 +1914,18 @@ export type RunErrorCode =
      * cross 90% of the container limit minus `hostReserveMb` — or the run is uncapped
      * (`memoryMb: 0`) while memory is already at the budget. The message
      * carries the measured numbers. Nothing ran; retrying after memory
-     * frees is safe. Concurrency overload is `ERR_QUEUE_FULL`, not this:
-     * the two capacity limits are separate, and only this one is memory.
+     * frees is safe. Concurrency overload is `ERR_QUEUE_FULL` or
+     * `ERR_CAPACITY_CPU`, not this: the capacity limits are separate, and
+     * only this one is memory.
      */
   | 'ERR_CAPACITY_MEMORY'
+    /**
+     * The runtime refused this run because it needed a new thread and
+     * 1,024 runs were already waiting for a CPU. Reuse of or joining a
+     * busy warm instance is never refused. Nothing ran; retrying later is
+     * safe.
+     */
+  | 'ERR_CAPACITY_CPU'
     /**
      * Shed at the host-side queue bound: `maxQueuedRuns` callers were
      * already waiting for a run slot. Never reached the runtime; telemetry
