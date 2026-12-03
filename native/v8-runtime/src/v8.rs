@@ -42,6 +42,9 @@ struct LogBuffers {
 /// `Once` ensures it runs exactly once per process.
 pub fn init_platform() {
     INIT.call_once(|| {
+        // Seeds from libc's getentropy: no /dev/urandom under the file rules.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        v8::V8::set_entropy_source(fill_random);
         // ICU data comes with the prebuilt V8, statically linked. Nothing to
         // load here: a missing one aborts the process on the first
         // locale-aware call, which the Intl tests cover.
@@ -55,6 +58,23 @@ pub fn init_platform() {
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
     });
+}
+
+// Per thread: V8 seeds an isolate's generator on the thread that first uses it.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    static FILL_RANDOM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fill_random(buf: &mut [u8]) -> bool {
+    #[cfg(test)]
+    FILL_RANDOM_CALLS.set(FILL_RANDOM_CALLS.get() + 1);
+    // getentropy takes at most 256 bytes per call.
+    buf.chunks_mut(256).all(|chunk| {
+        // SAFETY: writes at most `chunk.len()` bytes into `chunk`.
+        unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) == 0 }
+    })
 }
 
 // ── Limits ───────────────────────────────────────────────────────────────────
@@ -11223,6 +11243,25 @@ mod tests {
         // Math is a V8 built-in - no setup needed.
         let out = run_ok("export default typeof Math.random === 'function'");
         assert_eq!(get_default(&out).as_deref(), Some("true"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fill_random_fills_every_chunk() {
+        let mut buf = [0u8; 600];
+        assert!(fill_random(&mut buf));
+        assert!(buf.chunks(256).all(|chunk| chunk.iter().any(|&b| b != 0)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn v8_seeds_math_random_from_fill_random() {
+        init_platform();
+        let before = FILL_RANDOM_CALLS.get();
+        let mut isolate = v8::Isolate::new(crate::snapshot::create_params());
+        let out = eval_in(&mut isolate, "typeof Math.random()");
+        assert_eq!(out.as_deref(), Some("number"));
+        assert!(FILL_RANDOM_CALLS.get() > before);
     }
 
     #[test]

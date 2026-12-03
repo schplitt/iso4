@@ -43,6 +43,11 @@ ada-url = "4"
 # Unicode XID tables for the host-module export name check (widened to ID in v8.rs).
 unicode-ident = "1"
 
+# OS sandbox for the child (src/hardening.rs): file rules and the syscall filter.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.8"
+seccompiler = "=0.5.0"
+
 # build.rs compiles the runtime modules to create the startup snapshot, so it
 # needs every dependency they use.
 [build-dependencies]

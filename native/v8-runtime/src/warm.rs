@@ -658,8 +658,8 @@ impl RegistryInner {
 }
 
 /// The per-prefix instance ceiling: more instances than cores can never
-/// execute in parallel.
-pub(crate) fn cores() -> usize {
+/// execute in parallel. `main` reads it first, before the file rules.
+pub fn cores() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
 }

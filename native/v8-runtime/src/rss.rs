@@ -72,11 +72,9 @@ mod imp {
     /// skipping open/close keeps the cost near the macOS number. `pread` is
     /// position-less per call, so concurrent samplers need no lock.
     ///
-    /// `-1` means "no fd yet": either never opened or the last attempt
-    /// failed. A failed open must stay retryable — caching it (the previous
-    /// `OnceLock<Option<i32>>`) turned one transient failure (e.g. fd
-    /// exhaustion at sample time) into permanently blind watermarks for the
-    /// rest of the process's life.
+    /// `-1` means "no fd yet": never opened or the last attempt failed.
+    /// Under the OS sandbox only the open before the file rules (main.rs)
+    /// can succeed; a later retry gets EACCES.
     static STATM_FD: AtomicI32 = AtomicI32::new(-1);
     static PAGE_SIZE: OnceLock<libc::c_long> = OnceLock::new();
 

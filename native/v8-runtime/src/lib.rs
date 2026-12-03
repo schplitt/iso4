@@ -8,6 +8,7 @@
 pub mod blob;
 pub mod container;
 pub mod cpuclock;
+pub mod hardening;
 pub mod ipc;
 pub mod oom;
 pub mod permits;
