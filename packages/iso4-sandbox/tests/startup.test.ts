@@ -8,7 +8,8 @@
  *
  * These use a stand-in binary rather than the real runtime: the failures being
  * checked are "the child died at startup" and "the child never completes a
- * handshake", and the real binary does neither on demand.
+ * handshake", and the real binary does neither on demand. The startup-wait
+ * test's stand-in starts the real runtime late.
  */
 
 import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -17,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { resolveRuntimeBinary } from '../src/binary.js'
 import { createSandbox } from '../src/index.js'
 
 let dir: string
@@ -115,6 +117,36 @@ describe('createSandbox startup failures', () => {
     expect(socketPath).toMatch(/iso4-v8-.*\.sock$/)
     expect(existsSync(socketPath)).toBe(false)
   })
+})
+
+describe('createSandbox startup wait', () => {
+  // The real child creates the socket file at bind() and accepts only after
+  // listen(). The stand-in holds that state open: a stale socket file that
+  // refuses connections, then the real runtime in its place.
+  test('a socket file that refuses connections at startup is retried', async () => {
+    const binaryPath = await fakeRuntime('binds-late.mjs', `
+      import { execFileSync, spawn } from 'node:child_process'
+      import { unlinkSync } from 'node:fs'
+      ${readsSocketArg}
+      execFileSync(process.execPath, ['-e', \`
+        require('node:net').createServer().listen(\${JSON.stringify(socketPath)}, () => process.exit(0))
+      \`])
+      setTimeout(() => {
+        unlinkSync(socketPath)
+        const child = spawn(${JSON.stringify(resolveRuntimeBinary())}, argv.slice(2), { stdio: 'inherit' })
+        process.on('SIGTERM', () => child.kill())
+        child.on('exit', (code) => process.exit(code ?? 1))
+      }, 300)
+    `)
+
+    const sandbox = await createSandbox({ binaryPath, maxConcurrentRuns: 1 })
+    try {
+      const result = await sandbox.run({ code: 'export default 1 + 1' })
+      expect(result.ok && result.exports.default).toBe(2)
+    } finally {
+      await sandbox.dispose()
+    }
+  }, 20_000)
 })
 
 describe('child environment', () => {
