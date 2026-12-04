@@ -1,5 +1,47 @@
 # @iso4/sandbox
 
+## 0.11.0
+
+### Minor Changes
+
+- d9db297: feat: refuse runs with `ERR_CAPACITY_CPU` when too many wait for a CPU
+
+  Once 1,024 runs that need a new thread are waiting for a CPU, the runtime refuses the next one with `ERR_CAPACITY_CPU` instead of starting another thread. Nothing ran, so it is safe to retry later, as with `ERR_CAPACITY_MEMORY`.
+
+- 2524163: feat: the V8 child sandboxes itself on Linux with Landlock and a seccomp syscall filter
+
+  The child now refuses to start on kernels without Landlock (Linux 5.13+) or seccomp unless `ISO4_NO_OS_SANDBOX=1` is set. That variable is an emergency switch that turns the whole OS sandbox off.
+
+- e46159b: fix: capacity lines now measure the iso4 process only, so `hostReserveMb` is what your Node process uses
+
+  `stats().usageBytes` is removed: use `rssBytes`, and read container memory on the host side. Set `hostReserveMb` to what your Node process uses; idle instances are kept longer, and an explicit `memoryBudgetMb` no longer includes Node.
+
+- 6b8215b: fix(sandbox)!: reject memoryBudgetMb 0 and require a readable RSS at startup
+
+  `memoryBudgetMb: 0` and negative values now throw a `TypeError`; to never evict, pass a large number. The startup check that the runtime can read its own resident memory (on Linux, a mounted `/proc`) no longer has a way around it.
+
+### Patch Changes
+
+- a801df1: fix: the V8 child no longer inherits the host environment
+
+  Only `TZ`, `LANG`, `LC_*`, `ISO4_*` and `RUST_BACKTRACE` are passed on, so settings such as `MALLOC_*` or `GLIBC_TUNABLES` meant for Node no longer reach the child.
+
+- 73e8c57: fix(sandbox): retry a refused connect at startup
+
+  `createSandbox` could fail with `ECONNREFUSED` when it connected just before the runtime started listening. It now retries until the runtime accepts, exits, or the 5 s startup wait runs out.
+
+- 300dbd9: fix: a fresh runtime reaches its slot limit within a few runs instead of waiting for 32 completions
+
+  The slot limit is now recomputed after completions 1, 2, 4, 8 and 16, then every 32 as before.
+
+- a88466e: fix: a loop of `setTimeout` and `clearTimeout` calls no longer grows the runtime's memory
+
+  Before, every cleared timer left a small record behind until the run ended, so memory grew with each call.
+
+- 239dd7d: fix: `setTimeout` calls with the same delay now always fire in the order they were made
+
+  Before, a wall-clock millisecond tick between two such calls could rarely let the second one fire first.
+
 ## 0.10.0
 
 ### Minor Changes
