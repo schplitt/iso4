@@ -1304,8 +1304,8 @@ fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
     }
 }
 
-/// The run's earliest pending-timer deadline, if any. Lazily prunes cleared
-/// heap tops on the way.
+/// The run's earliest pending-timer deadline, if any. Skips keys an id wrap
+/// left behind on the way.
 pub(super) fn earliest_timer(rs: &RunState) -> Option<std::time::Instant> {
     // SAFETY: `timers` points into the run's live table entry.
     unsafe { &*rs.timers }.borrow_mut().peek_deadline()

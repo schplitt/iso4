@@ -1669,7 +1669,7 @@ Documented up front so we don't drift into rebuilding secure-exec:
 
 8. **Timers are native and virtualized; no `setInterval`.** `setTimeout`
    and `clearTimeout` are runtime globals implemented entirely inside the
-   instance loop (a per-run timer heap feeding the loop's deadline
+   instance loop (a per-run ordered timer set feeding the loop's deadline
    arithmetic — no bridge, no IPC, no thread per timer). Semantics:
    ids are per-run numbers; `clearTimeout` can only reach the calling
    run's own timers; extra `setTimeout(fn, ms, ...args)` arguments are

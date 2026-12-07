@@ -2,7 +2,7 @@
 //! [`TimerTable`], and the turn that fires one.
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use crate::v8::exceptions::runtime_error_from_value;
@@ -34,18 +34,20 @@ struct TimerEntry {
     /// What the clock advances to at fire (frozen-at-registration + delay):
     /// the callback sees the scheduled time, never real wall (S0 freeze).
     virtual_ms: f64,
+    /// Creation order; also tells a live `order` key from one an id wrap
+    /// overwrote.
+    seq: u64,
 }
 
-/// A run's pending timers: id map + fire-order heap (deadline, then `seq`
-/// = creation order). Lazily deleted — `clearTimeout` removes only the map
-/// entry.
+/// A run's pending timers: id map + fire-order set (`virtual_ms`, then
+/// `seq` = creation order). `clearTimeout` removes from both.
 #[derive(Default)]
 pub struct TimerTable {
     /// Ids start at 1; wrapping needs 2^32 registrations in one run.
     last_id: u32,
     next_seq: u64,
     entries: HashMap<u32, TimerEntry>,
-    order: BinaryHeap<std::cmp::Reverse<(std::time::Instant, u64, u32)>>,
+    order: BTreeSet<(u64, u64, u32)>,
 }
 
 impl TimerTable {
@@ -53,23 +55,23 @@ impl TimerTable {
         Box::new(RefCell::new(Self::default()))
     }
 
-    /// The earliest pending deadline, discarding cleared heap tops (the
-    /// deadline match also guards id reuse).
+    /// The deadline of the next timer to fire, discarding keys an id wrap
+    /// left behind (the `seq` match).
     pub(super) fn peek_deadline(&mut self) -> Option<std::time::Instant> {
         loop {
-            let std::cmp::Reverse((at, _, id)) = *self.order.peek()?;
-            if self.entries.get(&id).is_some_and(|e| e.deadline == at) {
-                return Some(at);
+            let (_, seq, id) = *self.order.first()?;
+            if let Some(e) = self.entries.get(&id).filter(|e| e.seq == seq) {
+                return Some(e.deadline);
             }
-            self.order.pop();
+            self.order.pop_first();
         }
     }
 
     /// Remove and return the earliest pending timer (a fire).
     fn pop_earliest(&mut self) -> Option<TimerEntry> {
         loop {
-            let std::cmp::Reverse((at, _, id)) = self.order.pop()?;
-            if self.entries.get(&id).is_some_and(|e| e.deadline == at) {
+            let (_, seq, id) = self.order.pop_first()?;
+            if self.entries.get(&id).is_some_and(|e| e.seq == seq) {
                 return self.entries.remove(&id);
             }
         }
@@ -235,11 +237,14 @@ pub(crate) fn set_timeout_callback(
             args: extra,
             deadline,
             virtual_ms,
+            seq,
         },
     );
-    timers.order.push(std::cmp::Reverse((deadline, seq, id)));
+    // Ordered by the virtual time (whole ms), not `deadline`: the wall ms can
+    // tick between two same-delay calls in one turn.
+    timers.order.insert((virtual_ms as u64, seq, id));
     drop(timers);
-    TIMERS_TOUCHED.with(|v| v.borrow_mut().push(token));
+    TIMERS_TOUCHED.with(|v| v.borrow_mut().insert(token));
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -266,15 +271,18 @@ pub(crate) fn clear_timeout_callback(
         return;
     };
     // SAFETY: entry pointers are valid for the remainder of the turn.
-    let removed = unsafe { &*state }
-        .timers
-        .borrow_mut()
-        .entries
-        .remove(&(id as u32))
-        .is_some();
-    if removed {
+    let mut timers = unsafe { &*state }.timers.borrow_mut();
+    let removed = timers.entries.remove(&(id as u32));
+    if let Some(e) = &removed {
+        let was_queued = timers
+            .order
+            .remove(&(e.virtual_ms as u64, e.seq, id as u32));
+        debug_assert!(was_queued, "a live timer has its order key");
+    }
+    drop(timers);
+    if removed.is_some() {
         // The next deadline may have moved later; let the loop re-queue.
-        TIMERS_TOUCHED.with(|v| v.borrow_mut().push(token));
+        TIMERS_TOUCHED.with(|v| v.borrow_mut().insert(token));
     }
 }
 
@@ -284,13 +292,15 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::link::{Addr, NoopObserver};
     use crate::testval::TestValue as WireValue;
+    use crate::v8::runtable::{RunCallState, RunTable};
     use crate::v8::testsupport::{
         call_spec, get_default, grace_limits, run_code, run_err, run_ok, value_of,
     };
     use crate::v8::{
-        create_instance_core, execute, init_platform, run_call_on_core, GraceStatus, Limits,
-        PrefixSpec, RunError, RunIo,
+        alloc_run_token, create_instance_core, execute, init_platform, run_call_on_core,
+        GraceStatus, Limits, PrefixSpec, RunError, RunIo,
     };
 
     // ── Guest timers ────────────────────────────────────────────────────────
@@ -391,6 +401,69 @@ mod tests {
             Some("early,tie1,tie2,late"),
             "deadline order, creation order on equal deadlines"
         );
+    }
+
+    #[test]
+    fn same_delay_timers_fire_in_creation_order_across_ms_ticks() {
+        // Thousands of calls in one turn span several wall-ms ticks.
+        let out = run_ok(
+            "const seen = []\n\
+             for (let i = 0; i < 5000; i++) setTimeout(() => seen.push(i), 20)\n\
+             await new Promise(r => setTimeout(r, 40))\n\
+             export default String(seen.length === 5000 && seen.every((v, i) => v === i))",
+        );
+        assert_eq!(get_default(&out).as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn set_clear_loop_keeps_timer_bookkeeping_bounded() {
+        init_platform();
+        let table = RunTable::boxed();
+        let token = alloc_run_token();
+        table.runs.borrow_mut().insert(
+            token,
+            RunCallState::new(0, 0, Arc::new(NoopObserver), Addr::Run(0)),
+        );
+        let mut isolate = v8::Isolate::new(crate::snapshot::create_params());
+        CURRENT_RUN_TOKEN.with(|c| c.set(token));
+        {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            crate::snapshot::boot_context(scope, &*table).expect("boot");
+            let src = v8::String::new(
+                scope,
+                "for (let i = 0; i < 200000; i++) clearTimeout(setTimeout(() => {}, 1e9))",
+            )
+            .unwrap();
+            v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+        }
+        CURRENT_RUN_TOKEN.with(|c| c.set(0));
+        {
+            let runs = table.runs.borrow();
+            let timers = runs[&token].timers.borrow();
+            assert_eq!(timers.entries.len(), 0);
+            assert_eq!(timers.order.len(), timers.entries.len());
+        }
+        assert_eq!(TIMERS_TOUCHED.with(|v| v.borrow().len()), 1);
+        // Timer globals go before their isolate.
+        table.runs.borrow_mut().clear();
+        drop(isolate);
+    }
+
+    #[test]
+    fn clearing_a_middle_timer_keeps_the_rest_in_creation_order() {
+        let out = run_ok(
+            "const seen = []\n\
+             const ids = ['a', 'b', 'c', 'd', 'e'].map(n => setTimeout(() => seen.push(n), 20))\n\
+             clearTimeout(ids[2])\n\
+             await new Promise(r => setTimeout(r, 40))\n\
+             export default seen.join(',')",
+        );
+        assert_eq!(get_default(&out).as_deref(), Some("a,b,d,e"));
     }
 
     #[test]
@@ -535,7 +608,7 @@ mod tests {
 
     #[test]
     fn a_settled_runs_pending_timer_never_fires_into_the_next_run() {
-        // Run 1 settles with a timer pending; the heap drops with its
+        // Run 1 settles with a timer pending; the timer set drops with its
         // table entry, so the callback can never fire into run 2.
         init_platform();
         let mut core = create_instance_core(

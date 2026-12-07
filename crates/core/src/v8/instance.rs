@@ -251,9 +251,8 @@ pub fn send_completion(link: &dyn HostLink, run_id: u32, msg: Outbound) {
 
 /// The multi-run loop's deadline heap: `(deadline, run token)`, nearest
 /// first. Lazily deleted — an entry is stale when it no longer equals its
-/// run's [`next_deadline`]. Each turn re-queues at most one entry per
-/// touched run, so the heap grows with turns, never with pending-timer
-/// count.
+/// run's [`next_deadline`]. Each turn re-queues the owner plus at most one
+/// entry per touched run, so the heap grows with turns, never with timer calls.
 type DeadlineHeap = std::collections::BinaryHeap<std::cmp::Reverse<(std::time::Instant, u64)>>;
 
 /// The nearest live deadline, discarding stale heap tops on the way.
@@ -275,10 +274,10 @@ fn peek_valid_deadline(
 }
 
 /// Re-queue deadlines for runs whose timer set changed during the last
-/// turn (see [`TIMERS_TOUCHED`]); duplicates are harmless (lazy deletion).
+/// turn (see [`TIMERS_TOUCHED`]), one entry per run.
 fn drain_touched_timers(live: &[LiveRun], deadlines: &mut DeadlineHeap) {
     TIMERS_TOUCHED.with(|v| {
-        for token in v.borrow_mut().drain(..) {
+        for token in std::mem::take(&mut *v.borrow_mut()) {
             if let Some(l) = live.iter().find(|l| l.rs.token == token) {
                 if let Some(at) = next_deadline(&l.rs) {
                     deadlines.push(std::cmp::Reverse((at, token)));

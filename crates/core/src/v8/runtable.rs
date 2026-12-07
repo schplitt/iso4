@@ -8,7 +8,7 @@
 //! turn still attributes to its creator.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -48,7 +48,8 @@ thread_local! {
     /// Runs whose timer set changed during the current turn: a CPED-rider
     /// continuation can arm a CO-RESIDENT's timer, invisible to the
     /// owner-only post-turn re-queue — the loop drains this after each turn.
-    pub(super) static TIMERS_TOUCHED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    pub(super) static TIMERS_TOUCHED: RefCell<BTreeSet<u64>> =
+        const { RefCell::new(BTreeSet::new()) };
 }
 
 /// Per-instance signals written by the owner loop and read by the warm
