@@ -8,7 +8,7 @@ This is the only crate that knows the wire.
 1. `main.rs` parses the flags (`--socket`, `--id`, `--warm-budget-bytes`,
    `--host-reserve-bytes`, `--idle-settle-secs`, `--cores`, `--node-pid`,
    `--key`, `--kind`),
-   opens the crash file, writes the pid file, prints one capacity line, creates one `Engine`, and
+   opens the crash file, prints one capacity line, creates one `Engine`, and
    accepts connections.
 2. `session.rs` runs each connection: the `Authenticate` handshake, then the
    demux loop. It is the only reader on the socket. It turns frames into
@@ -17,7 +17,7 @@ This is the only crate that knows the wire.
    runs never interleave.
 3. `ipc.rs` owns the frame envelope, the outbox, and the payload parsers;
    `wire.rs` owns the encoders for everything the engine sends back.
-4. `process.rs` writes the pid file and runs the `--node-pid` watch.
+4. `process.rs` runs the `--node-pid` watch.
 5. `crash.rs` opens the crash file, sets core's fatal hook and installs the
    signal handlers.
 6. `oom.rs` raises this process's `oom_score_adj` at startup (Linux only),
@@ -74,17 +74,11 @@ can read; access control is that directory, not a token.
 A bad value for any flag, or a missing `--socket` or `--id`, logs one line
 and exits 1.
 
-## The pid file
+## No pid file
 
-Before it binds the socket, the binary writes a file named `pid` into the
-directory that holds the socket: one line, `<pid> <start>\n`, its own pid
-and its start time as an opaque integer (Linux: field 22 of
-`/proc/<pid>/stat`; macOS: the BSD process start time in microseconds). It
-writes `pid.tmp` first and renames it. The directory must already exist, be
-writable, and be private to the host, like the socket. Any failure, including
-an unreadable own start time, is fatal: one line naming the cause and the
-path (after the crash file's line, if that file could not be opened either),
-then exit 1. Nothing removes the file on exit.
+The binary writes no pid file. The planned supervisor (not built yet) will
+find a child's pid through its socket: the kernel's peer credentials for
+the listener.
 
 ## The crash file
 
