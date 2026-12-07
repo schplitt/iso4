@@ -22,8 +22,8 @@ Inside, the engine owns:
   `engine.rs`): a prepared prefix is kept as source, evaluated per isolate,
   and served by resident warm instances that skip that evaluation on reuse.
 - **Capacity policy** (`policy.rs`, `container.rs`, `rss.rs`): eviction and
-  admission decisions against the container's memory, measured from the
-  cgroup where one exists.
+  admission decisions that compare the child's RSS against lines drawn from
+  the container limit minus the host reserve.
 - **The web runtime** (`webtypes.rs`, `webtypes.js`, `url.rs`, `v8/console.rs`,
   `v8/timers.rs`, `v8/globals.rs`, `v8/streams.rs`): the globals every isolate
   gets, installed natively into the build-time snapshot (`snapshot.rs`, built

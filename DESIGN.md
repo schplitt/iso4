@@ -591,8 +591,8 @@ until its turn ends and the check fails the run; that was true before the
 check as well. Today's admission counts neither. The pool's planned margin
 (§17.3, not built) would cover the raise, not the young large object.
 `maxConcurrentRuns`'s default divides the budget by the banded number, the
-wider of the two. Nothing else changes — the watermarks read measured container
-memory, never a configured cap.
+wider of the two. Nothing else changes — the watermarks read the child's
+measured RSS, never a configured cap.
 
 **CPU time** is the executing thread's CPU clock, bracketed: the bracket
 opens every time V8 enters JS execution (`script.run`, `module.evaluate`,
@@ -1780,7 +1780,7 @@ on `types`; `types` depends on nothing in the repository. What each crate
 owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
-  prefix store, web globals, console, the value codec, the cgroup meter, the
+  prefix store, web globals, console, the value codec, the memory meter, the
   policy functions and the startup snapshot. It encodes no frame and owns
   no socket.
 - `iso4-types` owns the plain shared types: limits, prefix spec, bridge
@@ -2690,7 +2690,7 @@ accumulate across calls on an instance — hitting the cap taints it. The
 old uniform-cap rationale ("capacity math `slots × cap`") is gone: capacity
 is measured, not multiplied (see below).
 
-**Capacity (v4): global-memory marks, scored eviction — celld's model,
+**Capacity (v4): child-RSS marks, scored eviction — celld's model,
 adapted.** Two independent resources. `maxConcurrentRuns` (the slot pool's
 admission number) caps **concurrent runs** — its default is the core
 count, bounded by memory (`min(cores, budget / hard-line)`) so the default
@@ -2700,14 +2700,13 @@ past the bound, runs fail with `ERR_QUEUE_FULL` instead of growing an
 unbounded queue (each waiter holds memory — overload must shed, not
 accumulate). The **memory budget** (`memoryBudgetMb` on `createSandbox`,
 passed as `--warm-budget-bytes`, `0` = disabled) is the shedding mark,
-enforced against **measured GLOBAL container memory** — the cgroup working
-set (`memory.current − inactive_file`), Node host included, the number the
-container OOM killer actually acts on; where no cgroup exists (macOS, bare
-metal) it falls back to the runtime child's own RSS. Summed heap numbers
-are not used — they undercount (external ArrayBuffers, V8 overhead,
-allocator fragmentation, later SQLite). Sampled per registry event (the
-cgroup read is TTL-cached at 100 ms; the RSS fallback is a ~0.4 µs
-`task_info` / `statm` read — no polling timers), folded through pure
+enforced against **the runtime child's own RSS**. The Node host is not
+measured: the lines are drawn from the container limit minus
+`hostReserveMb`, the share Node is assumed to use, so metering container
+usage would count Node twice. Summed heap numbers are not used — they
+undercount (external ArrayBuffers, V8 overhead, allocator fragmentation,
+later SQLite). Sampled per registry event (a ~0.4 µs `task_info` /
+`statm` read — no polling timers), folded through pure
 decision functions (`policy.rs`, the same replaceable-rule style the
 prefix-aware acquire policy uses):
 
@@ -2731,16 +2730,14 @@ prefix-aware acquire policy uses):
 - **The hard admission line (#77)**: above the budget, at 90 % of
   (container limit − the host reserve: `hostReserveMb` on `createSandbox`,
   passed as `--host-reserve-bytes`, 128 MB by default), sits the one refusal
-  rule — a NEW isolate is never created when measured usage plus the run's
-  own hard line (band included) would cross it, so the
-  newest admission always leaves at least one worst-case isolate of
-  headroom below the OOM kill. Refused runs fail with `ERR_CAPACITY_MEMORY`,
+  rule — a NEW isolate is never created when the child's RSS plus the run's
+  own hard line (band included) would cross it. As long as the host stays
+  within `hostReserveMb`, the newest admission is never what tips the
+  container into an OOM kill. Refused runs fail with `ERR_CAPACITY_MEMORY`,
   deliberately unqueued: a queue is more memory exactly when there is
   none. Uncapped runs (`memoryMb: 0`) are refused already from the budget
   mark — their worst case has no arithmetic. Reuse of an existing warm
-  instance is never refused; it adds no memory. (celld's analog is a 95 %
-  `memory.current` latch; ours sits lower and folds the run's own cap into
-  the check.)
+  instance is never refused; it adds no memory.
 
 **Prefix-aware acquire (#77): join or spawn.** A run whose prefix has an
 idle instance reuses the warmest one, as always. With no idle instance the
@@ -2787,13 +2784,12 @@ transient work gives its memory back on its own — but the admission line
 gates them like any other isolate creation.
 
 **A budget that cannot be measured is refused at startup.** The mark is
-enforced by reading measured memory (cgroup, else the child's RSS), so an
-environment where both reads fail (a container with neither a readable
-cgroup filesystem nor `/proc` is the realistic case) would leave the
-budget declared but never applied: nothing evicted, warm instances
-accumulating for the life of the process, and `stats()` reporting
-`usageBytes: 0, underPressure: false` throughout, which reads exactly like
-a healthy idle runtime. The runtime therefore samples once at startup and
+enforced by reading the child's RSS, so an environment where that read
+fails (a container without a readable `/proc` is the realistic case) would
+leave the budget declared but never applied: nothing evicted, warm
+instances accumulating for the life of the process, and `stats()`
+reporting `rssBytes: 0, underPressure: false` throughout, which reads
+exactly like a healthy idle runtime. The runtime therefore samples once at startup and
 exits with a diagnostic if a non-zero budget has no reading behind it, so
 the deployment fails on the first `createSandbox()` rather than silently
 running without the ceiling. `memoryBudgetMb: 0` disables
@@ -2858,8 +2854,8 @@ with unchanged semantics.
 
 ### 13.4.1 Who owns which memory (measured 2026-09-17)
 
-The watermarks read one number — the cgroup working set — and that number
-lags what is actually available. Understanding why is the difference between
+The watermarks read one number — the child's RSS — and that number lags
+what is actually available. Understanding why is the difference between
 leaving V8 alone and fighting it, and the wrong reading of it cost one
 feature that had to be removed again (§13.4.2).
 
@@ -2901,7 +2897,7 @@ freed pages went to the pool and the meter cannot see them yet.
 instance converts memory committed to *that instance* into pages any new
 isolate can take from the pool. The capacity genuinely transfers to the next
 run; only the reading is blind to it. So the 80 % mark does its job even
-while `memory.current` sits flat, and the shape a bursty workload traces is:
+while the meter sits flat, and the shape a bursty workload traces is:
 evict a tenth of the idle population, meter stays flat, futility check stops
 the walk, ~20 s later V8 returns the pages and the reading drops, re-evaluate.
 Gradual, and it waits for reality to catch up.
@@ -2914,12 +2910,13 @@ than a slower one, the first symptom of memory pressure.
 
 **Worked example** (1 GB container, 128 MB default heap, 160 MB warm ceiling,
 128 MB host reserve): budget = 80 % of (1024 − 128) = 716 MB; admission line =
-90 % of the same base = 806 MB. Five warm instances serving 250 calls/s
-measured 72 MB resident. Traffic drops to 42 calls/s across three of the five;
-the two abandoned instances stop allocating, and with the settle switched on
-their heaps are collected ~30 s later — resident falls 72 → 30 MB while the
-other three keep serving, and neither mark is ever reached. With the settle
-off, those two hold their garbage until the budget mark evicts them.
+90 % of the same base = 806 MB, both compared with the child's RSS alone. Five
+warm instances serving 250 calls/s measured 72 MB resident. Traffic drops to 42
+calls/s across three of the five; the two abandoned instances stop allocating,
+and with the settle switched on their heaps are collected ~30 s later — resident
+falls 72 → 30 MB while the other three keep serving, and neither mark is ever
+reached. With the settle off, those two hold their garbage until the budget mark
+evicts them.
 
 **What NOT to do**, all of it tried or costed and rejected on 2026-09-17:
 
@@ -2938,7 +2935,7 @@ off, those two hold their garbage until the budget mark evicts them.
 - Do not swap the allocator for this. `malloc_trim` returns 6–8 MB of a
   440 MB residue, so the C allocator holds almost none of it — and jemalloc
   or mimalloc with lazy purge (`MADV_FREE`) would stop freed memory dropping
-  out of `memory.current` at all, breaking the futility check.
+  out of the RSS meter at all, breaking the futility check.
 
 For reference: celld calls `low_memory_notification` in exactly two places
 (an isolate that just filled up, and before re-reading a condemned heap) and

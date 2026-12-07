@@ -133,7 +133,7 @@ pub enum RunError {
     /// deliberately not configurable (Cloudflare's script-startup model).
     WarmupLimit,
     /// The run needed a new isolate and the memory admission refused one:
-    /// measured container usage + the run's own `memoryMb` would cross the
+    /// the runtime process's RSS + the run's own `memoryMb` would cross the
     /// hard line (or the run is uncapped while usage is at the budget).
     /// The message carries the measured numbers. Failed cleanly, never
     /// queued — the caller may retry when load falls.

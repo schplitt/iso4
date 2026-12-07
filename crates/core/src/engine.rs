@@ -153,7 +153,7 @@ pub struct EngineOptions {
     pub cores: Option<NonZeroUsize>,
     /// Called from a dying process on a fatal V8 error; `None` = V8 prints its own.
     pub on_fatal: Option<sandbox::FatalHook>,
-    /// The mark the warm registry sheds against (global container usage); 0 = off.
+    /// The mark the warm registry sheds against (this process's RSS); 0 = off.
     pub warm_budget_bytes: u64,
     /// The isolate admission line.
     pub admission_line: AdmissionLine,
@@ -197,8 +197,8 @@ pub enum AdmissionLine {
 pub enum StartError {
     /// `start` already ran in this process, or V8 was started before it.
     AlreadyStarted,
-    /// A warm budget is set, but neither container memory nor this process's
-    /// resident memory is readable.
+    /// A warm budget is set, but this process's resident memory is not
+    /// readable.
     NoMemoryMeter,
 }
 
@@ -207,7 +207,7 @@ impl std::fmt::Display for StartError {
         f.write_str(match self {
             Self::AlreadyStarted => "the engine was already started in this process",
             Self::NoMemoryMeter => {
-                "no memory meter is readable, so the memory budget could never be enforced"
+                "this process's resident memory is not readable, so the memory budget could never be enforced"
             }
         })
     }
@@ -257,10 +257,7 @@ impl Engine {
         // A budget with no readable meter would silently never be enforced
         // (DESIGN.md §13.2.1). Checked first: it stores nothing, so a retry works.
         let budget = options.warm_budget_bytes;
-        if budget > 0
-            && container::usage_bytes().is_none()
-            && crate::rss::process_rss_bytes().is_none()
-        {
+        if budget > 0 && crate::rss::process_rss_bytes().is_none() {
             return Err(StartError::NoMemoryMeter);
         }
 

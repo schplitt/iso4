@@ -10,22 +10,21 @@
 //!
 //! The pressure model is celld's, whole (decided 2026-08-14): ONE mark.
 //! The warm budget (`memoryBudgetMb` → `--warm-budget-bytes`, celld's
-//! `CELLD_MAX_RSS_MB` shape, 0 disables) is the ceiling: usage at/above it
-//! latches shedding — evict idle instances by score AND stop pooling new
-//! ones (a run without an idle instance goes cold one-off; reuse stays
-//! allowed, it adds no memory) — and the latch releases at 4/5 of the
-//! ceiling, the hysteresis gap that stops evict/admit flapping. There is
-//! deliberately NO instance-count cap (celld defaults its resident
+//! `CELLD_MAX_RSS_MB` shape, 0 disables) is the ceiling: the child's RSS
+//! at/above it latches shedding — evict idle instances by score AND stop
+//! pooling new ones (a run without an idle instance goes cold one-off;
+//! reuse stays allowed, it adds no memory) — and the latch releases at 4/5
+//! of the ceiling, the hysteresis gap that stops evict/admit flapping. There
+//! is deliberately NO instance-count cap (celld defaults its resident
 //! ceiling to `usize::MAX`; a default count cap caused them eviction
 //! churn) and no grace period after last use — the `memory × idleTime^1.2`
 //! score already sends a just-used instance to the back of every pass
 //! (celld sheds in plain LRU order for the same reason).
 //!
 //! Above the budget sits ONE more line (#77): the hard admission line at
-//! 90% of (container limit − Node reserve). [`admit_isolate`] refuses to
-//! CREATE an isolate that could tip the container into an OOM kill; it
-//! never gates reuse. Both rules read measured GLOBAL container memory —
-//! see `container.rs`.
+//! 90% of (container limit − host reserve). [`admit_isolate`] refuses to
+//! CREATE an isolate that could cross it; it never gates reuse. Both rules
+//! read this child's own RSS (`rss.rs`).
 
 use std::time::Instant;
 
@@ -98,9 +97,7 @@ pub struct PassOutcome {
 /// lock so the counts are consistent with each other.
 #[derive(Clone, Copy, Debug)]
 pub struct PressureFacts {
-    /// Measured GLOBAL container memory (cgroup working set, Node host
-    /// included — the number the OOM killer charges; child RSS where no
-    /// cgroup exists). Not summed heap numbers — those undercount:
+    /// This child's RSS. Not summed heap numbers — those undercount:
     /// external ArrayBuffers, V8 overhead, allocator fragmentation.
     pub usage_bytes: u64,
     /// The warm budget: the one mark. Shedding latches at/above it and
@@ -194,7 +191,7 @@ fn shed_target(idle_count: usize) -> usize {
 /// Everything the isolate-admission decision reads.
 #[derive(Clone, Copy, Debug)]
 pub struct AdmitFacts {
-    /// Measured global container usage (same meter as [`PressureFacts`]).
+    /// This child's RSS (same meter as [`PressureFacts`]).
     pub usage_bytes: u64,
     /// The run's own TERMINATING heap cap in bytes — the hard line, cap
     /// plus band, since that is what the isolate may actually reach.
@@ -350,8 +347,7 @@ pub fn join_fallback(instances: &[JoinFact]) -> Option<usize> {
 }
 
 /// May a NEW isolate be created for this run? (#77 ruling: never create an
-/// isolate whose own cap could tip the container over the hard line — the
-/// newest admission always leaves one worst-case isolate of headroom.)
+/// isolate whose own cap could carry child RSS over the hard line.)
 ///
 /// - Capped run: admit iff `usage + cap` stays at or below the hard line.
 /// - Uncapped run (`memoryMb: 0`): the sum is meaningless, so the budget

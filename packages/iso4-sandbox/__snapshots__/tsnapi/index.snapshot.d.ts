@@ -181,7 +181,6 @@ export interface SandboxStats {
   idleMemoryBytes: number;
   budgetBytes: number;
   rssBytes: number;
-  usageBytes: number;
   hardLineBytes: number;
   underPressure: boolean;
   prefixes: Record<string, {
