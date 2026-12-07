@@ -176,6 +176,239 @@ describe('ERR_PREFIX_DISPOSED', () => {
   })
 })
 
+describe('dispose modes', () => {
+  // One run slot, so a second call queues deterministically.
+  let narrow: Sandbox
+  const code = 'export default async () => await gate()'
+  const globals = { gate: async () => 'free' }
+
+  beforeAll(async () => {
+    narrow = await createSandbox({ maxConcurrentRuns: 1 })
+  })
+
+  afterAll(async () => {
+    await narrow?.dispose()
+  })
+
+  /**
+   * A gate global for one call: `entered` resolves once the run waits in it.
+   */
+  function gated(): { globals: object, entered: Promise<void>, open: () => void } {
+    let open!: () => void
+    let entered!: () => void
+    const opened = new Promise<string>((resolve) => {
+      open = () => resolve('gated')
+    })
+    const enteredP = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const gate = async (): Promise<string> => {
+      entered()
+      return opened
+    }
+    return { globals: { gate }, entered: enteredP, open }
+  }
+
+  const callOn = (p: Prefix<any, any>, options: object = {}): Promise<unknown> =>
+    p.call({ export: 'default', ...options } as never)
+  const queued = async (sb: Sandbox, depth: number): Promise<void> =>
+    vi.waitFor(() => expect((sb as unknown as { pool: RunPool }).pool.queueDepth).toBe(depth))
+  const disposedRefusal = (p: Prefix<any, any>): object =>
+    ({ name: 'Error', code: 'ERR_PREFIX_DISPOSED', message: `prefix '${p.id}' has been disposed or never existed` })
+
+  test('graceful: a running call finishes, a queued call rejects without reaching the runtime', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    const g = gated()
+    const running = callOn(p, { globals: g.globals })
+    await g.entered
+    const waiting = callOn(p).then(() => undefined, (e: unknown) => e)
+    await queued(narrow, 1)
+    const disposing = p.dispose()
+    expect(p.status).toBe('disposed')
+    expect(await waiting).toMatchObject(disposedRefusal(p))
+    g.open()
+    expect(await running).toMatchObject({ ok: true, value: 'gated' })
+    await disposing
+    expect(RuntimeIpcClient.prototype.prefixRun).toHaveBeenCalledTimes(1)
+  })
+
+  test('abort: a running call is hard-aborted, a queued call rejects', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    const g = gated()
+    const running = callOn(p, { globals: g.globals })
+    await g.entered
+    const waiting = callOn(p).then(() => undefined, (e: unknown) => e)
+    await queued(narrow, 1)
+    const terminate = vi.spyOn(RuntimeIpcClient.prototype as unknown as { write: (frame: Uint8Array) => Promise<void> }, 'write')
+    await p.dispose({ mode: 'abort' })
+    expect(await waiting).toMatchObject(disposedRefusal(p))
+    expect(await running).toMatchObject({ status: 'aborted', reason: disposedRefusal(p) })
+    // The hard Terminate frame: type 0x07, then u32 runId and mode 1.
+    expect(terminate.mock.calls.some(([frame]) => frame[4] === 0x07 && frame.at(-1) === 1)).toBe(true)
+    expect(RuntimeIpcClient.prototype.prefixRun).toHaveBeenCalledTimes(1)
+  })
+
+  test.each(['graceful', 'abort'] as const)('%s: the other handle of the id keeps its calls', async (mode) => {
+    const wide = await createSandbox({ maxConcurrentRuns: 2 })
+    const id = crypto.randomUUID()
+    const a = await wide.prepare({ id, code, globals })
+    const b = await wide.prepare({ id, code, globals })
+    const ga = gated()
+    const gb = gated()
+    const a1 = callOn(a, { globals: ga.globals })
+    const b1 = callOn(b, { globals: gb.globals })
+    await Promise.all([ga.entered, gb.entered])
+    const a2 = callOn(a).then(() => undefined, (e: unknown) => e)
+    const b2 = callOn(b)
+    await queued(wide, 2)
+    await a.dispose({ mode })
+    expect(await a2).toMatchObject(disposedRefusal(a))
+    if (mode === 'abort') {
+      expect(await a1).toMatchObject({ status: 'aborted' })
+    } else {
+      ga.open()
+      expect(await a1).toMatchObject({ ok: true, value: 'gated' })
+    }
+    gb.open()
+    expect(await b1).toMatchObject({ ok: true, value: 'gated' })
+    expect(await b2).toMatchObject({ ok: true, value: 'free' })
+    expect(b.status).toBe('ready')
+    await b.dispose()
+    await wide.dispose()
+  })
+
+  test('a graceful dispose escalates to abort, and the drop is sent once', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    const g = gated()
+    const running = callOn(p, { globals: g.globals })
+    await g.entered
+    const drop = vi.spyOn(RuntimeIpcClient.prototype, 'disposePrefix')
+    const graceful = p.dispose()
+    const abort = p.dispose({ mode: 'abort' })
+    expect(await running).toMatchObject({ status: 'aborted' })
+    await Promise.all([graceful, abort])
+    await p.dispose({ mode: 'abort' })
+    expect(drop).toHaveBeenCalledTimes(1)
+  })
+
+  test('a call still serializing its arguments rejects and is never sent', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    let pulled!: () => void
+    let release!: () => void
+    const reading = new Promise<void>((resolve) => {
+      pulled = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        pulled()
+        await gate
+        controller.enqueue(new Uint8Array([1]))
+        controller.close()
+      },
+    })
+    const serializing = callOn(p, { args: [new Response(body)] }).then(() => undefined, (e: unknown) => e)
+    await reading
+    await p.dispose()
+    release()
+    expect(await serializing).toMatchObject(disposedRefusal(p))
+    expect(RuntimeIpcClient.prototype.prefixRun).not.toHaveBeenCalled()
+  })
+
+  test('an argument read that fails after dispose still rejects ERR_PREFIX_DISPOSED', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    let pulled!: () => void
+    let fail!: () => void
+    const reading = new Promise<void>((resolve) => {
+      pulled = resolve
+    })
+    const failed = new Promise<void>((resolve) => {
+      fail = resolve
+    })
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        pulled()
+        await failed
+        controller.error(new Error('body broke'))
+      },
+    })
+    const serializing = callOn(p, { args: [new Response(body)] }).then(() => undefined, (e: unknown) => e)
+    await reading
+    await p.dispose()
+    fail()
+    expect(await serializing).toMatchObject(disposedRefusal(p))
+    expect(RuntimeIpcClient.prototype.prefixRun).not.toHaveBeenCalled()
+  })
+
+  test.each(['graceful', 'abort'] as const)('%s: waitUntil work of a call that already returned', async (mode) => {
+    const p = await narrow.prepare({
+      id: crypto.randomUUID(),
+      code: 'export default () => { waitUntil((async () => { await gate() })()); return \'answered\' }',
+      globals,
+    })
+    const g = gated()
+    const result = await callOn(p, { globals: g.globals }) as { ok: boolean, value: unknown, waitUntil?: Promise<{ status: string }> }
+    expect(result).toMatchObject({ ok: true, value: 'answered' })
+    await g.entered
+    const disposing = p.dispose({ mode })
+    if (mode === 'abort') {
+      expect(await result.waitUntil).toMatchObject({ status: 'truncated' })
+      g.open()
+    } else {
+      g.open()
+      expect(await result.waitUntil).toMatchObject({ status: 'settled' })
+    }
+    await disposing
+  })
+
+  test('the caller\'s own signals still work, queued and running', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    const g = gated()
+    const hard = new AbortController()
+    const running = callOn(p, { globals: g.globals, hardAbortSignal: hard.signal })
+    await g.entered
+    const soft = new AbortController()
+    const waiting = callOn(p, { signal: soft.signal })
+    await queued(narrow, 1)
+    soft.abort('mine')
+    expect(await waiting).toMatchObject({ status: 'aborted', reason: 'mine' })
+    const disposing = p.dispose()
+    hard.abort('also mine')
+    expect(await running).toMatchObject({ status: 'aborted', reason: 'also mine' })
+    await disposing
+  })
+
+  test('asyncDispose is graceful', async () => {
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    const g = gated()
+    const running = callOn(p, { globals: g.globals })
+    await g.entered
+    const waiting = callOn(p).then(() => undefined, (e: unknown) => e)
+    await queued(narrow, 1)
+    const disposing = p[Symbol.asyncDispose]()
+    expect(await waiting).toMatchObject(disposedRefusal(p))
+    g.open()
+    expect(await running).toMatchObject({ ok: true, value: 'gated' })
+    await disposing
+  })
+
+  test('both modes work on a broken prefix, and an unknown mode is a TypeError', async () => {
+    for (const mode of ['graceful', 'abort'] as const) {
+      const p = await narrow.prepare({ id: crypto.randomUUID(), code: 'throw new Error(\'boom\')' })
+      expect(await callOn(p)).toMatchObject({ ok: false, error: { stage: 'prefix' } })
+      expect(p.status).toBe('broken')
+      await expect(p.dispose({ mode })).resolves.toBeUndefined()
+      expect(p.status).toBe('disposed')
+    }
+    const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
+    await expect(p.dispose({ mode: 'hard' as never })).rejects.toThrow(TypeError)
+    expect(p.status).toBe('ready')
+    await p.dispose()
+  })
+})
+
 describe('allowed rebinds still reach the runtime', () => {
   test('a shim global rebound by name with a function runs through its shim', async () => {
     const shimmedPrefix = await sandbox.prepare({

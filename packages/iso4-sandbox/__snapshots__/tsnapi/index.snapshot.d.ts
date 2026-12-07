@@ -65,7 +65,7 @@ export interface PrecompileOptions<G extends HostGlobals, M extends Imports> {
 export interface Prefix<G extends HostGlobals = {}, M extends Imports = {}> {
   readonly id: string;
   call: (_: PrefixCallOptions<G, M>) => Promise<CallResult>;
-  dispose: () => Promise<void>;
+  dispose: (_?: PrefixDisposeOptions) => Promise<void>;
   [Symbol.asyncDispose]: () => Promise<void>;
   readonly alive: boolean;
   readonly status: PrefixStatus;
@@ -77,6 +77,9 @@ export interface PrefixCallOptions<G extends HostGlobals, M extends Imports> ext
   limits?: ResourceLimits;
   signal?: AbortSignal;
   hardAbortSignal?: AbortSignal;
+}
+export interface PrefixDisposeOptions {
+  mode?: "graceful" | "abort";
 }
 export interface ReadExportsOptions {
   code: string;

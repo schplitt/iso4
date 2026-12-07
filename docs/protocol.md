@@ -743,7 +743,10 @@ otherwise it fails with `ERR_PREFIX_ID_TAKEN` and the held prefix stays.
 A held broken prefix with the same `hash` and heap lines is the exception:
 the runtime stores the source again as a fresh prefix, so its next run
 cold-starts anew; other code or heap lines are taken as above. The host counts its own handles per id and
-sends `DisposePrefix` when the last one is disposed. It waits for the
+sends `DisposePrefix` when the last one is disposed. Disposing a handle
+also ends that handle's own calls on the host side: one not sent yet never
+sends its `PrefixRun`, and `mode: 'abort'` sends a hard `Terminate` for
+each one running or still in its grace phase; no other frame is involved. The host waits for the
 `DisposePrefixResult` before it sends a `Precompile` for that id; when the
 connection ends before the answer, it sends the dispose once more, only
 while the sandbox is still alive, and then goes on. A `Precompile` that meets a prefix the runtime still holds is
