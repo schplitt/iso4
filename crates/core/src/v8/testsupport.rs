@@ -38,6 +38,7 @@ pub(crate) fn run_code(
         Arc::new(crate::link::NoopObserver),
         None,
     )
+    .0
 }
 
 /// Shorthand: run a code string and return the full Output or RunError.
@@ -86,6 +87,7 @@ pub(crate) fn run_with_source_imports(
         Arc::new(crate::link::NoopObserver),
         None,
     )
+    .0
     .map_err(|failure| failure.error)
 }
 
@@ -442,6 +444,7 @@ pub(crate) fn run_call(code: &str, path: &str, args: &[WireValue]) -> Result<Out
         Arc::new(crate::link::NoopObserver),
         None,
     )
+    .0
     .map_err(|failure| failure.error)
 }
 

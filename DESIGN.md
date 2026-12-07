@@ -2561,7 +2561,7 @@ decision functions (`policy.rs`, the same replaceable-rule style the
 prefix-aware acquire policy uses):
 
 - **Usage at/above the budget latches shedding**: evict idle instances by
-  `heapUsed × idleTime^1.2` score — highest first, ties to the longest-idle —
+  `memoryBytes × idleTime^1.2` score — highest first, ties to the longest-idle —
   a tenth of the idle population per pass, AND stop pooling NEW instances:
   a `PrefixRun` without an idle instance runs on a cold one-off isolate
   (fresh per call, never pooled, one-off accounting); reuse of
@@ -2654,12 +2654,13 @@ removed: every run has wall/CPU limits, so the wait is bounded by the
 running calls themselves, and the knobs only complicated the API). Smarter
 admission is the future prefix-aware cost model. `sandbox.stats()` returns a point-in-time
 snapshot (active runs, queue depth, warm/idle instance counts, summed idle
-heap, the mark and the signal it acts on (`budgetBytes`/`rssBytes`) and
+memory, the mark and the signal it acts on (`budgetBytes`/`rssBytes`) and
 the shedding latch (`underPressure`), per-prefix counts) over a
 **dedicated control connection** outside the run pool, so it answers
-precisely when everything is saturated. `used_heap_size` is reported on
-every `PrefixRun` Result frame (`heapUsedBytes`) and feeds the
-`heapUsed × idleTime^1.2` victim scoring — age superlinear because a fat
+precisely when everything is saturated. `used_heap_size + external_memory`
+(objects plus buffers) is reported on every `Run` and `PrefixRun` Result
+frame (`memoryBytes`) and feeds the `memoryBytes × idleTime^1.2` victim
+scoring — age superlinear because a fat
 instance may be an infrequently called one that is genuinely in use, while
 an old one is simply unused (a plain factor would scale every score alike
 and change no ranking). With `--idle-settle-secs` (off by default), an
@@ -2669,7 +2670,7 @@ an idle isolate would otherwise hold its garbage until eviction. Off is the
 default because a dropped instance's pages go back to the OS on their own
 within seconds — the settle only earns its cost where warmth must stay
 resident in a container tight enough to feel the garbage. That settled
-reading feeds `stats()` (`idleHeapBytes`, "what is still reclaimable") and **deliberately not the
+reading feeds `stats()` (`idleMemoryBytes`, "what is still reclaimable") and **deliberately not the
 victim score** — scoring must compare candidates on one basis, and only
 instances past the threshold have a collected one, so mixing them would
 shield the long-parked and evict the recently used. The threshold is long
@@ -3586,7 +3587,7 @@ then moves into the section it belongs to.
 - Committed total, full, and the park, defined. Committed = the sum of heap caps of live isolates, an uncapped run at the default cap. Full = a new isolate is needed and `instances >= maxInstances`; join semantics (sharing a busy instance) stay. Park = one `--tick-ms`. Before the first `Grant` a child uses `--grant-bytes` and `--grant-instances` from argv; `--admission-line-bytes` goes.
 - The heap cap is set at prepare and not per call. `Precompile` carries it; `PrefixRun` carries the other limits (cpu, wall, bridge) only; one-off `Run` keeps its cap.
 - The version check is the npm package version, baked into the binary by the native build script. It replaces `PROTOCOL_VERSION`: `Authenticate` starts with the version string, `Hello` with the status byte and then the version, and these two fronts never change layout. The child compares and answers `VersionMismatch` with its own version. The binary packages are pinned to the exact version.
-- Frame payloads for the new frames. `Revoke{ id }`: no answer. `GoAway`: empty. `DisposeResult{ disposed | busy{ instances, running } }`. `ConsoleChunk{ runId, lines[{ seq, at, level, stream, text, phase }], dropped }`, keyed by the per-connection run id; `Result` still carries all lines under the same byte cap. `StatsPush{ instances, running, committedBytes, perPrefix[{ id, instances, idleHeap, idleMs, outcomes{} }] }`, at most once per `--tick-ms`. `Hello` (child to any): status, version, child id, kind, key. `ListPrefixesResult`: per prefix id, hash (child-computed), state, cap; no key (on `Hello`), no body.
+- Frame payloads for the new frames. `Revoke{ id }`: no answer. `GoAway`: empty. `DisposeResult{ disposed | busy{ instances, running } }`. `ConsoleChunk{ runId, lines[{ seq, at, level, stream, text, phase }], dropped }`, keyed by the per-connection run id; `Result` still carries all lines under the same byte cap. `StatsPush{ instances, running, committedBytes, perPrefix[{ id, instances, idleMemory, idleMs, outcomes{} }] }`, at most once per `--tick-ms`. `Hello` (child to any): status, version, child id, kind, key. `ListPrefixesResult`: per prefix id, hash (child-computed), state, cap; no key (on `Hello`), no body.
 - Socket directory files: one line of text each, written before anything that depends on them. `sup.pid` carries pid and start time; a child writes no pid file, a supervisor reads its pid from the socket's kernel peer credentials; `next-id`, `incarnation` and the `.spawn` marker are fsynced before the exec; `sup.pid` is written before `ctl.sock` listens; `token` is written by the mkdir winner. The directory is `<tmp>/iso4-<pid>`, falling back to `/tmp` when the path would exceed 90 bytes (macOS `sun_path`). `<n>.crash` is written from the fatal path through a preopened fd into a preformatted buffer; the first child PR adds the V8 fatal callback and SIGABRT/SIGTRAP handlers that today only the OOM path has.
 - Error bookkeeping. `ERR_CHILD_DRAINING`, `ERR_PREFIX_UNKNOWN`, `ERR_CHILD_FULL`, `ERR_CHILD_UNREACHABLE` each enter `errors.rs`, `types.ts`, protocol section 7 and DESIGN.md in the PR that adds them. `retryable` and `overloaded` are new fields on the run error payload, set by the child for its codes and by Node for host-detected ones. `ERR_CAPACITY_MEMORY` stays on the wire; Node folds it into `ERR_POOL_FULL{memory}` after the re-ask.
 - PR order: 1a, 1b, 2a, 2b, then placement by key, the decider, quarantine, one-off children, second placement (§17.6). 1a: child, additive, today's Node unchanged (host id, key, hash, cap on `Precompile`; hash on `PrefixRun`; key on `Run`; role on the handshake; child facts on `Hello`; new flags; `ListPrefixes`; `ERR_PREFIX_UNKNOWN`; the non-panicking writer). 1b: child, still additive (`Drain` with answer, `GoAway`, `DisposeResult`, `Revoke`, incarnation fence, crash and kill files with the fatal handlers, per-thread allowance share, `ConsoleChunk`, `StatsPush`). 2a: `iso4-pool` and the supervisor with one child, no Node change (directory files, pid poll, spawn, drain, adoption, incarnation, seq). 2b: Node (control client per thread, attach race, prepare via the supervisor, per-child slot pool, cache and re-ask, `stats()` over control, respawn). Only in 2b does `Precompile` leave the Node leg.

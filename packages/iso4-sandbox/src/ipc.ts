@@ -1897,7 +1897,7 @@ export function peekRunCompletionSlotAllowance(buf: Uint8Array): number {
  *   f64  wallTimeMs
  *   f64  cpuTimeMs
  *   List<BridgeCallRecord>  bridgeCalls
- *   Optional<u64>  heapUsedBytes   (present for prefix runs)
+ *   Optional<u64>  memoryBytes     (absent: refused before it ran; 0: no reading)
  * u8    failurePresent   (1 when ok = 0)
  *   String  code
  *   String  name
@@ -1910,7 +1910,7 @@ export function peekRunCompletionSlotAllowance(buf: Uint8Array): number {
  *   f64  wallTimeMs
  *   f64  cpuTimeMs
  *   List<BridgeCallRecord>  bridgeCalls
- *   Optional<u64>  heapUsedBytes   (present for prefix runs)
+ *   Optional<u64>  memoryBytes     (absent: refused before it ran; 0: no reading)
  * ```
  * @param buf
  * @param resultKind
@@ -1951,7 +1951,7 @@ export function decodeRunCompletionPayload(
     const wallTimeMs = reader.readF64()
     const cpuTimeMs = reader.readF64()
     const bridgeCalls = readBridgeCallRecords(reader, droppedCallIds)
-    const heapUsedBytes = reader.readOptionalU64()
+    const memoryBytes = reader.readOptionalU64()
     const backgroundFlags = reader.readU8()
     reader.readU8() // failurePresent = 0; consumed for forward-compat
 
@@ -1971,7 +1971,7 @@ export function decodeRunCompletionPayload(
           wallTimeMs,
           cpuTimeMs,
           bridgeCalls,
-          heapUsedBytes,
+          memoryBytes,
         },
       }
     }
@@ -1990,7 +1990,7 @@ export function decodeRunCompletionPayload(
         wallTimeMs,
         cpuTimeMs,
         bridgeCalls,
-        heapUsedBytes,
+        memoryBytes,
       },
     }
   }
@@ -2018,7 +2018,7 @@ export function decodeRunCompletionPayload(
   const wallTimeMs = reader.readF64()
   const cpuTimeMs = reader.readF64()
   const bridgeCalls = readBridgeCallRecords(reader, droppedCallIds)
-  const heapUsedBytes = reader.readOptionalU64()
+  const memoryBytes = reader.readOptionalU64()
 
   reader.assertDone()
   return {
@@ -2035,7 +2035,7 @@ export function decodeRunCompletionPayload(
       wallTimeMs,
       cpuTimeMs,
       bridgeCalls,
-      heapUsedBytes,
+      memoryBytes,
     },
     ...(prefixCause === undefined ? {} : { prefixCause }),
   }
@@ -2237,9 +2237,9 @@ export interface RuntimeStatsPayload {
    */
   warmIdle: number
   /**
-   * Summed last-call heap of the idle instances, in bytes.
+   * Summed memory of the idle instances, in bytes: last-call or settled readings.
    */
-  idleHeapBytes: number
+  idleMemoryBytes: number
   /**
    * The warm budget in bytes the runtime sheds against;
    * 0 = watermarks disabled.
@@ -2281,7 +2281,7 @@ export interface RuntimeStatsPayload {
  * u32   oneoffRunning
  * u32   warmBusy
  * u32   warmIdle
- * u64   idleHeapBytes
+ * u64   idleMemoryBytes
  * u64   warmBudgetBytes
  * u64   rssBytes
  * u8    underPressure
@@ -2298,7 +2298,7 @@ export function decodeStatsPayload(buf: Uint8Array): RuntimeStatsPayload {
   const warmBusy = reader.readU32()
   const warmRuns = reader.readU32()
   const warmIdle = reader.readU32()
-  const idleHeapBytes = reader.readU64()
+  const idleMemoryBytes = reader.readU64()
   const warmBudgetBytes = reader.readU64()
   const rssBytes = reader.readU64()
   const usageBytes = reader.readU64()
@@ -2315,7 +2315,7 @@ export function decodeStatsPayload(buf: Uint8Array): RuntimeStatsPayload {
     prefixes.push({ prefixId, idle, busy })
   }
   reader.assertDone()
-  return { oneoffRunning, warmBusy, warmRuns, warmIdle, idleHeapBytes, warmBudgetBytes, rssBytes, usageBytes, hardLineBytes, underPressure, prefixes }
+  return { oneoffRunning, warmBusy, warmRuns, warmIdle, idleMemoryBytes, warmBudgetBytes, rssBytes, usageBytes, hardLineBytes, underPressure, prefixes }
 }
 
 export function parseTsToRustMessageType(

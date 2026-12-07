@@ -5,7 +5,7 @@
  * executing at once (admission only — connections open on demand and are
  * reused), `memoryBudgetMb` is the ONE memory
  * mark — the runtime watches its own process RSS against it; at/above the
- * mark it evicts idle instances by `heapUsed × idleTime` score AND stops
+ * mark it evicts idle instances by `memoryBytes × idleTime` score AND stops
  * pooling new ones (prefix runs degrade to cold one-off isolates) until
  * RSS falls back to 80 % of the mark. There is no instance-count cap.
  * Saturation always queues FIFO (no policy knobs — the wait is bounded by
@@ -658,7 +658,7 @@ describe('stats()', () => {
     expect(stats.queueDepth).toBe(0)
     expect(stats.warmInstances).toBe(1)
     expect(stats.idleInstances).toBe(1)
-    expect(stats.idleHeapBytes).toBeGreaterThan(0)
+    expect(stats.idleMemoryBytes).toBeGreaterThan(0)
     // The watermark signal is visible — the mark, a real RSS reading,
     // and no pressure with a healthy default budget on an idle sandbox.
     expect(stats.budgetBytes).toBeGreaterThan(0)

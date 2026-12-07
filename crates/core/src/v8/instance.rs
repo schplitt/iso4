@@ -14,7 +14,7 @@ use crate::types;
 use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog};
 use crate::v8::guard::GuardTarget;
 use crate::v8::isolate::{
-    elapsed_ms, heap_used, idle_settle_after, settle_heap, LogBuffers, TerminationReason,
+    elapsed_ms, idle_settle_after, memory_reading, settle_heap, LogBuffers, TerminationReason,
 };
 use crate::v8::runloop::{
     begin_call, boundary_close, boundary_deadline, conclude_grace_wall, counted_wall_ms,
@@ -73,10 +73,15 @@ fn conclude_run(
     run_table.runs.borrow_mut().remove(&live.rs.token);
     // Between turns: nothing may carry an unconsumed terminate into later work.
     isolate.cancel_terminate_execution();
+    let finish = live
+        .rs
+        .finish_memory
+        .unwrap_or_else(|| memory_reading(isolate));
     let outcome = CallOutcome {
         result,
         tainted,
-        heap_used_bytes: live.rs.finish_heap.unwrap_or_else(|| heap_used(isolate)),
+        memory_bytes: finish.memory,
+        heap_only_bytes: finish.heap,
         prefix_failed: false,
     };
     finish_job(&mut live.job, live.rs.link.take(), outcome);
@@ -89,7 +94,7 @@ pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: C
     let msg = link.as_ref().map(|_| {
         completion_message(
             &outcome.result,
-            Some(outcome.heap_used_bytes),
+            Some(outcome.memory_bytes),
             outcome.prefix_failed,
         )
     });
@@ -126,7 +131,8 @@ pub(crate) fn dead_instance_outcome() -> CallOutcome {
             bridge_calls: Vec::new(),
         }),
         tainted: true,
-        heap_used_bytes: 0,
+        memory_bytes: 0,
+        heap_only_bytes: 0,
         prefix_failed: false,
     }
 }
@@ -153,7 +159,7 @@ pub fn finish_run(
 /// `RunComplete` when the early Result already went out during grace.
 pub fn completion_message(
     result: &Result<Output, FailureOutput>,
-    heap_used_bytes: Option<u64>,
+    memory_bytes: Option<u64>,
     prefix_stage: bool,
 ) -> Outbound {
     match result {
@@ -169,7 +175,7 @@ pub fn completion_message(
                     wall_time_ms: output.wall_time_ms,
                     cpu_time_ms: output.cpu_time_ms,
                     bridge_calls: output.bridge_calls.clone(),
-                    heap_used_bytes,
+                    memory_bytes,
                     background_flags: 0,
                 }),
             },
@@ -186,7 +192,7 @@ pub fn completion_message(
                 wall_time_ms: failure.wall_time_ms,
                 cpu_time_ms: failure.cpu_time_ms,
                 bridge_calls: failure.bridge_calls.clone(),
-                heap_used_bytes,
+                memory_bytes,
             }),
         },
     }
@@ -541,7 +547,7 @@ pub fn serve_instance(
                     taint_sweep(core, &mut live, events);
                     return;
                 }
-                load.publish_settled_heap(heap_used(&mut core.isolate));
+                load.publish_settled_memory(memory_reading(&mut core.isolate).memory);
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 // The recv timed out: the channel was empty for the whole
@@ -849,7 +855,7 @@ fn dispatch_job(
                     counted: Duration::ZERO,
                     parked_at: start,
                     turn_entered: Some(start),
-                    finish_heap: None,
+                    finish_memory: None,
                 },
                 job,
             };
@@ -929,7 +935,8 @@ fn taint_sweep(
                 std::time::Instant::now(),
             )),
             tainted: true,
-            heap_used_bytes: 0,
+            memory_bytes: 0,
+            heap_only_bytes: 0,
             prefix_failed: false,
         };
         let link = job.io.link();

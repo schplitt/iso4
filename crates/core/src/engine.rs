@@ -499,7 +499,7 @@ impl Engine {
             .name("iso4-oneoff-run".to_string())
             .spawn(move || {
                 crate::webcodec::set_thread_brand_key(brand_key);
-                let result = sandbox::execute_with_io(
+                let (result, memory_bytes) = sandbox::execute_with_io(
                     &req.code,
                     req.filename.as_deref(),
                     sandbox::Limits::new(&req.limits, req.heap),
@@ -516,7 +516,7 @@ impl Engine {
                     observer,
                     Some(sandbox::EpilogueSpec {
                         run_id,
-                        report_heap: false,
+                        report_memory: true,
                     }),
                 );
                 match &result {
@@ -536,7 +536,11 @@ impl Engine {
                 sandbox::finish_run(
                     Some(&*link),
                     run_id,
-                    Some(sandbox::completion_message(&result, None, false)),
+                    Some(sandbox::completion_message(
+                        &result,
+                        Some(memory_bytes),
+                        false,
+                    )),
                     || {
                         engine
                             .warm
@@ -745,7 +749,8 @@ impl Engine {
                             &prefix_id,
                             att.id,
                             outcome.tainted,
-                            outcome.heap_used_bytes,
+                            outcome.memory_bytes,
+                            outcome.heap_only_bytes,
                             wall_time_ms,
                             cpu_time_ms,
                             prefix_alive,
@@ -788,7 +793,7 @@ impl Engine {
             call: req.call,
             epilogue: Some(sandbox::EpilogueSpec {
                 run_id,
-                report_heap: true,
+                report_memory: true,
             }),
             release: Some(release),
             ctl_slot: Some(ctl),

@@ -17,7 +17,7 @@
 //! ceiling, the hysteresis gap that stops evict/admit flapping. There is
 //! deliberately NO instance-count cap (celld defaults its resident
 //! ceiling to `usize::MAX`; a default count cap caused them eviction
-//! churn) and no grace period after last use — the `heapUsed × idleTime^1.2`
+//! churn) and no grace period after last use — the `memory × idleTime^1.2`
 //! score already sends a just-used instance to the back of every pass
 //! (celld sheds in plain LRU order for the same reason).
 //!
@@ -33,19 +33,19 @@ use std::time::Instant;
 /// never candidates and must not appear in the slice.
 #[derive(Clone, Copy, Debug)]
 pub struct VictimFact {
-    /// `used_heap_size` reported when the instance last finished a call.
-    pub heap_used_bytes: u64,
+    /// Memory bytes reported when the instance last finished a call.
+    pub memory_bytes: u64,
     /// When the instance last finished a call.
     pub last_used: Instant,
 }
 
-/// Pick the instance to evict: highest `heapUsed × idleSecs^AGE_EXPONENT`,
+/// Pick the instance to evict: highest `memory × idleSecs^AGE_EXPONENT`,
 /// ties to the longest-idle. Returns an index into `idle`, or `None` when it
 /// is empty.
 ///
 /// The product prefers a young hoarder over an old small idler once the
-/// heap difference outweighs the age difference, and degenerates to plain
-/// LRU when heap sizes are equal (including the all-zero accounting case).
+/// memory difference outweighs the age difference, and degenerates to plain
+/// LRU when memory sizes are equal (including the all-zero accounting case).
 /// Among byte-identical facts the caller's slice order decides — callers
 /// that need stable output across runs must present a stable order.
 pub fn pick_victim(idle: &[VictimFact], now: Instant) -> Option<usize> {
@@ -81,7 +81,7 @@ pub const AGE_EXPONENT: f64 = 1.2;
 /// factors are non-negative and finite, and `0.0.powf` is `0.0`.
 fn score(fact: &VictimFact, now: Instant) -> f64 {
     let idle_secs = now.saturating_duration_since(fact.last_used).as_secs_f64();
-    fact.heap_used_bytes as f64 * idle_secs.powf(AGE_EXPONENT)
+    fact.memory_bytes as f64 * idle_secs.powf(AGE_EXPONENT)
 }
 
 /// What the last completed shed pass measured — the futility check compares
@@ -380,7 +380,7 @@ mod tests {
 
     fn fact(heap_mb: u64, idle: Duration, now: Instant) -> VictimFact {
         VictimFact {
-            heap_used_bytes: heap_mb * MB,
+            memory_bytes: heap_mb * MB,
             last_used: now - idle,
         }
     }
@@ -548,11 +548,11 @@ mod tests {
         // `u128` one needed saturation, and stays ordered at that size.
         let idle = [
             VictimFact {
-                heap_used_bytes: u64::MAX,
+                memory_bytes: u64::MAX,
                 last_used: now - Duration::from_secs(1800),
             },
             VictimFact {
-                heap_used_bytes: u64::MAX,
+                memory_bytes: u64::MAX,
                 last_used: now - Duration::from_secs(3600),
             },
         ];
