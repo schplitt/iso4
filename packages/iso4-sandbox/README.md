@@ -322,11 +322,12 @@ dedicated connection, so it works even when every run slot is busy.
 How many runs execute at once is the runtime's decision, not a constant. It
 derives the number from the shape of the runs it is serving —
 `5 × cores × wall^0.7 ÷ cpu^1.2` over the uncontended minimum wall and CPU
-time of each prefix, recomputed every 32 completions — so a prefix that
-waits 200 ms on an upstream call is granted thousands of slots while one
-that burns a core for 3 ms is granted a handful. Callers beyond the current
-number queue FIFO, `stats()` reports it as `slotLimit`, and a run that had
-to wait carries `queueWaitMs` on its result.
+time of each prefix, recomputed after completions 1, 2, 4, 8 and 16, then
+every 32 — so a prefix that waits 200 ms on an upstream call is granted
+thousands of slots while one that burns a core for 3 ms is granted a
+handful. Callers beyond the current number queue FIFO, `stats()` reports it
+as `slotLimit`, and a run that had to wait carries `queueWaitMs` on its
+result.
 
 ```ts
 const sandbox = await createSandbox({

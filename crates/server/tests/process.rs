@@ -214,7 +214,7 @@ fn hello_reports_the_id_kind_and_key_flags() {
 }
 
 #[test]
-fn cores_seeds_the_slot_allowance() {
+fn cores_floors_and_caps_the_first_allowance() {
     let (_spawned, mut stream) = spawn(&["--cores", "37"]);
     authenticate(&mut stream);
     send_run(&mut stream, "export default 1", None);
@@ -224,8 +224,10 @@ fn cores_seeds_the_slot_allowance() {
             break body;
         }
     };
-    // Result: type, u32 runId, u32 slotAllowance.
-    assert_eq!(u32::from_be_bytes(body[5..9].try_into().unwrap()), 37);
+    // Result: type, u32 runId, u32 slotAllowance. Completion 1 recomputes:
+    // cores is the floor, and early growth is capped at 50x cores.
+    let slots = u32::from_be_bytes(body[5..9].try_into().unwrap());
+    assert!((37..=37 * 50).contains(&slots), "{slots}");
 }
 
 /// A throwaway process standing in for Node; killed and reaped on drop.
