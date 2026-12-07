@@ -6,7 +6,7 @@
  */
 
 import { Buffer } from 'node:buffer'
-import { access, mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { rmSync } from 'node:fs'
 import { availableParallelism, tmpdir, totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -220,8 +220,6 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   // socket file until someone kills it by hand. A service that retries
   // `createSandbox` would otherwise collect one of those per attempt.
   try {
-    await waitForSocket(socketPath, proc)
-
     // Run connections open lazily, on demand, and are reused for the process
     // lifetime — capacity is the slot pool's admission number, not a set of
     // sockets (see `pool.ts`). Nothing connects eagerly here except the
@@ -247,7 +245,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // exactly when it is most wanted. Opened eagerly, it is also the one
     // handshake `createSandbox` performs — a version or V8-format mismatch
     // still fails here, at creation, instead of at the first run.
-    const statsClient = await connect()
+    const statsClient = await connectAtStartup(connect, socketPath, proc)
 
     return new SandboxImpl(proc, pool, statsClient, socketPath, brandKey, options?.memoryMb)
   } catch (error) {
@@ -419,17 +417,22 @@ function warnIfSlotsOutrunMemory(
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
-async function waitForSocket(
+async function connectAtStartup(
+  connect: () => Promise<RuntimeIpcClient>,
   socketPath: string,
   proc: ChildProcess,
   timeoutMs = 5_000,
-): Promise<void> {
+): Promise<RuntimeIpcClient> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
-      await access(socketPath)
-      return
-    } catch {
+      return await connect()
+    } catch (error) {
+      // No socket file yet, or bound but not yet listening: the child creates
+      // the file at bind() and accepts only after listen().
+      const code = (error as { code?: string }).code
+      if (code !== 'ENOENT' && code !== 'ECONNREFUSED')
+        throw error
       // A child that died at startup — bad argument, a socket it could not
       // bind — will never create the file, so waiting out the timeout and then
       // blaming the socket reports the symptom and hides the cause. Its stderr
