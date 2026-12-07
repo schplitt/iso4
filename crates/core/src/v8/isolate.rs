@@ -344,7 +344,7 @@ impl BudgetAllocState {
             .saturating_add(self.gc_step)
     }
 
-    /// The same rule for V8's external total (poll only): growth by `resize()`.
+    /// The same rule for V8's external total ([`heap_check`]): growth by `resize()`.
     /// Remove with our own V8 build (Cloudflare external-memory patch).
     fn ext_due(&self, total: u64) -> bool {
         let base = self.ext_base.fetch_min(total, Ordering::Relaxed).min(total);
@@ -386,19 +386,9 @@ unsafe extern "C" fn memory_interrupt(mut isolate: v8::UnsafeRawIsolatePtr, data
     if work & WORK_CHECK == 0 || state.reason.get().is_some() {
         return;
     }
-    let read = match heap_check(isolate, &state.reason) {
-        Some((_, true)) => {
-            state.reason.set(TerminationReason::Memory);
-            isolate.terminate_execution();
-            return;
-        }
-        Some((read, false)) if read.collected => return,
-        Some((read, false)) => read,
-        None => memory_reading(isolate),
-    };
-    if state.ext_due(read.memory - read.heap) {
-        // Remove with our own V8 build (Cloudflare external-memory patch).
-        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+    if let Some((_, true)) = heap_check(isolate, &state.reason) {
+        state.reason.set(TerminationReason::Memory);
+        isolate.terminate_execution();
     }
 }
 
@@ -630,8 +620,8 @@ pub(crate) fn install_resize_check(scope: &mut v8::PinScope) -> Result<(), RunEr
     Ok(())
 }
 
-/// The original `resize`, then the hard-line check before the guest can
-/// write into the new pages: over it, the run ends here.
+/// The original `resize`, then, if it grew the buffer, the hard-line check
+/// before the guest can write into the new pages: over it, the run ends here.
 pub(crate) fn resize_callback(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -656,10 +646,17 @@ pub(crate) fn resize_callback(
         }
         return;
     };
+    let length = |this: v8::Local<v8::Object>| {
+        v8::Local::<v8::ArrayBuffer>::try_from(this).map_or(0, |b| b.byte_length())
+    };
+    let before = length(args.this());
     let Some(result) = original.call(scope, args.this().into(), &[args.get(0)]) else {
         return;
     };
     rv.set(result);
+    if length(args.this()) <= before {
+        return;
+    }
     if reason.get().is_none() && heap_check(scope, &reason).is_some_and(|(_, over)| over) {
         reason.set(TerminationReason::Memory);
         terminate_here(scope);
@@ -1125,15 +1122,29 @@ pub(super) fn finish_reading(
 }
 
 /// The reading after JS and whether its run fails (`None`: uncapped); the
-/// line is checked against `memory`, objects plus buffers. Over it, one
-/// memory-pressure collection decides, so garbage passes.
+/// line is checked against `memory`, objects plus buffers. Over it, or past
+/// the external step, it collects once; capped, that reading decides.
 pub(super) fn heap_check(
     isolate: &mut v8::Isolate,
     reason: &ReasonCell,
 ) -> Option<(MemoryReading, bool)> {
-    let line = isolate.get_slot::<HeapLine>()?.0;
+    let Some(line) = isolate.get_slot::<HeapLine>().map(|l| l.0) else {
+        // Uncapped needs only the external total, a counter read (as on 0.x).
+        let ext = isolate.adjust_amount_of_external_allocated_memory(0) as u64;
+        if isolate
+            .get_slot::<Arc<BudgetAllocState>>()
+            .is_some_and(|s| s.ext_due(ext))
+        {
+            // Remove with our own V8 build (Cloudflare external-memory patch).
+            isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+        }
+        return None;
+    };
     let read = memory_reading(isolate);
-    if read.memory <= line {
+    let ext_due = isolate
+        .get_slot::<Arc<BudgetAllocState>>()
+        .is_some_and(|s| s.ext_due(read.memory - read.heap));
+    if read.memory <= line && !ext_due {
         return Some((read, false));
     }
     // Collecting promotes live young objects to the old generation; past 1.5
@@ -2010,6 +2021,29 @@ mod tests {
         assert_eq!(state.work.load(Ordering::SeqCst), 0);
     }
 
+    /// Calls too short for the 10 ms poll: the turn-end check collects resized buffers.
+    #[test]
+    fn uncapped_warm_calls_dropping_resized_buffers_stay_bounded() {
+        let mut core = buffer_core(
+            "export function drop() {\n\
+                 const b = new ArrayBuffer(0, { maxByteLength: 16 << 20 })\n\
+                 b.resize(16 << 20)\n\
+                 new Uint8Array(b)[0] = 1\n\
+                 return 1\n\
+             }",
+            0,
+        );
+        for i in 0..50 {
+            let out = call_on(&mut core, "drop");
+            assert!(!out.tainted, "call {i} failed: {:?}", out.result.err());
+            assert!(
+                out.memory_bytes < 128 << 20,
+                "call {i}: {}",
+                out.memory_bytes
+            );
+        }
+    }
+
     /// An interrupt queued when the isolate dies never runs; the watchdog's
     /// entries for a dropped instance go stale.
     #[test]
@@ -2332,27 +2366,37 @@ mod tests {
         assert!(used < 16 << 20, "{used} buffer bytes still counted");
     }
 
-    /// A resizable buffer grown by 100 MB and dropped: a requested check
-    /// interrupt applies the external-growth rule and collects (growth over
-    /// the step), capped under the line and uncapped.
+    /// A resizable buffer grown by 100 MB and dropped stays held: the resize's
+    /// own check collected while it was live. The next step of growth frees it.
     #[test]
-    fn the_check_interrupt_collects_after_resizable_growth_of_a_step() {
+    fn a_resizable_growth_of_a_step_is_kept_until_the_next_step() {
         for mb in [160, 0] {
             let mut core = buffer_core(
-                "export function grow() {\n\
-                     const ab = new ArrayBuffer(0, { maxByteLength: 100 << 20 })\n\
-                     ab.resize(100 << 20)\n\
+                "function grow(mb) {\n\
+                     const ab = new ArrayBuffer(0, { maxByteLength: mb << 20 })\n\
+                     ab.resize(mb << 20)\n\
                      return ab.byteLength\n\
                  }\n\
+                 export const grow100 = () => grow(100)\n\
+                 export const grow70 = () => grow(70)\n\
                  export function idle() { let x = 0; for (let i = 0; i < 1e5; i++) x += i; return x }",
                 mb,
             );
-            assert!(!call_on(&mut core, "grow").tainted, "memoryMb {mb}");
-            core.alloc_state.request(WORK_CHECK);
-            assert!(!call_on(&mut core, "idle").tainted, "memoryMb {mb}");
-            let read = memory_reading(&mut core.isolate);
-            let external = read.memory - read.heap;
-            assert!(external < 64 << 20, "memoryMb {mb}: {read:?}");
+            let mut external_after = |name: &str| {
+                assert!(!call_on(&mut core, name).tainted, "memoryMb {mb}");
+                core.alloc_state.request(WORK_CHECK);
+                assert!(!call_on(&mut core, "idle").tainted, "memoryMb {mb}");
+                let read = memory_reading(&mut core.isolate);
+                read.memory - read.heap
+            };
+            let held = external_after("grow100");
+            assert!(held >= 100 << 20, "memoryMb {mb}: {held} held");
+            // The 70 MB growth passes the step: the 100 MB go, the 70 MB stay.
+            let after = external_after("grow70");
+            assert!(
+                (70 << 20..100 << 20).contains(&after),
+                "memoryMb {mb}: {after}"
+            );
         }
     }
 

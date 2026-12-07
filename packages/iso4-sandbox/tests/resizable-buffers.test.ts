@@ -95,7 +95,7 @@ for (const mode of ['one-off', 'warm'] as const) {
         expect(value(await execute(ONE_RESIZED))).toBe(7 + 48 * 1024 * 1024)
       }, 15_000)
 
-      if (mode === 'warm' && memoryMb !== 0) {
+      if (mode === 'warm') {
         test('many short runs that each drop a resized buffer stay bounded', async () => {
           // Each run ends well before the first 10 ms poll; the turn-end check collects.
           for (let i = 0; i < 40; i++) {
