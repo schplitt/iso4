@@ -24,7 +24,7 @@ let dir: string
 // Write an executable stand-in runtime and return its path.
 async function fakeRuntime(name: string, body: string): Promise<string> {
   const path = join(dir, name)
-  await writeFile(path, `#!/usr/bin/env node\n${body}\n`, 'utf8')
+  await writeFile(path, `#!${process.execPath}\n${body}\n`, 'utf8')
   await chmod(path, 0o755)
   return path
 }
@@ -114,6 +114,43 @@ describe('createSandbox startup failures', () => {
     const socketPath = await readFile(pathFile, 'utf8')
     expect(socketPath).toMatch(/iso4-v8-.*\.sock$/)
     expect(existsSync(socketPath)).toBe(false)
+  })
+})
+
+describe('child environment', () => {
+  test('the child gets only TZ, LANG, RUST_BACKTRACE, LC_* and ISO4_*', async () => {
+    const set: Record<string, string> = {
+      ISO4_TEST_ENV: 'iso4',
+      LANG: 'C.UTF-8',
+      LC_TIME: 'C',
+      MALLOC_ARENA_MAX: '2',
+      RUST_BACKTRACE: '1',
+      SANDBOX_ENV_MARKER: 'secret',
+      TZ: 'UTC',
+    }
+    const previous = Object.fromEntries(Object.keys(set).map((name) => [name, process.env[name]]))
+    const envFile = join(dir, 'child-env.json')
+    const binaryPath = await fakeRuntime('records-env.mjs', `
+      import { writeFileSync } from 'node:fs'
+      writeFileSync(${JSON.stringify(envFile)}, JSON.stringify(process.env))
+    `)
+    Object.assign(process.env, set)
+    try {
+      await expect(createSandbox({ binaryPath, maxConcurrentRuns: 1 })).rejects.toThrow()
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined)
+          delete process.env[name]
+        else
+          process.env[name] = value
+      }
+    }
+
+    const env = JSON.parse(await readFile(envFile, 'utf8')) as Record<string, string>
+    expect(env).not.toHaveProperty('SANDBOX_ENV_MARKER')
+    expect(env).not.toHaveProperty('MALLOC_ARENA_MAX')
+    expect(env).not.toHaveProperty('PATH')
+    expect(env).toMatchObject({ ISO4_TEST_ENV: 'iso4', LANG: 'C.UTF-8', LC_TIME: 'C', RUST_BACKTRACE: '1', TZ: 'UTC' })
   })
 })
 

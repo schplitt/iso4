@@ -126,6 +126,9 @@ export type {
  */
 const DEFAULT_MAX_QUEUED_RUNS = 10_000
 
+// The only host environment the child gets; `*` matches by prefix.
+const CHILD_ENV = ['TZ', 'LANG', 'RUST_BACKTRACE', 'LC_*', 'ISO4_*']
+
 // ── Public API ─────────────────────────────────────────────────────────────
 
 // The next child's `--id`. One counter per module instance, so per thread:
@@ -200,14 +203,10 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     '--host-reserve-bytes',
     String(hostReserveMb * 1024 * 1024),
   ], {
-    // stdin closed, stdout ignored, stderr forwarded so runtime diagnostics
-    // (the [iso4-v8] lines) appear in the host process's stderr.
-    //
-    // Per-run trace lines are off by default — writing two lines to an
-    // inherited stderr costs 2-4 % of a hot run. Set `ISO4_V8_TRACE=1` in the
-    // environment to re-enable them; errors and lifecycle events are always
-    // logged.
+    // stderr carries the [iso4-v8] lines; `ISO4_V8_TRACE=1` adds per-run traces.
     stdio: ['ignore', 'ignore', 'inherit'],
+    env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
+      CHILD_ENV.some((entry) => entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry))),
   })
 
   proc.once('error', (err) => {
