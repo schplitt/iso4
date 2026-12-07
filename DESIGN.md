@@ -333,6 +333,15 @@ The **hard** line is enforced by:
   and the allocator cannot see (below). The first two guards act separately
   and V8 lets an allocation in flight finish, so within one turn an isolate
   can go past the line; it is caught at the latest when the turn ends.
+- The same check about every 10 ms while a turn runs: the watchdog thread
+  asks for it through an interrupt, and it runs on the isolate's own thread
+  (V8's statistics can only be read there). It is for buffer memory the
+  allocator does not see (below). It sees all memory, though: live memory
+  over the hard line in the middle of a step ends the run when a check
+  lands, even if the step drops it before it ends. Before, only the end of
+  the step counted. So a short overshoot passes or fails depending on
+  timing; one that lasts longer than about 10 ms fails. Garbage alone never
+  fails: the check collects before it decides.
 
 Crossing it terminates, taints and fails co-residents with
 `ERR_INSTANCE_RESET`, so only a runaway allocation gets there. The **soft**
@@ -358,9 +367,85 @@ check below has already collected once. The exception is buffers: V8
 collects object garbage on its own but does not reliably collect dropped
 buffer memory (measured: 160 MB of dropped buffers stayed counted). So when buffers are what put a warm call over
 the soft line (its objects alone are under it), the runtime collects once at
-the end of the call and counts again. Measured before this: `memoryMb: 32`
+the end of the call and counts again, with V8's lighter
+`MemoryPressureNotification(kCritical)` (one full collection, sometimes two;
+about half the time of the low-memory collection, measured in
+`internal/data/buffer-holes-2026-11-29/`). Measured before this: `memoryMb: 32`
 with a 10 MB buffer dropped per call failed every fifth call (every 17th at
 128).
+
+Buffers need their own handling, because V8 does not collect for them:
+
+- One buffer is capped at the hard line, at most 32 GiB - 1 (also the cap
+  with `memoryMb: 0`): a small C++ allocator (`budget_allocator.cc`) gives V8
+  that as `MaxAllocationSize()`. A length, a `maxByteLength` or a
+  `transfer()` length above it is a catchable `RangeError` before anything
+  is reserved, and the run goes on.
+- A value from the host (call arguments, a bridge result or error fields, a
+  data global, a host module's data) is read with the cap lifted. The cap
+  is lifted only while the bytes are read; no guest code runs then.
+  Building `Request`/`Response` objects from it runs with the normal cap.
+- A non-resizable buffer in it that does not fit the line is refused by the
+  allocator, and the run ends with `ERR_MEMORY_LIMIT`.
+- A resizable buffer from the host never reaches the allocator. It keeps
+  its own `maxByteLength`, even above the cap. A guest `resize()` past the
+  line still ends the run.
+- With `memoryMb: 0` nothing is lifted.
+- The allocator refuses a request that cannot fit: when the buffer bytes
+  already counted plus the request are over the hard line, it returns null
+  before any memory is handed out. V8 then collects twice and retries, then
+  runs its last-resort collection, which always calls the near-heap callback;
+  that records the memory reason and terminates, so the run ends with
+  `ERR_MEMORY_LIMIT`. Catching the `RangeError` does not save the run.
+- The runtime sets `--no-concurrent-array-buffer-sweeping`, so V8 frees dead
+  buffers inside the collection instead of on a background thread. Without
+  it, a retry often ran before the frees landed, and runs inside their limit
+  that only dropped buffers failed: on Linux under load, 25 to 28 of 40
+  fresh instances. A fresh instance still needs V8's second retry: the first
+  collection only finishes the marking every new isolate starts. Measured
+  cost: none on calls without buffers, about 4 % on calls that drop big
+  buffers, and a lower peak with many small ones (180 to 48 MB in one test).
+- The allocator asks for a collection after every 64 MB of new buffer
+  bytes, uncapped isolates included. Into V8 it only calls the thread-safe
+  `request_interrupt`; the collection runs on the isolate's thread at the
+  next interrupt check. Measured on Linux with `memoryMb: 0`: a warm call
+  that makes 150 buffers of 8 MB and keeps only the last 4, called for 15 s,
+  peaked at 135 to 152 MB of child memory instead of 455 to 461.
+- A resizable `ArrayBuffer` lives in pages it reserves up front, outside the
+  allocator: its initial length, `resize()` and a `transfer()` from it
+  bypass the counting (only the size cap above applies). A `transfer()` from
+  a non-resizable buffer and `transferToFixedLength()` are counted.
+  `ArrayBuffer.prototype.resize` is replaced at boot (in the snapshot) by a
+  native function that calls the original and then runs the hard-line check:
+  over the line, the run ends
+  inside `resize` with `ERR_MEMORY_LIMIT`, which the guest cannot catch,
+  before it can write into the new pages. The replacement has the original's
+  name, length, `[native code]` text and property attributes, and throws the
+  original's errors, with two differences in the `TypeError` text for a bad
+  receiver: a primitive arrives boxed (`[object Number]` where the original
+  prints `42`), and `undefined` or `null` arrives as the global object
+  (`#<Object>` instead of `undefined` or `null`). If the wrapper cannot find
+  the original or the memory check, it throws `[iso4] ArrayBuffer resize is
+  unavailable` and resizes nothing.
+- What is still possible, measured: a new resizable buffer just under the
+  cap, filled with one `fill()`, or a `transfer()` of a resizable buffer to
+  just under the cap
+  (which zero-fills inside the builtin), is written before any check runs.
+  At `memoryMb: 128`, straight-line code creating and filling K such
+  buffers (K = 2, 8, 32) was stopped by the 10 ms check after 2 buffers
+  (`transfer`: after 1), peak RSS about 270 MB, on macOS and on Linux; the
+  process survived a 2 GB container every time. With the 10 ms check off,
+  8 buffers were all written (about 1 GB). So the overshoot is about two
+  hard lines, bounded by the 10 ms check.
+- V8 aborts the process on any single external-memory change of 32 GiB or
+  more (`CHECK` in `AdjustAmountOfExternalAllocatedMemory`). The runtime
+  sets `--external-memory-max-reasonable-size=0` (as Node and Deno do), at
+  startup and in the snapshot build.
+
+This is a fix from outside V8. The better fix is to build V8 ourselves with
+Cloudflare's external-memory patch (workerd,
+`patches/v8/2026-04-15-Track-external-memory-separately-from-the-global-allocation-limit.patch`)
+and handle buffers inside V8. That is later work.
 
 V8 keeps two parts of its heap: a young generation for new objects and an old
 generation for objects that survived a collection. The hard line is split

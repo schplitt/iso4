@@ -1441,6 +1441,44 @@ mod tests {
         }
     }
 
+    /// Each call drops a 30 MB buffer, more than the band. Measured before the
+    /// fix: every 2nd call failed at memoryMb 32, every 3rd at 64.
+    #[test]
+    fn a_dropped_buffer_bigger_than_the_band_never_fails_a_call() {
+        sandbox::init_platform();
+        for (soft_mb, hard_mb) in [(32u32, 48u32), (64, 87)] {
+            let registry = WarmRegistry::new(0, 0);
+            let lines = HeapCaps {
+                soft_bytes: u64::from(soft_mb) * TEST_MB,
+                hard_bytes: u64::from(hard_mb) * TEST_MB,
+            };
+            let prefix = Arc::new(PrefixData {
+                code: "let n = 0\nexport function bump() {\n\
+                       new Uint8Array(30 << 20).fill(1)\n\
+                       return ++n }"
+                    .to_string(),
+                id: 0,
+                filename: None,
+                hash: [0; 16],
+                heap: crate::types::HeapLimits {
+                    soft_memory_mb: soft_mb,
+                    hard_memory_mb: hard_mb,
+                },
+                globals: Vec::new(),
+                declared_globals: Vec::new(),
+                declared_imports: Vec::new(),
+            });
+            let spawn = || spawn_instance(Arc::clone(&prefix), hard_mb, test_brand_key());
+            for expected in 1..=12 {
+                let a = att(registry.acquire("p", 0, lines, &spawn));
+                let out = call_via(&a, bump_job());
+                assert!(!out.tainted, "memoryMb {soft_mb}: call {expected} failed");
+                assert_eq!(bump_value(&out), f64::from(expected), "never retired");
+                release_outcome(&registry, "p", &a, &out);
+            }
+        }
+    }
+
     #[test]
     fn a_finish_under_the_soft_line_clears_the_strike() {
         let registry = WarmRegistry::new(0, 0);

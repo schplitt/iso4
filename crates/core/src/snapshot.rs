@@ -26,7 +26,7 @@ fn external_references() -> &'static [v8::ExternalReference] {
     static REFS: OnceLock<References> = OnceLock::new();
     &REFS
         .get_or_init(|| {
-            let functions: [v8::FunctionCallback; 15] = [
+            let functions: [v8::FunctionCallback; 16] = [
                 crate::v8::console_stdout_callback.map_fn_to(),
                 crate::v8::console_stderr_callback.map_fn_to(),
                 crate::webtypes::headers_shell_ctor.map_fn_to(),
@@ -42,6 +42,7 @@ fn external_references() -> &'static [v8::ExternalReference] {
                 crate::v8::wait_until_callback.map_fn_to(),
                 crate::v8::set_timeout_callback.map_fn_to(),
                 crate::v8::clear_timeout_callback.map_fn_to(),
+                crate::v8::resize_callback.map_fn_to(),
             ];
             // The webtypes.js source restores as an external string pointing
             // into the binary. Null-terminated up front, so CreateParams never
@@ -101,6 +102,7 @@ pub fn create() -> Vec<u8> {
         crate::v8::install_async_context(scope).expect("install AsyncLocalStorage");
         crate::v8::install_wait_until(scope).expect("install waitUntil");
         crate::v8::install_timers(scope).expect("install timers");
+        crate::v8::install_resize_check(scope).expect("install ArrayBuffer resize");
         scope.set_default_context(context);
     }
     let blob = isolate
