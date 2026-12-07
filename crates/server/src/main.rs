@@ -113,12 +113,14 @@ fn main() {
         ),
     }
 
+    let conns = Arc::new(session::Connections::default());
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 let engine = Arc::clone(&engine);
                 let child = Arc::clone(&child);
-                std::thread::spawn(move || session::handle_client(stream, engine, child));
+                let conns = Arc::clone(&conns);
+                std::thread::spawn(move || session::handle_client(stream, engine, child, conns));
             }
             Err(e) => {
                 iso4_core::log!("[iso4-v8] accept error: {e}");

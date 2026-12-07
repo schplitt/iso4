@@ -8,7 +8,7 @@ import { HandshakeError, RuntimeIpcClient } from '../src/client'
 import {
   FrameReader,
   HelloStatus,
-  PROTOCOL_VERSION,
+  VERSION,
   RustToTsMessageTypes,
   TsToRustMessageTypes,
   decodeAuthenticatePayload,
@@ -73,7 +73,7 @@ function writeHello(socket: Socket): void {
   socket.write(
     encodeRustToTsFrame(
       RustToTsMessageTypes.Hello,
-      encodeHelloPayload({ status: HelloStatus.Ok, childId: 1n, kind: 0, probe: serializationProbe(), message: '' }),
+      encodeHelloPayload({ status: HelloStatus.Ok, version: VERSION, childId: 1n, kind: 0, probe: serializationProbe(), message: '' }),
     ),
   )
 }
@@ -176,7 +176,7 @@ describe('RuntimeIpcClient', () => {
       const authFrame = await reader.readFrame()
       expect(authFrame.messageType).toBe(TsToRustMessageTypes.Authenticate)
       const auth = decodeAuthenticatePayload(authFrame.payload)
-      expect(auth.protocolVersion).toBe(PROTOCOL_VERSION)
+      expect(auth.version).toBe(VERSION)
       expect(auth.role).toBe(0) // node
       // The probe is a serialized `null`; byte 1 is Node's format version.
       expect(Buffer.from(auth.probe)).toEqual(serializationProbe())
@@ -446,6 +446,7 @@ describe('RuntimeIpcClient', () => {
           RustToTsMessageTypes.Hello,
           encodeHelloPayload({
             status: HelloStatus.V8FormatMismatch,
+            version: VERSION,
             childId: 1n,
             kind: 0,
             probe: serializationProbe(),
@@ -458,6 +459,28 @@ describe('RuntimeIpcClient', () => {
     await expect(
       RuntimeIpcClient.connect({ socketPath, descriptorToken }),
     ).rejects.toThrow(/V8 serialization format mismatch/)
+  })
+
+  test('a version mismatch rejects with ERR_VERSION_MISMATCH naming both versions', async () => {
+    // Only the front is valid: past the version, another version's layout may differ.
+    const front = Buffer.concat([
+      Buffer.from([HelloStatus.VersionMismatch]),
+      Buffer.from([0, 0, 0, 5]),
+      Buffer.from('9.9.9'),
+      Buffer.from([0xEE]),
+    ])
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Hello, front))
+    })
+
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(HandshakeError)
+    expect((error as HandshakeError).code).toBe('ERR_VERSION_MISMATCH')
+    expect((error as Error).message).toContain(`@iso4/sandbox is ${VERSION}`)
+    expect((error as Error).message).toContain('the iso4-v8 binary is 9.9.9')
   })
 
   test('rejects when the runtime probe cannot be deserialized here', async () => {
@@ -473,6 +496,7 @@ describe('RuntimeIpcClient', () => {
           RustToTsMessageTypes.Hello,
           encodeHelloPayload({
             status: HelloStatus.Ok,
+            version: VERSION,
             childId: 1n,
             kind: 0,
             probe: Buffer.from([0xFF, 0x63, 0x30]),

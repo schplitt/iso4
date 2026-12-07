@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
+import { version as packageVersion } from '../package.json' with { type: 'json' }
 import { deserializeValue, serializeValue } from './v8-codec.js'
 import { DESCRIPTOR_TOKEN_LEN } from './web-codec.js'
 import type {
@@ -27,7 +28,10 @@ export interface WireHeapLimits {
   hardMemoryMb?: number
 }
 
-export const PROTOCOL_VERSION: 1 = 1
+/**
+ * This package's npm version; the runtime must carry the same one.
+ */
+export const VERSION: string = packageVersion
 
 export const DEFAULT_MAX_FRAME_LENGTH: number = 64 * 1024 * 1024
 
@@ -150,7 +154,10 @@ export const PeerRole = {
 } as const
 
 export interface AuthenticatePayload {
-  protocolVersion: number
+  /**
+   * The package version; first in the payload, and that never moves.
+   */
+  version: string
   /**
    * 0 node, 1 supervisor (skips the runtime's probe comparison).
    */
@@ -176,14 +183,19 @@ export interface AuthenticatePayload {
  */
 export const HelloStatus = {
   Ok: 0,
-  ProtocolVersionMismatch: 1,
+  VersionMismatch: 1,
   V8FormatMismatch: 2,
+  StaleIncarnation: 3,
 } as const
 
 export type HelloStatusCode = (typeof HelloStatus)[keyof typeof HelloStatus]
 
 export interface HelloPayload {
   status: number
+  /**
+   * The runtime's version; right behind `status`, and that never moves.
+   */
+  version: string
   /**
    * The child's `--id`. Decoded, not used yet.
    */
@@ -509,97 +521,107 @@ export function decodeRustToTsFrame(bytes: Uint8Array): RustToTsFrame {
 
 /**
  * Encode an `Authenticate` payload per `docs/protocol.md` §5.1:
- * `u16 protocolVersion`, `u8 role`, then `u32 probeLength + probe bytes`,
- * then `u32 tokenLength + descriptor token bytes` (exactly 16).
+ * `String version`, `u8 role`, `Optional<u64> incarnation` (always absent), then
+ * `u32 probeLength + probe bytes`, then `u32 tokenLength + descriptor token
+ * bytes` (exactly 16).
  * @param auth
  */
 export function encodeAuthenticatePayload(
   auth: AuthenticatePayload,
 ): Buffer {
-  if (!Number.isInteger(auth.protocolVersion)) {
-    throw new Error('protocolVersion must be an integer')
-  }
-  if (auth.protocolVersion < 0 || auth.protocolVersion > 0xffff) {
-    throw new Error(`protocolVersion out of u16 range: ${auth.protocolVersion}`)
-  }
   if (auth.descriptorToken.byteLength !== DESCRIPTOR_TOKEN_LEN) {
     throw new Error(
       `descriptor token must be exactly ${DESCRIPTOR_TOKEN_LEN} bytes, got ${auth.descriptorToken.byteLength}`,
     )
   }
-
-  const token = auth.descriptorToken
-  const payload = Buffer.allocUnsafe(2 + 1 + 4 + auth.probe.byteLength + 4 + token.byteLength)
-  payload.writeUInt16BE(auth.protocolVersion, 0)
-  payload.writeUInt8(auth.role, 2)
-  payload.writeUInt32BE(auth.probe.byteLength, 3)
-  Buffer.from(auth.probe.buffer, auth.probe.byteOffset, auth.probe.byteLength)
-    .copy(payload, 7)
-  const tokenStart = 7 + auth.probe.byteLength
-  payload.writeUInt32BE(token.byteLength, tokenStart)
-  Buffer.from(token.buffer, token.byteOffset, token.byteLength)
-    .copy(payload, tokenStart + 4)
-  return payload
+  return new PayloadWriter()
+    .writeString(auth.version)
+    .writeU8(auth.role)
+    .writeU8(0) // incarnation: absent
+    .writeLengthPrefixedBytes(auth.probe)
+    .writeLengthPrefixedBytes(auth.descriptorToken)
+    .toBuffer()
 }
 
 export function decodeAuthenticatePayload(
   payload: Uint8Array,
 ): AuthenticatePayload {
-  if (payload.byteLength < 7) {
+  const reader = new PayloadReader(payload)
+  let version: string
+  try {
+    version = reader.readString()
+  } catch {
     throw new Error('payload too short for Authenticate')
   }
-
-  const view = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)
-  const role = view.readUInt8(2)
+  const truncated = <T>(what: string, read: () => T): T => {
+    try {
+      return read()
+    } catch {
+      throw new Error(`Authenticate payload truncated (${what})`)
+    }
+  }
+  const role = truncated('role', () => reader.readU8())
   if (role !== PeerRole.Node && role !== PeerRole.Supervisor) {
     throw new Error(`unknown peer role ${role}`)
   }
-  const probeLength = view.readUInt32BE(3)
-  if (view.byteLength < 7 + probeLength + 4) {
+  const present = truncated('incarnation', () => reader.readU8())
+  if (present !== 0 && present !== 1) {
+    throw new Error(`invalid optional presence byte: ${present}`)
+  }
+  if (present === 1)
+    truncated('incarnation', () => reader.skipBytes(8))
+  const probeLength = truncated('probe', () => reader.readU32())
+  if (reader.remaining < probeLength + 4) {
     throw new Error('Authenticate payload truncated (probe)')
   }
-  const tokenStart = 7 + probeLength
-  const tokenLength = view.readUInt32BE(tokenStart)
+  const probe = reader.readRawBytes(probeLength)
+  const tokenLength = reader.readU32()
   if (tokenLength !== DESCRIPTOR_TOKEN_LEN) {
     throw new Error(
       `descriptor token must be exactly ${DESCRIPTOR_TOKEN_LEN} bytes, got ${tokenLength}`,
     )
   }
-  if (view.byteLength < tokenStart + 4 + tokenLength) {
-    throw new Error('Authenticate payload truncated (descriptor token)')
-  }
-  if (view.byteLength > tokenStart + 4 + tokenLength) {
+  const descriptorToken = truncated('descriptor token', () => reader.readRawBytes(tokenLength))
+  if (reader.remaining > 0) {
     throw new Error('Authenticate payload has trailing bytes')
   }
-  return {
-    protocolVersion: view.readUInt16BE(0),
-    role,
-    probe: view.subarray(7, 7 + probeLength),
-    descriptorToken: view.subarray(tokenStart + 4, tokenStart + 4 + tokenLength),
-  }
+  return { version, role, probe, descriptorToken }
 }
 
 /**
  * Encode a `Hello` payload — the runtime's handshake acknowledgement:
- * `u8 status`, `u64 childId`, `u8 kind`, `Optional<String> key`,
- * `u32 probeLength + probe bytes`, `String message`.
+ * `u8 status`, `String version`, `u64 childId`, `u8 kind`,
+ * `Optional<String> key`, `u32 probeLength + probe bytes`, `String message`.
  * Exported for tests and for the mock servers in `tests/client.test.ts`; the
  * real encoder lives in the Rust runtime.
  * @param hello
  */
 export function encodeHelloPayload(hello: HelloPayload): Buffer {
-  const head = Buffer.allocUnsafe(1 + 8 + 1)
-  head.writeUInt8(hello.status, 0)
-  head.writeBigUInt64BE(hello.childId, 1)
-  head.writeUInt8(hello.kind, 9)
-  return Buffer.concat([
-    head,
-    new PayloadWriter()
-      .writeOptionalString(hello.key)
-      .writeLengthPrefixedBytes(hello.probe)
-      .writeString(hello.message)
-      .toBuffer(),
-  ])
+  const id = Buffer.allocUnsafe(8)
+  id.writeBigUInt64BE(hello.childId, 0)
+  return new PayloadWriter()
+    .writeU8(hello.status)
+    .writeString(hello.version)
+    .writeBytes(id)
+    .writeU8(hello.kind)
+    .writeOptionalString(hello.key)
+    .writeLengthPrefixedBytes(hello.probe)
+    .writeString(hello.message)
+    .toBuffer()
+}
+
+/**
+ * Decode only `status` and `version`, the front of a `Hello` that never
+ * moves; past it, a runtime of another version may lay out fields differently.
+ * @param payload
+ */
+export function decodeHelloFront(payload: Uint8Array): { status: number, version: string } {
+  const reader = new PayloadReader(payload)
+  try {
+    return { status: reader.readU8(), version: reader.readString() }
+  } catch {
+    throw new Error('payload too short for Hello')
+  }
 }
 
 /**
@@ -608,19 +630,16 @@ export function encodeHelloPayload(hello: HelloPayload): Buffer {
  * @param payload
  */
 export function decodeHelloPayload(payload: Uint8Array): HelloPayload {
-  // status, childId, kind, key presence
-  if (payload.byteLength < 11) {
-    throw new Error('payload too short for Hello')
-  }
   const reader = new PayloadReader(payload)
   const status = reader.readU8()
+  const version = reader.readString()
   const childId = Buffer.from(reader.readRawBytes(8)).readBigUInt64BE(0)
   const kind = reader.readU8()
   const key = reader.readBool() ? reader.readString() : undefined
   const probe = reader.readRawBytes(reader.readU32())
   const message = reader.readString()
   reader.assertDone()
-  const hello: HelloPayload = { status, childId, kind, probe, message }
+  const hello: HelloPayload = { status, version, childId, kind, probe, message }
   if (key !== undefined)
     hello.key = key
   return hello

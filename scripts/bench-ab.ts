@@ -20,6 +20,8 @@ const PAIRS = 11
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const sandboxDir = join(repoRoot, 'packages', 'iso4-sandbox')
 const baseTree = join(repoRoot, 'crates', 'target', 'bench-ab', 'base')
+// Both binaries carry the head's version, so the head host accepts them.
+const headVersion: string = JSON.parse(readFileSync(join(sandboxDir, 'package.json'), 'utf8')).version
 const [ref, ...vitestArgs] = process.argv.slice(2)
 const started = Date.now()
 
@@ -46,7 +48,7 @@ function git(args: string[]): string {
 // prepare-v8 then the release build, cargo output on stderr; returns the binary path.
 function build(tree: string): string {
   const targetDir = join(tree, 'crates', 'target')
-  const opts: SpawnSyncOptions = { cwd: tree, stdio: ['ignore', process.stderr, 'inherit'] }
+  const opts: SpawnSyncOptions = { cwd: tree, stdio: ['ignore', process.stderr, 'inherit'], env: { ...process.env, ISO4_VERSION: headVersion } }
   run('node', ['scripts/prepare-v8.ts'], opts)
   run('cargo', ['build', '--release', '--manifest-path', 'crates/Cargo.toml', '--package', 'iso4-server', '--target-dir', targetDir], opts)
   return join(targetDir, 'release', 'iso4-v8')
