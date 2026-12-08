@@ -120,17 +120,17 @@ describe('createSandbox startup failures', () => {
 })
 
 describe('createSandbox startup wait', () => {
-  // The real child creates the socket file at bind() and accepts only after
-  // listen(). The stand-in holds that state open: a stale socket file that
-  // refuses connections, then the real runtime in its place.
+  // The real child creates the socket at bind() and accepts only after listen().
+  // The stand-in renames in a dead socket file, so nothing accepts on the real path.
   test('a socket file that refuses connections at startup is retried', async () => {
     const binaryPath = await fakeRuntime('binds-late.mjs', `
       import { execFileSync, spawn } from 'node:child_process'
-      import { unlinkSync } from 'node:fs'
+      import { renameSync, unlinkSync } from 'node:fs'
       ${readsSocketArg}
       execFileSync(process.execPath, ['-e', \`
-        require('node:net').createServer().listen(\${JSON.stringify(socketPath)}, () => process.exit(0))
+        require('node:net').createServer().listen(\${JSON.stringify(socketPath + '.stale')}, () => process.exit(0))
       \`])
+      renameSync(socketPath + '.stale', socketPath)
       setTimeout(() => {
         unlinkSync(socketPath)
         const child = spawn(${JSON.stringify(resolveRuntimeBinary())}, argv.slice(2), { stdio: 'inherit' })
