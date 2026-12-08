@@ -224,7 +224,7 @@ impl std::error::Error for StartError {}
 /// The memory lines an engine runs under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capacity {
-    /// The container's memory limit; `None` when unreadable.
+    /// The container's memory limit, `min(cgroup limit, host total)`; `None` when unreadable.
     pub container_limit_bytes: Option<u64>,
     /// Where the limit was read from ("cgroup v2", "cgroup v1", "host total").
     pub limit_source: Option<&'static str>,
@@ -281,9 +281,9 @@ impl Engine {
         if options.warm_budget_bytes == Some(0) {
             return Err(StartError::NoWarmBudget);
         }
-        // Read the core count (cached) and the limit and host total before a file lock hides them.
+        // Read the core count and the limit (both cached) before a file lock hides them.
         warm::cores();
-        let warm_budget_bytes = match (options.warm_budget_bytes, container::budget_limit_bytes()) {
+        let warm_budget_bytes = match (options.warm_budget_bytes, container::limit_bytes()) {
             (Some(n), _) => n,
             // No limit and no machine total: on Linux, no readable /proc/meminfo.
             (None, None) => return Err(StartError::NoMemoryMeter),

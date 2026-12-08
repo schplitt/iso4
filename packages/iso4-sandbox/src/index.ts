@@ -321,8 +321,7 @@ function resolveHostReserveMb(hostReserveMb: number | undefined): number {
  * `process.constrainedMemory()` (`os.totalmem()` lies inside containers;
  * the fallback covers bare metal, where constrainedMemory reports 0). The
  * runtime compares its own RSS against it, and derives its hard admission
- * line at 90% of the same base (core uses its raw limit read, so the bases
- * differ when a cgroup limit is above the machine total).
+ * line at 90% of the same base.
  *
  * Floored at 64 MB: on a host at or below the reserve the subtraction goes
  * to zero or negative, and a zero DEFAULT would silently disable the

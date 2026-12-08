@@ -3,7 +3,8 @@
 //! The lines are `limit − hostReserveMb` scaled down; they are compared
 //! against this child's own RSS (`rss.rs`), never the container's usage.
 //! The limit is read at the cgroup mount root (`/sys/fs/cgroup`), the
-//! container-runtime convention, with the host total as fallback.
+//! container-runtime convention, capped by the host total (as `index.ts`
+//! `containerLimitMb`), with the host total as fallback.
 
 use std::sync::OnceLock;
 
@@ -50,49 +51,57 @@ pub(crate) fn default_budget_bytes(limit_bytes: u64, reserve_bytes: u64) -> (u64
     (budget_mb as u64 * 1024 * 1024, false)
 }
 
-/// The container's memory limit and the source it was read from ("cgroup
-/// v2" → "cgroup v1" → "host total"), read once. `None` only when even the
-/// host total is unreadable.
+/// The container's memory limit, `min(cgroup limit, host total)`, and its
+/// source ("cgroup v2", "cgroup v1" or "host total" when that is smaller or
+/// no cgroup limit is set), read once. `None` only when nothing is readable.
 pub fn limit_info() -> Option<(u64, &'static str)> {
     static LIMIT: OnceLock<Option<(u64, &'static str)>> = OnceLock::new();
     *LIMIT.get_or_init(read_limit)
 }
 
-/// The container's memory limit, read once. `None` only when even the host
-/// total is unreadable.
+/// The container's memory limit (see [`limit_info`]), read once. `None` only
+/// when nothing is readable. The first read must come before a file lock.
 pub fn limit_bytes() -> Option<u64> {
     limit_info().map(|(bytes, _)| bytes)
 }
 
-/// The limit the default budget derives from: `min(limit, host total)`, as
-/// `index.ts` `containerLimitMb`. Reads the host total; call before a file lock.
-pub(crate) fn budget_limit_bytes() -> Option<u64> {
-    min_with_total(limit_bytes(), read_host_total())
-}
-
-fn min_with_total(limit: Option<u64>, total: Option<u64>) -> Option<u64> {
-    limit.map(|l| total.map_or(l, |t| l.min(t)))
+/// A cgroup limit capped by the host total; an unreadable total keeps the cgroup value.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn min_with_total(cgroup: (u64, &'static str), total: Option<u64>) -> (u64, &'static str) {
+    match total {
+        Some(t) if t < cgroup.0 => (t, "host total"),
+        _ => cgroup,
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn read_limit() -> Option<(u64, &'static str)> {
+    let v2 = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok();
+    let v1 = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok();
+    limit_from(v2.as_deref(), v1.as_deref(), read_host_total())
+}
+
+/// The limit from the cgroup v2 and v1 file texts and the host total.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn limit_from(
+    v2: Option<&str>,
+    v1: Option<&str>,
+    total: Option<u64>,
+) -> Option<(u64, &'static str)> {
     // cgroup v2: "max" or bytes. v1: a near-2^63 sentinel means unlimited
     // (treat anything ≥ 2^50 as no limit, like Node's constrainedMemory).
-    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        match s.trim().parse::<u64>() {
-            Ok(n) if n < 1 << 50 => return Some((n, "cgroup v2")),
-            _ => {} // "max" or sentinel: fall through to the host total
+    if let Some(Ok(n)) = v2.map(|s| s.trim().parse::<u64>()) {
+        if n < 1 << 50 {
+            return Some(min_with_total((n, "cgroup v2"), total));
         }
     }
-    if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
-        if let Ok(n) = s.trim().parse::<u64>() {
-            if n < 1 << 50 {
-                return Some((n, "cgroup v1"));
-            }
+    if let Some(Ok(n)) = v1.map(|s| s.trim().parse::<u64>()) {
+        if n < 1 << 50 {
+            return Some(min_with_total((n, "cgroup v1"), total));
         }
     }
     // No container limit: the machine is the container.
-    read_host_total().map(|bytes| (bytes, "host total"))
+    total.map(|bytes| (bytes, "host total"))
 }
 
 #[cfg(target_os = "linux")]
@@ -183,21 +192,46 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_limit_is_the_smaller_of_limit_and_host_total() {
+    fn the_limit_is_the_smaller_of_cgroup_limit_and_host_total() {
         let gb = 1024 * 1024 * 1024;
-        assert_eq!(min_with_total(Some(64 * gb), Some(16 * gb)), Some(16 * gb));
-        assert_eq!(min_with_total(Some(2 * gb), Some(16 * gb)), Some(2 * gb));
-        assert_eq!(min_with_total(Some(2 * gb), None), Some(2 * gb));
-        assert_eq!(min_with_total(None, Some(16 * gb)), None);
+        let v2 = |n| (n, "cgroup v2");
+        assert_eq!(
+            min_with_total(v2(64 * gb), Some(16 * gb)),
+            (16 * gb, "host total")
+        );
+        assert_eq!(min_with_total(v2(2 * gb), Some(16 * gb)), v2(2 * gb));
+        assert_eq!(min_with_total(v2(16 * gb), Some(16 * gb)), v2(16 * gb));
+        assert_eq!(min_with_total(v2(2 * gb), None), v2(2 * gb));
     }
 
     #[test]
-    fn the_budget_limit_never_exceeds_the_limit_or_host_total() {
-        let budget_limit = budget_limit_bytes().expect("Linux and macOS always resolve a total");
-        assert!(budget_limit <= limit_bytes().unwrap());
-        if let Some(total) = read_host_total() {
-            assert!(budget_limit <= total);
-        }
+    fn the_limit_reads_cgroup_v2_then_v1_then_the_host_total() {
+        let gb: u64 = 1024 * 1024 * 1024;
+        let total = Some(16 * gb);
+        let (big, small) = ((64 * gb).to_string(), format!("{}\n", 2 * gb));
+        let sentinel = (1u64 << 50).to_string();
+        let host = Some((16 * gb, "host total"));
+        assert_eq!(limit_from(Some(&big), None, total), host);
+        assert_eq!(
+            limit_from(Some(&small), None, total),
+            Some((2 * gb, "cgroup v2"))
+        );
+        assert_eq!(
+            limit_from(Some("max\n"), Some(&small), total),
+            Some((2 * gb, "cgroup v1"))
+        );
+        assert_eq!(limit_from(Some("max\n"), None, total), host);
+        assert_eq!(limit_from(None, Some(&big), total), host);
+        assert_eq!(limit_from(None, Some(&sentinel), total), host);
+        assert_eq!(
+            limit_from(Some(&small), None, None),
+            Some((2 * gb, "cgroup v2"))
+        );
+        assert_eq!(
+            limit_from(None, Some(&small), None),
+            Some((2 * gb, "cgroup v1"))
+        );
+        assert_eq!(limit_from(None, None, None), None);
     }
 
     #[test]
