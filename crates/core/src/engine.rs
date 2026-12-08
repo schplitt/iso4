@@ -161,6 +161,9 @@ pub struct EngineOptions {
     pub host_reserve_bytes: u64,
     /// Idle seconds before an instance settles its heap once; 0 = off.
     pub idle_settle_secs: u64,
+    /// Hold one idle isolate for the process's life, so V8's shared read-only
+    /// heap is not rebuilt when the last run isolate dies.
+    pub keep_read_only_heap: bool,
 }
 
 impl Default for EngineOptions {
@@ -172,6 +175,7 @@ impl Default for EngineOptions {
             admission_line: AdmissionLine::Auto,
             host_reserve_bytes: container::DEFAULT_HOST_RESERVE_BYTES,
             idle_settle_secs: 0,
+            keep_read_only_heap: true,
         }
     }
 }
@@ -247,7 +251,8 @@ pub struct Engine {
 
 impl Engine {
     /// Once per process: checks the memory meter, stores the settings, starts
-    /// V8, runs the blob probe and seeds the slot allowance.
+    /// V8, parks the keeper isolate, runs the blob probe and seeds the slot
+    /// allowance.
     pub fn start(options: EngineOptions) -> Result<Engine, StartError> {
         // A budget with no readable meter would silently never be enforced
         // (DESIGN.md §13.2.1). Checked first: it stores nothing, so a retry works.
@@ -273,6 +278,22 @@ impl Engine {
         });
         if !started {
             return Err(StartError::AlreadyStarted);
+        }
+        // A bare isolate parked for the process's life: V8 frees the shared
+        // read-only heap with the last isolate (DESIGN.md §11.6). Never dropped.
+        if options.keep_read_only_heap {
+            let (keeper_ready, keeper_up) = std::sync::mpsc::channel::<()>();
+            std::thread::Builder::new()
+                .name("iso4-keeper".to_string())
+                .spawn(move || {
+                    let _keeper = ::v8::Isolate::new(crate::snapshot::create_params());
+                    keeper_ready.send(()).ok();
+                    loop {
+                        std::thread::park();
+                    }
+                })
+                .expect("spawn keeper thread");
+            keeper_up.recv().expect("keeper isolate created");
         }
         // The handshake then compares bytes: no isolate per connection.
         crate::blob::probe();
@@ -821,6 +842,11 @@ fn is_alias(entry: &PrefixEntry, alias: u64) -> bool {
 mod tests {
     use super::*;
     use crate::link::{channel_link, Addr, NoopObserver};
+
+    #[test]
+    fn the_keeper_isolate_is_on_by_default() {
+        assert!(EngineOptions::default().keep_read_only_heap);
+    }
 
     #[test]
     fn refuse_sends_one_bare_failure_with_the_refusals_code() {
