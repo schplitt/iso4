@@ -423,11 +423,14 @@ not reliably collected by V8, so the runtime asks for the collection itself:
   on 0.x). The step is the smaller of 64 MB and half the hard line, at least
   4 MB; 64 MB with `memoryMb: 0`. Freed buffers lower the base. Into V8 the
   allocator only calls the thread-safe `request_interrupt`; the collection
-  runs on the isolate's thread at the next interrupt check. The 10 ms check
-  applies the same rule to V8's external memory total (`external_memory`
+  runs on the isolate's thread at the next interrupt check. The memory
+  check applies the same rule to V8's external memory total (`external_memory`
   in its heap statistics: buffer bytes, `resize()` included, plus external
-  strings), uncapped runs too. Measured on Linux with `memoryMb: 0`: a
-  warm call that makes 150 buffers of 8 MB and keeps only the last 4, called
+  strings), with or without a limit, as on 0.x: every 10 ms, at turn ends,
+  after result serialization, after prefix evaluation and after a `resize()`
+  that grew a buffer. The price: a buffer grown past a step and then
+  dropped can stay held, up to one step, until more growth. Measured on
+  Linux with `memoryMb: 0`: a warm call that makes 150 buffers of 8 MB and keeps only the last 4, called
   for 15 s, peaked at 135 to 152 MB of child memory instead of 455 to 461
   (with a collection after every 64 MB of new buffer bytes, the rule before).
 - A resizable `ArrayBuffer` lives in pages it reserves up front, outside the
@@ -435,8 +438,8 @@ not reliably collected by V8, so the runtime asks for the collection itself:
   bypass the counting (only the size cap above applies). A `transfer()` from
   a non-resizable buffer and `transferToFixedLength()` are counted.
   `ArrayBuffer.prototype.resize` is replaced at boot (in the snapshot) by a
-  native function that calls the original and then runs the hard-line check:
-  over the line, the run ends
+  native function that calls the original and then, if the buffer grew,
+  runs the memory check: over the line, the run ends
   inside `resize` with `ERR_MEMORY_LIMIT`, which the guest cannot catch,
   before it can write into the new pages. The replacement has the original's
   name, length, `[native code]` text and property attributes, and throws the

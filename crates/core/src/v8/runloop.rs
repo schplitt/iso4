@@ -1079,8 +1079,9 @@ pub(super) fn handle_loop_event(
     }
 }
 
-/// End of a turn: capped memory left over its line fails the turn's run and
-/// taints the instance (V8 never size-checks a young large object).
+/// End of a turn: collects past the external step (capped or not); capped memory
+/// left over its line fails the run and taints the instance (V8 never size-checks
+/// a young large object).
 pub(super) fn end_turn(
     isolate: &mut v8::Isolate,
     facts: &RunFacts<'_>,
