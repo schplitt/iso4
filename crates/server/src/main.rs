@@ -11,7 +11,7 @@ mod process;
 mod session;
 mod wire;
 
-use iso4_core::{Engine, EngineOptions, StartError};
+use iso4_core::{Engine, EngineOptions};
 use iso4_types as types;
 
 use std::num::NonZeroUsize;
@@ -51,15 +51,6 @@ fn main() {
         ..EngineOptions::default()
     }) {
         Ok(preloaded) => preloaded,
-        Err(StartError::NoMemoryMeter) => {
-            iso4_core::log!(
-                "[iso4-v8] cannot read this process's resident memory, so the \
-                 {warm_budget_bytes}-byte memory budget could never be enforced. \
-                 This OS has no resident-memory reader, or /proc is not readable. \
-                 Mount it, or pass memoryBudgetMb: 0 to run without a budget."
-            );
-            std::process::exit(1);
-        }
         Err(e) => {
             iso4_core::log!("[iso4-v8] {e}");
             std::process::exit(1);
@@ -98,6 +89,7 @@ fn main() {
     // One line answering what a capacity refusal makes an operator ask:
     // where the lines sit and what derived them.
     const MB: u64 = 1024 * 1024;
+    let warm_budget_bytes = engine.stats().warm_budget_bytes;
     let budget = if warm_budget_bytes == 0 {
         "disabled".to_string()
     } else {
@@ -144,7 +136,7 @@ fn main() {
 
 struct Args {
     socket: String,
-    warm_budget_bytes: u64,
+    warm_budget_bytes: Option<u64>,
     host_reserve_bytes: u64,
     idle_settle_secs: u64,
     cores: Option<NonZeroUsize>,
@@ -155,7 +147,7 @@ struct Args {
 fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().collect();
     let mut socket: Option<String> = None;
-    let mut warm_budget_bytes: u64 = 0;
+    let mut warm_budget_bytes: Option<u64> = None;
     let mut host_reserve_bytes: u64 = EngineOptions::default().host_reserve_bytes;
     let mut idle_settle_secs: u64 = 0;
     let mut cores: Option<NonZeroUsize> = None;
@@ -172,15 +164,14 @@ fn parse_args() -> Args {
                 i += 2;
             }
             "--warm-budget-bytes" if i + 1 < args.len() => {
-                // The one RSS mark the registry sheds against. 0 is
-                // valid and means watermarks off; absent means the same.
-                // Concurrency needs no flag — the host pool bounds it, and
-                // there is no instance-count cap (celld's stance).
+                // The one RSS mark the registry sheds against; absent = derived
+                // by the engine. Concurrency needs no flag — the host pool
+                // bounds it, and there is no instance-count cap (celld's stance).
                 match args[i + 1].parse::<u64>() {
-                    Ok(n) => warm_budget_bytes = n,
-                    Err(_) => {
+                    Ok(n) if n > 0 => warm_budget_bytes = Some(n),
+                    _ => {
                         iso4_core::log!(
-                            "[iso4-v8] --warm-budget-bytes must be a non-negative integer, got {:?}",
+                            "[iso4-v8] --warm-budget-bytes must be a positive integer, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -290,10 +281,8 @@ fn parse_args() -> Args {
                 i += 2;
             }
             arg => {
-                // Fatal, like every other bad input here. Continuing would
-                // leave a mistyped `--warm-budget-bytes` at its initial 0,
-                // which means watermarks off — the memory ceiling silently
-                // absent, with one stderr line to say so.
+                // Fatal, like every other bad input here: continuing would
+                // silently run a mistyped flag at its default.
                 iso4_core::log!("[iso4-v8] unknown argument: {arg}");
                 std::process::exit(1);
             }

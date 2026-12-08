@@ -1271,7 +1271,7 @@ snapshot answers even while every run slot is busy.
 | `warmRuns`        | `u32`               | Runs in flight on warm instances — several may share one instance (#77).                                              |
 | `warmIdle`        | `u32`               | Idle warm instances ready for reuse.                                                                                  |
 | `idleMemoryBytes` | `u64`               | Summed `memoryBytes` of the idle instances, each measured after its last call (or after the idle settle).             |
-| `warmBudgetBytes` | `u64`               | The mark the registry sheds against (`--warm-budget-bytes`). 0 = watermarks disabled.                                 |
+| `warmBudgetBytes` | `u64`               | The mark the registry sheds against (`--warm-budget-bytes`, or derived when absent). Never 0.                         |
 | `rssBytes`        | `u64`               | The runtime process's own resident set size at snapshot time — the signal both capacity lines act on. 0 = unreadable. |
 | `hardLineBytes`   | `u64`               | The isolate admission line: 90% of (container limit − host reserve). 0 = no container limit readable, line disabled.  |
 | `underPressure`   | `u8`                | 1 while the shedding latch is held: RSS reached `warmBudgetBytes`, not yet back at 4/5 of it.                         |

@@ -612,12 +612,6 @@ mod tests {
             let socket = dir.join("s.sock");
             let socket_path = socket.to_str().expect("utf-8 path");
             crate::crash::install(socket_path, Some("k"));
-            // Only accepted with a readable RSS.
-            let rss_before = Engine::preload(EngineOptions {
-                warm_budget_bytes: 1,
-                ..EngineOptions::default()
-            })
-            .is_ok();
             let preloaded = Engine::preload(EngineOptions {
                 on_fatal: Some(crate::crash::on_fatal),
                 ..EngineOptions::default()
@@ -774,10 +768,7 @@ mod tests {
                         }
                         let own = std::fs::read_link("/proc/self/exe").map(|_| ());
                         println!("self exe readlink {:?}", own.map_err(|e| e.raw_os_error()));
-                        println!(
-                            "rss meter kept {}",
-                            !rss_before || engine.stats().rss_bytes > 0
-                        );
+                        println!("rss meter kept {}", engine.stats().rss_bytes > 0);
                         0
                     }
                     "socket" => libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) as i64,

@@ -459,7 +459,7 @@ pub fn encode_list_prefixes_result_payload(
 /// u32   warmBusy
 /// u32   warmIdle
 /// u64   idleMemoryBytes
-/// u64   warmBudgetBytes (the RSS mark; 0 = watermarks disabled)
+/// u64   warmBudgetBytes (the RSS mark; never 0)
 /// u64   rssBytes        (0 = unreadable)
 /// u8    underPressure   (1 = shedding latch is held)
 /// u32   prefixCount, then per prefix:

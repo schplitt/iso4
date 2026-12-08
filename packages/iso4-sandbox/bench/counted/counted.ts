@@ -115,7 +115,7 @@ async function main(): Promise<void> {
   }
 
   async function warm(): Promise<CountedRow[]> {
-    return withChild(1, { memoryBudgetMb: 0, hostReserveMb: 0 }, async (sandbox, pid) => {
+    return withChild(1, { memoryBudgetMb: 4096, hostReserveMb: 0 }, async (sandbox, pid) => {
       await sleep(IDLE_WAIT_MS)
       const idle = readProc(pid())
       for (let k = 0; k < WARM_INSTANCES; k++)

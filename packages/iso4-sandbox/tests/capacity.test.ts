@@ -13,7 +13,9 @@
  * a dedicated control connection that never queues behind runs.
  */
 
-import { totalmem } from 'node:os'
+import { readFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import os, { totalmem } from 'node:os'
 import process from 'node:process'
 import { describe, expect, test, vi } from 'vitest'
 import { createSandbox } from '../src/index.js'
@@ -137,12 +139,50 @@ describe('memory budget → live-isolate cap', () => {
     ).rejects.toThrow(/memoryBudgetMb must be a finite number/)
   })
 
+  test('a memoryBudgetMb of zero, negative, or under one byte is rejected', async () => {
+    await expect(
+      createSandbox({ memoryBudgetMb: 0 }),
+    ).rejects.toThrow(/memoryBudgetMb must be a number of megabytes > 0/)
+    await expect(
+      createSandbox({ memoryBudgetMb: -5 }),
+    ).rejects.toThrow(/memoryBudgetMb must be a number of megabytes > 0/)
+    await expect(
+      createSandbox({ memoryBudgetMb: 1e-7 }),
+    ).rejects.toThrow(/memoryBudgetMb must be a number of megabytes > 0/)
+  })
+
+  test('the host derives the table\'s default budget and warns only on floored rows', async () => {
+    // Same table as core's container.rs test. A 1 TiB host total keeps the rows independent of this machine's RAM.
+    const table = readFileSync(new URL('../../../crates/core/testdata/default-budget.txt', import.meta.url), 'utf8')
+    const rows = table.split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(/\s+/).map(Number))
+    const total = vi.spyOn(os, 'totalmem').mockReturnValue(2 ** 40)
+    syncBuiltinESMExports()
+    try {
+      for (const [limitBytes, reserveMb, budgetMb, floored] of rows) {
+        const constrained = vi.spyOn(process, 'constrainedMemory').mockReturnValue(limitBytes!)
+        const stderr = vi.spyOn(process.stderr, 'write')
+        try {
+          await using sandbox = await createSandbox({ maxConcurrentRuns: 1, hostReserveMb: reserveMb })
+          const stats = await sandbox.stats()
+          expect(stats.budgetBytes, `${limitBytes} ${reserveMb}`).toBe(budgetMb! * 1024 * 1024)
+          const warned = stderr.mock.calls.some(([chunk]) => String(chunk).startsWith('[@iso4/sandbox] host memory'))
+          expect(warned, `${limitBytes} ${reserveMb}`).toBe(floored === 1)
+        } finally {
+          stderr.mockRestore()
+          constrained.mockRestore()
+        }
+      }
+    } finally {
+      total.mockRestore()
+      syncBuiltinESMExports()
+    }
+  })
+
   test('a small-memory host floors the default budget instead of disabling it', async () => {
     // On a host at or below the 128 MB host reserve the derived default
     // goes to zero or negative — which must NOT silently disable the
     // watermarks on exactly the machines that need them (the count cap that
-    // used to backstop this case is gone). The default floors at 64 MB;
-    // explicit memoryBudgetMb: 0 stays the only opt-out.
+    // used to backstop this case is gone). The default floors at 64 MB.
     const constrained = vi
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(128 * 1024 * 1024)
@@ -200,6 +240,24 @@ describe('memory budget → live-isolate cap', () => {
       const stats = await sandbox.stats()
       expect(stats.budgetBytes).toBe(Math.floor((2048 - 128) * 0.8) * 1024 * 1024)
     } finally {
+      constrained.mockRestore()
+    }
+  })
+
+  test('a cgroup limit above the machine total derives the budget from the total', async () => {
+    // 8 GiB limit on a faked 4 GiB machine: the budget base is the smaller one.
+    const constrained = vi
+      .spyOn(process, 'constrainedMemory')
+      .mockReturnValue(8 * 1024 * 1024 * 1024)
+    const total = vi.spyOn(os, 'totalmem').mockReturnValue(4 * 1024 * 1024 * 1024)
+    syncBuiltinESMExports()
+    try {
+      await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+      const stats = await sandbox.stats()
+      expect(stats.budgetBytes).toBe(Math.floor((4096 - 128) * 0.8) * 1024 * 1024)
+    } finally {
+      total.mockRestore()
+      syncBuiltinESMExports()
       constrained.mockRestore()
     }
   })

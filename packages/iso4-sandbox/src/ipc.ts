@@ -2241,8 +2241,7 @@ export interface RuntimeStatsPayload {
    */
   idleMemoryBytes: number
   /**
-   * The warm budget in bytes the runtime sheds against;
-   * 0 = watermarks disabled.
+   * The warm budget in bytes the runtime sheds against (never 0).
    */
   warmBudgetBytes: number
   /**

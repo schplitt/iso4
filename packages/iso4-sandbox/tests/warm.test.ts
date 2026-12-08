@@ -68,10 +68,10 @@ describe('warm instances', () => {
   test('no count cap: warming another prefix displaces nothing', async () => {
     // The earlier count-based eviction is gone — celld's stance (their
     // resident ceiling defaults to unlimited after a default count cap
-    // caused eviction churn). Even with a single run slot and watermarks
-    // explicitly disabled, warming B leaves A resident; only RSS pressure
+    // caused eviction churn). Even with a single run slot and a budget far
+    // above RSS, warming B leaves A resident; only RSS pressure
     // (capacity.test.ts) or dispose() evicts.
-    await using tiny = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 0 })
+    await using tiny = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 4096 })
     await using prefixA = await tiny.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixB = await tiny.prepare({ id: crypto.randomUUID(), code: COUNTER })
 
