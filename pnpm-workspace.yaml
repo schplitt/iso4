@@ -1,5 +1,7 @@
 catalogMode: prefer
 
+minimumReleaseAge: 4320
+
 minimumReleaseAgeExclude:
   - '@schplitt/eslint-config@1.6.0'
 

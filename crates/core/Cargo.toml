@@ -67,4 +67,4 @@ iso4-core = { path = ".", features = ["test-support"] }
 # CodSpeed drop-in layer: plain `cargo bench` behaves like criterion; under
 # `cargo codspeed run` in CI the same benches are measured by instrumentation
 # (.github/workflows/codspeed.yml).
-criterion = { package = "codspeed-criterion-compat", version = "5.0", default-features = false, features = ["cargo_bench_support"] }
+criterion = { package = "codspeed-criterion-compat", version = "6.1", default-features = false, features = ["cargo_bench_support"] }
