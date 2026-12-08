@@ -55,6 +55,9 @@ pub fn init_platform() {
 pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
     let mut ran = false;
     INIT.call_once(|| {
+        // Seeds from libc's getentropy: no /dev/urandom under the file rules.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        v8::V8::set_entropy_source(fill_random);
         settings();
         ran = true;
         // As in workerd and on 0.x.
@@ -72,6 +75,23 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
         v8::V8::initialize();
     });
     ran
+}
+
+// Per thread: V8 seeds an isolate's generator on the thread that first uses it.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+thread_local! {
+    static FILL_RANDOM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fill_random(buf: &mut [u8]) -> bool {
+    #[cfg(test)]
+    FILL_RANDOM_CALLS.set(FILL_RANDOM_CALLS.get() + 1);
+    // getentropy takes at most 256 bytes per call.
+    buf.chunks_mut(256).all(|chunk| {
+        // SAFETY: writes at most `chunk.len()` bytes into `chunk`.
+        unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) == 0 }
+    })
 }
 
 // ── Limits ───────────────────────────────────────────────────────────────────
@@ -2958,5 +2978,34 @@ mod tests {
             panic!("a looping prefix cannot warm up");
         };
         assert!(matches!(failure.error, RunError::WarmupLimit));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn fill_random_fills_every_chunk() {
+        let mut buf = [0u8; 600];
+        assert!(fill_random(&mut buf));
+        assert!(buf.chunks(256).all(|chunk| chunk.iter().any(|&b| b != 0)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn v8_seeds_math_random_from_fill_random() {
+        init_platform();
+        let before = FILL_RANDOM_CALLS.get();
+        let mut isolate = v8::Isolate::new(crate::snapshot::create_params());
+        let out = {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let src = v8::String::new(scope, "typeof Math.random()").unwrap();
+            let value = v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            value.to_rust_string_lossy(scope)
+        };
+        assert_eq!(out, "number");
+        assert!(FILL_RANDOM_CALLS.get() > before);
     }
 }
