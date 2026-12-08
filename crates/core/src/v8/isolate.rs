@@ -862,6 +862,9 @@ pub struct InstanceCore {
     /// `console.log`s) is sitting in the table's `setup_logs` and is
     /// delivered on the cold-start call's result instead of being dropped.
     pub(super) warmup_logs_pending: bool,
+    /// The wire run id of the turn owner this instance processed last: the
+    /// culprit named in an `ERR_INSTANCE_RESET` sweep.
+    pub(super) last_culprit_run_id: u32,
     /// The OOM handler's data; declared after `isolate` so it drops after it.
     pub(crate) oom: Box<OomRecord>,
 }
@@ -978,6 +981,7 @@ pub fn create_instance_core(
     imports: &[ImportBinding],
     hard_memory_mb: u32,
     oom: OomRunLabel,
+    brand_key: Option<String>,
 ) -> Result<InstanceCore, FailureOutput> {
     init_platform();
     let start = std::time::Instant::now();
@@ -987,6 +991,9 @@ pub fn create_instance_core(
     let oom = OomRecord::new(oom);
     let near_heap = NearHeapData::new(&reason, hard_memory_mb);
     let (mut isolate, alloc_state) = new_capped_isolate(hard_memory_mb, &reason, &oom, &near_heap);
+    if let Some(key) = brand_key {
+        crate::webcodec::set_brand_key(&mut isolate, key);
+    }
 
     let handle = isolate.thread_safe_handle();
     let warmup_budget = Arc::new(CpuBudget::new());
@@ -1050,6 +1057,7 @@ pub fn create_instance_core(
                 stub_slots: StubSlots::new(),
                 guard,
                 warmup_logs_pending: true,
+                last_culprit_run_id: 0,
                 oom,
             })
         }
@@ -1300,7 +1308,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let err = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE)
+        let err = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .map(|_| ())
             .map_err(|f| f.error);
         assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
@@ -1320,7 +1328,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE)
+        let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         let flatten = call_on(&mut core, "flatten");
         assert!(flatten.tainted);
@@ -1346,7 +1354,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE)
+        let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         let out = call_on(&mut core, "late");
         assert!(out.tainted);
@@ -1370,7 +1378,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE)
+        let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         let out = call_on(&mut core, "grow");
         assert!(out.tainted);
@@ -1392,7 +1400,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let mut core = create_instance_core(prefix, &[], 128, crate::v8::OomRunLabel::NONE)
+        let mut core = create_instance_core(prefix, &[], 128, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         {
             v8::scope!(let scope, &mut core.isolate);
@@ -1479,7 +1487,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let mut core = create_instance_core(prefix, &[], 87, crate::v8::OomRunLabel::NONE)
+        let mut core = create_instance_core(prefix, &[], 87, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         let out = call_on(&mut core, "hold");
         assert!(out.tainted);
@@ -1497,7 +1505,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let mut core = create_instance_core(prefix, &[], 64, crate::v8::OomRunLabel::NONE)
+        let mut core = create_instance_core(prefix, &[], 64, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         {
             v8::scope!(let scope, &mut core.isolate);
@@ -1557,8 +1565,14 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        create_instance_core(prefix, &[], hard_memory_mb, crate::v8::OomRunLabel::NONE)
-            .expect("prefix warms up")
+        create_instance_core(
+            prefix,
+            &[],
+            hard_memory_mb,
+            crate::v8::OomRunLabel::NONE,
+            None,
+        )
+        .expect("prefix warms up")
     }
 
     fn call_fails_for_memory(out: CallOutcome) {
@@ -1882,7 +1896,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let err = create_instance_core(prefix, &imports, 32, crate::v8::OomRunLabel::NONE)
+        let err = create_instance_core(prefix, &imports, 32, crate::v8::OomRunLabel::NONE, None)
             .map(|_| ())
             .map_err(|f| f.error);
         assert!(
@@ -1913,7 +1927,7 @@ mod tests {
         );
         let key =
             crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
-        crate::webcodec::set_thread_brand_key(key.clone());
+        crate::webcodec::set_brand_key(&mut core.isolate, key.clone());
         assert!(!call_on(&mut core, "patch").tainted);
         let streamed = WireValue::Object(vec![
             (key, WireValue::Number(crate::webcodec::TAG_RESPONSE as f64)),
@@ -2734,6 +2748,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("counter prefix warms up")
     }
@@ -2783,6 +2798,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("setup using new Function warms up");
         for _ in 0..2 {
@@ -2881,6 +2897,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         let outcome = run_call_on_core(
@@ -2913,6 +2930,7 @@ mod tests {
             None,
             Arc::new(crate::link::NoopObserver),
             None,
+            None,
         );
         assert!(result.is_ok());
         assert!(memory_bytes >= MB16, "{memory_bytes}");
@@ -2932,6 +2950,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         assert!(bump(&mut core, Limits::default()).result.is_ok());
@@ -2973,6 +2992,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         );
         let Err(failure) = result else {
             panic!("a looping prefix cannot warm up");

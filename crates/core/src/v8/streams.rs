@@ -14,7 +14,7 @@ use crate::types;
 use crate::v8::exceptions::error_message_from_value;
 use crate::v8::globals::{throw_v8_error, v8_error_value};
 use crate::v8::runloop::RunState;
-use crate::v8::runtable::{attributed_state, slot_table, CURRENT_RUN_TOKEN, RUN_TABLE_PTR};
+use crate::v8::runtable::{attributed_state, slot_table};
 use crate::v8::RunError;
 
 // ── Streamed host-type bodies ────────────────────────────────────────────────
@@ -109,7 +109,7 @@ pub(super) struct OutStream {
 
 /// Per-run registry of outbound streamed bodies — the [`StreamTable`]
 /// pattern with the direction reversed. Armed per run; result serialization
-/// registers into it through the per-thread run pointers.
+/// registers into it through the isolate's run table.
 pub struct OutStreamTable {
     pub(super) slot: RefCell<Option<OutTableState>>,
 }
@@ -140,42 +140,35 @@ pub fn register_out_stream(scope: &mut v8::PinScope, body: v8::Local<v8::Object>
     if !RESULT_STREAM_MODE.with(|c| c.get()) {
         return None;
     }
-    let token = CURRENT_RUN_TOKEN.with(|c| c.get());
+    let table = slot_table(scope)?;
+    let token = table.current_token.get();
     if token == 0 {
         return None;
     }
-    RUN_TABLE_PTR.with(|c| {
-        let ptr = c.get();
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: set only while the owning instance's turn is live on this
-        // thread (same contract as `register_hydrated_stream`).
-        let table = unsafe { &*ptr };
-        let state = table.state_ptr(token);
-        if state.is_null() {
-            return None;
-        }
-        // SAFETY: entry pointers are valid for the remainder of the turn.
-        let mut slot = unsafe { &*state }.out_streams.slot.borrow_mut();
-        let st = slot.as_mut()?;
-        let id = st.next_id;
-        st.next_id += 1;
-        st.streams.insert(
-            id,
-            OutStream {
-                body: v8::Global::new(scope, body),
-                credit: types::STREAM_CREDIT_WINDOW_BYTES,
-                pending: None,
-                backlog: Vec::new(),
-                backlog_sent: 0,
-                done: false,
-            },
-        );
-        Some(id)
-    })
+    let state = table.state_ptr(token);
+    if state.is_null() {
+        return None;
+    }
+    // SAFETY: entry pointers are valid for the remainder of the turn.
+    let mut slot = unsafe { &*state }.out_streams.slot.borrow_mut();
+    let st = slot.as_mut()?;
+    let id = st.next_id;
+    st.next_id += 1;
+    st.streams.insert(
+        id,
+        OutStream {
+            body: v8::Global::new(scope, body),
+            credit: types::STREAM_CREDIT_WINDOW_BYTES,
+            pending: None,
+            backlog: Vec::new(),
+            backlog_sent: 0,
+            done: false,
+        },
+    );
+    Some(id)
 }
 
+// Set and cleared inside one synchronous serialize call, so per thread is enough.
 thread_local! {
     /// Whether the value currently being serialized is a run RESULT on a
     /// leg that may carry stream bodies (session runs with an epilogue).
@@ -202,37 +195,31 @@ impl Drop for ResultStreamMode {
 }
 
 /// Register a hydrated stream in the executing run's table. Returns false
-/// when no run is executing on this thread (a descriptor carrying a stream
-/// outside a run — refused by the codec). The codec walk has no `scope`, so
-/// attribution is the turn owner: rehydration only happens while delivering
-/// that run's own payloads (call args, its bridge responses).
-pub fn register_hydrated_stream(stream_id: u32) -> bool {
-    let token = CURRENT_RUN_TOKEN.with(|c| c.get());
+/// when no run is executing in this isolate (a descriptor carrying a stream
+/// outside a run — refused by the codec). Attribution is the turn owner:
+/// rehydration only happens while delivering that run's own payloads (call
+/// args, its bridge responses).
+pub fn register_hydrated_stream(scope: &mut v8::PinScope, stream_id: u32) -> bool {
+    let Some(table) = slot_table(scope) else {
+        return false;
+    };
+    let token = table.current_token.get();
     if token == 0 {
         return false;
     }
-    RUN_TABLE_PTR.with(|c| {
-        let ptr = c.get();
-        if ptr.is_null() {
-            return false;
+    let state = table.state_ptr(token);
+    if state.is_null() {
+        return false;
+    }
+    // SAFETY: entry pointers are valid for the remainder of the turn.
+    let mut slot = unsafe { &*state }.streams.slot.borrow_mut();
+    match slot.as_mut() {
+        Some(state) => {
+            state.streams.insert(stream_id, StreamState::new());
+            true
         }
-        // SAFETY: set only while the owning instance's turn is live on this
-        // thread.
-        let table = unsafe { &*ptr };
-        let state = table.state_ptr(token);
-        if state.is_null() {
-            return false;
-        }
-        // SAFETY: entry pointers are valid for the remainder of the turn.
-        let mut slot = unsafe { &*state }.streams.slot.borrow_mut();
-        match slot.as_mut() {
-            Some(state) => {
-                state.streams.insert(stream_id, StreamState::new());
-                true
-            }
-            None => false,
-        }
-    })
+        None => false,
+    }
 }
 
 /// Send a `StreamPull` credit grant for consumed bytes. Best-effort: a dead
@@ -803,7 +790,7 @@ pub(super) fn deliver_stream_frame(
 }
 
 /// End-of-run stream cleanup: cancel every stream the host may still be
-/// pumping, disarm the table, and clear the per-thread pointer. Idempotent.
+/// pumping and disarm the table. Idempotent.
 pub(super) fn close_run_streams(streams: *const StreamTable) {
     // SAFETY: same contract as deliver_stream_frame.
     let table = unsafe { &*streams };

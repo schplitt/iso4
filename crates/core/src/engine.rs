@@ -572,7 +572,6 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("iso4-oneoff-run".to_string())
             .spawn(move || {
-                crate::webcodec::set_thread_brand_key(brand_key);
                 let (result, memory_bytes) = sandbox::execute_with_io(
                     &req.code,
                     req.filename.as_deref(),
@@ -592,6 +591,7 @@ impl Engine {
                         run_id,
                         report_memory: true,
                     }),
+                    Some(brand_key),
                 );
                 match &result {
                     Ok(output) => {
