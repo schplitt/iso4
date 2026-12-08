@@ -259,7 +259,7 @@ Residency is bounded by memory, not by a count:
 const sandbox = await createSandbox({
   memoryMb: 128, // default heap cap per isolate (override per prefix at prepare())
   memoryBudgetMb: 2048, // RSS mark for the whole runtime process (0 = off)
-  hostReserveMb: 128, // container memory held back for this host process
+  hostReserveMb: 128, // container memory held back for this host process (what Node uses)
 })
 ```
 
@@ -295,9 +295,9 @@ back to 80 % of the mark. `maxConcurrentRuns` caps concurrent runs; this caps
 memory.
 The default is derived from the memory available to the process
 (container-aware), so most hosts never set it: 80 % of the container limit
-minus `hostReserveMb`, which is headroom for this host process to grow into
-(its current usage is already metered) — raise it when the host caches
-heavily, `0` to hand the sandbox the whole limit.
+minus `hostReserveMb`, the memory this host process uses (Node itself is not
+metered) — set it to the host's peak, raise it when the host caches heavily,
+`0` to hand the sandbox the whole limit.
 
 Above the budget sits the admission line, and a run that needs a new isolate
 whose heap ceiling would cross it fails with `ERR_CAPACITY_MEMORY` rather than
@@ -305,8 +305,8 @@ risking the container. That refusal is honest, not a bug to route around:
 nothing ran, the telemetry is zero, and a retry a moment later usually
 succeeds. The runtime does not evict warm instances to squeeze the refused
 run in — eviction hands the freed pages to V8's pool, which the _next_
-isolate draws from, so the measured usage the line compares against does not
-move for seconds either way. Instead the budget mark sheds idle warmth
+isolate draws from, so the process's measured RSS the line compares against
+does not move for seconds either way. Instead the budget mark sheds idle warmth
 gradually while the line holds, and V8 returns what it no longer needs to the
 operating system on its own. If refusals are routine rather than occasional,
 the container is genuinely too small for `maxConcurrentRuns × memoryMb` —

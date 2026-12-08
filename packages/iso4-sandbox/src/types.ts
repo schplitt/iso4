@@ -682,36 +682,34 @@ export interface SandboxOptions {
 
   /**
    * The runtime's memory budget (the shedding mark), in megabytes. The
-   * runtime watches measured GLOBAL container memory against it — the
-   * cgroup's working set, Node host included, the number the container's
-   * OOM killer acts on (where no cgroup exists, e.g. macOS, it falls back
-   * to the runtime child's own RSS). At/above the mark it evicts idle warm
+   * runtime watches its own process's resident memory (RSS) against it;
+   * the Node host is not measured. At/above the mark it evicts idle warm
    * instances by `memoryBytes × idleTime^1.2` score (highest first) AND stops
    * pooling new instances — prefix runs without an idle instance execute
-   * on cold one-off isolates — until usage falls back to 80 % of the mark
-   * (hysteresis, so eviction doesn't flap). Reusing an already-warm
+   * on cold one-off isolates — until the child's RSS falls back to 80 %
+   * of the mark (hysteresis, so eviction doesn't flap). Reusing an already-warm
    * instance stays allowed under pressure; it adds no memory. Correctness
    * never depends on warmth; the only observable cost of eviction is
    * cold-start latency. There is no instance-count cap — concurrency is
    * bounded by `maxConcurrentRuns`, memory by this mark.
    *
    * Above the budget sits one more, non-configurable line: the runtime
-   * never CREATES an isolate when measured usage plus the run's own
-   * `memoryMb` would cross 90 % of the container limit (minus the
-   * `hostReserveMb` reserve, 128 MB by default) — such a run fails with
-   * `ERR_CAPACITY_MEMORY` instead, so the
-   * newest admission can never be what tips the container into an OOM
-   * kill. Runs with `memoryMb: 0` (uncapped) are refused already from the
-   * budget mark — their worst case has no arithmetic.
+   * never CREATES an isolate when its own RSS plus the run's `memoryMb`
+   * would cross 90 % of the container limit minus the `hostReserveMb`
+   * reserve (128 MB by default) — such a run fails with
+   * `ERR_CAPACITY_MEMORY` instead. As long as the host stays within
+   * `hostReserveMb`, the newest admission is never what tips the container
+   * into an OOM kill. Runs with `memoryMb: 0` (uncapped) are refused
+   * already from the budget mark — their worst case has no arithmetic.
    *
    * `0` disables the budget entirely (nothing bounds warmth then except
    * `dispose()`, and uncapped runs are never refused). Independent of
-   * `memoryMb`: usage is measured, not derived from per-isolate caps.
+   * `memoryMb`: the child's RSS is measured, not derived from per-isolate caps.
    *
    * Default: 80 % of what remains of the container limit after the
    * `hostReserveMb` reserve (128 MB) — container/cgroup-aware via
    * `process.constrainedMemory()`, falling back to `os.totalmem()`.
-   * Services with a large host-side footprint should set this lower.
+   * Services with a large host-side footprint should raise `hostReserveMb`.
    * On a host too small for that subtraction the default floors at 64 MB
    * (with a warning on stderr) rather than reaching 0 and disabling the
    * mark: memory-starved hosts get aggressive eviction, never no protection.
@@ -727,13 +725,11 @@ export interface SandboxOptions {
    * either capacity line is drawn — the default budget is 80 % of what
    * remains after it, and the runtime's admission line 90 %.
    *
-   * It is headroom for the host's own GROWTH, not its current usage: the
-   * runtime meters global container memory, so whatever Node holds right
-   * now is already counted. Raise it when the host caches heavily (a
-   * request-driven cache, parsed specs, a large in-memory index) — the
-   * reserve is what keeps that growth from colliding with an admission the
-   * runtime already granted. Lower it for a thin host that does little but
-   * drive the sandbox; `0` gives the sandbox the whole limit.
+   * Set it to what the Node host uses at its peak: the runtime measures
+   * only its own process, so Node's memory is never counted anywhere else.
+   * Raise it when the host caches heavily (a request-driven cache, parsed
+   * specs, a large in-memory index); lower it for a thin host that does
+   * little but drive the sandbox. `0` gives the sandbox the whole limit.
    *
    * Must be an integer ≥ 0.
    * @default 128
@@ -804,22 +800,15 @@ export interface SandboxStats {
   /**
    * The memory mark the runtime sheds against, in bytes —
    * `memoryBudgetMb` as the runtime received it. 0 = watermarks disabled.
-   * Utilization is `usageBytes / budgetBytes`.
+   * Utilization is `rssBytes / budgetBytes`.
    */
   budgetBytes: number
   /**
    * The runtime process's own resident set size in bytes at snapshot time
-   * — the child's share of the container, for diagnostics. 0 when the
-   * platform offers no reader.
+   * — the signal both capacity lines act on. 0 when the platform offers
+   * no reader.
    */
   rssBytes: number
-  /**
-   * Measured global container memory in bytes at snapshot time — the
-   * signal both capacity lines act on (cgroup working set including the
-   * Node host; equals the child's RSS where no cgroup exists; 0 when
-   * neither is readable).
-   */
-  usageBytes: number
   /**
    * The isolate admission line in bytes: 90 % of the container limit minus
    * the host reserve. A run needing a new isolate whose `memoryMb` would
@@ -828,10 +817,10 @@ export interface SandboxStats {
    */
   hardLineBytes: number
   /**
-   * True while the runtime is shedding: usage reached the budget and
-   * has not yet fallen back to 80 % of it. While shedding, idle instances
-   * are evicted by score and new warm admissions stop (prefix runs without
-   * an idle instance degrade to cold one-off isolates).
+   * True while the runtime is shedding: the child's RSS reached the warm
+   * budget and has not yet fallen back to 80 % of it. While shedding, idle
+   * instances are evicted by score and new warm admissions stop (prefix runs
+   * without an idle instance degrade to cold one-off isolates).
    */
   underPressure: boolean
   /**
@@ -1904,8 +1893,8 @@ export type RunErrorCode =
   | 'ERR_INSTANCE_RESET'
     /**
      * The runtime's memory admission refused this run: it needed a NEW
-     * isolate, and measured container memory plus its `memoryMb` would
-     * cross 90% of what the container can hold — or the run is uncapped
+     * isolate, and the runtime's own memory plus its `memoryMb` would
+     * cross 90% of the container limit minus `hostReserveMb` — or the run is uncapped
      * (`memoryMb: 0`) while memory is already at the budget. The message
      * carries the measured numbers. Nothing ran; retrying after memory
      * frees is safe. Concurrency overload is `ERR_QUEUE_FULL`, not this:
