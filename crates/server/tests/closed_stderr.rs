@@ -1,4 +1,5 @@
-//! The child keeps serving after the reader of its stderr pipe is gone.
+//! The child keeps serving after the reader of its stderr pipe is gone, and
+//! prints its capacity line before the sandbox line.
 
 mod common;
 use common::VERSION;
@@ -60,21 +61,29 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
         .unwrap();
     let mut spawned = Spawned { child, dir };
 
-    // The capacity line is the last one the main thread writes at startup.
+    // The sandbox line is the last one the main thread writes at startup.
     // The reader thread drops the pipe's read end once it has seen it.
     let stderr = spawned.child.stderr.take().unwrap();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let started = BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-            .any(|line| line.contains("capacity:"));
-        let _ = ready_tx.send(started);
+        let mut capacity = None;
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.starts_with("[iso4-v8] capacity: ") {
+                capacity = Some(line);
+            } else if line.starts_with("[iso4-v8] sandbox ") {
+                let _ = ready_tx.send(capacity);
+                return;
+            }
+        }
     });
-    assert_eq!(
-        ready_rx.recv_timeout(TIMEOUT),
-        Ok(true),
-        "child did not start"
+    let capacity = ready_rx.recv_timeout(TIMEOUT).expect("child did not start");
+    let capacity = capacity.expect("no capacity line before the sandbox line");
+    // On Linux the limit falls back to /proc/meminfo; readable here, the child
+    // must have read it before its file lock.
+    let readable = cfg!(target_os = "linux") && std::fs::read_to_string("/proc/meminfo").is_ok();
+    assert!(
+        !readable || !capacity.contains("limit unreadable"),
+        "{capacity}"
     );
 
     let mut stream = UnixStream::connect(&socket).unwrap();

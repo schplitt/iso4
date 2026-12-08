@@ -159,14 +159,22 @@ fn read_stderr(child: &mut Child) -> String {
 }
 
 #[test]
-fn a_missing_socket_directory_fails_at_the_bind() {
+fn a_missing_socket_directory_is_fatal() {
     let dir = fresh_dir().join("missing");
     let socket = dir.join("sock");
     let out = run_to_exit(&["--socket", socket.to_str().unwrap(), "--id", "1"]);
     let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("failed to bind socket"), "{stderr}");
+    // On Linux the file rules open the socket directory first.
+    let sandbox_on = cfg!(target_os = "linux")
+        && std::env::var_os("ISO4_NO_OS_SANDBOX").is_none_or(|v| v != "1");
+    let expected = if sandbox_on {
+        "fatal: socket directory"
+    } else {
+        "failed to bind socket"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
 }
 
 #[test]

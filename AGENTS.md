@@ -105,6 +105,7 @@ iso4/                              ← workspace root
         process.rs                 ← the --node-pid watch
         crash.rs                   ← the crash file, the fatal line, the signal handlers
         oom.rs                     ← oom_score_adj at startup (Linux), so the kernel kills the child before Node
+        hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
         ipc.rs, wire.rs            ← frames, payload parsers and encoders
 ```
@@ -465,6 +466,14 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
   shared read-only heap. A new native callback installed into the snapshot
   context must be added to `snapshot.rs`'s external-references table, and it
   reads per-instance state from an isolate slot, never from a baked `External`.
+- Do not add a syscall to the child's work after startup without adding it
+  to the seccomp list in `crates/server/src/hardening.rs` for both x86_64
+  and aarch64, including calls the vDSO normally answers (`gettimeofday` on
+  both, `time` on x86_64 only, which aarch64 does not have) and calls a std
+  or libc call makes (`fs::metadata`/`read_to_string` = `statx`,
+  `set_nonblocking` = `ioctl`, `peer_addr` = `getpeername`, none on the
+  list): on Linux anything off the list ends the child. A file the child
+  reads after `Engine::preload` must also be in its Landlock rules.
 - Do not forget to run `pnpm changeset` when a PR changes user-visible
   behavior in a published package. Internal-only changes (refactors,
   tests, docs) do not need one.
