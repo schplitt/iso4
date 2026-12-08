@@ -175,11 +175,6 @@ fn instance_main(
     events: crossbeam_channel::Receiver<sandbox::RoutedEvent>,
     load: Arc<sandbox::InstanceLoad>,
 ) {
-    // Host-type descriptors deserialized on this thread — call args, bridge
-    // responses, and the cold-start replay of stored data globals — rehydrate
-    // only when stamped with this key.
-    crate::webcodec::set_thread_brand_key(brand_key);
-
     // The isolate is created lazily on the first job so a creation failure
     // surfaces as that call's result. The first message is always a job:
     // the dispatcher enqueues a run's job before any of its events can
@@ -209,6 +204,10 @@ fn instance_main(
             prefix_id: Some(prefix.id),
             run: sandbox::OomRun::ColdStart(first_job.epilogue.map(|e| e.run_id).unwrap_or(0)),
         },
+        // Host-type descriptors deserialized in the instance — call args,
+        // bridge responses, the cold-start replay of stored data globals —
+        // rehydrate only when stamped with this key.
+        Some(brand_key),
     ) {
         Ok(c) => c,
         Err(f) => {

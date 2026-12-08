@@ -3,11 +3,11 @@
 //! rider that carries a run's token through its continuations.
 //!
 //! One instance serves several in-flight runs, so a turn executes on behalf
-//! of exactly one run ([`CURRENT_RUN_TOKEN`]) and continuations created by a
+//! of exactly one run ([`RunTable::current_token`]) and continuations created by a
 //! run carry its token in the rider, so work resumed during another run's
 //! turn still attributes to its creator.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -31,25 +31,6 @@ pub(super) fn slot_table<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<&'s Run
         .get_slot::<RunTableSlot>()
         .filter(|slot| !slot.0.is_null())
         .map(|slot| unsafe { &*slot.0 })
-}
-
-thread_local! {
-    /// The run whose turn is executing on this thread. 0 = none (between
-    /// turns, prefix warm-up). Fallback attribution when no CPED rider is
-    /// present; the gate that refuses between-turn callback activity.
-    pub(super) static CURRENT_RUN_TOKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-
-    /// The run table of the instance executing on this thread, for callback
-    /// paths that have no `scope`/External to reach it through (the codec's
-    /// rehydration walk). Null outside turns.
-    pub(super) static RUN_TABLE_PTR: std::cell::Cell<*const RunTable> =
-        const { std::cell::Cell::new(std::ptr::null()) };
-
-    /// Runs whose timer set changed during the current turn: a CPED-rider
-    /// continuation can arm a CO-RESIDENT's timer, invisible to the
-    /// owner-only post-turn re-queue — the loop drains this after each turn.
-    pub(super) static TIMERS_TOUCHED: RefCell<BTreeSet<u64>> =
-        const { RefCell::new(BTreeSet::new()) };
 }
 
 /// Per-instance signals written by the owner loop and read by the warm
@@ -240,6 +221,13 @@ impl RunCallState {
 /// pattern generalized).
 pub struct RunTable {
     pub(super) runs: RefCell<HashMap<u64, Box<RunCallState>>>,
+    /// Set by each turn and kept between warm-loop turns; 0 only before the first
+    /// turn and after `run_call_on_core`. Fallback attribution without a rider.
+    pub(super) current_token: Cell<u64>,
+    /// Runs whose timer set changed during the current turn: a CPED-rider
+    /// continuation can arm a CO-RESIDENT's timer, invisible to the
+    /// owner-only post-turn re-queue — the loop drains this after each turn.
+    pub(super) timers_touched: RefCell<BTreeSet<u64>>,
     /// Console output produced outside any run — prefix warm-up — delivered
     /// on the cold-start call (the old `warmup_logs_pending` flow).
     pub(super) setup_logs: RefCell<LogBuffers>,
@@ -249,6 +237,8 @@ impl RunTable {
     pub(super) fn boxed() -> Box<Self> {
         Box::new(Self {
             runs: RefCell::new(HashMap::new()),
+            current_token: Cell::new(0),
+            timers_touched: RefCell::new(BTreeSet::new()),
             setup_logs: RefCell::new(LogBuffers::default()),
         })
     }
@@ -287,7 +277,7 @@ pub(super) fn attributed_token_and_state(
     scope: &mut v8::PinScope,
     table: &RunTable,
 ) -> (u64, *const RunCallState) {
-    let current = CURRENT_RUN_TOKEN.with(|c| c.get());
+    let current = table.current_token.get();
     let cped = scope.get_continuation_preserved_embedder_data();
     let rider = rider_parts(scope, cped).map(|(token, _)| token);
     let runs = table.runs.borrow();
@@ -342,8 +332,8 @@ pub(super) fn rider_parts<'s>(
 }
 
 /// Install this run's rider at turn entry: continuations created from here
-/// carry the token. The previous rider needs no restoring — turn exit clears
-/// [`CURRENT_RUN_TOKEN`] and the next turn overwrites the slot.
+/// carry the token. The previous rider needs no restoring: the next turn
+/// overwrites both the slot and [`RunTable::current_token`].
 pub(super) fn install_cped_rider(scope: &mut v8::PinScope, token: u64) {
     let undefined = v8::undefined(scope).into();
     let rider = make_rider(scope, token, undefined);
