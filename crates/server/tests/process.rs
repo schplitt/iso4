@@ -257,6 +257,18 @@ fn the_child_exits_when_node_is_a_zombie() {
 }
 
 #[test]
+fn the_child_exits_when_node_exited_and_was_collected() {
+    let mut node = fake_node();
+    let pid = node.0.id().to_string();
+    let (mut spawned, _stream) = spawn(&["--node-pid", &pid]);
+    node.0.kill().unwrap();
+    node.0.wait().unwrap();
+    let status = exit_within(&mut spawned.child, Duration::from_secs(3));
+    assert_eq!(status.and_then(|s| s.code()), Some(0));
+    assert!(read_stderr(&mut spawned.child).contains(&format!("node host pid {pid} is gone")));
+}
+
+#[test]
 fn the_child_stays_up_while_node_lives() {
     let node = fake_node();
     let (mut spawned, _stream) = spawn(&["--node-pid", &node.0.id().to_string()]);

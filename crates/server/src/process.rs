@@ -2,66 +2,126 @@
 
 use std::time::Duration;
 
+/// Exits this process once `pid` is gone, checked once a second.
+pub fn watch_node(pid: i32) {
+    let Some(watch) = open(pid) else {
+        return;
+    };
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if watch.is_gone() {
+            exit_gone(pid);
+        }
+    });
+}
+
+fn exit_gone(pid: i32) -> ! {
+    iso4_core::log!("[iso4-v8] node host pid {pid} is gone, exiting");
+    std::process::exit(0);
+}
+
+/// The state (field 3) of a `/proc/<pid>/stat` line, read after the last `)`
+/// since comm may hold spaces and `)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_stat(line: &str) -> Option<char> {
+    let (_, rest) = line.rsplit_once(')')?;
+    rest.split_ascii_whitespace().next()?.chars().next()
+}
+
+/// A failed open of `/proc/<pid>/stat` means gone only if the pid is gone:
+/// ENOENT may also be a `/proc` that hides the pid, so `kill` decides.
+#[cfg(any(target_os = "linux", test))]
+fn gone_at_open(open_errno: Option<i32>, kill_errno: impl FnOnce() -> Option<i32>) -> bool {
+    match open_errno {
+        Some(libc::ESRCH) => true,
+        Some(libc::ENOENT) => kill_errno() == Some(libc::ESRCH),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+use imp::open;
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+
+    /// The open record is bound to one process, so a reused pid cannot answer.
+    pub struct Watch(File);
+
+    pub fn open(pid: i32) -> Option<Watch> {
+        let e = match File::open(format!("/proc/{pid}/stat")) {
+            Ok(file) => return Some(Watch(file)),
+            Err(e) => e,
+        };
+        // Before the syscall lock, so `kill` is still allowed here.
+        let kill_errno = || {
+            // SAFETY: signal 0 sends nothing; it only checks that the pid exists.
+            match unsafe { libc::kill(pid, 0) } {
+                0 => None,
+                _ => std::io::Error::last_os_error().raw_os_error(),
+            }
+        };
+        if super::gone_at_open(e.raw_os_error(), kill_errno) {
+            super::exit_gone(pid);
+        }
+        iso4_core::log!("[iso4-v8] cannot watch node host pid {pid}: {e}");
+        None
+    }
+
+    impl Watch {
+        /// Exited or a zombie. Any other error or an empty read counts as alive.
+        pub fn is_gone(&self) -> bool {
+            let mut buf = [0u8; 4096];
+            match self.0.read_at(&mut buf, 0) {
+                // Bytes, not a String: comm may end in a cut UTF-8 character.
+                Ok(n) => matches!(
+                    super::parse_stat(&String::from_utf8_lossy(&buf[..n])),
+                    Some('Z' | 'X')
+                ),
+                Err(e) => e.raw_os_error() == Some(libc::ESRCH),
+            }
+        }
+    }
+}
+
 /// One read of a pid's process record. The start value is opaque: it is only
 /// compared for equality on this machine.
+#[cfg(not(target_os = "linux"))]
 enum Record {
     Start(u64),
     Zombie,
     Unreadable,
 }
 
-/// Exits this process once `pid` is gone, checked once a second.
-pub fn watch_node(pid: i32) {
+#[cfg(not(target_os = "linux"))]
+pub struct Watch {
+    pid: i32,
+    start: Option<u64>,
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open(pid: i32) -> Option<Watch> {
     let start = match imp::record(pid) {
         Record::Start(s) => Some(s),
         Record::Zombie | Record::Unreadable => None,
     };
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
-        if node_is_gone(pid, start) {
-            iso4_core::log!("[iso4-v8] node host pid {pid} is gone, exiting");
-            std::process::exit(0);
+    Some(Watch { pid, start })
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Watch {
+    /// Dead, zombie or reused. A record that cannot be read counts as alive.
+    fn is_gone(&self) -> bool {
+        // SAFETY: signal 0 sends nothing; it only checks that the pid exists.
+        if unsafe { libc::kill(self.pid, 0) } != 0 {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         }
-    });
-}
-
-/// Dead, zombie or reused. A record that cannot be read counts as alive.
-fn node_is_gone(pid: i32, start: Option<u64>) -> bool {
-    // SAFETY: signal 0 sends nothing; it only checks that the pid exists.
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-    }
-    match imp::record(pid) {
-        Record::Zombie => true,
-        Record::Start(now) => start.is_some_and(|s| s != now),
-        Record::Unreadable => false,
-    }
-}
-
-/// `/proc/<pid>/stat` split after the last `)` (comm may hold spaces and
-/// `)`): the state (field 3) and starttime (field 22).
-#[cfg(any(target_os = "linux", test))]
-fn parse_stat(line: &str) -> Option<(char, u64)> {
-    let (_, rest) = line.rsplit_once(')')?;
-    let mut fields = rest.split_ascii_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let start = fields.nth(18)?.parse().ok()?;
-    Some((state, start))
-}
-
-#[cfg(target_os = "linux")]
-mod imp {
-    use super::Record;
-
-    pub fn record(pid: i32) -> Record {
-        // Bytes, not a String: comm may end in a cut UTF-8 character.
-        let Ok(bytes) = std::fs::read(format!("/proc/{pid}/stat")) else {
-            return Record::Unreadable;
-        };
-        match super::parse_stat(&String::from_utf8_lossy(&bytes)) {
-            Some(('Z' | 'X', _)) => Record::Zombie,
-            Some((_, start)) => Record::Start(start),
-            None => Record::Unreadable,
+        match imp::record(self.pid) {
+            Record::Zombie => true,
+            Record::Start(now) => self.start.is_some_and(|s| s != now),
+            Record::Unreadable => false,
         }
     }
 }
@@ -100,10 +160,10 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stat;
+    use super::{gone_at_open, parse_stat};
 
     fn line(comm: &str, state: char) -> String {
-        // Fields 4..=21 are filler; field 22 (starttime) is 4242.
+        // Fields 4..=21 are filler, then a full line's tail.
         let filler = (4..=21)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
@@ -112,18 +172,18 @@ mod tests {
     }
 
     #[test]
-    fn reads_state_and_start_time() {
-        assert_eq!(parse_stat(&line("node", 'S')), Some(('S', 4242)));
+    fn reads_the_state() {
+        assert_eq!(parse_stat(&line("node", 'S')), Some('S'));
     }
 
     #[test]
     fn a_paren_and_space_in_comm_do_not_shift_the_fields() {
-        assert_eq!(parse_stat(&line("a) b", 'R')), Some(('R', 4242)));
+        assert_eq!(parse_stat(&line("a) b", 'R')), Some('R'));
     }
 
     #[test]
     fn reads_a_zombie_state() {
-        assert_eq!(parse_stat(&line("node", 'Z')), Some(('Z', 4242)));
+        assert_eq!(parse_stat(&line("node", 'Z')), Some('Z'));
     }
 
     #[test]
@@ -134,14 +194,31 @@ mod tests {
         let tail = line("x", 'Z');
         bytes.extend_from_slice(&tail.as_bytes()[tail.find(')').unwrap()..]);
         let text = String::from_utf8_lossy(&bytes);
-        assert_eq!(parse_stat(&text), Some(('Z', 4242)));
+        assert_eq!(parse_stat(&text), Some('Z'));
     }
 
     #[test]
     fn a_truncated_line_is_none() {
         let full = line("node", 'S');
-        let cut = &full[..full.find(" 4242").unwrap()];
+        let cut = &full[..=full.find(')').unwrap()];
         assert_eq!(parse_stat(cut), None);
         assert_eq!(parse_stat("123 (node"), None);
+    }
+
+    #[test]
+    fn an_open_without_the_pid_asks_kill() {
+        // Gone: the pid no longer exists.
+        assert!(gone_at_open(Some(libc::ENOENT), || Some(libc::ESRCH)));
+        // Alive but hidden (hidepid across uids) or no /proc: stay up, no watch.
+        assert!(!gone_at_open(Some(libc::ENOENT), || None));
+        assert!(!gone_at_open(Some(libc::ENOENT), || Some(libc::EPERM)));
+    }
+
+    #[test]
+    fn other_open_errors_never_ask_kill() {
+        let no_kill = || -> Option<i32> { panic!("kill asked") };
+        assert!(gone_at_open(Some(libc::ESRCH), no_kill));
+        assert!(!gone_at_open(Some(libc::EACCES), no_kill));
+        assert!(!gone_at_open(None, no_kill));
     }
 }
