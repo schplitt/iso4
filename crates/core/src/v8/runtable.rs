@@ -33,13 +33,14 @@ pub(super) fn slot_table<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<&'s Run
         .map(|slot| unsafe { &*slot.0 })
 }
 
-/// Per-instance signals written by the owner loop and read by the warm
-/// registry: thread load for join routing, settled heap for eviction.
+/// Per-instance signals written by the instance's turns and read by the warm
+/// registry: its busy share for join routing, settled heap for eviction.
 pub struct InstanceLoad {
-    /// Thread utilization over the last closed window, per-mille.
+    /// Share of the last closed window spent in this instance's turns,
+    /// per-mille.
     util_permille: std::sync::atomic::AtomicU32,
     /// When that window closed (ms since [`load_now_ms`]'s epoch). A stale
-    /// window means the loop is parked — utilization is genuinely ~0.
+    /// window means the instance is parked — its busy share is genuinely ~0.
     closed_at_ms: std::sync::atomic::AtomicU64,
     /// When the turn running right now started, `u64::MAX` between turns.
     /// Windows close only between turns, so a long turn would otherwise
@@ -49,7 +50,7 @@ pub struct InstanceLoad {
     /// release. Fresher than the release-time reading, which still counts
     /// the last run's garbage.
     settled_memory_bytes: std::sync::atomic::AtomicU64,
-    /// The owner thread retired itself while idle; the registry evicts it.
+    /// The instance retired itself while idle; the registry evicts it.
     retired: std::sync::atomic::AtomicBool,
 }
 

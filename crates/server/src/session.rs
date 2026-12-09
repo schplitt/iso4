@@ -503,7 +503,7 @@ pub fn handle_client(
     //
     // This thread is the connection's only reader. Run-tagged frames
     // (BridgeResponse, stream frames, Terminate) route to the owning run's
-    // channel; runs execute on worker/instance threads and write their
+    // channel; runs execute on the core loop threads and write their
     // outbound frames through ONE serialized writer, so frames from
     // concurrent runs never interleave mid-frame. Control frames
     // (Precompile, DisposePrefix, Stats, ListPrefixes) are handled inline here.

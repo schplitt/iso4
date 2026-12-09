@@ -1,8 +1,8 @@
 //! JavaScript execution: the engine core, one child module per concern.
 //!
 //! `runloop` holds the run entry points and the turn loop; `cores` the
-//! loop threads one-off runs take turns on; `instance` the
-//! owner thread serving a warm instance; `runtable` the per-run state table
+//! loop threads one-off runs and warm instances take turns on; `instance`
+//! a warm instance's turns; `runtable` the per-run state table
 //! and the CPED rider; `isolate` isolate creation; `oom_label` the fatal
 //! hook; `exceptions` thrown-value handling; `console`, `timers`, `guard`,
 //! `globals`, `modules`, `bridge` and `streams` the runtime surface those
@@ -13,22 +13,24 @@
 pub use crate::errors::{FailureOutput, RunError, RuntimeErrorData};
 pub use crate::types::ResetCause;
 pub(crate) use console::{console_stderr_callback, console_stdout_callback, install_console};
-pub use cores::{global as core_loops, oneoff_channel, Loops, OneoffSender, MAX_WAITING};
+pub use cores::{
+    global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, MAX_WAITING,
+};
 pub use globals::PendingWork;
 pub(crate) use globals::{install_wait_until, install_web_runtime, wait_until_callback};
 pub use guard::GuardCtl;
 pub(crate) use instance::dead_instance_outcome;
-pub use instance::{completion_message, finish_job, finish_run, send_completion, serve_instance};
+pub use instance::{completion_message, finish_job, finish_run, send_completion, WarmBody};
 #[cfg(test)]
 pub(crate) use isolate::idle_settle_after;
+#[cfg(test)]
+pub use isolate::InstanceCore;
 pub(crate) use isolate::{
     core_count, cores_option, elapsed_ms, init_platform_with, install_resize_check,
     resize_callback, set_cores, set_idle_settle_secs, LogBuffers, ReasonCell, TerminationReason,
     WARMUP_CPU_MS, WARMUP_WALL_MS,
 };
-pub use isolate::{
-    create_instance_core, init_platform, CpuBudget, InstanceCore, Limits, PrefixSpec,
-};
+pub use isolate::{create_instance_core, init_platform, CpuBudget, Limits, PrefixSpec};
 pub(crate) use node::async_hooks::{
     async_context_get_callback, async_context_set_callback, install_async_context,
 };
@@ -42,7 +44,7 @@ pub use runloop::execute_with_io;
 pub use runloop::{execute, execute_with_prefix, run_call_on_core};
 pub use runloop::{
     CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, OnDone, OneoffRun, Output,
-    ReleaseHook, RoutedEvent, RunEvent, RunEventSender, RunIo,
+    ReleaseHook, RoutedEvent, RunEvent, RunIo,
 };
 pub(crate) use runtable::RunTableSlot;
 pub use runtable::{alloc_run_token, load_now_ms, InstanceLoad, RunTable};
