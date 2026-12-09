@@ -85,7 +85,7 @@ pub(super) fn timer_turn(
     rs: &mut RunState,
 ) -> ScanOutcome {
     // SAFETY: `timers` points into the run's live table entry.
-    let Some(entry) = unsafe { &*rs.timers }.borrow_mut().pop_earliest() else {
+    let Some(entry) = unsafe { &*rs.timers.0 }.borrow_mut().pop_earliest() else {
         return ScanOutcome::Continue; // cleared in the meantime
     };
     let in_grace = matches!(rs.phase, RunPhase::Grace(_));

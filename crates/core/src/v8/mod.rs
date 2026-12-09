@@ -43,8 +43,8 @@ pub use runloop::execute_with_io;
 #[cfg(test)]
 pub use runloop::{execute, execute_with_prefix, run_call_on_core};
 pub use runloop::{
-    CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, OnDone, OneoffRun, Output,
-    ReleaseHook, RoutedEvent, RunEvent, RunIo,
+    CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, OnDone, OnFreed, OneoffRun,
+    Output, ReleaseHook, RoutedEvent, RunEvent, RunIo,
 };
 pub(crate) use runtable::RunTableSlot;
 pub use runtable::{alloc_run_token, load_now_ms, InstanceLoad, RunTable};
