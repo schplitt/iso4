@@ -1,5 +1,122 @@
 # @iso4/sandbox
 
+## 0.10.0
+
+### Minor Changes
+
+- 724e257: fix(sandbox)!: capacity lines measure the iso4 process only, so `hostReserveMb` is what your Node process uses
+  
+  Breaking: `stats().usageBytes` is removed: use `rssBytes`, and read container memory on the host side. Set `hostReserveMb` to what your Node process uses; idle instances are kept longer, and an explicit `memoryBudgetMb` no longer includes Node.
+- 3c196f3: feat: the V8 child sandboxes itself on Linux with Landlock and a seccomp syscall filter
+  
+  The child now refuses to start on kernels without Landlock (Linux 5.13+) or seccomp unless `ISO4_NO_OS_SANDBOX=1` is set; that variable is an emergency switch that turns the whole OS sandbox off. A missing socket directory is now reported by the sandbox setup instead of the socket bind on Linux.
+- af44e16: feat(native): the runtime writes one fatal line to a `crash` file next to its socket and to stderr when it dies
+  
+  The line is `key=value` (`[iso4-v8] fatal cause=oom-heap phase=oneoff run=1 msg="..."`), replaces the old out of memory sentence, and also covers V8 fatal errors and SIGSEGV, SIGTRAP, SIGABRT, SIGBUS and SIGILL, after which the runtime dies by the same signal.
+- dfa9c97: feat(sandbox): report `memoryBytes` (objects plus buffers) instead of `heapUsedBytes`
+  
+  Breaking rename: `heapUsedBytes` on call and run results becomes `memoryBytes`, and `idleHeapBytes` in `sandbox.stats()` becomes `idleMemoryBytes`. The number now counts the JavaScript objects plus the buffers (ArrayBuffer, typed arrays, stream data) the isolate holds after the run, read without collecting garbage first. One-off `sandbox.run()` results report it too. It also feeds warm eviction scoring. Memory limits are unchanged.
+- b3e0c53: feat(sandbox)!: `memoryMb` is one limit, objects plus buffers together
+  
+  Breaking: the memory limit now counts JavaScript objects and buffers (ArrayBuffer, typed arrays) together, the same number as `memoryBytes`. Before, an isolate could hold the limit in objects and the limit again in buffers. Code that held more than the limit in objects and buffers together, but less than the limit in each, now fails with `ERR_MEMORY_LIMIT` (over the hard line when a step ends) or has its warm instance retired (over the soft line at two finishes in a row). Within one step a run can still go past the limit; it is caught at the latest when the step ends. Fixed along the way: warm prefixes that drop a buffer on each call no longer fail every few calls.
+- b1a8ed1: feat(sandbox): allow `node:async_hooks` (`AsyncLocalStorage`) in prefix code
+  
+  Create the instance at module scope and use it inside an exported handler, as in workerd; importing it from a prefix no longer fails with `ERR_MODULE_NOT_FOUND`.
+- ee6cf4c: feat(sandbox): calling a prefix the runtime no longer holds returns a failed result with `ERR_PREFIX_UNKNOWN`
+  
+  Before, it threw `ERR_PREFIX_DISPOSED`. Calling a handle you disposed yourself still throws `ERR_PREFIX_DISPOSED`.
+- bc5086b: feat(sandbox): `prefix.dispose({ mode: 'graceful' | 'abort' })` ends that handle's own calls
+  
+  In both modes the handle's calls not sent to the runtime yet reject with `ERR_PREFIX_DISPOSED`: one queued for a slot or a connection at once, one still serializing its arguments once they have been read. `'graceful'` (the default, also for `await using`) lets the handle's running calls finish; `'abort'` hard-aborts them like a fired `hardAbortSignal`, so they resolve with `status: 'aborted'` and the `ERR_PREFIX_DISPOSED` error as `reason`, and it cuts the `waitUntil` work of calls that already returned. Other handles of the same id are untouched, `dispose()` does not wait for running calls, and a later `dispose({ mode: 'abort' })` on a gracefully disposed handle still aborts what runs. New type: `PrefixDisposeOptions`.
+- d73d77a: feat(sandbox): `prepare({ id, code })` takes a host-chosen prefix id, and `id` is now required
+  
+  Calls to `prepare({ code })` without an `id` now throw a `TypeError`. Preparing an id still held with the same code and memory limits returns another handle to the same prefix (the last `dispose()` drops it); other code or other memory limits throw `ERR_PREFIX_ID_TAKEN`.
+  The runtime answers `DisposePrefix` with a new `DisposePrefixResult` frame, and the last handle's `dispose()` resolves once the runtime confirmed it, or once the connection or the runtime ended first.
+- 8b89616: fix(sandbox)!: reject memoryBudgetMb 0 and require a readable RSS
+  
+  Breaking:
+  
+  - `memoryBudgetMb: 0`, negative values and values under one byte now throw a `TypeError`; to never evict, pass a large number.
+  - The runtime refuses `--warm-budget-bytes 0` at startup; without the flag it derives the budget with the same formula as `createSandbox` (80 % of the container limit minus the host reserve, at least 64 MB).
+  - Rust core: `EngineOptions::warm_budget_bytes` is now `Option<u64>`. `None` (the default) derives the budget instead of turning the watermarks off; `Some(0)` fails with the new `StartError::NoWarmBudget`.
+  - The engine refuses to start whenever it cannot read its own resident memory (on Linux, a mounted `/proc`), whatever the budget.
+- b1a8ed1: feat(sandbox)!: remove `prefix.execute()` and the deprecated `prefix.run()`
+  
+  A prefix is full code: runs call one of its exports with `prefix.call({ export, args })`. Move per-run code into an exported function on the prefix, or run it once with `sandbox.run({ code })`.
+
+### Patch Changes
+
+- 90afc0f: fix(sandbox): bridge call records count the serialized values only
+  
+  `argBytes` and `responseBytes`, and the `maxBridgeCallBytes` check, now measure the args and response blobs alone, no longer the frame header around them (a few dozen bytes per call).
+- 819912b: fix(sandbox): close memory holes around buffers
+  
+  Below, "the hard line" is the memory line that fails a run: `memoryMb` on `sandbox.run()`, `memoryMb` plus its band on a prefix (or `{ hard }`).
+  
+  - One buffer is capped at the hard line, at most 32 GiB − 1 (also the cap with `memoryMb: 0`). A length, `maxByteLength` or `transfer()` length above it is a catchable `RangeError`, thrown before any memory is reserved; the run goes on. Before, `new ArrayBuffer(40 * 1024 ** 3)` killed the runtime child and every run in it.
+  - A buffer request that fits the cap but not the hard line, together with the buffers already held and the objects at the last full collection, is refused before memory is handed out. V8 collects and retries first; if it still does not fit, the run fails with `ERR_MEMORY_LIMIT`, also when the code catches the `RangeError`.
+  - The runtime asks V8 for a collection when buffer memory grows a step past the last full collection: half the hard line, at most 64 MB and at least 4 MB (64 MB with `memoryMb: 0`). So dropped buffers no longer pile up. Warm calls that drop a buffer bigger than the band no longer fail every few calls.
+  - `ArrayBuffer.prototype.resize` checks the hard line right after it grows a buffer: growing past it fails the run with `ERR_MEMORY_LIMIT`, which cannot be caught, before the code can write into the new memory. Memory is also checked about every 10 ms while a step runs, also with `memoryMb: 0`; that check applies the same collection step to growth by `resize()`.
+  - That check counts live memory in the middle of a step. Before, only the end of the step counted: a step could hold more than the hard line and pass if it dropped the memory before it ended. Now the run fails with `ERR_MEMORY_LIMIT` when a check lands while live memory is over the line. A short overshoot passes or fails depending on timing; one longer than about 10 ms fails. Dropped memory alone does not fail a run: the check collects first.
+  - Over the hard line, and at the end of a call over the soft line only by buffers, the runtime collects with V8's memory-pressure call: one full collection, sometimes two. V8 runs without incremental marking.
+  - Still possible: a new resizable buffer or a `transfer()` of one just under the cap is written before any check runs; at `memoryMb: 128` a run was stopped after about two hard lines of such buffers.
+  - Still possible: a resizable buffer sent by the host with a `maxByteLength` of 32 GiB or more, grown by 32 GiB or more in one step, ends the runtime child and every run in it (V8's own check). Guest buffers stay under the size cap and are not affected.
+- f8175e8: fix(sandbox): the V8 child no longer inherits the host environment
+  
+  Only `TZ`, `LANG`, `LC_*`, `ISO4_*` and `RUST_BACKTRACE` are passed on, so settings such as `MALLOC_*` or `GLIBC_TUNABLES` meant for Node no longer reach the child.
+- 15f6bef: feat(native): the runtime takes an optional `--key` and checks it on every `Run` and `Precompile`
+  
+  Both frames now carry an optional key after the run id or prefix id; Node sends none, so nothing changes for callers. A runtime started with `--key` refuses a frame whose key differs with `ERR_INTERNAL`, and prints the key on its crash line.
+- 40705e8: fix(sandbox): retry a refused connect at startup
+  
+  `createSandbox` could fail with `ECONNREFUSED` when it connected just before the runtime started listening. It now retries until the runtime accepts, exits, or the 5 s startup wait runs out.
+- 09ca313: feat(native): the runtime takes a required `--id` and an optional `--kind`, and reports its id, kind and key on every `Hello`
+  
+  `Authenticate` now carries a role byte after the protocol version (Node sends `node`; a `supervisor` skips the V8 probe comparison), and Node starts each runtime with its own `--id`. Nothing changes for callers.
+- 94c3bff: feat(native): the handshake checks the package version, and the runtime fences older supervisors
+  
+  `Authenticate` and `Hello` now start with the npm package version instead of a protocol number. A runtime of another version is refused, and `createSandbox()` throws an `Error` with `code` `ERR_VERSION_MISMATCH` naming both versions. `@iso4/sandbox` pins its `@iso4/v8-*` packages to the exact same version. A supervisor-role connection may send an incarnation: the runtime refuses a lower one than it has accepted and closes older supervisor connections when a higher one arrives. Node sends none.
+- 1074b67: fix(native): fail more heap-limit blow-ups with `ERR_MEMORY_LIMIT` instead of killing the runtime
+  
+  A run that reaches its heap limit now fails with `ERR_MEMORY_LIMIT` in more cases instead of ending the runtime child, and a run that ends a turn with its heap over its hard memory line fails the same way. Some single allocations far past the limit still end the runtime child.
+- d89f4af: perf: one-off runs at concurrency 1 no longer rebuild V8's read-only heap each time
+  
+  The child now keeps one idle isolate alive for its whole life, at about 2 MB more idle memory per child.
+- f339522: fix(core): cap the container limit at the machine's RAM
+  
+  The runtime's admission line and the container limit it reports now use the smaller of the cgroup limit and the machine's RAM, the same base as the derived budget and `createSandbox`. This only changes anything when a cgroup limit is above the machine's RAM.
+- 1529533: feat(native): the runtime answers `ListPrefixes` from a supervisor-role connection with the prefixes it holds
+  
+  Each row carries the prefix id, code hash, live or broken state and heap limits; a node-role connection is refused with `ERR_INTERNAL` and stays open. Node never sends the frame, so nothing changes for callers.
+- d44ed15: chore(native): update Rust dependencies
+- 89eadef: fix(native): on Linux the runtime watches `--node-pid` through one open `/proc` record instead of `kill`
+  
+  It opens `/proc/<pid>/stat` once at start and re-reads it each second, and exits at once if that pid is already gone. Node passes no `--node-pid`, so nothing changes for callers.
+- aab1bca: fix(native): name the run in the fatal OOM line when V8 runs out of memory on a GC worker thread
+  
+  The line now names the run of the isolate that ran out of memory, also when V8 reports it from a worker thread, where it used to name no run.
+- 9e028c2: refactor(native): a prefix's heap cap is sent once at `prepare()` and stored by the runtime
+  
+  `Precompile` carries the heap cap and `PrefixRun` no longer does, so every run on a prefix uses the cap set at prepare. The limits travel as two wire blocks, heap and run limits. No API change.
+- 4ff3db6: fix(native): warm calls that drop resized buffers no longer pile up memory, also with `memoryMb: 0`
+  
+  Before, short calls without a memory limit kept every dropped resized buffer, 16 MB per call for a 16 MB buffer.
+- 7eebea2: fix: run ids are numbered per sandbox instead of per connection
+  
+  A run id now names one run in the runtime, so `run=N` on the crash line and `culpritRunId` on errors point at a single run.
+- 9bd1338: fix: a fresh runtime reaches its slot limit within a few runs instead of waiting for 32 completions
+  
+  The slot limit is now recomputed after completions 1, 2, 4, 8 and 16, then every 32 as before.
+- 5bbfba5: fix: a loop of `setTimeout` and `clearTimeout` calls no longer grows the runtime's memory
+  
+  Before, every cleared timer left a small record behind until the run ended, so memory grew with each call.
+- 5bbfba5: fix: `setTimeout` calls with the same delay now always fire in the order they were made
+  
+  Before, a wall-clock millisecond tick between two such calls could rarely let the second one fire first.
+- abf50e5: fix(core): seed V8's random numbers from getentropy
+  
+  On Linux, V8 opened `/dev/urandom` for the seed of each isolate's random numbers. It now asks libc's `getentropy` and opens no file.
+
 ## 0.9.0
 
 ### Minor Changes
