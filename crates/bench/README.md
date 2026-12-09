@@ -54,5 +54,6 @@ cost per host message is the slope of `usPerCall` (or `engineCpuMsPerRun`) betwe
 `usPerHostCall` at K=1, which includes the fixed per-call cost.
 
 Known effects:
+
 - The gate is FIFO (tickets, as the Node host's `SlotPool`) and polls `slot_allowance()` every 5 ms (nothing notifies when it grows): with c above the cap each waiter adds up to 200 voluntary switches/s, plus one per release or admission, to `vcswPerRun` (`engineVcswPerRun` excludes them).
 - The bench runs without the OS sandbox; Node-hosted cells run with it unless `ISO4_NO_OS_SANDBOX=1`.
