@@ -1,0 +1,18 @@
+[package]
+name = "iso4-bench"
+version = "0.0.0"
+edition = "2021"
+description = "Node-free benchmark runtime: drives iso4-core in process and plays the host. A tool, not the shipped host"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "iso4-bench"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+iso4-core = { path = "../core" }
+iso4-types = { path = "../types" }
+# getrusage, getloadavg
+libc = "0.2"

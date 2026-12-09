@@ -112,7 +112,7 @@ iso4/                              ← workspace root
 
 ### `crates/`
 
-Three crates, one dependency direction: `server` → `core` → `types`.
+Three product crates, one dependency direction: `server` → `core` → `types`.
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,
@@ -125,6 +125,9 @@ Three crates, one dependency direction: `server` → `core` → `types`.
 - **`iso4-server`** owns the Unix socket, the frame protocol in
   `docs/protocol.md`, the handshake, the per-connection demux and writer. It
   is the only crate that knows the Node wire. It has no lib target.
+- **`iso4-bench`** (`crates/bench`, `publish = false`) is a benchmark tool,
+  not a product crate: it links `iso4-core` in process and plays the host
+  without Node. It is no default member; build it with `-p iso4-bench`.
 
 ### `packages/iso4-sandbox`
 

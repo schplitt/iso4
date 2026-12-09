@@ -597,6 +597,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iso4-bench"
+version = "0.0.0"
+dependencies = [
+ "iso4-core",
+ "iso4-types",
+ "libc",
+]
+
+[[package]]
 name = "iso4-core"
 version = "0.0.0"
 dependencies = [

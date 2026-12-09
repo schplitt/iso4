@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["types", "core", "server"]
+members = ["types", "core", "server", "bench"]
+# The bench is built only with `-p iso4-bench`.
+default-members = ["types", "core", "server"]
 
 [profile.release]
 # LTO and panic=abort produce a smaller, faster binary with no unwinding tables
