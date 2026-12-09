@@ -2,7 +2,7 @@
 //! and output assembly.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::AtomicU32;
 use std::sync::OnceLock;
@@ -22,12 +22,15 @@ use crate::v8::bridge::{
     serialize_call_result, BridgeCallLog, BridgeStubSpec, PendingResolver, PendingResolvers,
     StubSlots, BRIDGE_DISPATCH_GLOBAL,
 };
+use crate::v8::cores::OneoffReceiver;
 use crate::v8::exceptions::{
     error_message_from_value, error_name_from_value, exception_fields, exception_message,
     exception_name, exception_stack, runtime_error_from_value, syntax_error,
 };
 use crate::v8::globals::install_value_globals;
 use crate::v8::guard::{GuardTarget, InstanceGuard};
+#[cfg(test)]
+use crate::v8::init_platform;
 use crate::v8::isolate::{
     elapsed_ms, heap_check, memory_reading, new_capped_isolate, LogBuffers, MemoryReading,
     NearHeapData, ReasonCell, TerminationReason,
@@ -45,8 +48,8 @@ use crate::v8::streams::{
 };
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
-    alloc_run_token, init_platform, CpuBudget, FailureOutput, GuardCtl, InstanceCore, Limits,
-    OutStreamTable, PendingWork, RunError, RunTable, RuntimeErrorData, StreamTable,
+    alloc_run_token, CpuBudget, FailureOutput, GuardCtl, InstanceCore, Limits, OutStreamTable,
+    PendingWork, RunError, RunTable, RuntimeErrorData, StreamTable,
 };
 #[cfg(test)]
 use crate::v8::{create_instance_core, PrefixSpec};
@@ -193,10 +196,11 @@ pub fn execute(
     .0
 }
 
-/// `execute` with an explicit run I/O mode: the engine's one-off worker
-/// path. `token` is the run's table token (0 = allocate one internally);
-/// pass the token the run's handle carries, or mid-turn aborts never land.
-/// `epilogue` is `None` for hold mode. Also returns the run's memory bytes.
+/// `execute` with an explicit run I/O mode, on the process's core loops.
+/// `token` is the run's table token (0 = allocate one); pass the token the
+/// run's handle carries, or mid-turn aborts never land. `epilogue` is `None`
+/// for hold mode. Also returns the run's memory bytes.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_with_io(
     code: &str,
@@ -275,14 +279,11 @@ pub fn execute_with_prefix(
     .result
 }
 
-/// One-off ESM path: compile source as a module, instantiate it, evaluate
-/// it, then inspect the module namespace object for `default` and named
-/// exports. When `globals` is non-empty, live bridge stubs are installed for
-/// each name, writing through the run's link.
-///
-/// When `call` is `Some`, the run's value is the called function's return
-/// value instead of the exports, resolved against the freshly evaluated
-/// module. Also returns the memory bytes read before the isolate drops.
+/// One-off ESM run on the process's core loops, waited for: compile source
+/// as a module, instantiate it, evaluate it, then inspect the module
+/// namespace object for `default` and named exports (or the `call`'s return
+/// value). Also returns the memory bytes read before the isolate drops.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_module(
     code: &str,
@@ -299,31 +300,572 @@ pub(super) fn run_module(
     epilogue: Option<EpilogueSpec>,
     brand_key: Option<String>,
 ) -> (Result<Output, FailureOutput>, u64) {
-    // The run clock, CPU budget, and bridge-call log live here (not inside
-    // the inner function) so the final values can be stamped onto BOTH
-    // result arms in one place — the inner function has many early-return
-    // failure paths.
-    let start = std::time::Instant::now();
-    let cpu_budget = Arc::new(CpuBudget::new());
-    let bridge_log: Arc<Mutex<BridgeCallLog>> = Arc::new(Mutex::new(BridgeCallLog::default()));
-    let (mut result, memory_bytes) = run_module_inner(
-        code,
-        filename,
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let run = OneoffRun::new(
+        code.to_string(),
+        filename.to_string(),
         limits,
-        globals,
-        imports,
+        globals.to_vec(),
+        imports.to_vec(),
         io,
         token,
         call_id_counter,
-        call,
+        call.map(|c| types::CallSpec {
+            export_path: c.export_path.clone(),
+            args_blob: c.args_blob.clone(),
+        }),
         ctl_slot,
         observer,
         epilogue,
         brand_key,
-        start,
-        Arc::clone(&cpu_budget),
-        Arc::clone(&bridge_log),
+        Box::new(move |result, memory| {
+            done_tx.send((result, memory.unwrap_or(0))).ok();
+        }),
     );
+    let Some(ticket) = crate::v8::cores::global().reserve() else {
+        return (Err(queued_failure(RunError::CapacityCpu)), 0);
+    };
+    ticket.submit(run);
+    done_rx.recv().expect("the core loops finish every run")
+}
+
+// ── One-off runs on the core loops ───────────────────────────────────────────
+
+/// Called once a one-off ends, after its isolate is gone: the result and the
+/// memory read before teardown (`None` when it never got an isolate).
+pub type OnDone = Box<dyn FnOnce(Result<Output, FailureOutput>, Option<u64>) + Send>;
+
+/// What a turn on the core loops left the run as.
+pub(super) enum Step {
+    /// Waiting: for an event, a closed channel, or this deadline.
+    Park(Option<std::time::Instant>),
+    /// Ended and answered.
+    Done,
+}
+
+enum Turned {
+    Park(Option<std::time::Instant>),
+    Done(Box<Result<Output, FailureOutput>>, u64),
+}
+
+/// A one-off run as the core loops hold it: its request until the first
+/// turn, then its isolate and run state between turns.
+pub struct OneoffRun {
+    code: String,
+    filename: String,
+    limits: Limits,
+    globals: Vec<HostGlobalDef>,
+    imports: Vec<ImportBinding>,
+    call: Option<types::CallSpec>,
+    /// `None` = no I/O: a pure compute run.
+    events: Option<OneoffReceiver>,
+    link: Option<Arc<dyn HostLink>>,
+    /// Taken off the channel, not delivered yet.
+    held: VecDeque<RoutedEvent>,
+    token: u64,
+    call_ids: Arc<AtomicU32>,
+    ctl: Option<Arc<OnceLock<GuardCtl>>>,
+    observer: Arc<dyn Observer>,
+    epilogue: Option<EpilogueSpec>,
+    brand_key: Option<String>,
+    live: Option<Live>,
+    on_done: Option<OnDone>,
+}
+
+/// A started one-off between turns. Field order is drop order: what points
+/// into the run table and the Globals first, then the isolate, then what V8
+/// reads until teardown.
+struct Live {
+    context: v8::Global<v8::Context>,
+    turn: TurnState,
+    guard: InstanceGuard,
+    cancel_handle: v8::IsolateHandle,
+    isolate: v8::SharedIsolate,
+    alloc: Arc<crate::v8::isolate::BudgetAllocState>,
+    _near_heap: Box<NearHeapData>,
+    _oom: Box<OomRecord>,
+    reason: Arc<ReasonCell>,
+    _table: TableBox,
+}
+
+struct TurnState {
+    rs: RunState,
+    _stub_slots: StubSlots,
+}
+
+// SAFETY: `RunState` and `StubSlots` hold raw pointers into the run's
+// `TableBox`, which moves with them and keeps its heap address. They are
+// read only by the thread holding the isolate's Locker (a turn), or by the
+// thread that owns the run while it is in no queue.
+unsafe impl Send for TurnState {}
+
+struct TableBox {
+    _table: Box<RunTable>,
+}
+
+// SAFETY: the table (its `Cell`s, `RefCell`s and the `Rc<GlobalCallbackData>`
+// in each run entry) is touched only by native callbacks and turn code under
+// the isolate's Locker; every `Rc` clone lives in the table or as a
+// temporary inside one callback, so none stays behind on another thread.
+unsafe impl Send for TableBox {}
+
+/// A failure for a run that never got an isolate: no output, no clocks.
+fn queued_failure(error: RunError) -> FailureOutput {
+    FailureOutput {
+        error,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        duration_ms: 0.0,
+        wall_time_ms: 0.0,
+        cpu_time_ms: 0.0,
+        bridge_calls: Vec::new(),
+    }
+}
+
+impl OneoffRun {
+    /// `token` 0 allocates one. `io` is a private channel or none.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        code: String,
+        filename: String,
+        limits: Limits,
+        globals: Vec<HostGlobalDef>,
+        imports: Vec<ImportBinding>,
+        io: RunIo,
+        token: u64,
+        call_ids: Arc<AtomicU32>,
+        call: Option<types::CallSpec>,
+        ctl: Option<Arc<OnceLock<GuardCtl>>>,
+        observer: Arc<dyn Observer>,
+        epilogue: Option<EpilogueSpec>,
+        brand_key: Option<String>,
+        on_done: OnDone,
+    ) -> Self {
+        let (events, link) = match io {
+            RunIo::Channel { events, link } => (Some(events), Some(link)),
+            RunIo::Instance { .. } => unreachable!("a one-off owns no instance channel"),
+            RunIo::None => (None, None),
+        };
+        Self {
+            code,
+            filename,
+            limits,
+            globals,
+            imports,
+            call,
+            events,
+            link,
+            held: VecDeque::new(),
+            token: if token != 0 { token } else { alloc_run_token() },
+            call_ids,
+            ctl,
+            observer,
+            epilogue,
+            brand_key,
+            live: None,
+            on_done: Some(on_done),
+        }
+    }
+
+    pub(super) fn token(&self) -> u64 {
+        self.token
+    }
+
+    /// Route the channel's wakes to `loops`.
+    pub(super) fn wake_on(&self, loops: &Arc<crate::v8::cores::Loops>) {
+        if let Some(events) = &self.events {
+            events.wake_on(loops, self.token);
+        }
+    }
+
+    /// An event waits or the channel closed: parking would sleep through it.
+    pub(super) fn has_news(&self) -> bool {
+        !self.held.is_empty() || self.events.as_ref().is_some_and(OneoffReceiver::has_news)
+    }
+
+    /// One turn: the first creates the isolate and starts the run, later
+    /// ones deliver one event or deadline.
+    pub(super) fn turn(&mut self) -> Step {
+        let turned = if self.live.is_some() {
+            self.next_turn()
+        } else if let Some(error) = self.queued_end() {
+            return self.end(Err(queued_failure(error)), None);
+        } else {
+            self.first_turn()
+        };
+        match turned {
+            Turned::Park(at) => Step::Park(at),
+            Turned::Done(result, memory) => {
+                self.live = None;
+                self.end(*result, Some(memory))
+            }
+        }
+    }
+
+    fn end(&mut self, result: Result<Output, FailureOutput>, memory: Option<u64>) -> Step {
+        if let Some(done) = self.on_done.take() {
+            done(result, memory);
+        }
+        Step::Done
+    }
+
+    /// A Terminate or a lost connection that came while the run waited for
+    /// its first turn ends it before anything runs; other events wait.
+    fn queued_end(&mut self) -> Option<RunError> {
+        let events = self.events.as_ref()?;
+        self.held.extend(events.rx.try_iter());
+        self.held.iter().find_map(|routed| match &routed.event {
+            RunEvent::Host(Inbound::Terminate { .. }) => Some(RunError::Aborted),
+            RunEvent::Host(Inbound::ConnectionLost { detail }) => {
+                Some(RunError::Internal(format!(
+                    "poll loop socket read: {}",
+                    detail.as_deref().unwrap_or("connection closed")
+                )))
+            }
+            _ => None,
+        })
+    }
+
+    /// Create the isolate, share it, and run setup plus the start turn
+    /// under its lock.
+    fn first_turn(&mut self) -> Turned {
+        let start = std::time::Instant::now();
+        let cpu_budget = Arc::new(CpuBudget::new());
+        let bridge_log: Arc<Mutex<BridgeCallLog>> = Arc::new(Mutex::new(BridgeCallLog::default()));
+        let limits = self.limits;
+        let token = self.token;
+        // A single-entry run table: the same routing warm instances use.
+        let run_table = RunTable::boxed();
+        let entry = RunCallState::new(
+            limits.max_stdout_bytes,
+            limits.max_stderr_bytes,
+            Arc::clone(&self.observer),
+            Addr::Run(self.epilogue.map_or(0, |e| e.run_id)),
+        );
+        let logs_ptr: *const RefCell<LogBuffers> = std::ptr::addr_of!(*entry.logs);
+        let pending_ptr: *const PendingWork = std::ptr::addr_of!(*entry.pending);
+        let streams_ptr: *const StreamTable = std::ptr::addr_of!(*entry.streams);
+        let out_streams_ptr: *const OutStreamTable = std::ptr::addr_of!(*entry.out_streams);
+        let timers_ptr: *const RefCell<TimerTable> = std::ptr::addr_of!(*entry.timers);
+        run_table.runs.borrow_mut().insert(token, entry);
+        run_table.current_token.set(token);
+
+        // Before the isolate: the allocator in its CreateParams shares it.
+        let reason = Arc::new(ReasonCell::new());
+        let oom = OomRecord::new(OomRunLabel {
+            prefix_id: None,
+            run: self
+                .epilogue
+                .map_or(OomRun::None, |e| OomRun::Run(e.run_id)),
+        });
+        let near_heap = NearHeapData::new(&reason, limits.hard_memory_mb);
+        let (mut isolate, alloc_state) =
+            new_capped_isolate(limits.hard_memory_mb, &reason, &oom, &near_heap);
+        if let Some(key) = self.brand_key.take() {
+            crate::webcodec::set_brand_key(&mut isolate, key);
+        }
+        let cancel_handle = isolate.thread_safe_handle();
+        let guard = InstanceGuard::new(cancel_handle.clone(), Arc::clone(&reason), &alloc_state);
+        if let Some(slot) = &self.ctl {
+            slot.set(guard.ctl()).ok();
+        }
+
+        // Rule for code that runs on a shared isolate: no v8::Weak, no cppgc.
+        // SAFETY: the isolate was created on this thread a moment ago. What
+        // hangs off it is Send or touched only under its Locker: the slots
+        // (BrandKey, HeapLine, the Arc'd ReasonCell and allocator state, the
+        // RunTableSlot pointing into `run_table`, FrozenClock with its cell),
+        // and the callback data (`oom`, `near_heap`, the allocator state),
+        // all owned by this run and moved with it.
+        let shared = match unsafe { isolate.try_into_shared() } {
+            Ok(shared) => shared,
+            Err(e) => {
+                let detail = format!("could not share the run's isolate: {e}");
+                drop(e.into_isolate());
+                return Turned::Done(
+                    Box::new(Err(failure(
+                        RunError::Internal(detail),
+                        &unsafe { &*logs_ptr }.borrow(),
+                        start,
+                    ))),
+                    0,
+                );
+            }
+        };
+        let mut locker = shared.lock();
+        alloc_state.relocked();
+
+        // Setup runs under the run's budgets too, so a guard firing mid-setup
+        // reports the timeout, not the step it interrupted.
+        guard.set_for(
+            GuardTarget {
+                budget: Arc::clone(&cpu_budget),
+                cpu_cap_ms: limits.cpu_time_ms,
+                wall_deadline: (limits.wall_time_ms > 0)
+                    .then(|| start + Duration::from_millis(limits.wall_time_ms as u64)),
+            },
+            token,
+        );
+        let booted = {
+            v8::scope!(let scope, &mut *locker);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            crate::snapshot::boot_context(scope, &*run_table)
+                .map(|()| v8::Global::new(scope, context))
+        };
+        let context = match booted {
+            Ok(context) => context,
+            Err(e) => {
+                let failed = failure(
+                    termination_or(&reason, RunError::Internal(e)),
+                    &unsafe { &*logs_ptr }.borrow(),
+                    start,
+                );
+                let (result, memory) = conclude(
+                    &mut locker,
+                    &guard,
+                    streams_ptr,
+                    out_streams_ptr,
+                    &cpu_budget,
+                    &bridge_log,
+                    start,
+                    (Err(failed), None),
+                );
+                return Turned::Done(Box::new(result), memory);
+            }
+        };
+
+        // The context dies with the isolate, so the slot table stays with the run.
+        let mut stub_slots = StubSlots::new();
+        let io = match (&self.events, &self.link) {
+            (Some(events), Some(link)) => RunIo::Channel {
+                events: events.clone(),
+                link: Arc::clone(link),
+            },
+            _ => RunIo::None,
+        };
+        let (mut rs, outcome) = begin_call(
+            &mut locker,
+            &context,
+            RunEntry::Module {
+                code: &self.code,
+                filename: &self.filename,
+            },
+            &mut stub_slots,
+            &guard,
+            &mut CallPhaseCtx {
+                token,
+                table: std::ptr::addr_of!(*run_table),
+                limits: &limits,
+                globals: &self.globals,
+                imports: &self.imports,
+                io,
+                call_id_counter: Arc::clone(&self.call_ids),
+                call: self.call.as_ref(),
+                start,
+                cpu_budget: &cpu_budget,
+                bridge_log: &bridge_log,
+                reason: &reason,
+                logs: logs_ptr,
+                pending: pending_ptr,
+                streams: streams_ptr,
+                out_streams: out_streams_ptr,
+                timers: timers_ptr,
+                epilogue: self.epilogue,
+                cancel_handle: &cancel_handle,
+            },
+        );
+        let ended = match outcome {
+            ScanOutcome::Finished(result) => Some(*result),
+            ScanOutcome::Continue => after_turn(
+                &RunFacts {
+                    call: self.call.as_ref(),
+                    reason: &reason,
+                    guard: &guard,
+                    cancel_handle: &cancel_handle,
+                },
+                &mut rs,
+            ),
+        };
+        if let Some(result) = ended {
+            let (result, memory) = conclude_run(&mut locker, &guard, &rs, result);
+            return Turned::Done(Box::new(result), memory);
+        }
+        let at = next_deadline(&rs);
+        drop(locker);
+        self.live = Some(Live {
+            context,
+            turn: TurnState {
+                rs,
+                _stub_slots: stub_slots,
+            },
+            guard,
+            cancel_handle,
+            isolate: shared,
+            alloc: alloc_state,
+            _near_heap: near_heap,
+            _oom: oom,
+            reason,
+            _table: TableBox { _table: run_table },
+        });
+        Turned::Park(at)
+    }
+
+    /// Deliver the next event that arrived by the run's deadline, or the
+    /// due deadline, under the isolate's lock.
+    fn next_turn(&mut self) -> Turned {
+        let live = self.live.as_mut().expect("a started run");
+        let rs = &mut live.turn.rs;
+        let mut locker = live.isolate.lock();
+        live.alloc.relocked();
+        let facts = RunFacts {
+            call: self.call.as_ref(),
+            reason: &live.reason,
+            guard: &live.guard,
+            cancel_handle: &live.cancel_handle,
+        };
+        let deadline = next_deadline(rs);
+        let outcome = match next_event(&mut self.held, self.events.as_ref(), deadline) {
+            // Cut the wait at the arrival, before any wait for a core.
+            Some((event, woke_at)) => {
+                enter_turn(rs, woke_at);
+                let outcome = handle_loop_event(&mut locker, &live.context, &facts, rs, event);
+                leave_turn(rs);
+                outcome
+            }
+            None if deadline.is_some_and(|d| d <= std::time::Instant::now()) => {
+                // A held event or close goes before the deadlines due after it.
+                let cut = self
+                    .held
+                    .front()
+                    .map(|routed| routed.at)
+                    .or_else(|| self.events.as_ref().and_then(OneoffReceiver::closed_at));
+                deadline_hit(&mut locker, &live.context, &facts, rs, cut)
+            }
+            None => None,
+        };
+        match outcome.or_else(|| after_turn(&facts, rs)) {
+            Some(result) => {
+                let (result, memory) = conclude_run(&mut locker, &live.guard, rs, result);
+                Turned::Done(Box::new(result), memory)
+            }
+            None => Turned::Park(next_deadline(rs)),
+        }
+    }
+}
+
+/// The next event for a one-off that arrived by `deadline` (any one without
+/// a deadline), the channel's close counting as one. Returns it with its
+/// arrival, where the wait's counted time cuts off.
+fn next_event(
+    held: &mut VecDeque<RoutedEvent>,
+    events: Option<&OneoffReceiver>,
+    deadline: Option<std::time::Instant>,
+) -> Option<(LoopEvent, std::time::Instant)> {
+    let events = events?;
+    let routed = match held.pop_front() {
+        Some(routed) => routed,
+        None => match events.rx.try_recv() {
+            Ok(routed) => routed,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                let at = events.closed_at().unwrap_or_else(std::time::Instant::now);
+                if deadline.is_some_and(|d| at > d) {
+                    return None;
+                }
+                let gone = io::Error::new(io::ErrorKind::BrokenPipe, "demux gone");
+                return Some((LoopEvent::SourceClosed(gone), at));
+            }
+        },
+    };
+    if deadline.is_some_and(|d| routed.at > d) {
+        held.push_front(routed);
+        return None;
+    }
+    let event = match routed.event {
+        RunEvent::Host(Inbound::ConnectionLost { detail }) => {
+            LoopEvent::SourceClosed(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                detail.unwrap_or_else(|| "connection closed".to_string()),
+            ))
+        }
+        RunEvent::Host(msg) => LoopEvent::Host(msg),
+        // Instance-loop message kinds; a one-off's private channel never carries them.
+        RunEvent::Job(_) | RunEvent::Retire => {
+            debug_assert!(false, "Job/Retire on a one-off run's private channel");
+            LoopEvent::SourceClosed(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected instance message on a private run channel",
+            ))
+        }
+    };
+    Some((event, routed.at))
+}
+
+/// After a turn that left the run in flight: its result when a mid-turn
+/// kill ended it or nothing can wake it anymore.
+fn after_turn(facts: &RunFacts<'_>, rs: &mut RunState) -> Option<Result<Output, FailureOutput>> {
+    if facts.reason.get().is_some() {
+        return Some(if matches!(rs.phase, RunPhase::Grace(_)) {
+            Ok(finish_killed_grace(facts, rs))
+        } else {
+            Err(rs.fail(reason_error(facts.reason)))
+        });
+    }
+    // The touched-run stamps are an instance-loop concern.
+    rs.table().timers_touched.borrow_mut().clear();
+    // `scan` fails a sourceless pending run without timers, so only
+    // hold-mode grace gets here.
+    if rs.source.is_none() && earliest_timer(rs).is_none() {
+        return Some(Ok(finish_post_phase(rs)));
+    }
+    None
+}
+
+/// [`conclude`] for a run with state: its counted wall time stamped first.
+fn conclude_run(
+    isolate: &mut v8::Isolate,
+    guard: &InstanceGuard,
+    rs: &RunState,
+    result: Result<Output, FailureOutput>,
+) -> (Result<Output, FailureOutput>, u64) {
+    conclude(
+        isolate,
+        guard,
+        rs.streams,
+        rs.out_streams,
+        &rs.cpu_budget,
+        &rs.bridge_log,
+        rs.start,
+        stamp_wall(rs, result),
+    )
+}
+
+/// End a one-off under its isolate's lock: guard down, streams closed, the
+/// memory read, CPU time and bridge records stamped.
+#[allow(clippy::too_many_arguments)]
+fn conclude(
+    isolate: &mut v8::Isolate,
+    guard: &InstanceGuard,
+    streams: *const StreamTable,
+    out_streams: *const OutStreamTable,
+    cpu_budget: &CpuBudget,
+    bridge_log: &Mutex<BridgeCallLog>,
+    start: std::time::Instant,
+    (mut result, finish): (Result<Output, FailureOutput>, Option<MemoryReading>),
+) -> (Result<Output, FailureOutput>, u64) {
+    guard.clear();
+    // Idempotent: failure paths skip the run's own stream cleanup.
+    close_run_streams(streams);
+    close_out_streams(out_streams, "run ended");
+    // A run whose early Result went out ends with RunComplete: nothing reports this.
+    let early =
+        matches!(&result, Ok(o) if o.background.as_ref().is_some_and(|b| b.early_result_sent));
+    let memory = if early {
+        0
+    } else {
+        finish.unwrap_or_else(|| memory_reading(isolate)).memory
+    };
     let cpu_time_ms = cpu_budget.elapsed_ms_precise();
     let records = bridge_log
         .lock()
@@ -339,169 +881,7 @@ pub(super) fn run_module(
             failure.bridge_calls = records;
         }
     }
-    (result, memory_bytes)
-}
-
-#[allow(clippy::too_many_arguments)] // internal; parameters mirror run_module + shared run state
-fn run_module_inner(
-    code: &str,
-    filename: &str,
-    limits: Limits,
-    globals: &[HostGlobalDef],
-    imports: &[ImportBinding],
-    io: RunIo,
-    token: u64,
-    // Per-connection call-ID counter. Shared across all runs on the same
-    // connection so callIds are monotonically increasing and never reset to 0
-    // between runs. This prevents a stale BridgeResponse from a previous
-    // run's orphaned handler from being accepted as a valid response by the
-    // next run's bridge_global_callback.
-    call_id_counter: Arc<AtomicU32>,
-    call: Option<&types::CallSpec>,
-    ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
-    observer: Arc<dyn Observer>,
-    epilogue: Option<EpilogueSpec>,
-    brand_key: Option<String>,
-    start: std::time::Instant,
-    cpu_budget: Arc<CpuBudget>,
-    bridge_log: Arc<Mutex<BridgeCallLog>>,
-) -> (Result<Output, FailureOutput>, u64) {
-    // One-off runs hold a single-entry run table for the run's life — the
-    // same routing the warm instances use, so the native installs are
-    // uniform across both paths.
-    let run_table = RunTable::boxed();
-    let token = if token != 0 { token } else { alloc_run_token() };
-    let entry = RunCallState::new(
-        limits.max_stdout_bytes,
-        limits.max_stderr_bytes,
-        observer,
-        Addr::Run(epilogue.map_or(0, |e| e.run_id)),
-    );
-    let logs_ptr: *const RefCell<LogBuffers> = std::ptr::addr_of!(*entry.logs);
-    let pending_ptr: *const PendingWork = std::ptr::addr_of!(*entry.pending);
-    let streams_ptr: *const StreamTable = std::ptr::addr_of!(*entry.streams);
-    let out_streams_ptr: *const OutStreamTable = std::ptr::addr_of!(*entry.out_streams);
-    let timers_ptr: *const RefCell<TimerTable> = std::ptr::addr_of!(*entry.timers);
-    run_table.runs.borrow_mut().insert(token, entry);
-    run_table.current_token.set(token);
-
-    // `reason` is created before the isolate so it can be shared with the
-    // ArrayBuffer allocator (which is registered in CreateParams, before the
-    // isolate exists).
-    let reason = Arc::new(ReasonCell::new());
-    // Declared before the isolate so they drop after it.
-    let oom = OomRecord::new(OomRunLabel {
-        prefix_id: None,
-        run: epilogue.map_or(OomRun::None, |e| OomRun::Run(e.run_id)),
-    });
-    let near_heap = NearHeapData::new(&reason, limits.hard_memory_mb);
-
-    let (mut isolate, alloc_state) =
-        new_capped_isolate(limits.hard_memory_mb, &reason, &oom, &near_heap);
-    if let Some(key) = brand_key {
-        crate::webcodec::set_brand_key(&mut isolate, key);
-    }
-
-    // ── The limit guard ──────────────────────────────────────────────────
-    // The instance's watchdog registration (#145) — a one-off run IS an
-    // instance of one call. It covers the turn currently executing; while
-    // the run is parked between turns the target is empty and boundary
-    // deadlines are the loop's business. Armed here already so setup
-    // (installs below) runs under the caller's budgets, exactly as the old
-    // per-call guard threads covered it.
-    let handle = isolate.thread_safe_handle();
-    let cancel_handle = handle.clone(); // for cancel_terminate_execution on success
-    let guard = InstanceGuard::new(handle, Arc::clone(&reason), &alloc_state);
-    if let Some(slot) = &ctl_slot {
-        slot.set(guard.ctl()).ok();
-    }
-    // Armed under the run's token: a session Terminate that lands while this
-    // one-off is mid-JS must be able to kill it via `abort_executing`.
-    guard.set_for(
-        GuardTarget {
-            budget: Arc::clone(&cpu_budget),
-            cpu_cap_ms: limits.cpu_time_ms,
-            wall_deadline: (limits.wall_time_ms > 0)
-                .then(|| start + Duration::from_millis(limits.wall_time_ms as u64)),
-        },
-        token,
-    );
-
-    // cpu_budget.enter() is called immediately before module.evaluate() so
-    // compilation and scope setup time is not charged against the CPU budget.
-
-    let booted = {
-        v8::scope!(let scope, &mut isolate);
-        let context = v8::Context::new(scope, Default::default());
-        let scope = &mut v8::ContextScope::new(scope, context);
-        // Setup runs with the guards already armed: a guard firing mid-setup
-        // must report the timeout, not the step it interrupted.
-        crate::snapshot::boot_context(scope, &*run_table).map(|()| v8::Global::new(scope, context))
-    };
-    let context_global = match booted {
-        Ok(context) => context,
-        Err(e) => {
-            let failed = failure(
-                termination_or(&reason, RunError::Internal(e)),
-                &unsafe { &*logs_ptr }.borrow(),
-                start,
-            );
-            return (Err(failed), memory_reading(&mut isolate).memory);
-        }
-    };
-
-    // Setup is done — hand over to the per-call phase shared with warm
-    // instances. Globals carry the context and prefix module across the
-    // scope boundary; the guards stay armed, so a one-off run covers setup +
-    // execution with a single budget exactly as before.
-    // One-off runs keep the slot table as a run-local: the context (and any
-    // stub Function sandbox code stashed) dies with the isolate right after.
-    let mut stub_slots = StubSlots::new();
-    let (result, finish) = run_call_phase(
-        &mut isolate,
-        &context_global,
-        RunEntry::Module { code, filename },
-        &mut stub_slots,
-        &guard,
-        CallPhaseCtx {
-            token,
-            table: std::ptr::addr_of!(*run_table),
-            limits: &limits,
-            globals,
-            imports,
-            io,
-            call_id_counter,
-            call,
-            start,
-            cpu_budget: &cpu_budget,
-            bridge_log: &bridge_log,
-            reason: &reason,
-            logs: logs_ptr,
-            pending: pending_ptr,
-            streams: streams_ptr,
-            out_streams: out_streams_ptr,
-            timers: timers_ptr,
-            epilogue,
-            cancel_handle: &cancel_handle,
-        },
-    );
-    guard.clear();
-    // Failure paths return out of run_call_phase before its own stream
-    // cleanup: close here too (idempotent), so the host releases its sources.
-    close_run_streams(streams_ptr);
-    close_out_streams(out_streams_ptr, "run ended");
-    // A run whose early Result went out ends with RunComplete: nothing reports this.
-    let early =
-        matches!(&result, Ok(o) if o.background.as_ref().is_some_and(|b| b.early_result_sent));
-    let memory_bytes = match (early, finish) {
-        (true, _) => 0,
-        (false, finish) => {
-            finish
-                .unwrap_or_else(|| memory_reading(&mut isolate))
-                .memory
-        }
-    };
-    (result, memory_bytes)
+    (result, memory)
 }
 
 // ── Run I/O ──────────────────────────────────────────────────────────────────
@@ -562,7 +942,7 @@ pub enum RunIo {
     /// A private event channel (one-off runs): the frontend feeds this
     /// run's events; outbound messages go through its link.
     Channel {
-        events: crossbeam_channel::Receiver<RoutedEvent>,
+        events: OneoffReceiver,
         link: Arc<dyn HostLink>,
     },
     /// A run on a warm instance: events arrive on the instance's shared
@@ -583,7 +963,8 @@ impl RunIo {
 
 /// The read half of [`RunIo`], as the drive loops hold it.
 pub(super) enum RunSource {
-    Channel(crossbeam_channel::Receiver<RoutedEvent>),
+    /// A one-off's private channel, read by its driver on the core loops.
+    Channel,
     /// Events arrive on the owning instance's shared channel — the run can
     /// be woken (it is NOT sourceless), it just owns no receiver itself.
     Instance,
@@ -600,8 +981,8 @@ pub(super) enum RunSource {
 // owner thread waits for the next event. (The #81 design; this replaces the
 // per-call blocking poll loop and the separate grace phase.)
 
-/// Per-call parameters for [`run_call_phase`] — bundled so the one-off path
-/// (`run_module_inner`) and warm instances (`dispatch_job`) drive
+/// Per-call parameters for [`begin_call`] — bundled so one-off runs
+/// (`OneoffRun`) and warm instances (`dispatch_job`) drive
 /// the identical machinery with their own state lifetimes.
 pub(super) struct CallPhaseCtx<'a> {
     /// This run's table token — the identity every native callback
@@ -740,25 +1121,6 @@ impl RunState {
             _ => Arc::clone(&self.cpu_budget),
         }
     }
-
-    /// How long the loop may wait for this run: wall budget while settling
-    /// (None = uncapped), the phase deadlines in grace (waitUntil wall /
-    /// stream idle), or its earliest timer — whichever is sooner.
-    fn next_timeout(&self) -> Option<Duration> {
-        let now = std::time::Instant::now();
-        let boundary = deadline_instant(self).map(|at| {
-            at.saturating_duration_since(now)
-                .max(Duration::from_millis(1))
-        });
-        let timer = earliest_timer(self).map(|at| {
-            at.saturating_duration_since(now)
-                .max(Duration::from_millis(1))
-        });
-        match (boundary, timer) {
-            (Some(b), Some(t)) => Some(b.min(t)),
-            (b, t) => b.or(t),
-        }
-    }
 }
 
 /// Fold the wait that ended at `woke_at` into the phase's counted time and
@@ -832,61 +1194,8 @@ pub(super) fn finished(r: Result<Output, FailureOutput>) -> ScanOutcome {
 /// One event delivered to the loop while runs are suspended.
 pub(super) enum LoopEvent {
     Host(Inbound),
-    /// The wait timed out — the nearest boundary deadline is due.
-    DeadlineHit,
     /// The event source is gone (connection lost / channel closed).
     SourceClosed(io::Error),
-}
-
-/// Wait for the next event on a private channel, plus the instant the
-/// wait's counted time cuts off (a message's arrival stamp; delivery time
-/// for the rest). Only the single-run drive loop (`run_call_phase`) calls
-/// this; instance-channel runs are woken by their owner loop's select.
-fn wait_event(source: &RunSource, timeout: Option<Duration>) -> (LoopEvent, std::time::Instant) {
-    match source {
-        RunSource::Instance => {
-            unreachable!("instance-channel runs are driven by serve_instance, not wait_event")
-        }
-        RunSource::Channel(rx) => {
-            let received = match timeout {
-                Some(t) => rx.recv_timeout(t),
-                None => rx
-                    .recv()
-                    .map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected),
-            };
-            // Delivery order needs no stamp here — a single-run channel is
-            // already arrival-ordered against this run's own deadline (a
-            // queued event always beats the recv timeout). The stamp only
-            // cuts off the wait's counted time.
-            let woke_at = received
-                .as_ref()
-                .map(|routed| routed.at)
-                .unwrap_or_else(|_| std::time::Instant::now());
-            let event = match received.map(|routed| routed.event) {
-                Ok(RunEvent::Host(Inbound::ConnectionLost { detail })) => {
-                    LoopEvent::SourceClosed(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        detail.unwrap_or_else(|| "connection closed".to_string()),
-                    ))
-                }
-                Ok(RunEvent::Host(msg)) => LoopEvent::Host(msg),
-                // Instance-loop message kinds; a one-off's private channel
-                // never carries them.
-                Ok(RunEvent::Job(_) | RunEvent::Retire) => {
-                    debug_assert!(false, "Job/Retire on a one-off run's private channel");
-                    LoopEvent::SourceClosed(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected instance message on a private run channel",
-                    ))
-                }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => LoopEvent::DeadlineHit,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    LoopEvent::SourceClosed(io::Error::new(io::ErrorKind::BrokenPipe, "demux gone"))
-                }
-            };
-            (event, woke_at)
-        }
-    }
 }
 
 /// What a run executes: a one-off module compiled in its start turn, or an
@@ -897,25 +1206,27 @@ pub(super) enum RunEntry<'a> {
     Prefix(&'a v8::Global<v8::Module>),
 }
 
-/// The per-call half of a run: bridge stubs in, the one-off module evaluated
-/// or the prefix export called and settled, value blob out, grace driven — as
-/// turns over [`RunState`].
-/// Everything before this (isolate boot, web runtime, prefix evaluation) is
-/// instance-lifetime state that one-off runs rebuild per run and warm
-/// instances retain across calls.
+/// The per-call half of a run on a retained instance (`run_call_on_core`),
+/// driven to its end on the calling thread: bridge stubs in, the prefix
+/// export called and settled, value blob out, grace driven — as turns over
+/// [`RunState`].
 ///
 /// The caller owns the guard target for the START turn (it must already
 /// cover the pre-phase placeholder install); this function clears it when
 /// the run first suspends and every later turn re-arms it.
-#[allow(clippy::too_many_arguments)] // the two callers bundle their own state
+#[cfg(test)]
 fn run_call_phase(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     entry: RunEntry<'_>,
     stub_slots: &mut StubSlots,
     guard: &InstanceGuard,
     mut ctx: CallPhaseCtx<'_>,
 ) -> (Result<Output, FailureOutput>, Option<MemoryReading>) {
+    let events = match &ctx.io {
+        RunIo::Channel { events, .. } => Some(events.clone()),
+        _ => None,
+    };
     let (mut rs, start_outcome) = begin_call(isolate, context, entry, stub_slots, guard, &mut ctx);
     if let ScanOutcome::Finished(result) = start_outcome {
         return stamp_wall(&rs, *result);
@@ -926,57 +1237,55 @@ fn run_call_phase(
         guard,
         cancel_handle: ctx.cancel_handle,
     };
-
-    // The run is suspended: drive it on events until it finishes.
+    let mut held = VecDeque::new();
     loop {
-        // A turn that suspended after a mid-turn kill ends here, as the
-        // instance loop's taint check does.
-        if facts.reason.get().is_some() {
-            let result = if matches!(rs.phase, RunPhase::Grace(_)) {
-                Ok(finish_killed_grace(&facts, &mut rs))
-            } else {
-                Err(rs.fail(reason_error(facts.reason)))
-            };
+        if let Some(result) = after_turn(&facts, &mut rs) {
             return stamp_wall(&rs, result);
         }
-        // Deadlines are recomputed each pass; the touched-run stamps are
-        // an instance-loop concern.
-        rs.table().timers_touched.borrow_mut().clear();
-        if rs.source.is_none() {
-            if earliest_timer(&rs).is_some() {
-                // No socket, but timers are internal events: park to the
-                // next deadline (outside any budget epoch — a sleep costs
-                // no CPU) and serve it.
-                if let Some(at) = next_deadline(&rs) {
-                    let now = std::time::Instant::now();
-                    if at > now {
-                        std::thread::sleep(at - now);
+        let deadline = next_deadline(&rs);
+        let outcome = match next_event(&mut held, events.as_ref(), deadline) {
+            Some((event, woke_at)) => {
+                enter_turn(&mut rs, woke_at);
+                let outcome = handle_loop_event(isolate, context, &facts, &mut rs, event);
+                leave_turn(&mut rs);
+                outcome
+            }
+            None if deadline.is_some_and(|d| d <= std::time::Instant::now()) => {
+                // A held event or close goes before the deadlines due after it.
+                let cut = held
+                    .front()
+                    .map(|routed| routed.at)
+                    .or_else(|| events.as_ref().and_then(OneoffReceiver::closed_at));
+                deadline_hit(isolate, context, &facts, &mut rs, cut)
+            }
+            None => {
+                match (events.as_ref(), deadline) {
+                    (Some(events), Some(d)) => match events.rx.recv_deadline(d) {
+                        Ok(routed) => held.push_back(routed),
+                        // A close after `d` is not delivered before it: sleep to `d`.
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+                            if events.closed_at().is_some_and(|c| c <= d) => {}
+                        Err(_) => std::thread::sleep(
+                            d.saturating_duration_since(std::time::Instant::now()),
+                        ),
+                    },
+                    (Some(events), None) => {
+                        if let Ok(routed) = events.rx.recv() {
+                            held.push_back(routed);
+                        }
+                    }
+                    (None, Some(d)) => {
+                        std::thread::sleep(d.saturating_duration_since(std::time::Instant::now()))
+                    }
+                    (None, None) => {
+                        unreachable!(
+                            "a run with no event source and no deadline ends in after_turn"
+                        )
                     }
                 }
-                if let Some(result) = deadline_hit(isolate, context, &facts, &mut rs) {
-                    return stamp_wall(&rs, result);
-                }
-                continue;
+                None
             }
-            // Nothing can ever deliver an event to this run. `scan` fails
-            // a sourceless pending run without timers, so only hold-mode
-            // grace gets here.
-            let result = Ok(finish_post_phase(&mut rs));
-            return stamp_wall(&rs, result);
-        }
-        let timeout = rs.next_timeout();
-        let (event, woke_at) = {
-            let source = rs.source.as_ref().expect("checked above");
-            wait_event(source, timeout)
         };
-        let entered = matches!(event, LoopEvent::Host(_));
-        if entered {
-            enter_turn(&mut rs, woke_at);
-        }
-        let outcome = handle_loop_event(isolate, context, &facts, &mut rs, event);
-        if entered {
-            leave_turn(&mut rs);
-        }
         if let Some(result) = outcome {
             return stamp_wall(&rs, result);
         }
@@ -1005,7 +1314,7 @@ fn stamp_wall(
 /// this releases it — and the budget epoch — however the turn ends.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn begin_call(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     entry: RunEntry<'_>,
     stub_slots: &mut StubSlots,
@@ -1019,7 +1328,7 @@ pub(super) fn begin_call(
         cancel_handle: ctx.cancel_handle,
     };
     let (source, link) = match std::mem::replace(&mut ctx.io, RunIo::None) {
-        RunIo::Channel { events, link } => (Some(RunSource::Channel(events)), Some(link)),
+        RunIo::Channel { link, .. } => (Some(RunSource::Channel), Some(link)),
         RunIo::Instance { link } => (Some(RunSource::Instance), Some(link)),
         RunIo::None => (None, None),
     };
@@ -1057,7 +1366,7 @@ pub(super) fn begin_call(
 
 /// Deliver one loop event to a suspended run. `Some` = the run finished.
 pub(super) fn handle_loop_event(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
@@ -1071,7 +1380,6 @@ pub(super) fn handle_loop_event(
                 ScanOutcome::Continue => None,
             }
         }
-        LoopEvent::DeadlineHit => deadline_hit(isolate, context, facts, rs),
         LoopEvent::SourceClosed(e) => {
             if matches!(rs.phase, RunPhase::Grace(_)) && out_streams_open(rs) {
                 conn_lost_stream_turn(isolate, context, facts, rs);
@@ -1115,17 +1423,19 @@ pub(super) fn end_turn(
     }
 }
 
-/// The single-run wait timed out: fire every due timer, then conclude the
-/// boundary if it too is due (a due timer beats the wall). `None` = still
-/// in flight; the caller re-waits.
+/// The single-run wait timed out: fire every due timer (none due after
+/// `cut`), then conclude the boundary if it too is due (a due timer beats
+/// the wall). `None` = still in flight; the caller re-waits.
 fn deadline_hit(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
+    cut: Option<std::time::Instant>,
 ) -> Option<Result<Output, FailureOutput>> {
     loop {
         let now = std::time::Instant::now();
+        let now = cut.map_or(now, |cut| cut.min(now));
         if let Some(due) = earliest_timer(rs).filter(|t| *t <= now) {
             // The wait ended at the timer's due instant, not its late fire.
             enter_turn(rs, due);
@@ -1207,7 +1517,7 @@ pub(super) fn conclude_grace_wall(rs: &mut RunState) -> Option<Output> {
 /// turn; the reader-side `StreamEnd` names the timeout), then run the
 /// normal phase-end scan.
 pub(super) fn stream_idle_turn(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
@@ -1233,7 +1543,7 @@ pub(super) fn stream_idle_turn(
 /// (reason `"connection lost"`) as one turn before the boundary close — the
 /// host is gone, but the guest's `finally`/cancel semantics hold (Q4).
 fn conn_lost_stream_turn(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
@@ -1332,7 +1642,7 @@ pub(super) fn next_deadline(rs: &RunState) -> Option<std::time::Instant> {
 /// suspends, `Finished` when it completed (or failed) inside the turn.
 #[allow(clippy::too_many_arguments)]
 fn start_turn(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     entry: RunEntry<'_>,
     stub_slots: &mut StubSlots,
@@ -1605,7 +1915,7 @@ fn start_turn(
 
 /// One event-driven turn: deliver `msg` to the run, checkpoint, scan.
 fn frame_turn(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
@@ -4964,5 +5274,114 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(expect_import(&err), DYN_IMPORT_MSG);
+    }
+
+    // ── One-off turns driven by hand ─────────────────────────────────────
+
+    /// A one-off with the bridge global `myTool`, driven turn by turn on
+    /// the calling thread; `done` gets its result.
+    fn hand_run(
+        code: &str,
+    ) -> (
+        OneoffRun,
+        TestHost,
+        crossbeam_channel::Receiver<Result<Output, FailureOutput>>,
+    ) {
+        let (io, host) = test_io();
+        let (tx, done) = crossbeam_channel::bounded(1);
+        let run = OneoffRun::new(
+            code.to_string(),
+            "<iso4>".to_string(),
+            Limits {
+                cpu_time_ms: 5_000,
+                wall_time_ms: 20_000,
+                ..Default::default()
+            },
+            vec![HostGlobalDef::bridge("myTool")],
+            Vec::new(),
+            io,
+            0,
+            Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+            Arc::new(crate::link::NoopObserver),
+            None,
+            None,
+            Box::new(move |result, _| {
+                tx.send(result).ok();
+            }),
+        );
+        (run, host, done)
+    }
+
+    fn reply(host: &TestHost, value: f64) {
+        match host.recv() {
+            Outbound::BridgeCall { call_id, .. } => {
+                host.send(bridge_resp_ok(call_id, &WireValue::Number(value)));
+            }
+            other => panic!("expected a BridgeCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn memory_work_asked_for_between_turns_runs_in_the_next_turn() {
+        crate::v8::init_platform();
+        // A thread that locks an isolate must start after V8 is initialized.
+        std::thread::spawn(|| {
+            let (mut run, host, done) = hand_run(
+                "await myTool(); let x = 0; for (let i = 0; i < 1000; i++) x += i;\n\
+                 await myTool(); export default x;",
+            );
+            assert!(matches!(run.turn(), Step::Park(_)));
+            let alloc = Arc::clone(&run.live.as_ref().expect("parked").alloc);
+            // Queued while no thread holds the isolate: the next lock() clears V8's flag.
+            alloc.request(crate::v8::isolate::WORK_CHECK);
+            reply(&host, 1.0);
+            assert!(matches!(run.turn(), Step::Park(_)));
+            assert_eq!(
+                alloc.work.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the check never ran"
+            );
+            assert!(!alloc.pending.load(std::sync::atomic::Ordering::SeqCst));
+            reply(&host, 2.0);
+            while matches!(run.turn(), Step::Park(_)) {}
+            let out = done
+                .recv()
+                .unwrap()
+                .unwrap_or_else(|f| panic!("{:?}", f.error));
+            assert_eq!(get_default(&out).as_deref(), Some("499500"));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_reply_held_past_a_core_wait_goes_between_the_timers_around_it() {
+        crate::v8::init_platform();
+        std::thread::spawn(|| {
+            let (mut run, host, done) = hand_run(
+                "const order = [];\n\
+                 setTimeout(() => order.push('t1'), 10);\n\
+                 setTimeout(() => order.push('t2'), 300);\n\
+                 myTool().then(() => order.push('reply'));\n\
+                 await new Promise((r) => setTimeout(r, 350));\n\
+                 export default order.join(',');",
+            );
+            assert!(matches!(run.turn(), Step::Park(_)));
+            // The reply arrives after t1 is due and well before t2.
+            std::thread::sleep(Duration::from_millis(50));
+            reply(&host, 1.0);
+            // The core stays busy past every timer before the run's next turn.
+            std::thread::sleep(Duration::from_millis(450));
+            while matches!(run.turn(), Step::Park(_)) {}
+            let out = done
+                .recv()
+                .unwrap()
+                .unwrap_or_else(|f| panic!("{:?}", f.error));
+            assert_eq!(get_default(&out).as_deref(), Some("t1,reply,t2"));
+        })
+        .join()
+        .unwrap();
     }
 }

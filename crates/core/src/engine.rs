@@ -55,6 +55,8 @@ pub struct Caller {
 pub enum Refusal {
     /// The memory admission line.
     Capacity(String),
+    /// `MAX_WAITING` one-offs already wait for their first turn on a core.
+    CapacityCpu,
     /// No such prefix here: never prepared, disposed, or prepared with another hash.
     PrefixUnknown(String),
     /// The prefix's cold start failed; `cause` is that failure.
@@ -82,6 +84,7 @@ impl Refusal {
         };
         match self {
             Refusal::Capacity(refusal) => sandbox::RunError::Capacity(refusal.clone()).to_payload(),
+            Refusal::CapacityCpu => sandbox::RunError::CapacityCpu.to_payload(),
             Refusal::Internal(detail) => sandbox::RunError::Internal(detail.clone()).to_payload(),
             Refusal::Binding(error) => error.to_payload(),
             Refusal::PrefixUnknown(prefix_id) => plain(
@@ -108,13 +111,21 @@ impl Refusal {
 pub struct RunHandle {
     token: u64,
     run_id: u32,
-    /// A one-off run's private channel, or its warm instance's shared one.
-    events: sandbox::RunEventSender,
+    events: Events,
     /// The owning instance guard's cross-thread face, filled once the
     /// isolate exists; the mid-turn target of a hard Terminate.
     ctl: Arc<OnceLock<sandbox::GuardCtl>>,
     /// The run's heap lines: the one-off's own, or its prefix's.
     pub heap: types::HeapLimits,
+}
+
+/// Where a run's inbound messages go.
+#[derive(Clone)]
+enum Events {
+    /// A one-off's private channel; a send wakes the parked run.
+    Oneoff(sandbox::OneoffSender),
+    /// The warm instance's shared channel.
+    Instance(sandbox::RunEventSender),
 }
 
 impl RunHandle {
@@ -137,12 +148,13 @@ impl RunHandle {
                 }
             }
         }
-        self.events
-            .send(sandbox::RoutedEvent::new(
-                self.token,
-                sandbox::RunEvent::Host(msg),
-            ))
-            .ok();
+        let event = sandbox::RoutedEvent::new(self.token, sandbox::RunEvent::Host(msg));
+        match &self.events {
+            Events::Oneoff(tx) => tx.send(event),
+            Events::Instance(tx) => {
+                tx.send(event).ok();
+            }
+        }
     }
 }
 
@@ -253,6 +265,9 @@ pub struct Engine {
     /// runs share its slot accounting.
     warm: warm::WarmRegistry,
     admission_line_bytes: u64,
+    /// The core loops one-off runs take turns on; the process's own unless a
+    /// test set others.
+    loops: OnceLock<Arc<sandbox::Loops>>,
 }
 
 /// What [`Engine::preload`] read; [`Preloaded::start`] starts the engine.
@@ -282,7 +297,7 @@ impl Engine {
             return Err(StartError::NoWarmBudget);
         }
         // Read the core count and the limit (both cached) before a file lock hides them.
-        warm::cores();
+        sandbox::core_count();
         let warm_budget_bytes = match (options.warm_budget_bytes, container::limit_bytes()) {
             (Some(n), _) => n,
             // No limit and no machine total: on Linux, no readable /proc/meminfo.
@@ -349,7 +364,7 @@ impl Preloaded {
         // The handshake then compares bytes: no isolate per connection.
         crate::blob::probe();
         // Cold start: one run per core until a completed run reports its shape.
-        warm::seed_slot_allowance(warm::cores());
+        warm::seed_slot_allowance(sandbox::core_count());
 
         let line = match options.admission_line {
             AdmissionLine::Auto => container::admission_line_bytes(),
@@ -360,11 +375,25 @@ impl Preloaded {
         if options.admission_line == AdmissionLine::Auto {
             engine.warm = engine.warm.with_derived_line();
         }
+        // The loop threads start after V8, as the Locker requires.
+        engine.loops.get_or_init(sandbox::core_loops);
         Ok(engine)
     }
 }
 
 impl Engine {
+    /// [`Engine::new`] on its own loops (tests).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_loops(
+        warm_budget_bytes: u64,
+        hard_line_bytes: u64,
+        loops: Arc<sandbox::Loops>,
+    ) -> Self {
+        let engine = Self::new(warm_budget_bytes, hard_line_bytes);
+        engine.loops.set(loops).ok();
+        engine
+    }
+
     /// For tests that start V8 lazily (`testing::engine`).
     pub(crate) fn new(warm_budget_bytes: u64, hard_line_bytes: u64) -> Self {
         Self {
@@ -372,6 +401,7 @@ impl Engine {
             next_alias: AtomicU64::new(0),
             warm: warm::WarmRegistry::new(warm_budget_bytes, hard_line_bytes),
             admission_line_bytes: hard_line_bytes,
+            loops: OnceLock::new(),
         }
     }
 
@@ -528,7 +558,7 @@ impl Engine {
         list
     }
 
-    /// A one-off run on its own worker thread and a fresh isolate. The
+    /// A one-off run: a fresh isolate taking turns on the core loops. The
     /// answer goes out on the caller's link.
     pub fn run(
         self: &Arc<Self>,
@@ -547,6 +577,11 @@ impl Engine {
                 .unwrap_or("-"),
         );
         let run_id = req.run_id;
+        let ticket = self
+            .loops
+            .get_or_init(sandbox::core_loops)
+            .reserve()
+            .ok_or(Refusal::CapacityCpu)?;
         let run_cap_bytes = u64::from(req.heap.hard_memory_mb) * 1024 * 1024;
         self.warm
             .reserve_oneoff(run_cap_bytes)
@@ -554,82 +589,65 @@ impl Engine {
 
         let token = sandbox::alloc_run_token();
         let ctl = Arc::new(OnceLock::new());
-        // A one-off run gets a private event channel (it owns no instance loop).
-        let (events_tx, events) = crossbeam_channel::unbounded();
+        let (events_tx, events) = sandbox::oneoff_channel();
         register(RunHandle {
             token,
             run_id,
-            events: events_tx,
+            events: Events::Oneoff(events_tx),
             ctl: Arc::clone(&ctl),
             heap: req.heap,
         });
 
         let engine = Arc::clone(self);
         let link = Arc::clone(&caller.link);
-        let observer = Arc::clone(&caller.observer);
-        let call_ids = Arc::clone(&caller.call_ids);
-        let brand_key = caller.brand_key.clone();
-        let spawned = std::thread::Builder::new()
-            .name("iso4-oneoff-run".to_string())
-            .spawn(move || {
-                let (result, memory_bytes) = sandbox::execute_with_io(
-                    &req.code,
-                    req.filename.as_deref(),
-                    sandbox::Limits::new(&req.limits, req.heap),
-                    &req.globals,
-                    &req.imports,
-                    sandbox::RunIo::Channel {
-                        events,
-                        link: Arc::clone(&link),
-                    },
-                    token,
-                    call_ids,
-                    req.call.as_ref(),
-                    Some(ctl),
-                    observer,
-                    Some(sandbox::EpilogueSpec {
-                        run_id,
-                        report_memory: true,
-                    }),
-                    Some(brand_key),
-                );
-                match &result {
-                    Ok(output) => {
-                        trace!("[iso4-v8] run succeeded in {:.3}ms", output.duration_ms)
-                    }
-                    Err(failure) => trace!(
-                        "[iso4-v8] run failed in {:.3}ms: {:?}",
-                        failure.duration_ms,
-                        failure.error
-                    ),
+        let on_done: sandbox::OnDone = Box::new(move |result, memory_bytes| {
+            match &result {
+                Ok(output) => {
+                    trace!("[iso4-v8] run succeeded in {:.3}ms", output.duration_ms)
                 }
-                let (wall_time_ms, cpu_time_ms) = match &result {
-                    Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
-                    Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
-                };
-                sandbox::finish_run(
-                    Some(&*link),
-                    run_id,
-                    Some(sandbox::completion_message(
-                        &result,
-                        Some(memory_bytes),
-                        false,
-                    )),
-                    || {
-                        engine
-                            .warm
-                            .release_oneoff(result.is_err(), wall_time_ms, cpu_time_ms)
-                    },
-                );
-            });
-        if let Err(e) = spawned {
-            crate::log!("[iso4-v8] failed to spawn one-off worker: {e}");
-            // Never ran: no shape to learn from.
-            self.warm.release_oneoff(true, 0.0, 0.0);
-            return Err(Refusal::Internal(format!(
-                "failed to spawn run worker: {e}"
-            )));
-        }
+                Err(failure) => trace!(
+                    "[iso4-v8] run failed in {:.3}ms: {:?}",
+                    failure.duration_ms,
+                    failure.error
+                ),
+            }
+            let (wall_time_ms, cpu_time_ms) = match &result {
+                Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
+                Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
+            };
+            sandbox::finish_run(
+                Some(&*link),
+                run_id,
+                Some(sandbox::completion_message(&result, memory_bytes, false)),
+                || {
+                    engine
+                        .warm
+                        .release_oneoff(result.is_err(), wall_time_ms, cpu_time_ms)
+                },
+            );
+        });
+        ticket.submit(sandbox::OneoffRun::new(
+            req.code,
+            req.filename.unwrap_or_else(|| "<iso4>".to_string()),
+            sandbox::Limits::new(&req.limits, req.heap),
+            req.globals,
+            req.imports,
+            sandbox::RunIo::Channel {
+                events,
+                link: Arc::clone(&caller.link),
+            },
+            token,
+            Arc::clone(&caller.call_ids),
+            req.call,
+            Some(ctl),
+            Arc::clone(&caller.observer),
+            Some(sandbox::EpilogueSpec {
+                run_id,
+                report_memory: true,
+            }),
+            Some(caller.brand_key.clone()),
+            on_done,
+        ));
         Ok(())
     }
 
@@ -754,7 +772,7 @@ impl Engine {
         register(RunHandle {
             token,
             run_id,
-            events: msgs_tx.clone(),
+            events: Events::Instance(msgs_tx.clone()),
             ctl: Arc::clone(&ctl),
             heap: prefix_data.heap,
         });

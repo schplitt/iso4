@@ -637,18 +637,6 @@ impl RegistryInner {
     }
 }
 
-/// The per-prefix instance ceiling: more instances than cores can never
-/// execute in parallel. `EngineOptions::cores`, else the machine's count.
-pub fn cores() -> usize {
-    static MACHINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    match sandbox::cores_option() {
-        Some(n) => n.get(),
-        None => {
-            *MACHINE.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
-        }
-    }
-}
-
 impl WarmRegistry {
     pub fn new(warm_budget_bytes: u64, hard_line_bytes: u64) -> Self {
         Self {
@@ -663,7 +651,7 @@ impl WarmRegistry {
                 oneoff_demand: PrefixDemand::default(),
                 releases_since_recompute: 0,
                 completions: 0,
-                cores: cores(),
+                cores: sandbox::core_count(),
             }),
             warm_budget_bytes,
             hard_line_bytes,
@@ -887,7 +875,8 @@ impl WarmRegistry {
             .memory_bytes
             .get()
             .map_or(run_cap_bytes, |h| h as u64);
-        let can_spawn = admit_warm && live < cores() && self.admit(usage, spawn_cap).is_ok();
+        let can_spawn =
+            admit_warm && live < sandbox::core_count() && self.admit(usage, spawn_cap).is_ok();
         let facts: Vec<policy::JoinFact> = joinable
             .iter()
             .map(|&pos| {
@@ -903,7 +892,7 @@ impl WarmRegistry {
             arrivals_per_sec: entry.demand.arrivals_per_sec(),
             cpu_ms_per_run: entry.demand.cpu_ms.get(),
             live_instances: live,
-            cores: cores(),
+            cores: sandbox::core_count(),
         });
 
         let join = if (wants_spawn || target.is_none()) && can_spawn {

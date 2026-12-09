@@ -248,7 +248,8 @@ host hands it over by name.
   │                    ▼  Inbound (plain Rust, no frames)   │    
   │  iso4-core (the engine; iso4-types for shared types)    │    
   │      ├─ prefix store + warm-instance registry           │    
-  │      ├─ one OS thread per isolate — the turn loop       │    
+  │      ├─ the turn loop: one-offs take turns on `cores`   │    
+  │      │     loop threads; warm instances a thread each   │    
   │      │     v8::Isolate (heap_limits + custom allocator) │    
   │      │     v8::Context with curated globals             │    
   │      │     deadlines on the shared watchdog thread      │    
@@ -295,9 +296,9 @@ public API is engine-agnostic enough to swap implementations behind it.
 Every call to `runtime.run(opts)`:
 
 1. Host opens a fresh isolate session in the Rust process.
-2. Rust spawns a thread, acquires a concurrency slot, creates a
-   `v8::Isolate` with the configured heap limit and custom array-buffer
-   allocator.
+2. Rust queues the run on the core loops (§6.4). The first free loop
+   thread creates a `v8::Isolate` with the configured heap limit and custom
+   array-buffer allocator; any loop thread may take a later turn.
 3. Rust creates a fresh `v8::Context`. Installs only deliberate runtime-owned
    globals, including the `console` shim (`log`/`debug`/`info` → stdout,
    `warn`/`error` → stderr), which is a native V8 callback writing into
@@ -713,8 +714,10 @@ not counted │ turn │ bridge│ runs'  │ turn │ timer │ turn │  Resul
   answer was already in.
 - `durationMs` — the full picture, dispatch to the processed conclusion:
   wall plus the engine's time (co-resident runs' turns, backlog drain).
-  Time queued before dispatch counts in none of the three; the host-side
-  wait for a run slot is reported beside them as `queueWaitMs` (§6.4).
+  Time queued before dispatch counts in none of the three, including a
+  one-off's wait for its first turn on a core (§6.4); a later wait for a
+  core lands in `durationMs - wallTimeMs`. The host-side wait for a run
+  slot is reported beside them as `queueWaitMs` (§6.4).
 - The wall deadline fires in **arrival order**: an answer that reached the
   runtime while budget remained is always delivered, even when the loop only
   processes it later; arrivals after the deadline can never delay it. Since
@@ -1380,8 +1383,8 @@ aborted, except disposal: using a disposed prefix always throws
 `ERR_PREFIX_BROKEN`. Everything else — user code, limits,
 bridge failures, abort, capacity and queue refusals — stays a result. That
 includes `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`,
-`ERR_CALL_TARGET_NOT_FOUND`, `ERR_CAPACITY_MEMORY`, `ERR_QUEUE_FULL`,
-`ERR_PREFIX_UNKNOWN` and `ERR_TYPE_NOT_SERIALIZABLE`.
+`ERR_CALL_TARGET_NOT_FOUND`, `ERR_CAPACITY_MEMORY`, `ERR_CAPACITY_CPU`,
+`ERR_QUEUE_FULL`, `ERR_PREFIX_UNKNOWN` and `ERR_TYPE_NOT_SERIALIZABLE`.
 
 ### 5.3 Host → sandbox calls
 
@@ -1581,11 +1584,23 @@ threads inside the Rust process — the fifth call does not wait on the first.
 number follows the workload (§6.4.1). Additional callers queue behind it
 (backpressure). Enforcement is the host's alone: the Rust process decides
 the number but never rejects on it, and accepts every connection it is
-given, spawning one OS thread per active isolate. The runtime bounds
-*memory*, not connection count — see §13.2.1. Outside the pool the host
+given. A warm instance runs on its own OS thread; one-off runs take turns on
+the core loops below. The runtime bounds *memory*, not connection count —
+see §13.2.1. Outside the pool the host
 keeps one dedicated control connection for `Stats`, so a snapshot answers
 while every run slot is busy; `stats()` reports the host-side connection
 count as `openConnections` and the live admission number as `slotLimit`.
+
+**Core loops.** One-off runs share one thread per core (the same
+quota-aware count the allowance seed uses) and one ready queue, as in
+workerd: any free loop thread takes the next ready run, locks its isolate
+(V8's `Locker`), runs one turn until the run awaits, and parks it until a
+host message, a timer, a deadline, an abort or a closed connection wakes
+it. Runs coming back from a wait go before new ones. A long CPU run keeps
+its thread until it ends or hits its CPU limit; there is no time-slicing.
+The wait before a run's first turn is in none of the three clocks (§4.1).
+Once 1,024 one-offs wait for a first turn the next is refused with
+`ERR_CAPACITY_CPU`. Nothing ran; the caller may retry later.
 
 A run that had to queue reports the wait on its own result as
 `queueWaitMs`; a run admitted straight away carries no such field, and the
@@ -1962,8 +1977,8 @@ To be resolved as we build, not blocking the start:
 
 - **Single-isolate-per-process or multi-isolate?** Resolved: **multi-isolate
   from the start**. The Runtime admits runs through a slot pool over
-  lazily opened UDS connections; each active run has its own isolate thread
-  in the Rust process. Admission = `maxConcurrentRuns` (default: CPU
+  lazily opened UDS connections; in the Rust process one-offs take turns on
+  `cores` loop threads and each warm instance still has a thread of its own. Admission = `maxConcurrentRuns` (default: CPU
   count). This is required for MCP multi-agent parallelism.
 
 - ~~**How aggressive should the export validator be?**~~ **Resolved and
@@ -2535,7 +2550,7 @@ session-id routing needed on the wire.
 Runtime (TypeScript)
   pool-slot[0] ──UDS──▶ Rust isolate thread 0  ← session A (long-lived)
   pool-slot[1] ──UDS──▶ Rust isolate thread 1  ← session B (long-lived)
-  pool-slot[2] ──UDS──▶ Rust isolate thread 2  ← one-shot run
+  pool-slot[2] ──UDS──▶ Rust core loop thread  ← one-shot run (takes turns on `cores` loop threads)
 ```
 
 Three concurrent requests (session A, session B, one run) each hold their

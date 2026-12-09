@@ -1,6 +1,7 @@
 //! JavaScript execution: the engine core, one child module per concern.
 //!
-//! `runloop` holds the run entry points and the turn loop; `instance` the
+//! `runloop` holds the run entry points and the turn loop; `cores` the
+//! loop threads one-off runs take turns on; `instance` the
 //! owner thread serving a warm instance; `runtable` the per-run state table
 //! and the CPED rider; `isolate` isolate creation; `oom_label` the fatal
 //! hook; `exceptions` thrown-value handling; `console`, `timers`, `guard`,
@@ -12,6 +13,7 @@
 pub use crate::errors::{FailureOutput, RunError, RuntimeErrorData};
 pub use crate::types::ResetCause;
 pub(crate) use console::{console_stderr_callback, console_stdout_callback, install_console};
+pub use cores::{global as core_loops, oneoff_channel, Loops, OneoffSender, MAX_WAITING};
 pub use globals::PendingWork;
 pub(crate) use globals::{install_wait_until, install_web_runtime, wait_until_callback};
 pub use guard::GuardCtl;
@@ -20,8 +22,9 @@ pub use instance::{completion_message, finish_job, finish_run, send_completion, 
 #[cfg(test)]
 pub(crate) use isolate::idle_settle_after;
 pub(crate) use isolate::{
-    cores_option, elapsed_ms, init_platform_with, install_resize_check, resize_callback, set_cores,
-    set_idle_settle_secs, LogBuffers, ReasonCell, TerminationReason, WARMUP_CPU_MS, WARMUP_WALL_MS,
+    core_count, cores_option, elapsed_ms, init_platform_with, install_resize_check,
+    resize_callback, set_cores, set_idle_settle_secs, LogBuffers, ReasonCell, TerminationReason,
+    WARMUP_CPU_MS, WARMUP_WALL_MS,
 };
 pub use isolate::{
     create_instance_core, init_platform, CpuBudget, InstanceCore, Limits, PrefixSpec,
@@ -34,9 +37,11 @@ pub(crate) use oom_label::{
 };
 pub use oom_label::{FatalCause, FatalHook, FatalInfo, FatalPhase, OomRecord, OomRun, OomRunLabel};
 #[cfg(test)]
+pub use runloop::execute_with_io;
+#[cfg(test)]
 pub use runloop::{execute, execute_with_prefix, run_call_on_core};
 pub use runloop::{
-    execute_with_io, CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, Output,
+    CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, OnDone, OneoffRun, Output,
     ReleaseHook, RoutedEvent, RunEvent, RunEventSender, RunIo,
 };
 pub(crate) use runtable::RunTableSlot;
@@ -54,6 +59,7 @@ pub(crate) use timers::{clear_timeout_callback, install_timers, set_timeout_call
 
 mod bridge;
 mod console;
+mod cores;
 mod exceptions;
 mod globals;
 mod guard;
