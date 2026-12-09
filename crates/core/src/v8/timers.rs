@@ -79,7 +79,7 @@ impl TimerTable {
 /// checkpoint, scan. The clock advances to the timer's SCHEDULED time,
 /// never real wall (a timer must not reveal real elapsed time — S0).
 pub(super) fn timer_turn(
-    isolate: &mut v8::OwnedIsolate,
+    isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
