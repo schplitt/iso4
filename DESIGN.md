@@ -2845,11 +2845,10 @@ evicted. The budget default is 80 % of
 (container limit − the `hostReserveMb` host reserve, 128 MB by default),
 floored at 64 MB. The TS host takes the container limit as the smaller of
 `process.constrainedMemory()` (when set) and `os.totalmem()`; core does the
-same clamp on its own limit read when an embedder leaves
-`EngineOptions::warm_budget_bytes` unset (the server: no
-`--warm-budget-bytes`); a shared table test pins the formula. Core's
-admission line uses its raw limit read, so its base differs from the budget's
-only when a cgroup limit is above the machine total. The inputs can differ: core reads the cgroup mount root, Node the
+same clamp on its own limit read, which its admission line and, when an
+embedder leaves `EngineOptions::warm_budget_bytes` unset (the server: no
+`--warm-budget-bytes`), its budget both use; a shared table test pins the
+formula. The inputs can differ: core reads the cgroup mount root, Node the
 process's own cgroup, so a nested cgroup can give two numbers. The TS host
 still sends its own. Independent of `memoryMb`: usage is measured, not derived
 from per-isolate caps. One-off runs never touch the warm pools but share
