@@ -75,6 +75,67 @@ where the code is not fully trusted or where crash isolation matters.
 The child does not inherit the host environment: only `TZ`, `LANG`,
 `RUST_BACKTRACE`, `LC_*` and `ISO4_*` are passed on.
 
+**OS sandbox (Linux).** After a V8 escape the attacker runs native code in
+the child, so on Linux the child locks itself down at startup
+(`crates/server/src/hardening.rs`):
+
+- **Landlock** (ABI 1 rights, Linux 5.13+), after the crash file is open
+  and before any thread starts: no access to file contents except creating
+  the socket in its own directory and reading
+  `/sys/devices/system/cpu/online`, `/proc/sys/vm/overcommit_memory`,
+  `/etc/localtime` and `/usr/share/zoneinfo` (a path missing on the system
+  is skipped). The existence, type and size of any path and the process's
+  own link targets stay visible: Landlock at this level does not cover
+  `stat`, `readlink` or path-only opens. `Engine::preload` reads the
+  container limit, opens the process RSS meter's `/proc/self/statm` fd and
+  reads the core count before the lock, and starts no thread; if `statm`
+  did not read, RSS stays unread. The `--node-pid` record is opened before
+  the lock too. `Preloaded::start` then starts V8 and its threads, which
+  inherit the rules.
+- **seccomp allow list** on all threads, installed just before the accept
+  loop: the calls a recording of the test suite shows, with argument checks
+  on `mmap` (anonymous only), `mprotect`, `pkey_mprotect` (x86_64 only),
+  `madvise`, `clone` (glibc's thread
+  flags only), `tgkill` (this process only), `fcntl`, `rt_sigaction` (never `SIGSYS`),
+  `openat` (read-only), `prctl` and `setsockopt`. `clone3` returns `ENOSYS`,
+  so glibc falls back to `clone`, and a `madvise` advice off the list
+  returns `EINVAL`; nothing in the child issues one today. Any other call
+  ends the child with one fatal line (§4.1's format),
+  `[iso4-v8] fatal cause=seccomp syscall=<n> arch=<arch> key="<key>"`,
+  and SIGABRT, which the host sees as an ordinary child crash. That holds
+  for code that leaves the handlers alone: code that blocked SIGSYS before
+  a denied call dies by SIGSYS with no line, and code with its own SIGABRT
+  handler that jumps out survives the trap, though the denied call never
+  ran and the filter stays on. The CI job
+  `Child syscalls` runs the hardening and server tests on arm64 (Build &
+  Test runs them on x64), and the suite with the release-build child under
+  strace on x64 and arm64, and fails on a
+  failing test, a blocked call, a refused file open (except glibc's
+  `/proc/self/maps` lookup), an open of `/dev/urandom`, or a thread started
+  before `landlock_restrict_self`. The
+  list must also cover calls a recording cannot see: vDSO fallbacks, V8
+  paths that depend on the CPU, and newer glibc versions.
+- **No new privileges**, and `RLIMIT_CORE` 1: the kernel skips a piped core
+  dump only at exactly 1, and 1 byte is below any file dump. A hard limit of
+  0 is left as it is (it cannot be raised): it still stops file dumps, but a
+  piped dump handler (`core_pattern` starting with `|`, such as
+  systemd-coredump or apport) still runs, since the kernel skips the pipe
+  only at exactly 1. A `core_pattern` that sends dumps to a socket (`@`,
+  Linux 6.16+) ignores the limit.
+- V8 seeds its random numbers from `getrandom` (`getentropy`, on Linux and
+  macOS), since `/dev/urandom` is not readable.
+
+Landlock and seccomp are both required: on a kernel without either, the
+child prints one `[iso4-v8] fatal: …` line naming the part and exits 1,
+with nothing in the crash file. `ISO4_NO_OS_SANDBOX=1` (exactly `1`) skips
+the sandbox steps above; it is an emergency switch, not an option. The
+random seed is not part of the sandbox and always applies. One startup
+line, after the capacity line, says which:
+`[iso4-v8] sandbox landlock=abi<N> seccomp=on` (the kernel's Landlock ABI),
+`[iso4-v8] sandbox off (ISO4_NO_OS_SANDBOX)`, or
+`[iso4-v8] sandbox off (not linux)`. The host is not told which parts are
+on.
+
 An in-process embedding (V8 inside the host process via NAPI / napi-rs)
 for sub-µs call overhead is the analytics product's concern, not this
 product's. See §9.1.
@@ -574,7 +635,11 @@ SIGSEGV, SIGTRAP, SIGABRT, SIGBUS and SIGILL write `cause=` with the signal
 name and `key`, nothing else; the handler then ends the process with that same
 signal, so the host sees the true cause (V8's own abort is a trap
 instruction in this build, so an OOM death is SIGTRAP). One death writes one
-line, whichever of these it passes through first. On the OOM path V8 still
+line, whichever of these it passes through first. With the OS sandbox
+on (§1.2), a call off the syscall allow list writes `cause=seccomp
+syscall=<n> arch=<arch>` and `key`, then aborts: that death is SIGABRT. A
+SIGSYS the filter did not send (one from another process, or the child's own
+`tgkill` to its own pid) writes `cause=SIGSYS` and `key`, aborts, and dies by SIGABRT. On the OOM path V8 still
 prints its own output around the line: its `<--- Last few GCs --->` block
 before it, and after it a `# Fatal error` block with `API fatal error
 handler returned after process out of memory` and a C stack trace. The host inherits the child's stderr

@@ -4,6 +4,7 @@
 //! build plan.
 
 mod crash;
+mod hardening;
 mod ipc;
 mod oom;
 mod process;
@@ -33,16 +34,15 @@ fn main() {
     } = parse_args();
     let child = Arc::new(child);
 
-    // Before V8 starts (`Engine::start` below), so a death in its start is recorded.
+    // Before V8 starts and before the file lock, which would refuse the crash file.
     crash::install(&socket_path, child.key.as_deref());
 
-    if let Some(pid) = node_pid {
-        process::watch_node(pid);
-    }
+    // Opened before the file lock, which hides `/proc/<pid>`.
+    let node = node_pid.and_then(process::open_node);
 
     // One engine for all connections. Access control is the owner-only
     // directory the host created the socket path in.
-    let engine = match Engine::start(EngineOptions {
+    let preloaded = match Engine::preload(EngineOptions {
         cores,
         on_fatal: Some(crash::on_fatal),
         warm_budget_bytes,
@@ -50,7 +50,7 @@ fn main() {
         idle_settle_secs,
         ..EngineOptions::default()
     }) {
-        Ok(engine) => Arc::new(engine),
+        Ok(preloaded) => preloaded,
         Err(StartError::NoMemoryMeter) => {
             iso4_core::log!(
                 "[iso4-v8] cannot read this process's resident memory, so the \
@@ -60,6 +60,21 @@ fn main() {
             );
             std::process::exit(1);
         }
+        Err(e) => {
+            iso4_core::log!("[iso4-v8] {e}");
+            std::process::exit(1);
+        }
+    };
+
+    // Before any thread: the file rules cover only this thread and later ones.
+    let sandbox = hardening::lock_files(&socket_path);
+
+    if let Some(node) = node {
+        node.watch();
+    }
+
+    let engine = match preloaded.start() {
+        Ok(engine) => Arc::new(engine),
         Err(e) => {
             iso4_core::log!("[iso4-v8] {e}");
             std::process::exit(1);
@@ -106,6 +121,9 @@ fn main() {
              (warm-run ceiling {warm_ceiling_mb} MB)"
         ),
     }
+
+    // Last before the first accept: the bind needs calls the filter refuses.
+    hardening::lock_syscalls(sandbox);
 
     let conns = Arc::new(session::Connections::default());
     for stream in listener.incoming() {

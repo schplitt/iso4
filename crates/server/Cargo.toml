@@ -24,5 +24,10 @@ libc = "0.2"
 # The prefix code hash, recomputed over each Precompile
 sha2 = "0.11"
 
+# OS sandbox for the child (src/hardening.rs): file rules and the syscall filter.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "=0.4.8"
+seccompiler = "=0.5.0"
+
 [dev-dependencies]
 iso4-core = { path = "../core", features = ["test-support"] }

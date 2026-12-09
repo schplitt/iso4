@@ -7,9 +7,9 @@ This is the only crate that knows the wire.
 
 1. `main.rs` parses the flags (`--socket`, `--id`, `--warm-budget-bytes`,
    `--host-reserve-bytes`, `--idle-settle-secs`, `--cores`, `--node-pid`,
-   `--key`, `--kind`),
-   opens the crash file, prints one capacity line, creates one `Engine`, and
-   accepts connections.
+   `--key`, `--kind`), opens the crash file and the `--node-pid` record, reads
+   through `Engine::preload`, locks the files, starts the `Engine`, binds,
+   prints one capacity line, locks the syscalls and accepts connections.
 2. `session.rs` runs each connection: the `Authenticate` handshake, then the
    demux loop. It is the only reader on the socket. It turns frames into
    engine requests and run messages, and the connection's `HostLink`
@@ -17,11 +17,16 @@ This is the only crate that knows the wire.
    runs never interleave.
 3. `ipc.rs` owns the frame envelope, the outbox, and the payload parsers;
    `wire.rs` owns the encoders for everything the engine sends back.
-4. `process.rs` runs the `--node-pid` watch.
+4. `process.rs` runs the `--node-pid` watch: it opens the record before the
+   file lock and starts its thread after it.
 5. `crash.rs` opens the crash file, sets core's fatal hook and installs the
    signal handlers.
 6. `oom.rs` raises this process's `oom_score_adj` at startup (Linux only),
    so a container OOM kill takes the child before Node.
+7. `hardening.rs` is the OS sandbox on Linux: Landlock file rules and the
+   core limit before any thread, the seccomp allow list on all threads
+   before the first accept (DESIGN.md 1.2). `ISO4_NO_OS_SANDBOX=1` turns it
+   off.
 
 The layout of every frame and payload is in `docs/protocol.md`. The
 TypeScript side is `packages/iso4-sandbox/src/ipc.ts`; the two must stay
@@ -90,12 +95,16 @@ Before V8 starts, the binary opens a file named `crash` in the same
 directory, emptied, for appending. When the process dies from a V8 out of
 memory, a V8 fatal error, or SIGSEGV, SIGTRAP, SIGABRT, SIGBUS or SIGILL, it
 writes one line to that file and the same line to stderr, then dies by the
-signal it was going to die by:
+signal it was going to die by. A call the seccomp filter refuses writes
+`cause=seccomp` with the call's number and the architecture, then aborts.
+With the sandbox on, a SIGSYS the filter did not send (from another process,
+or the child's own `tgkill`) writes `cause=SIGSYS` and also aborts, so that death is SIGABRT:
 
 ```
 [iso4-v8] fatal cause=oom-heap phase=oneoff run=1 msg="Reached heap limit"
 [iso4-v8] fatal cause=SIGSEGV
 [iso4-v8] fatal cause=SIGSEGV key="tenant-a"
+[iso4-v8] fatal cause=seccomp syscall=41 arch=x86_64 key="tenant-a"
 ```
 
 DESIGN.md 4.1 has the fields. One death writes one line. If the file cannot
@@ -106,6 +115,8 @@ removes the file on exit; an empty file means no recorded crash.
 
 `cargo test --manifest-path crates/Cargo.toml -p iso4-server` covers the
 handshake, frame framing, payload parsers and encoders, and the demux
-against a real engine over a socket pair. The end-to-end behavior is
+against a real engine over a socket pair. On Linux the `hardening` tests
+re-run the test binary per mode and per trapped call, and the tests in `tests/` start the
+real binary with its sandbox on. The end-to-end behavior is
 covered by the TypeScript suites in `packages/iso4-sandbox/tests`, which
 spawn this binary.

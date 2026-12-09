@@ -53,3 +53,74 @@ jobs:
 
       - name: Typecheck
         run: pnpm typecheck
+
+  # On arm64 runs the hardening and server tests with the sandbox on (Build & Test
+  # covers x64); on both, runs the suite with the release-build V8 child under strace
+  # and fails when its OS sandbox blocks a call or the suite fails (crates/server/src/hardening.rs).
+  syscalls:
+    name: Child syscalls (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+          key: syscalls-${{ matrix.arch }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Install strace
+        run: sudo apt-get update && sudo apt-get install -y strace
+
+      # Same pinned LLVM as the release build: V8's libc++ headers need it on arm64.
+      - name: Install LLVM
+        if: matrix.arch == 'arm64'
+        env:
+          LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-ARM64.tar.xz
+          LLVM_SHA256: 65ce0b329514e5643407db2d02a5bd34bf33d159055dafa82825c8385bd01993
+        run: |
+          curl -fsSL --retry 5 "$LLVM_URL" -o "$RUNNER_TEMP/llvm.tar.xz"
+          echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/llvm"
+          tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          rm "$RUNNER_TEMP/llvm.tar.xz"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      # Build & Test runs these two on x64 (pnpm test:run runs cargo test).
+      - name: Hardening tests
+        if: matrix.arch == 'arm64'
+        run: cargo test --manifest-path crates/Cargo.toml -p iso4-server --bin iso4-v8 hardening::tests
+
+      # Node watch and crash lines, on cargo's debug binary with its sandbox on.
+      - name: Server tests, sandbox on
+        if: matrix.arch == 'arm64'
+        run: cargo test --manifest-path crates/Cargo.toml -p iso4-server --test '*'
+
+      - name: Record the child's syscalls
+        run: bash scripts/check-child-syscalls.sh

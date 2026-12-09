@@ -58,25 +58,33 @@ pub fn install(socket_path: &str, key: Option<&str>) {
             path.display()
         ),
     }
+    // SAFETY: all zeros is a valid sigaction; the fields are set below.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction =
+        on_signal as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as usize;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    // No listed signal or SIGSYS nests on the writing thread: it would wait for itself.
+    block_listed(&mut action.sa_mask);
     for (i, &(sig, _)) in SIGNALS.iter().enumerate() {
-        // SAFETY: all zeros is a valid sigaction; the fields are set below.
-        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: all zeros is a valid sigaction.
         let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction =
-            on_signal as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void) as usize;
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         // SAFETY: both structs are valid for the call.
-        unsafe {
-            // No listed signal nests on the writing thread: it would wait for itself.
-            libc::sigemptyset(&raw mut action.sa_mask);
-            for &(other, _) in &SIGNALS {
-                libc::sigaddset(&raw mut action.sa_mask, other);
-            }
-            libc::sigaction(sig, &raw const action, &raw mut previous);
-        }
+        unsafe { libc::sigaction(sig, &raw const action, &raw mut previous) };
         if let Some(slot) = PREVIOUS.get(i) {
             let _ = slot.set(previous);
         }
+    }
+}
+
+/// Sets `mask` to the signals these handlers catch, plus SIGSYS.
+pub(crate) fn block_listed(mask: &mut libc::sigset_t) {
+    // SAFETY: `mask` is a valid sigset.
+    unsafe {
+        libc::sigemptyset(mask);
+        for &(sig, _) in &SIGNALS {
+            libc::sigaddset(mask, sig);
+        }
+        libc::sigaddset(mask, libc::SIGSYS);
     }
 }
 
@@ -86,7 +94,16 @@ pub(crate) fn on_fatal(info: &FatalInfo<'_>) {
         FatalCause::OomOther => "oom-other",
         FatalCause::V8Fatal => "v8-fatal",
     };
-    report(cause, Some(info));
+    report(cause, None, Some(info));
+}
+
+/// The seccomp trap's line; `None` for a SIGSYS the filter did not send.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_seccomp(syscall: Option<i32>) {
+    match syscall {
+        Some(n) => report("seccomp", Some(n), None),
+        None => report("SIGSYS", None, None),
+    }
 }
 
 extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, context: *mut c_void) {
@@ -102,7 +119,7 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, context: *mut c_
     let name = index
         .and_then(|i| SIGNALS.get(i))
         .map_or("signal", |&(_, name)| name);
-    report(name, None);
+    report(name, None, None);
     if let Some(previous) = index.and_then(|i| PREVIOUS.get(i)).and_then(OnceLock::get) {
         let handler = previous.sa_sigaction;
         if handler != libc::SIG_DFL && handler != libc::SIG_IGN {
@@ -134,21 +151,16 @@ extern "C" fn on_signal(sig: c_int, info: *mut libc::siginfo_t, context: *mut c_
 
 /// Writes the line once per process: file first, then stderr. A later caller
 /// waits up to about 100 ms for the first to finish, then returns.
-fn report(cause: &str, info: Option<&FatalInfo<'_>>) {
+fn report(cause: &str, syscall: Option<i32>, info: Option<&FatalInfo<'_>>) {
     if STATE
         .compare_exchange(FREE, WRITING, Ordering::Acquire, Ordering::Acquire)
         .is_err()
     {
-        let pause = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 1_000_000,
-        };
         for _ in 0..100 {
             if STATE.load(Ordering::Acquire) == DONE {
                 return;
             }
-            // SAFETY: a valid timespec; the remainder is not wanted.
-            unsafe { libc::nanosleep(&raw const pause, std::ptr::null_mut()) };
+            sleep_1ms();
         }
         return;
     }
@@ -158,7 +170,13 @@ fn report(cause: &str, info: Option<&FatalInfo<'_>>) {
         buf: &mut buf,
         len: 0,
     };
-    format_line(&mut line, cause, info, KEY.get().map(String::as_str));
+    format_line(
+        &mut line,
+        cause,
+        syscall,
+        info,
+        KEY.get().map(String::as_str),
+    );
     let bytes = line.buf.get(..line.len).unwrap_or(&[]);
     let fd = CRASH_FD.load(Ordering::Relaxed);
     // SAFETY: `bytes` is valid for its length; a failed write is ignored.
@@ -169,6 +187,24 @@ fn report(cause: &str, info: Option<&FatalInfo<'_>>) {
         libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len());
     }
     STATE.store(DONE, Ordering::Release);
+}
+
+/// Async-signal-safe; the syscall filter allows clock_nanosleep, not nanosleep.
+fn sleep_1ms() {
+    let pause = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    #[cfg(target_os = "linux")]
+    // SAFETY: a valid timespec; the remainder is not wanted.
+    unsafe {
+        libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &pause, std::ptr::null_mut())
+    };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: a valid timespec; the remainder is not wanted.
+    unsafe {
+        libc::nanosleep(&pause, std::ptr::null_mut())
+    };
 }
 
 /// A line on the stack: nothing in the crash path may allocate.
@@ -231,10 +267,19 @@ impl std::fmt::Write for Line<'_> {
     }
 }
 
-/// `[iso4-v8] fatal cause=… phase=… run=… prefix=… key="…" msg="…"\n`, absent
-/// values left out; a long msg is cut so the line stays within [`LINE_MAX`].
-fn format_line(line: &mut Line<'_>, cause: &str, info: Option<&FatalInfo<'_>>, key: Option<&str>) {
+/// `[iso4-v8] fatal cause=… syscall=… arch=… phase=… run=… prefix=… key="…" msg="…"\n`,
+/// absent values left out; a long msg is cut so the line stays within [`LINE_MAX`].
+fn format_line(
+    line: &mut Line<'_>,
+    cause: &str,
+    syscall: Option<i32>,
+    info: Option<&FatalInfo<'_>>,
+    key: Option<&str>,
+) {
     let _ = write!(line, "[iso4-v8] fatal cause={cause}");
+    if let Some(n) = syscall {
+        let _ = write!(line, " syscall={n} arch={}", std::env::consts::ARCH);
+    }
     if let Some(info) = info {
         if let Some(phase) = info.phase {
             let phase = match phase {
@@ -297,7 +342,7 @@ mod tests {
             buf: &mut buf,
             len: 0,
         };
-        format_line(&mut line, cause, info, key);
+        format_line(&mut line, cause, None, info, key);
         String::from_utf8(line.buf[..line.len].to_vec()).unwrap()
     }
 
@@ -387,6 +432,23 @@ mod tests {
         assert_eq!(
             keyed_text("SIGSEGV", None, Some("k")),
             "[iso4-v8] fatal cause=SIGSEGV key=\"k\"\n"
+        );
+    }
+
+    #[test]
+    fn a_seccomp_line_names_the_call_and_arch_before_the_key() {
+        let mut buf = [0u8; LINE_MAX];
+        let mut line = Line {
+            buf: &mut buf,
+            len: 0,
+        };
+        format_line(&mut line, "seccomp", Some(41), None, Some("k"));
+        assert_eq!(
+            String::from_utf8(line.buf[..line.len].to_vec()).unwrap(),
+            format!(
+                "[iso4-v8] fatal cause=seccomp syscall=41 arch={} key=\"k\"\n",
+                std::env::consts::ARCH
+            )
         );
     }
 

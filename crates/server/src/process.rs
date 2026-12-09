@@ -2,17 +2,28 @@
 
 use std::time::Duration;
 
-/// Exits this process once `pid` is gone, checked once a second.
-pub fn watch_node(pid: i32) {
-    let Some(watch) = open(pid) else {
-        return;
-    };
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
-        if watch.is_gone() {
-            exit_gone(pid);
-        }
-    });
+/// The Node host's open record. Opened before the file lock, watched after it.
+pub struct Node {
+    pid: i32,
+    watch: Watch,
+}
+
+/// Opens `pid`'s record; exits this process at once if `pid` is gone.
+pub fn open_node(pid: i32) -> Option<Node> {
+    open(pid).map(|watch| Node { pid, watch })
+}
+
+impl Node {
+    /// Exits this process once the pid is gone, checked once a second.
+    pub fn watch(self) {
+        let Node { pid, watch } = self;
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if watch.is_gone() {
+                exit_gone(pid);
+            }
+        });
+    }
 }
 
 fn exit_gone(pid: i32) -> ! {
@@ -40,7 +51,7 @@ fn gone_at_open(open_errno: Option<i32>, kill_errno: impl FnOnce() -> Option<i32
 }
 
 #[cfg(target_os = "linux")]
-use imp::open;
+use imp::{open, Watch};
 
 #[cfg(target_os = "linux")]
 mod imp {
@@ -55,7 +66,7 @@ mod imp {
             Ok(file) => return Some(Watch(file)),
             Err(e) => e,
         };
-        // Before the syscall lock, so `kill` is still allowed here.
+        // Before the file and syscall locks, so `kill` is still allowed here.
         let kill_errno = || {
             // SAFETY: signal 0 sends nothing; it only checks that the pid exists.
             match unsafe { libc::kill(pid, 0) } {

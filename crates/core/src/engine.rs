@@ -191,7 +191,7 @@ pub enum AdmissionLine {
     Bytes(u64),
 }
 
-/// Why [`Engine::start`] refused.
+/// Why [`Engine::preload`] or [`Preloaded::start`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StartError {
@@ -249,17 +249,40 @@ pub struct Engine {
     admission_line_bytes: u64,
 }
 
+/// What [`Engine::preload`] read; [`Preloaded::start`] starts the engine.
+#[derive(Debug)]
+pub struct Preloaded {
+    options: EngineOptions,
+}
+
 impl Engine {
-    /// Once per process: checks the memory meter, stores the settings, starts
-    /// V8, parks the keeper isolate, runs the blob probe and seeds the slot
-    /// allowance.
+    /// [`Engine::preload`], then [`Preloaded::start`].
     pub fn start(options: EngineOptions) -> Result<Engine, StartError> {
+        Self::preload(options)?.start()
+    }
+
+    /// Reads the RSS file, the container limit and the core count, and starts
+    /// no thread: a caller can lock the filesystem before [`Preloaded::start`].
+    pub fn preload(options: EngineOptions) -> Result<Preloaded, StartError> {
         // A budget with no readable meter would silently never be enforced
-        // (DESIGN.md §13.2.1). Checked first: it stores nothing, so a retry works.
-        let budget = options.warm_budget_bytes;
-        if budget > 0 && crate::rss::process_rss_bytes().is_none() {
+        // (DESIGN.md §13.2.1). On Linux, a successful read keeps the statm fd open.
+        let rss_readable = crate::rss::process_rss_bytes().is_some();
+        if options.warm_budget_bytes > 0 && !rss_readable {
             return Err(StartError::NoMemoryMeter);
         }
+        // Both cache what they read: a file lock after this would hide the files.
+        container::limit_info();
+        warm::cores();
+        Ok(Preloaded { options })
+    }
+}
+
+impl Preloaded {
+    /// Once per process: stores the settings, starts V8, parks the keeper
+    /// isolate, runs the blob probe and seeds the slot allowance.
+    pub fn start(self) -> Result<Engine, StartError> {
+        let options = self.options;
+        let budget = options.warm_budget_bytes;
 
         // Decided inside V8's one start, so a lazy start on another thread
         // cannot slip in between.
@@ -302,13 +325,15 @@ impl Engine {
             AdmissionLine::Off => 0,
             AdmissionLine::Bytes(n) => n,
         };
-        let mut engine = Self::new(budget, line);
+        let mut engine = Engine::new(budget, line);
         if options.admission_line == AdmissionLine::Auto {
             engine.warm = engine.warm.with_derived_line();
         }
         Ok(engine)
     }
+}
 
+impl Engine {
     /// For tests that start V8 lazily (`testing::engine`).
     pub(crate) fn new(warm_budget_bytes: u64, hard_line_bytes: u64) -> Self {
         Self {
