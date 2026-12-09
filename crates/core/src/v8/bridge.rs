@@ -2768,6 +2768,7 @@ mod tests {
             None,
             Arc::new(crate::link::NoopObserver),
             None,
+            None,
         )
         .0
         .unwrap_err();
@@ -2847,6 +2848,7 @@ mod tests {
             Some(&call),
             None,
             Arc::new(crate::link::NoopObserver),
+            None,
             None,
         )
         .0

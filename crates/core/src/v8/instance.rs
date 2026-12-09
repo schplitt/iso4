@@ -23,13 +23,13 @@ use crate::v8::runloop::{
     leave_turn, next_deadline, stream_idle_turn, CallPhaseCtx, LoopEvent, RunEntry, RunFacts,
     RunPhase, RunState, ScanOutcome,
 };
-use crate::v8::runtable::{RunCallState, LOAD_WINDOW_MS, RUN_TABLE_PTR, TIMERS_TOUCHED};
+use crate::v8::runtable::{RunCallState, LOAD_WINDOW_MS};
 use crate::v8::streams::{close_out_streams, close_run_streams, out_idle_deadline};
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
     alloc_run_token, load_now_ms, CallJob, CallOutcome, CpuBudget, FailureOutput, GraceReport,
-    GraceStatus, InstanceCore, InstanceLoad, OomRecord, OomRun, OutStreamTable, Output,
-    PendingWork, ResetCause, RoutedEvent, RunError, RunEvent, RunIo, RunTable, StreamTable,
+    GraceStatus, InstanceCore, InstanceLoad, OomRun, OutStreamTable, Output, PendingWork,
+    ResetCause, RoutedEvent, RunError, RunEvent, RunIo, RunTable, StreamTable,
 };
 
 // ── The instance loop ────────────────────────────────────────────────────────
@@ -274,17 +274,15 @@ fn peek_valid_deadline(
 }
 
 /// Re-queue deadlines for runs whose timer set changed during the last
-/// turn (see [`TIMERS_TOUCHED`]), one entry per run.
-fn drain_touched_timers(live: &[LiveRun], deadlines: &mut DeadlineHeap) {
-    TIMERS_TOUCHED.with(|v| {
-        for token in std::mem::take(&mut *v.borrow_mut()) {
-            if let Some(l) = live.iter().find(|l| l.rs.token == token) {
-                if let Some(at) = next_deadline(&l.rs) {
-                    deadlines.push(std::cmp::Reverse((at, token)));
-                }
+/// turn (see [`RunTable::timers_touched`]), one entry per run.
+fn drain_touched_timers(table: &RunTable, live: &[LiveRun], deadlines: &mut DeadlineHeap) {
+    for token in std::mem::take(&mut *table.timers_touched.borrow_mut()) {
+        if let Some(l) = live.iter().find(|l| l.rs.token == token) {
+            if let Some(at) = next_deadline(&l.rs) {
+                deadlines.push(std::cmp::Reverse((at, token)));
             }
         }
-    });
+    }
 }
 
 /// Serve every deadline at or before `cutoff`: due TIMERS fire (a real
@@ -320,7 +318,7 @@ fn sweep_expired_deadlines(
         // phase boundary.
         if earliest_timer(&live[idx].rs) == Some(at) {
             let mut l = live.swap_remove(idx);
-            note_turn_owner(&core.oom, &l.job);
+            note_turn_owner(core, &l.job);
             // The wait ended at the timer's due instant, not its late fire.
             enter_turn(&mut l.rs, at);
             let outcome = {
@@ -353,7 +351,7 @@ fn sweep_expired_deadlines(
                     }
                 }
             }
-            drain_touched_timers(live, deadlines);
+            drain_touched_timers(&core.run_table, live, deadlines);
             if tainted_now {
                 return true;
             }
@@ -364,7 +362,7 @@ fn sweep_expired_deadlines(
             let now = std::time::Instant::now();
             if let Some(d) = out_idle_deadline(&l.rs).filter(|d| *d <= now) {
                 // Stream idle allowance: a real turn (guest cancel cleanup).
-                note_turn_owner(&core.oom, &l.job);
+                note_turn_owner(core, &l.job);
                 enter_turn(&mut l.rs, d);
                 let outcome = {
                     let facts = RunFacts {
@@ -395,7 +393,7 @@ fn sweep_expired_deadlines(
                         }
                     }
                 }
-                drain_touched_timers(live, deadlines);
+                drain_touched_timers(&core.run_table, live, deadlines);
                 if tainted_now {
                     return true;
                 }
@@ -405,7 +403,7 @@ fn sweep_expired_deadlines(
             // streams.
             if grace_wall_due(&l.rs, now) {
                 // Counted grace time reaches its cap exactly here.
-                note_turn_owner(&core.oom, &l.job);
+                note_turn_owner(core, &l.job);
                 enter_turn(&mut l.rs, at);
                 match conclude_grace_wall(&mut l.rs) {
                     Some(output) => {
@@ -429,7 +427,7 @@ fn sweep_expired_deadlines(
             continue;
         }
         // Counted wall reaches its cap exactly at the boundary instant.
-        note_turn_owner(&core.oom, &l.job);
+        note_turn_owner(core, &l.job);
         enter_turn(&mut l.rs, at);
         let result = boundary_deadline(&mut l.rs);
         conclude_run(&mut core.isolate, &core.run_table, l, result, false);
@@ -540,7 +538,7 @@ pub fn serve_instance(
                 if core.reason.get().is_some() {
                     load.mark_retired();
                     // No run caused it: jobs that raced in name no culprit.
-                    LAST_CULPRIT_RUN_ID.with(|c| c.set(0));
+                    core.last_culprit_run_id = 0;
                     taint_sweep(core, &mut live, events);
                     return;
                 }
@@ -639,7 +637,7 @@ pub fn serve_instance(
                     RunEvent::Host(msg) => LoopEvent::Host(msg),
                     RunEvent::Job(_) | RunEvent::Retire => unreachable!("consumed above"),
                 };
-                note_turn_owner(&core.oom, &l.job);
+                note_turn_owner(core, &l.job);
                 // The deadline as the heap knows it; a change during this
                 // turn (settle → grace, a timer armed/fired/cleared)
                 // re-queues below. Captured before the wait is folded.
@@ -680,7 +678,7 @@ pub fn serve_instance(
                         }
                     }
                 }
-                drain_touched_timers(&live, &mut deadlines);
+                drain_touched_timers(&core.run_table, &live, &mut deadlines);
                 if tainted_now {
                     taint_sweep(core, &mut live, events);
                     return;
@@ -716,7 +714,7 @@ fn dispatch_job(
     if let Some(slot) = &job.ctl_slot {
         slot.set(core.guard.ctl()).ok();
     }
-    note_turn_owner(&core.oom, &job);
+    note_turn_owner(core, &job);
 
     // Jobs interleave. The reason cell may only be reset while nothing else
     // is in flight; when runs are live it is guaranteed clear (a set reason
@@ -755,7 +753,6 @@ fn dispatch_job(
     let out_streams_ptr: *const OutStreamTable = std::ptr::addr_of!(*entry.out_streams);
     let timers_ptr: *const RefCell<TimerTable> = std::ptr::addr_of!(*entry.timers);
     core.run_table.runs.borrow_mut().insert(token, entry);
-    RUN_TABLE_PTR.with(|c| c.set(std::ptr::addr_of!(*core.run_table)));
 
     // Guard up before anything touches the retained context.
     core.guard.set_for(
@@ -882,7 +879,7 @@ fn dispatch_job(
         }
     }
     // A start turn can touch a co-resident's timers like any other turn.
-    drain_touched_timers(live, deadlines);
+    drain_touched_timers(&core.run_table, live, deadlines);
     tainted_now
 }
 
@@ -906,8 +903,8 @@ fn taint_sweep(
     // travels via the guard's last executing turn... the loop tracks it as
     // the run it just processed. The sweep is only ever entered right after
     // that conclusion, so the culprit is simply the one run NOT in `live`.
-    // Its wire id is recorded by the caller through `LAST_CULPRIT_RUN_ID`.
-    let culprit_run_id = LAST_CULPRIT_RUN_ID.with(|c| c.get());
+    // Its wire id is recorded by the caller in `last_culprit_run_id`.
+    let culprit_run_id = core.last_culprit_run_id;
     for l in live.drain(..) {
         let f = l.rs.fail(RunError::InstanceReset {
             cause,
@@ -940,16 +937,10 @@ fn taint_sweep(
     }
 }
 
-thread_local! {
-    /// The wire run id of the turn owner most recently processed on this
-    /// thread — the culprit named in an `ERR_INSTANCE_RESET` sweep.
-    static LAST_CULPRIT_RUN_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
 /// A turn starts for `job`: record it as the sweep culprit and as the run
 /// executing in the isolate.
-pub fn note_turn_owner(oom: &OomRecord, job: &CallJob) {
+pub fn note_turn_owner(core: &mut InstanceCore, job: &CallJob) {
     let run_id = job.epilogue.map(|e| e.run_id).unwrap_or(0);
-    LAST_CULPRIT_RUN_ID.with(|c| c.set(run_id));
-    oom.set_run(OomRun::Run(run_id));
+    core.last_culprit_run_id = run_id;
+    core.oom.set_run(OomRun::Run(run_id));
 }

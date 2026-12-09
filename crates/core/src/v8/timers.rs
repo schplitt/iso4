@@ -11,10 +11,7 @@ use crate::v8::runloop::{
     capped_grace_error, finish_post_phase, finish_turn, finished, BudgetEpoch, RunFacts, RunPhase,
     RunState, ScanOutcome, TurnGuard,
 };
-use crate::v8::runtable::{
-    attributed_token_and_state, install_cped_rider, slot_table, CURRENT_RUN_TOKEN, RUN_TABLE_PTR,
-    TIMERS_TOUCHED,
-};
+use crate::v8::runtable::{attributed_token_and_state, install_cped_rider, slot_table};
 use crate::v8::RunError;
 
 /// Cap on pending timers per run (workerd's number). The entries live
@@ -102,8 +99,7 @@ pub(super) fn timer_turn(
     let scope = &mut v8::ContextScope::new(scope, context_local);
 
     crate::webtypes::advance_frozen_clock_to(scope, entry.virtual_ms);
-    CURRENT_RUN_TOKEN.with(|c| c.set(rs.token));
-    RUN_TABLE_PTR.with(|c| c.set(rs.table));
+    rs.table().current_token.set(rs.token);
     install_cped_rider(scope, rs.token);
 
     v8::tc_scope!(let scope, scope);
@@ -175,7 +171,8 @@ pub(crate) fn set_timeout_callback(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    let (token, state) = slot_table(scope).map_or((0, std::ptr::null()), |table| {
+    let table = slot_table(scope);
+    let (token, state) = table.map_or((0, std::ptr::null()), |table| {
         attributed_token_and_state(scope, table)
     });
     if state.is_null() {
@@ -244,7 +241,9 @@ pub(crate) fn set_timeout_callback(
     // tick between two same-delay calls in one turn.
     timers.order.insert((virtual_ms as u64, seq, id));
     drop(timers);
-    TIMERS_TOUCHED.with(|v| v.borrow_mut().insert(token));
+    if let Some(table) = table {
+        table.timers_touched.borrow_mut().insert(token);
+    }
     rv.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -257,7 +256,8 @@ pub(crate) fn clear_timeout_callback(
     mut rv: v8::ReturnValue,
 ) {
     rv.set_undefined();
-    let (token, state) = slot_table(scope).map_or((0, std::ptr::null()), |table| {
+    let table = slot_table(scope);
+    let (token, state) = table.map_or((0, std::ptr::null()), |table| {
         attributed_token_and_state(scope, table)
     });
     if state.is_null() {
@@ -282,7 +282,9 @@ pub(crate) fn clear_timeout_callback(
     drop(timers);
     if removed.is_some() {
         // The next deadline may have moved later; let the loop re-queue.
-        TIMERS_TOUCHED.with(|v| v.borrow_mut().insert(token));
+        if let Some(table) = table {
+            table.timers_touched.borrow_mut().insert(token);
+        }
     }
 }
 
@@ -425,7 +427,7 @@ mod tests {
             RunCallState::new(0, 0, Arc::new(NoopObserver), Addr::Run(0)),
         );
         let mut isolate = v8::Isolate::new(crate::snapshot::create_params());
-        CURRENT_RUN_TOKEN.with(|c| c.set(token));
+        table.current_token.set(token);
         {
             v8::scope!(let scope, &mut isolate);
             let context = v8::Context::new(scope, Default::default());
@@ -441,14 +443,15 @@ mod tests {
                 .run(scope)
                 .unwrap();
         }
-        CURRENT_RUN_TOKEN.with(|c| c.set(0));
+        table.current_token.set(0);
         {
             let runs = table.runs.borrow();
             let timers = runs[&token].timers.borrow();
             assert_eq!(timers.entries.len(), 0);
             assert_eq!(timers.order.len(), timers.entries.len());
         }
-        assert_eq!(TIMERS_TOUCHED.with(|v| v.borrow().len()), 1);
+        assert_eq!(table.timers_touched.borrow().len(), 1);
+        assert!(table.timers_touched.borrow().contains(&token));
         // Timer globals go before their isolate.
         table.runs.borrow_mut().clear();
         drop(isolate);
@@ -622,6 +625,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         let run1 = run_call_on_core(
@@ -674,6 +678,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up despite the refused setTimeout");
         let out = run_call_on_core(
@@ -710,6 +715,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         let out = run_call_on_core(

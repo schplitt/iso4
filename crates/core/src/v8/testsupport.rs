@@ -37,6 +37,7 @@ pub(crate) fn run_code(
         None,
         Arc::new(crate::link::NoopObserver),
         None,
+        None,
     )
     .0
 }
@@ -85,6 +86,7 @@ pub(crate) fn run_with_source_imports(
         None,
         None,
         Arc::new(crate::link::NoopObserver),
+        None,
         None,
     )
     .0
@@ -240,6 +242,7 @@ pub(crate) fn evaluate_prefix(
         imports,
         0,
         crate::v8::OomRunLabel::NONE,
+        None,
     )
     .map(|_| ())
 }
@@ -442,6 +445,7 @@ pub(crate) fn run_call(code: &str, path: &str, args: &[WireValue]) -> Result<Out
         Some(&call),
         None,
         Arc::new(crate::link::NoopObserver),
+        None,
         None,
     )
     .0

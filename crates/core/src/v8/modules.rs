@@ -328,8 +328,7 @@ pub(super) fn evaluate_prefix_module(
 // V8's module resolver callback has no user-data slot. The state lives in a
 // thread-local that is set before `instantiate_module` and cleared once both
 // `instantiate_module` and `evaluate` have returned (synthetic-module
-// evaluation steps also dip into it). Each `run_module` invocation runs on
-// one thread with one isolate, so this is safe.
+// evaluation steps also dip into it).
 
 pub(super) struct ResolverContext {
     /// Specifiers the host declared for this run, in wire-order. Source
@@ -350,6 +349,7 @@ pub(super) struct ResolverContext {
     pub(super) resolve_error: Option<RunError>,
 }
 
+// Set and taken inside one synchronous instantiate + evaluate, so per thread is enough.
 thread_local! {
     static RESOLVER_CTX: RefCell<Option<ResolverContext>> = const { RefCell::new(None) };
 }

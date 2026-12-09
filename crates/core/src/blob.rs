@@ -32,6 +32,8 @@ use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 use crate::webcodec::{self, CodecError};
 
+// Cleared on entry to serialize/deserialize and read by the caller right after, on the same
+// thread, before any other isolate's codec call; so per thread is enough.
 thread_local! {
     /// Set by a delegate when it refuses a value, then taken by the surrounding
     /// call. V8's delegate methods can only signal failure as `None`/an
@@ -188,7 +190,7 @@ pub fn serialize_value(
 /// args), through `v8::isolate::deserialize_host_value`.
 ///
 /// Only descriptors carrying this session's brand key rehydrate (the key is
-/// installed per thread from the handshake token — `webcodec`); anything else,
+/// installed per isolate from the handshake token — `webcodec`); anything else,
 /// including data that merely looks branded, passes through as plain data.
 /// The walk is guarded by a byte scan for the session key, so a payload with
 /// no stamped descriptors pays only that scan.
@@ -197,7 +199,7 @@ pub fn rehydrate_web_types<'s>(
     bytes: &[u8],
     value: v8::Local<'s, v8::Value>,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let Some(brand_key) = webcodec::thread_brand_key() else {
+    let Some(brand_key) = webcodec::brand_key(scope) else {
         return Some(value);
     };
     if !webcodec::might_contain_web_types(bytes, &brand_key) {
@@ -677,10 +679,9 @@ mod tests {
 
     #[test]
     fn descriptors_rehydrate_only_under_an_installed_session_key() {
-        // Each #[test] runs on its own thread, so the thread-local starts
-        // unset here: the first read must pass the descriptor through as
-        // plain data (fail-closed), the second — after the key is installed —
-        // must produce a real instance.
+        // A fresh isolate has no key: the first read must pass the
+        // descriptor through as plain data (fail-closed), the second — after
+        // the key is installed — must produce a real instance.
         crate::v8::init_platform();
         let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
         v8::scope!(let scope, isolate);
@@ -700,7 +701,7 @@ mod tests {
         let probe = eval(scope, "String(__rt instanceof Headers)");
         assert_eq!(probe.to_rust_string_lossy(scope), "false");
 
-        webcodec::set_thread_brand_key(key);
+        webcodec::set_brand_key(scope, key);
         let instance = deserialize_value(scope, &bytes).expect("deserialize");
         let instance = rehydrate_web_types(scope, &bytes, instance).expect("rehydrate");
         global.set(scope, name.into(), instance);

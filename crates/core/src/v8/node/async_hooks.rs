@@ -1,7 +1,7 @@
 //! `node:async_hooks`: a minimal `AsyncLocalStorage` over V8's
 //! continuation-preserved embedder data.
 
-use crate::v8::runtable::{make_rider, rider_parts, CURRENT_RUN_TOKEN};
+use crate::v8::runtable::{make_rider, rider_parts, slot_table};
 use crate::v8::RunError;
 
 // A minimal, Node-compatible `AsyncLocalStorage` (`run` + `getStore`), surfaced
@@ -98,7 +98,7 @@ pub(crate) fn async_context_set_callback(
     let current = scope.get_continuation_preserved_embedder_data();
     let token = match rider_parts(scope, current) {
         Some((token, _)) => token,
-        None => CURRENT_RUN_TOKEN.with(|c| c.get()),
+        None => slot_table(scope).map_or(0, |table| table.current_token.get()),
     };
     let frame = args.get(0);
     let rider = make_rider(scope, token, frame);

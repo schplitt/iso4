@@ -330,6 +330,7 @@ mod tests {
             None,
             Arc::clone(&recorder) as Arc<dyn Observer>,
             None,
+            None,
         )
         .0
         .unwrap();

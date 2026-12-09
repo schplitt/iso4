@@ -377,7 +377,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
         };
-        let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE)
+        let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
         core.guard.set(GuardTarget {
             budget: Arc::new(CpuBudget::new()),
@@ -606,6 +606,7 @@ mod tests {
                 None,
                 Arc::new(crate::link::NoopObserver),
                 None,
+                None,
             )
             .0;
             let _ = tx.send(result);
@@ -700,6 +701,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("spin prefix warms up");
         let call = call_spec("spin", &[]);

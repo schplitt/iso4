@@ -37,9 +37,7 @@ use crate::v8::modules::{
     ResolverContext,
 };
 use crate::v8::oom_label::{OomRecord, OomRun, OomRunLabel};
-use crate::v8::runtable::{
-    install_cped_rider, RunCallState, CURRENT_RUN_TOKEN, RUN_TABLE_PTR, TIMERS_TOUCHED,
-};
+use crate::v8::runtable::{install_cped_rider, RunCallState};
 use crate::v8::streams::{
     cancel_all_out_streams, cancel_out_stream, close_out_streams, close_run_streams,
     deliver_stream_frame, drive_out_streams, note_out_activity, note_out_credit, out_idle_deadline,
@@ -190,6 +188,7 @@ pub fn execute(
         None,
         Arc::new(crate::link::NoopObserver),
         None,
+        None,
     )
     .0
 }
@@ -212,6 +211,7 @@ pub fn execute_with_io(
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
+    brand_key: Option<String>,
 ) -> (Result<Output, FailureOutput>, u64) {
     init_platform();
     run_module(
@@ -227,6 +227,7 @@ pub fn execute_with_io(
         ctl_slot,
         observer,
         epilogue,
+        brand_key,
     )
 }
 
@@ -254,7 +255,13 @@ pub fn execute_with_prefix(
     // timeout. The call itself then gets fresh guards from dispatch to
     // settle. The warm registry keeps the core alive between calls; this
     // one-shot wrapper drops it.
-    let mut core = create_instance_core(prefix, imports, limits.hard_memory_mb, OomRunLabel::NONE)?;
+    let mut core = create_instance_core(
+        prefix,
+        imports,
+        limits.hard_memory_mb,
+        OomRunLabel::NONE,
+        None,
+    )?;
     run_call_on_core(
         &mut core,
         prefix.globals,
@@ -290,6 +297,7 @@ pub(super) fn run_module(
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
+    brand_key: Option<String>,
 ) -> (Result<Output, FailureOutput>, u64) {
     // The run clock, CPU budget, and bridge-call log live here (not inside
     // the inner function) so the final values can be stamped onto BOTH
@@ -311,6 +319,7 @@ pub(super) fn run_module(
         ctl_slot,
         observer,
         epilogue,
+        brand_key,
         start,
         Arc::clone(&cpu_budget),
         Arc::clone(&bridge_log),
@@ -352,6 +361,7 @@ fn run_module_inner(
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
+    brand_key: Option<String>,
     start: std::time::Instant,
     cpu_budget: Arc<CpuBudget>,
     bridge_log: Arc<Mutex<BridgeCallLog>>,
@@ -373,18 +383,7 @@ fn run_module_inner(
     let out_streams_ptr: *const OutStreamTable = std::ptr::addr_of!(*entry.out_streams);
     let timers_ptr: *const RefCell<TimerTable> = std::ptr::addr_of!(*entry.timers);
     run_table.runs.borrow_mut().insert(token, entry);
-    CURRENT_RUN_TOKEN.with(|c| c.set(token));
-    RUN_TABLE_PTR.with(|c| c.set(std::ptr::addr_of!(*run_table)));
-    // Clear the thread markers on every exit path — the entry dies with the
-    // table, but the thread-locals outlive this run.
-    struct TokenReset;
-    impl Drop for TokenReset {
-        fn drop(&mut self) {
-            CURRENT_RUN_TOKEN.with(|c| c.set(0));
-            RUN_TABLE_PTR.with(|c| c.set(std::ptr::null()));
-        }
-    }
-    let _token_reset = TokenReset;
+    run_table.current_token.set(token);
 
     // `reason` is created before the isolate so it can be shared with the
     // ArrayBuffer allocator (which is registered in CreateParams, before the
@@ -399,6 +398,9 @@ fn run_module_inner(
 
     let (mut isolate, alloc_state) =
         new_capped_isolate(limits.hard_memory_mb, &reason, &oom, &near_heap);
+    if let Some(key) = brand_key {
+        crate::webcodec::set_brand_key(&mut isolate, key);
+    }
 
     // ── The limit guard ──────────────────────────────────────────────────
     // The instance's watchdog registration (#145) — a one-off run IS an
@@ -485,8 +487,7 @@ fn run_module_inner(
     );
     guard.clear();
     // Failure paths return out of run_call_phase before its own stream
-    // cleanup: close here too (idempotent), so the host releases its sources
-    // and the per-thread table pointer never dangles past the Box.
+    // cleanup: close here too (idempotent), so the host releases its sources.
     close_run_streams(streams_ptr);
     close_out_streams(out_streams_ptr, "run ended");
     // A run whose early Result went out ends with RunComplete: nothing reports this.
@@ -720,6 +721,12 @@ pub(super) struct GraceState {
 }
 
 impl RunState {
+    /// The instance's run table.
+    pub(super) fn table(&self) -> &RunTable {
+        // SAFETY: `table` points at the instance-lifetime RunTable Box.
+        unsafe { &*self.table }
+    }
+
     /// Snapshot the run's console buffers for a failure result.
     pub(super) fn fail(&self, error: RunError) -> FailureOutput {
         // SAFETY: `logs` points into the run's live table entry.
@@ -934,7 +941,7 @@ fn run_call_phase(
         }
         // Deadlines are recomputed each pass; the touched-run stamps are
         // an instance-loop concern.
-        TIMERS_TOUCHED.with(|v| v.borrow_mut().clear());
+        rs.table().timers_touched.borrow_mut().clear();
         if rs.source.is_none() {
             if earliest_timer(&rs).is_some() {
                 // No socket, but timers are internal events: park to the
@@ -1213,8 +1220,7 @@ pub(super) fn stream_idle_turn(
     let scope = &mut v8::ContextScope::new(scope, context_local);
 
     crate::webtypes::advance_frozen_clock(scope);
-    CURRENT_RUN_TOKEN.with(|c| c.set(rs.token));
-    RUN_TABLE_PTR.with(|c| c.set(rs.table));
+    rs.table().current_token.set(rs.token);
     install_cped_rider(scope, rs.token);
 
     v8::tc_scope!(let scope, scope);
@@ -1240,8 +1246,7 @@ fn conn_lost_stream_turn(
     let scope = &mut v8::ContextScope::new(scope, context_local);
 
     crate::webtypes::advance_frozen_clock(scope);
-    CURRENT_RUN_TOKEN.with(|c| c.set(rs.token));
-    RUN_TABLE_PTR.with(|c| c.set(rs.table));
+    rs.table().current_token.set(rs.token);
     install_cped_rider(scope, rs.token);
 
     v8::tc_scope!(let scope, scope);
@@ -1346,8 +1351,7 @@ fn start_turn(
     // This turn executes on the run's behalf: native callbacks attribute to
     // it, and continuations created from here carry its identity even when
     // driven during a co-resident run's turn (the CPED rider).
-    CURRENT_RUN_TOKEN.with(|c| c.set(rs.token));
-    RUN_TABLE_PTR.with(|c| c.set(rs.table));
+    rs.table().current_token.set(rs.token);
     install_cped_rider(scope, rs.token);
 
     // Split the tagged defs into the bridge stubs to install (plain functions,
@@ -1439,8 +1443,7 @@ fn start_turn(
         *(*rs.pending).slot.borrow_mut() = Some(Vec::new());
     }
     // Arm the streamed-body registry for this run. The codec's rehydration
-    // walk (no context parameter) reaches it through the caller-installed
-    // RUN_TABLE_PTR + current token — the brand-key pattern.
+    // walk reaches it through the isolate's run table + current token.
     // SAFETY: `streams` points at the run entry's StreamTable Box.
     unsafe {
         *(*rs.streams).slot.borrow_mut() = Some(StreamTableState {
@@ -1623,8 +1626,7 @@ fn frame_turn(
     // observable I/O boundary: the frozen clock advances before anything of
     // it is delivered into JS (E1 ruling 7: once per turn entry).
     crate::webtypes::advance_frozen_clock(scope);
-    CURRENT_RUN_TOKEN.with(|c| c.set(rs.token));
-    RUN_TABLE_PTR.with(|c| c.set(rs.table));
+    rs.table().current_token.set(rs.token);
     install_cped_rider(scope, rs.token);
 
     v8::tc_scope!(let scope, scope);
@@ -2471,8 +2473,7 @@ pub fn run_call_on_core(
     let out_streams_ptr: *const OutStreamTable = std::ptr::addr_of!(*entry.out_streams);
     let timers_ptr: *const RefCell<TimerTable> = std::ptr::addr_of!(*entry.timers);
     core.run_table.runs.borrow_mut().insert(token, entry);
-    CURRENT_RUN_TOKEN.with(|c| c.set(token));
-    RUN_TABLE_PTR.with(|c| c.set(std::ptr::addr_of!(*core.run_table)));
+    core.run_table.current_token.set(token);
 
     // The guard target goes up BEFORE anything touches the retained context.
     // The placeholder re-arm below runs `define_own_property` — which never
@@ -2559,8 +2560,7 @@ pub fn run_call_on_core(
     // entry's Globals (resolvers, pending promises) drop here, on the owner
     // thread, between turns.
     core.run_table.runs.borrow_mut().remove(&token);
-    CURRENT_RUN_TOKEN.with(|c| c.set(0));
-    RUN_TABLE_PTR.with(|c| c.set(std::ptr::null()));
+    core.run_table.current_token.set(0);
 
     // Stamp telemetry exactly as `run_module` does for the one-off path.
     let cpu_time_ms = cpu_budget.elapsed_ms_precise();
@@ -3432,6 +3432,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("core");
         let outcome = run_call_on_core(
@@ -4078,6 +4079,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
 
@@ -4136,6 +4138,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
 
@@ -4189,6 +4192,7 @@ mod tests {
             &[],
             8,
             crate::v8::OomRunLabel::NONE,
+            None,
         );
         let Err(failure) = result else {
             panic!("prefix exceeds the cap but warmed up");
@@ -4215,6 +4219,7 @@ mod tests {
                 &[],
                 32,
                 crate::v8::OomRunLabel::NONE,
+                None,
             )
         };
         let Err(failure) = warm("globalThis.big = new Uint8Array(64 << 20)") else {
@@ -4243,6 +4248,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
 
@@ -4308,6 +4314,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
 
@@ -4459,6 +4466,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         let (io, host) = test_io();
@@ -4539,6 +4547,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         for export in ["oneGetter", "twoGetters", "errFields", "argGetter"] {
@@ -4759,6 +4768,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         ) else {
             panic!("a prefix calling import() cannot warm up");
         };
@@ -4777,6 +4787,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("prefix warms up");
         let call = call_spec("f", &[]);
@@ -4811,6 +4822,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("core");
         let outcome = run_call_on_core(
@@ -4855,6 +4867,7 @@ mod tests {
             &[],
             0,
             crate::v8::OomRunLabel::NONE,
+            None,
         )
         .expect("core");
         let outcome = run_call_on_core(
