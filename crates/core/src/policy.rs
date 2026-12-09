@@ -319,11 +319,11 @@ pub fn target_slots(prefixes: &[SlotFacts], cores: usize) -> usize {
 pub struct JoinFact {
     /// Runs currently attached (parked ones included).
     pub in_flight: usize,
-    /// Recent thread utilization, per-mille (0 = idle or parked).
+    /// Recent busy share of the instance's turns, per-mille (0 = idle or parked).
     pub util_permille: u32,
 }
 
-/// Pack: the FULLEST instance whose thread is not saturated — joins
+/// Pack: the FULLEST instance that is not saturated — joins
 /// concentrate so surplus instances drain to idle and become evictable.
 /// `None` = every instance is saturated (the caller spills over to a spawn,
 /// then to [`join_fallback`]).
