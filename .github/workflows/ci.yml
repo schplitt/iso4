@@ -112,7 +112,11 @@ jobs:
       - name: Build
         run: pnpm build
 
-      # Build & Test runs these two on x64 (pnpm test:run runs cargo test).
+      # Build & Test runs these three on x64 (pnpm test:run runs cargo test).
+      - name: Core loop tests
+        if: matrix.arch == 'arm64'
+        run: cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib v8::cores::tests
+
       - name: Hardening tests
         if: matrix.arch == 'arm64'
         run: cargo test --manifest-path crates/Cargo.toml -p iso4-server --bin iso4-v8 hardening::tests

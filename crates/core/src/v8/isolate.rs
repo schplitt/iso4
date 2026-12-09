@@ -30,6 +30,18 @@ pub(crate) fn cores_option() -> Option<std::num::NonZeroUsize> {
     CORES.get().copied()
 }
 
+/// `EngineOptions::cores`, else the machine's count. More warm instances
+/// per prefix than this can never execute in parallel.
+pub(crate) fn core_count() -> usize {
+    static MACHINE: OnceLock<usize> = OnceLock::new();
+    match cores_option() {
+        Some(n) => n.get(),
+        None => {
+            *MACHINE.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LogBuffers {
     pub(crate) stdout: Vec<String>,
@@ -296,7 +308,7 @@ pub(super) struct BudgetAllocState {
     /// `WORK_*` bits for the next [`memory_interrupt`].
     pub(super) work: AtomicU8,
     /// A [`memory_interrupt`] is queued; at most one at a time.
-    pending: AtomicBool,
+    pub(super) pending: AtomicBool,
     /// V8's `MaxAllocationSize()`; lifted while a host value's bytes are read.
     max: AtomicUsize,
     /// The last request was refused.
@@ -384,6 +396,15 @@ impl BudgetAllocState {
             .is_some_and(|h| h.request_interrupt(memory_interrupt, data));
         if !queued {
             self.pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// After a top-level `lock()`: V8 cleared the interrupt flags, so queued
+    /// work is asked for again.
+    pub(super) fn relocked(&self) {
+        self.pending.store(false, Ordering::SeqCst);
+        if self.work.load(Ordering::SeqCst) != 0 {
+            self.request(0);
         }
     }
 }
@@ -746,9 +767,9 @@ pub(super) fn install_dynamic_import(isolate: &mut v8::OwnedIsolate, reason: &Ar
 /// waits, queueing) is never counted. Compile/instantiate time is excluded
 /// by entering only right before `module.evaluate()` in the start turn.
 ///
-/// The epoch reads the executing thread's CPU clock, not the wall clock:
-/// an instance owns its thread, so wall would charge a run for time it sat
-/// descheduled behind co-resident runs. V8's background threads (GC,
+/// The epoch reads the executing thread's CPU clock, not the wall clock, so
+/// time descheduled behind other threads is not charged. An epoch opens and
+/// closes on one thread, inside one turn. V8's background threads (GC,
 /// compilation) are outside any one thread's clock, so not attributed.
 pub struct CpuBudget {
     accumulated_ns: AtomicU64,
@@ -829,7 +850,7 @@ pub(crate) fn elapsed_ms(start: std::time::Instant) -> f64 {
 /// Everything that lives as long as an isolate: the isolate itself, its
 /// context, the once-per-instance installs (console, web runtime, async
 /// context), and the evaluated prefix module. One-off runs build the same
-/// state inline per run (`run_module_inner`); warm instances retain an
+/// state per run (`OneoffRun`); warm instances retain an
 /// `InstanceCore` across calls on a dedicated owner thread.
 pub struct InstanceCore {
     // Field order is drop order: the Globals must die before the isolate.
@@ -871,7 +892,7 @@ pub struct InstanceCore {
 
 /// Build an isolate with the heap cap, budget ArrayBuffer allocator, and
 /// near-heap callback wired to `reason` — the CreateParams dance shared by
-/// `run_module_inner`-style one-off setup, warm instance creation, and
+/// one-off setup (`OneoffRun`), warm instance creation, and
 /// `prepare()` validation. `hard_memory_mb == 0` means uncapped.
 /// The caller keeps `near_heap` alive past the isolate.
 pub(super) fn new_capped_isolate(

@@ -14,7 +14,7 @@ use crate::types::{
 use crate::v8::runloop::run_module;
 use crate::v8::{
     create_instance_core, execute, init_platform, FailureOutput, Limits, Output, PrefixSpec,
-    RoutedEvent, RunError, RunEvent, RunEventSender, RunIo,
+    RoutedEvent, RunError, RunEvent, RunIo,
 };
 
 /// Run code with explicit limits. Used for limit-enforcement tests.
@@ -275,14 +275,12 @@ pub(crate) fn grace_limits() -> Limits {
 /// channel its events arrive on.
 pub(crate) struct TestHost {
     out: crossbeam_channel::Receiver<(Addr, Outbound)>,
-    events: RunEventSender,
+    events: crate::v8::OneoffSender,
 }
 
 impl TestHost {
     pub(crate) fn send(&self, msg: Inbound) {
-        self.events
-            .send(RoutedEvent::new(0, RunEvent::Host(msg)))
-            .ok();
+        self.events.send(RoutedEvent::new(0, RunEvent::Host(msg)));
     }
 
     /// The next outbound message, or `None` after `timeout` of silence.
@@ -304,7 +302,7 @@ impl TestHost {
 /// A one-off run's I/O over an in-memory link, plus the host's end of it.
 pub(crate) fn test_io() -> (RunIo, TestHost) {
     let (link, out) = crate::link::channel_link();
-    let (events_tx, events) = crossbeam_channel::unbounded();
+    let (events_tx, events) = crate::v8::oneoff_channel();
     (
         RunIo::Channel { events, link },
         TestHost {

@@ -16,3 +16,19 @@ use crate::engine::Engine;
 pub fn engine(warm_budget_bytes: u64, admission_line_bytes: u64) -> Engine {
     Engine::new(warm_budget_bytes, admission_line_bytes)
 }
+
+/// [`engine`] whose one-offs take turns on their own `threads` loop
+/// threads, refused once `max_waiting` wait for a first turn.
+pub fn engine_on_cores(
+    warm_budget_bytes: u64,
+    admission_line_bytes: u64,
+    threads: usize,
+    max_waiting: usize,
+) -> Engine {
+    init_platform();
+    Engine::with_loops(
+        warm_budget_bytes,
+        admission_line_bytes,
+        crate::v8::Loops::start(threads, max_waiting),
+    )
+}
