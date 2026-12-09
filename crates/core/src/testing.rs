@@ -29,6 +29,6 @@ pub fn engine_on_cores(
     Engine::with_loops(
         warm_budget_bytes,
         admission_line_bytes,
-        crate::v8::Loops::start(threads, max_waiting),
+        crate::v8::Loops::start(threads, max_waiting).expect("start core loops"),
     )
 }
