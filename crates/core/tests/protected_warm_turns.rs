@@ -1,9 +1,10 @@
 //! The production start order on V8's protected platform (memory protection
-//! keys on x86_64 PKU hosts): warm turns hop the loop threads without a fault.
+//! keys on x86_64 PKU hosts): warm turns hop the loop threads without a fault,
+//! and loops started from a thread made before V8 are refused there.
 
 use std::io::Write;
 use std::sync::atomic::AtomicU32;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use iso4_core::testing::testval::{to_blob, TestValue};
@@ -23,8 +24,14 @@ fn ospke() -> bool {
 
 #[test]
 fn warm_turns_run_on_protected_loops_started_after_v8() {
-    // Uncaptured, so the CI log shows whether this ran on a PKU host.
-    writeln!(std::io::stderr(), "pku: ospke={}", u8::from(ospke())).ok();
+    let (early_pkru, early_up) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let early = std::thread::spawn(move || {
+        early_pkru.send(iso4_core::testing::thread_pkru()).ok();
+        wait.recv().ok();
+        iso4_core::testing::start_loops(1, 1)
+    });
+    let early_pkru = early_up.recv().expect("early thread up");
 
     let engine = Arc::new(
         Engine::start(EngineOptions {
@@ -33,6 +40,19 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
         })
         .expect("engine start"),
     );
+    // V8 took a key iff its thread lost an access-disable bit the early one kept.
+    let v8_key = match (early_pkru, iso4_core::testing::thread_pkru()) {
+        (Some(early), Some(v8)) => early & !v8 & 0x5555_5555 != 0,
+        _ => false,
+    };
+    // Uncaptured, so the CI log shows whether this ran on a PKU host.
+    writeln!(
+        std::io::stderr(),
+        "pku: ospke={} v8_key={}",
+        u8::from(ospke()),
+        u8::from(v8_key)
+    )
+    .ok();
     let (link, host) = iso4_core::testing::channel_link();
     let caller = Caller {
         link,
@@ -96,5 +116,14 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
                 other => panic!("expected a success, got {other:?}"),
             }
         }
+    }
+
+    go.send(()).ok();
+    let early = early.join().expect("early thread");
+    if v8_key {
+        let err = early.expect_err("refused without V8's key");
+        assert!(err.contains("memory protection key"), "{err}");
+    } else {
+        assert!(early.is_ok(), "{early:?}");
     }
 }

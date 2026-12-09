@@ -41,6 +41,9 @@ mod native {
     pub(crate) fn new_platform() -> ::v8::UniqueRef<::v8::Platform> {
         ::v8::new_default_platform(0, false)
     }
+    pub(crate) fn unprotected() -> bool {
+        false
+    }
 
     // No OOM handlers either, for the same two reasons.
     pub(crate) unsafe fn set_oom_error_handler(_: &mut ::v8::Isolate, _: &crate::v8::OomRecord) {}
