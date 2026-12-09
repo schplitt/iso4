@@ -702,8 +702,8 @@ export interface SandboxOptions {
    * into an OOM kill. Runs with `memoryMb: 0` (uncapped) are refused
    * already from the budget mark — their worst case has no arithmetic.
    *
-   * `0` disables the budget entirely (nothing bounds warmth then except
-   * `dispose()`, and uncapped runs are never refused). Independent of
+   * Must be > 0. To never evict, pass a large number: a budget above the
+   * container limit works. Independent of
    * `memoryMb`: the child's RSS is measured, not derived from per-isolate caps.
    *
    * Default: 80 % of what remains of the container limit after the
@@ -713,10 +713,9 @@ export interface SandboxOptions {
    * On a host too small for that subtraction the default floors at 64 MB
    * (with a warning on stderr) rather than reaching 0 and disabling the
    * mark: memory-starved hosts get aggressive eviction, never no protection.
-   * The floor applies to the default only — an explicit `0` still opts out.
    * Explicit values are clamped to `Number.MAX_SAFE_INTEGER` bytes (above
-   * that the byte math stops being exact) and a negative value to `0`; a
-   * non-finite one throws.
+   * that the byte math stops being exact); `0`, a negative or a non-finite
+   * value throws.
    */
   memoryBudgetMb?: number
 
@@ -799,7 +798,7 @@ export interface SandboxStats {
   idleMemoryBytes: number
   /**
    * The memory mark the runtime sheds against, in bytes —
-   * `memoryBudgetMb` as the runtime received it. 0 = watermarks disabled.
+   * `memoryBudgetMb` as the runtime received it.
    * Utilization is `rssBytes / budgetBytes`.
    */
   budgetBytes: number

@@ -189,6 +189,8 @@ fn bad_flag_values_are_fatal() {
         ("--id", "x"),
         ("--id", "-1"),
         ("--kind", "warm"),
+        ("--warm-budget-bytes", "0"),
+        ("--warm-budget-bytes", "x"),
     ] {
         let out = run_to_exit(&["--socket", "/unused/sock", "--id", "1", flag, value]);
         assert_eq!(out.status.code(), Some(1), "{flag} {value}");

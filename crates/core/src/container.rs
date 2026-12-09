@@ -38,6 +38,18 @@ fn line_from(limit_bytes: u64, reserve_bytes: u64) -> u64 {
     limit_bytes.saturating_sub(reserve_bytes) / 10 * 9
 }
 
+/// The derived warm budget: 80% of (limit − reserve) in whole MB, floored at
+/// 64 MB (`true` when floored). Must equal `index.ts` `defaultMemoryBudgetMb`
+/// while the TS host computes it; both run `testdata/default-budget.txt`.
+pub(crate) fn default_budget_bytes(limit_bytes: u64, reserve_bytes: u64) -> (u64, bool) {
+    const MB: f64 = 1024.0 * 1024.0;
+    let budget_mb = ((limit_bytes as f64 / MB - reserve_bytes as f64 / MB) * 0.8).floor();
+    if budget_mb < 64.0 {
+        return (64 * 1024 * 1024, true);
+    }
+    (budget_mb as u64 * 1024 * 1024, false)
+}
+
 /// The container's memory limit and the source it was read from ("cgroup
 /// v2" → "cgroup v1" → "host total"), read once. `None` only when even the
 /// host total is unreadable.
@@ -50,6 +62,16 @@ pub fn limit_info() -> Option<(u64, &'static str)> {
 /// total is unreadable.
 pub fn limit_bytes() -> Option<u64> {
     limit_info().map(|(bytes, _)| bytes)
+}
+
+/// The limit the default budget derives from: `min(limit, host total)`, as
+/// `index.ts` `containerLimitMb`. Reads the host total; call before a file lock.
+pub(crate) fn budget_limit_bytes() -> Option<u64> {
+    min_with_total(limit_bytes(), read_host_total())
+}
+
+fn min_with_total(limit: Option<u64>, total: Option<u64>) -> Option<u64> {
+    limit.map(|l| total.map_or(l, |t| l.min(t)))
 }
 
 #[cfg(target_os = "linux")]
@@ -70,6 +92,11 @@ fn read_limit() -> Option<(u64, &'static str)> {
         }
     }
     // No container limit: the machine is the container.
+    read_host_total().map(|bytes| (bytes, "host total"))
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_total() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb: u64 = meminfo
         .lines()
@@ -78,11 +105,16 @@ fn read_limit() -> Option<(u64, &'static str)> {
         .nth(1)?
         .parse()
         .ok()?;
-    Some((kb * 1024, "host total"))
+    Some(kb * 1024)
 }
 
 #[cfg(target_os = "macos")]
 fn read_limit() -> Option<(u64, &'static str)> {
+    read_host_total().map(|bytes| (bytes, "host total"))
+}
+
+#[cfg(target_os = "macos")]
+fn read_host_total() -> Option<u64> {
     let mut size: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let name = c"hw.memsize";
@@ -95,11 +127,16 @@ fn read_limit() -> Option<(u64, &'static str)> {
             0,
         )
     };
-    (rc == 0 && size > 0).then_some((size, "host total"))
+    (rc == 0 && size > 0).then_some(size)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn read_limit() -> Option<(u64, &'static str)> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_host_total() -> Option<u64> {
     None
 }
 
@@ -143,5 +180,36 @@ mod tests {
         );
         // A reserve past the limit disables the line rather than wrapping.
         assert_eq!(line_from(gb, 2 * gb), 0);
+    }
+
+    #[test]
+    fn the_budget_limit_is_the_smaller_of_limit_and_host_total() {
+        let gb = 1024 * 1024 * 1024;
+        assert_eq!(min_with_total(Some(64 * gb), Some(16 * gb)), Some(16 * gb));
+        assert_eq!(min_with_total(Some(2 * gb), Some(16 * gb)), Some(2 * gb));
+        assert_eq!(min_with_total(Some(2 * gb), None), Some(2 * gb));
+        assert_eq!(min_with_total(None, Some(16 * gb)), None);
+    }
+
+    #[test]
+    fn the_budget_limit_never_exceeds_the_limit_or_host_total() {
+        let budget_limit = budget_limit_bytes().expect("Linux and macOS always resolve a total");
+        assert!(budget_limit <= limit_bytes().unwrap());
+        if let Some(total) = read_host_total() {
+            assert!(budget_limit <= total);
+        }
+    }
+
+    #[test]
+    fn the_default_budget_matches_the_ts_host() {
+        let table = include_str!("../testdata/default-budget.txt");
+        let rows = table
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        for row in rows {
+            let n: Vec<u64> = row.split_whitespace().map(|v| v.parse().unwrap()).collect();
+            let (bytes, floored) = default_budget_bytes(n[0], n[1] * 1024 * 1024);
+            assert_eq!((bytes / (1024 * 1024), floored), (n[2], n[3] == 1), "{row}");
+        }
     }
 }

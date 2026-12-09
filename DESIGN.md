@@ -89,8 +89,8 @@ the child, so on Linux the child locks itself down at startup
   `stat`, `readlink` or path-only opens. `Engine::preload` reads the
   container limit, opens the process RSS meter's `/proc/self/statm` fd and
   reads the core count before the lock, and starts no thread; if `statm`
-  did not read, RSS stays unread. The `--node-pid` record is opened before
-  the lock too. `Preloaded::start` then starts V8 and its threads, which
+  does not read, it refuses and the child exits (§13.2.1). The `--node-pid`
+  record is opened before the lock too. `Preloaded::start` then starts V8 and its threads, which
   inherit the rules.
 - **seccomp allow list** on all threads, installed just before the accept
   loop: the calls a recording of the test suite shows, with argument checks
@@ -2767,7 +2767,7 @@ never promises more concurrent heaps than the budget holds — with
 past the bound, runs fail with `ERR_QUEUE_FULL` instead of growing an
 unbounded queue (each waiter holds memory — overload must shed, not
 accumulate). The **memory budget** (`memoryBudgetMb` on `createSandbox`,
-passed as `--warm-budget-bytes`, `0` = disabled) is the shedding mark,
+must be > 0; passed as `--warm-budget-bytes`) is the shedding mark,
 enforced against **the runtime child's own RSS**. The Node host is not
 measured: the lines are drawn from the container limit minus
 `hostReserveMb`, the share Node is assumed to use, so metering container
@@ -2841,27 +2841,36 @@ unlimited after a default count cap caused eviction churn, and a count
 answers a question ("how many?") that memory pressure — the thing that
 actually kills the process — cannot be read from. Concurrency is bounded
 by the host pool, memory by the marks; running instances are never
-evicted. The budget default mirrors the line's base: 80 % of
+evicted. The budget default is 80 % of
 (container limit − the `hostReserveMb` host reserve, 128 MB by default),
-container-aware via
-`process.constrainedMemory()` (falling back to `os.totalmem()`, which lies
-in containers). Independent of `memoryMb`: usage is measured, not derived
+floored at 64 MB. The TS host takes the container limit as the smaller of
+`process.constrainedMemory()` (when set) and `os.totalmem()`; core does the
+same clamp on its own limit read when an embedder leaves
+`EngineOptions::warm_budget_bytes` unset (the server: no
+`--warm-budget-bytes`); a shared table test pins the formula. Core's
+admission line uses its raw limit read, so its base differs from the budget's
+only when a cgroup limit is above the machine total. The inputs can differ: core reads the cgroup mount root, Node the
+process's own cgroup, so a nested cgroup can give two numbers. The TS host
+still sends its own. Independent of `memoryMb`: usage is measured, not derived
 from per-isolate caps. One-off runs never touch the warm pools but share
 the same ledger and pressure checks; shedding never refuses them —
 transient work gives its memory back on its own — but the admission line
 gates them like any other isolate creation.
 
-**A budget that cannot be measured is refused at startup.** The mark is
+**A runtime that cannot measure its RSS is refused at startup.** The mark is
 enforced by reading the child's RSS, so an environment where that read
 fails (a container without a readable `/proc` is the realistic case) would
 leave the budget declared but never applied: nothing evicted, warm
 instances accumulating for the life of the process, and `stats()`
 reporting `rssBytes: 0, underPressure: false` throughout, which reads
 exactly like a healthy idle runtime. The runtime therefore samples once at startup and
-exits with a diagnostic if a non-zero budget has no reading behind it, so
-the deployment fails on the first `createSandbox()` rather than silently
-running without the ceiling. `memoryBudgetMb: 0` disables
-the watermarks by request and skips the check with them.
+exits with a diagnostic if there is no reading, so the deployment fails on
+the first `createSandbox()` rather than silently running without the
+ceiling. There is no opt-out: `memoryBudgetMb` must be > 0 (to never evict,
+pass a large number; a budget above the container limit works).
+`Engine::preload` makes this check for every embedder, whatever the budget,
+and refuses a budget of 0 (`StartError::NoWarmBudget`; the server refuses
+`--warm-budget-bytes 0`). The wire field stays; 0 is never sent.
 
 **Saturation and stats.** Saturated run slots always queue FIFO —
 deliberately no per-call policy knobs (fail-fast / max-wait were built and

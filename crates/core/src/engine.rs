@@ -153,8 +153,9 @@ pub struct EngineOptions {
     pub cores: Option<NonZeroUsize>,
     /// Called from a dying process on a fatal V8 error; `None` = V8 prints its own.
     pub on_fatal: Option<sandbox::FatalHook>,
-    /// The mark the warm registry sheds against (this process's RSS); 0 = off.
-    pub warm_budget_bytes: u64,
+    /// The mark the warm registry sheds against (this process's RSS). `None`
+    /// derives 80% of (container limit − host reserve), at least 64 MB; `Some(0)` is refused.
+    pub warm_budget_bytes: Option<u64>,
     /// The isolate admission line.
     pub admission_line: AdmissionLine,
     /// What the container limit owes the host before [`AdmissionLine::Auto`] is drawn.
@@ -171,7 +172,7 @@ impl Default for EngineOptions {
         Self {
             cores: None,
             on_fatal: None,
-            warm_budget_bytes: 0,
+            warm_budget_bytes: None,
             admission_line: AdmissionLine::Auto,
             host_reserve_bytes: container::DEFAULT_HOST_RESERVE_BYTES,
             idle_settle_secs: 0,
@@ -197,9 +198,11 @@ pub enum AdmissionLine {
 pub enum StartError {
     /// `start` already ran in this process, or V8 was started before it.
     AlreadyStarted,
-    /// A warm budget is set, but this process's resident memory is not
-    /// readable.
+    /// This process's resident memory is not readable, with or without a
+    /// warm budget; also when no memory total is readable to derive one.
     NoMemoryMeter,
+    /// `warm_budget_bytes` is `Some(0)`.
+    NoWarmBudget,
 }
 
 impl std::fmt::Display for StartError {
@@ -207,7 +210,10 @@ impl std::fmt::Display for StartError {
         f.write_str(match self {
             Self::AlreadyStarted => "the engine was already started in this process",
             Self::NoMemoryMeter => {
-                "this process's resident memory is not readable, so the memory budget could never be enforced"
+                "cannot read this process's resident memory (/proc/self/statm). Mount /proc."
+            }
+            Self::NoWarmBudget => {
+                "a warm budget of 0 bytes is refused; leave it unset to derive one"
             }
         })
     }
@@ -253,27 +259,52 @@ pub struct Engine {
 #[derive(Debug)]
 pub struct Preloaded {
     options: EngineOptions,
+    warm_budget_bytes: u64,
 }
 
 impl Engine {
-    /// [`Engine::preload`], then [`Preloaded::start`].
+    /// [`Engine::preload`], then [`Preloaded::start`]; fails as `preload` does.
     pub fn start(options: EngineOptions) -> Result<Engine, StartError> {
         Self::preload(options)?.start()
     }
 
-    /// Reads the RSS file, the container limit and the core count, and starts
+    /// Reads the RSS file, the container limit, the host total and the core count, and starts
     /// no thread: a caller can lock the filesystem before [`Preloaded::start`].
+    /// Fails with [`StartError::NoMemoryMeter`] without a readable RSS, whatever
+    /// the budget, and with [`StartError::NoWarmBudget`] for `Some(0)`.
     pub fn preload(options: EngineOptions) -> Result<Preloaded, StartError> {
-        // A budget with no readable meter would silently never be enforced
-        // (DESIGN.md §13.2.1). On Linux, a successful read keeps the statm fd open.
-        let rss_readable = crate::rss::process_rss_bytes().is_some();
-        if options.warm_budget_bytes > 0 && !rss_readable {
+        // No readable RSS means no memory lines (DESIGN.md §13.2.1).
+        // On Linux, a successful read keeps the statm fd open.
+        if crate::rss::process_rss_bytes().is_none() {
             return Err(StartError::NoMemoryMeter);
         }
-        // Both cache what they read: a file lock after this would hide the files.
-        container::limit_info();
+        if options.warm_budget_bytes == Some(0) {
+            return Err(StartError::NoWarmBudget);
+        }
+        // Read the core count (cached) and the limit and host total before a file lock hides them.
         warm::cores();
-        Ok(Preloaded { options })
+        let warm_budget_bytes = match (options.warm_budget_bytes, container::budget_limit_bytes()) {
+            (Some(n), _) => n,
+            // No limit and no machine total: on Linux, no readable /proc/meminfo.
+            (None, None) => return Err(StartError::NoMemoryMeter),
+            (None, Some(limit)) => {
+                let reserve = options.host_reserve_bytes;
+                let (bytes, floored) = container::default_budget_bytes(limit, reserve);
+                if floored {
+                    crate::log!(
+                        "[iso4-v8] memory limit ({} MB) leaves no room for a warm budget after \
+                         the {} MB host reserve; flooring the budget at 64 MB (expect aggressive eviction)",
+                        limit / (1024 * 1024),
+                        reserve / (1024 * 1024)
+                    );
+                }
+                bytes
+            }
+        };
+        Ok(Preloaded {
+            options,
+            warm_budget_bytes,
+        })
     }
 }
 
@@ -282,7 +313,7 @@ impl Preloaded {
     /// isolate, runs the blob probe and seeds the slot allowance.
     pub fn start(self) -> Result<Engine, StartError> {
         let options = self.options;
-        let budget = options.warm_budget_bytes;
+        let budget = self.warm_budget_bytes;
 
         // Decided inside V8's one start, so a lazy start on another thread
         // cannot slip in between.
@@ -868,6 +899,35 @@ mod tests {
     #[test]
     fn the_keeper_isolate_is_on_by_default() {
         assert!(EngineOptions::default().keep_read_only_heap);
+    }
+
+    #[test]
+    fn a_zero_budget_is_refused_before_anything_starts() {
+        let options = EngineOptions {
+            warm_budget_bytes: Some(0),
+            ..EngineOptions::default()
+        };
+        assert_eq!(
+            Engine::preload(options).err(),
+            Some(StartError::NoWarmBudget)
+        );
+    }
+
+    #[test]
+    fn an_unset_budget_is_derived_from_the_limit() {
+        let preloaded = Engine::preload(EngineOptions::default()).expect("preload");
+        let (limit, _) = container::limit_info().expect("a readable limit");
+        let reserve = EngineOptions::default().host_reserve_bytes;
+        let derived = container::default_budget_bytes(limit, reserve).0;
+        assert_eq!(preloaded.warm_budget_bytes, derived);
+    }
+
+    #[test]
+    fn no_memory_meter_names_the_file_and_the_fix() {
+        assert_eq!(
+            StartError::NoMemoryMeter.to_string(),
+            "cannot read this process's resident memory (/proc/self/statm). Mount /proc."
+        );
     }
 
     #[test]

@@ -61,7 +61,9 @@ can read; access control is that directory, not a token.
 - `--socket <path>` (required): where to listen.
 - `--id <u64>` (required): this child's id, reported on every `Hello`.
 - `--warm-budget-bytes`, `--host-reserve-bytes`, `--idle-settle-secs`: the
-  memory budget, the Node host's reserve, and the idle settle delay.
+  memory budget, the Node host's reserve, and the idle settle delay. A budget
+  must be at least 1 (0 is fatal); absent, the engine derives one from the
+  container limit (80% of limit minus reserve, at least 64 MB).
 - `--cores <n>` (n >= 1): use n in place of the machine's core count for the
   V8 worker pool (n - 1 threads, at least 1, at most 16), the per-prefix
   instance ceiling, and the cold-start slot allowance. Absent: the machine's

@@ -328,8 +328,7 @@ pub struct WarmRegistry {
     inner: Mutex<RegistryInner>,
     /// The warm budget in bytes (`--warm-budget-bytes`), the shedding mark.
     /// 0 disables the watermarks — nothing bounds warmth then except
-    /// `dispose()`; the host's default budget makes that an explicit
-    /// opt-out, not a default.
+    /// `dispose()`; the TS host never sends 0.
     warm_budget_bytes: u64,
     /// The hard admission line in bytes (90% of container limit − host
     /// reserve, `container::admission_line_bytes()`, or set by the
