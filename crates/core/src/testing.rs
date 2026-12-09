@@ -7,13 +7,26 @@ pub use crate::policy::{pick_victim, watermark_action, PassOutcome, PressureFact
 pub use crate::snapshot::{boot_context, create_params};
 #[path = "testval.rs"]
 pub mod testval;
-/// The default lazy V8 start; `Engine::start` refuses after it.
-pub use crate::v8::init_platform;
+/// Set by this side door's engines: V8 then starts unprotected, since test
+/// threads made before V8 lack its memory protection key (x86_64 PKU).
+pub(crate) static UNPROTECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The default lazy V8 start, unprotected; `Engine::start` refuses after it.
+pub fn init_platform() {
+    unprotect();
+    crate::v8::init_platform();
+}
+
+fn unprotect() {
+    UNPROTECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 use crate::engine::Engine;
 
 /// An engine without `Engine::start`: V8 starts lazily via [`init_platform`].
 pub fn engine(warm_budget_bytes: u64, admission_line_bytes: u64) -> Engine {
+    unprotect();
     Engine::new(warm_budget_bytes, admission_line_bytes)
 }
 

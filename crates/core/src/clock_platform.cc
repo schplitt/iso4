@@ -23,6 +23,9 @@ namespace {
 // (`webtypes::FrozenClock`): rusty_v8 slot 0 behind its one internal slot.
 constexpr uint32_t kFrozenClockSlot = 1;
 
+// `kUnprotected`: no thread-isolated allocator, so no memory protection key,
+// as in rusty_v8's unprotected platform. Test builds only.
+template <bool kUnprotected>
 class FrozenClockPlatform final : public v8::platform::DefaultPlatform {
  public:
   explicit FrozenClockPlatform(int thread_pool_size)
@@ -39,14 +42,22 @@ class FrozenClockPlatform final : public v8::platform::DefaultPlatform {
     }
     return DefaultPlatform::CurrentClockTimeMillis();
   }
+
+  v8::ThreadIsolatedAllocator* GetThreadIsolatedAllocator() override {
+    if constexpr (kUnprotected) return nullptr;
+    return DefaultPlatform::GetThreadIsolatedAllocator();
+  }
 };
 
 }  // namespace
 
 // Same pool sizing as v8::platform::NewDefaultPlatform (0 = cores - 1, 1..16).
-extern "C" v8::Platform* iso4_new_frozen_clock_platform(int thread_pool_size) {
+extern "C" v8::Platform* iso4_new_frozen_clock_platform(int thread_pool_size,
+                                                        bool unprotected) {
   if (thread_pool_size < 1) {
     thread_pool_size = static_cast<int>(std::thread::hardware_concurrency()) - 1;
   }
-  return new FrozenClockPlatform(std::max(std::min(thread_pool_size, 16), 1));
+  const int pool = std::max(std::min(thread_pool_size, 16), 1);
+  if (unprotected) return new FrozenClockPlatform<true>(pool);
+  return new FrozenClockPlatform<false>(pool);
 }

@@ -4,7 +4,10 @@
 pub(crate) static SNAPSHOT_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/snapshot.bin"));
 
 extern "C" {
-    fn iso4_new_frozen_clock_platform(thread_pool_size: std::ffi::c_int) -> *mut ::v8::Platform;
+    fn iso4_new_frozen_clock_platform(
+        thread_pool_size: std::ffi::c_int,
+        unprotected: bool,
+    ) -> *mut ::v8::Platform;
     fn iso4_set_oom_error_handler(
         isolate: ::v8::UnsafeRawIsolatePtr,
         callback: unsafe extern "C" fn(
@@ -15,6 +18,7 @@ extern "C" {
         data: *mut std::ffi::c_void,
     );
     fn iso4_set_fatal_memory_error_callback(callback: ::v8::OomErrorCallback);
+    fn iso4_request_code_install(isolate: ::v8::UnsafeRawIsolatePtr);
     fn iso4_new_budget_allocator(
         handle: *const std::ffi::c_void,
         vtable: *const ::v8::RustAllocatorVtable<std::ffi::c_void>,
@@ -49,8 +53,15 @@ pub(crate) fn new_platform() -> ::v8::UniqueRef<::v8::Platform> {
         None => 0,
         Some(n) => (n.get() - 1).clamp(1, 16) as std::ffi::c_int,
     };
+    // Unit tests run isolates on threads made before V8 started, which lack
+    // its memory protection key (x86_64 PKU), as in Deno's test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    let unprotected =
+        cfg!(test) || crate::testing::UNPROTECTED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(test, feature = "test-support")))]
+    let unprotected = false;
     // SAFETY: a fresh heap-allocated platform the caller now owns.
-    unsafe { ::v8::UniquePtr::from_raw(iso4_new_frozen_clock_platform(pool)) }.unwrap()
+    unsafe { ::v8::UniquePtr::from_raw(iso4_new_frozen_clock_platform(pool, unprotected)) }.unwrap()
 }
 
 /// Registers the fatal OOM handler with `record` as its data
@@ -84,4 +95,11 @@ pub(crate) fn set_fatal_callbacks() {
     // SAFETY: stores a function pointer in a V8 global.
     unsafe { iso4_set_fatal_memory_error_callback(crate::v8::fatal_memory_error_cb) }
     ::v8::V8::set_fatal_error_handler(crate::v8::v8_fatal_error_cb);
+}
+
+/// After a top-level lock: re-requests V8's background code installs, which the
+/// lock clears (`code_install.cc`). `build.rs` defines a no-op.
+pub(crate) fn request_code_install(isolate: &mut ::v8::Isolate) {
+    // SAFETY: a live isolate, locked by the caller.
+    unsafe { iso4_request_code_install(isolate.as_raw_isolate_ptr()) }
 }
