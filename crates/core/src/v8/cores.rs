@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::v8::instance::WarmBody;
-use crate::v8::runloop::{OneoffRun, RoutedEvent, RunEvent, Step};
+use crate::v8::runloop::{end_error, OneoffRun, RoutedEvent, RunEvent, Step};
+use crate::v8::{CallJob, RunError};
 
 /// One-offs and new warm instances that may wait for their first turn
 /// before new ones are refused with `ERR_CAPACITY_CPU`.
@@ -33,6 +34,8 @@ pub struct Loops {
     max_waiting: usize,
     /// An isolate was disposed and the memory not yet trimmed.
     trim_pending: AtomicBool,
+    /// Set under `state`: the threads return.
+    stop: AtomicBool,
     #[cfg(test)]
     trims: AtomicUsize,
 }
@@ -76,10 +79,17 @@ pub struct Ticket {
 impl Ticket {
     /// Queue the run for its first turn; it keeps the place until a loop
     /// takes it.
-    pub fn submit(mut self, run: OneoffRun) {
+    pub fn submit(mut self, mut run: OneoffRun) {
         let loops = self.loops.take().expect("a ticket is submitted once");
         run.wake_on(&loops);
         let mut st = loops.lock();
+        // Under the lock: a later abort finds the run queued.
+        if let Some(error) = run.ending() {
+            st.waiting -= 1;
+            drop(st);
+            run.answer(error);
+            return;
+        }
         st.fresh.push_back((Ready::Oneoff(Box::new(run)), true));
         loops.ready.notify_one();
     }
@@ -91,7 +101,7 @@ impl Ticket {
         let (tx, rx) = crossbeam_channel::unbounded();
         let events = WarmEvents {
             rx,
-            head: RefCell::new(None),
+            head: RefCell::new(VecDeque::new()),
         };
         let unit = Arc::new(WarmUnit {
             id: crate::v8::alloc_run_token(),
@@ -102,6 +112,7 @@ impl Ticket {
             place: Mutex::new(Some(self)),
             body: Mutex::new(Some(body(events))),
             closed: OnceLock::new(),
+            sweep: AtomicBool::new(false),
         });
         RunEventSender {
             tx,
@@ -123,20 +134,29 @@ impl Drop for Ticket {
     }
 }
 
-/// The process's loops: `cores` threads, started once after V8.
-pub fn global() -> Arc<Loops> {
+/// The process's loops: `cores` threads, started once after V8. `Err` when
+/// a thread could not be spawned; the next call tries again.
+pub fn global() -> Result<Arc<Loops>, String> {
     static LOOPS: OnceLock<Arc<Loops>> = OnceLock::new();
-    Arc::clone(LOOPS.get_or_init(|| {
-        crate::v8::init_platform();
-        Loops::start(crate::v8::core_count(), MAX_WAITING)
-    }))
+    static STARTING: Mutex<()> = Mutex::new(());
+    if let Some(loops) = LOOPS.get() {
+        return Ok(Arc::clone(loops));
+    }
+    let _starting = STARTING.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(loops) = LOOPS.get() {
+        return Ok(Arc::clone(loops));
+    }
+    crate::v8::init_platform();
+    let loops = Loops::start(crate::v8::core_count(), MAX_WAITING)?;
+    Ok(Arc::clone(LOOPS.get_or_init(|| loops)))
 }
 
 impl Loops {
     /// Start `threads` loop threads and the timer thread. V8 must be
     /// initialized first: a thread that locks an isolate must be created
-    /// after `V8::initialize`.
-    pub fn start(threads: usize, max_waiting: usize) -> Arc<Self> {
+    /// after `V8::initialize`. On a failed spawn, threads already started
+    /// return.
+    pub fn start(threads: usize, max_waiting: usize) -> Result<Arc<Self>, String> {
         let loops = Arc::new(Self {
             state: Mutex::new(State {
                 returning: VecDeque::new(),
@@ -150,22 +170,38 @@ impl Loops {
             timer: Condvar::new(),
             max_waiting,
             trim_pending: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
             #[cfg(test)]
             trims: AtomicUsize::new(0),
         });
         for i in 0..threads.max(1) {
             let me = Arc::clone(&loops);
-            std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name(format!("iso4-core-{i}"))
                 .spawn(move || me.serve())
-                .expect("spawn core loop thread");
+            {
+                loops.stop();
+                return Err(format!("could not spawn a core loop thread: {e}"));
+            }
         }
         let me = Arc::clone(&loops);
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("iso4-core-timer".to_string())
             .spawn(move || me.time())
-            .expect("spawn core timer thread");
-        loops
+        {
+            loops.stop();
+            return Err(format!("could not spawn the core timer thread: {e}"));
+        }
+        Ok(loops)
+    }
+
+    /// Make every thread of loops that never served return.
+    fn stop(&self) {
+        let st = self.lock();
+        self.stop.store(true, Ordering::SeqCst);
+        drop(st);
+        self.ready.notify_all();
+        self.timer.notify_all();
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -195,8 +231,65 @@ impl Loops {
         }
     }
 
-    fn park(&self, run: Box<OneoffRun>, at: Option<Instant>) {
+    /// A Terminate or a lost connection for `token`: a queued or parked run
+    /// leaves its queue and is answered now, without a core; a run in a turn
+    /// is answered when it parks.
+    fn end_run(&self, token: u64) {
+        let (mut run, error) = {
+            let mut st = self.lock();
+            let st = &mut *st;
+            if let Some(p) = st.parked.get_mut(&token) {
+                let Some(error) = p.run.ending() else {
+                    // Grace: the abort is a turn.
+                    let p = st.parked.remove(&token).expect("found above");
+                    st.returning.push_back(Ready::Oneoff(p.run));
+                    self.ready.notify_one();
+                    return;
+                };
+                (st.parked.remove(&token).expect("found above").run, error)
+            } else if let Some((i, error)) = st.fresh.iter_mut().enumerate().find_map(|(i, e)| {
+                oneoff_of(&mut e.0, token).and_then(|run| run.ending().map(|error| (i, error)))
+            }) {
+                let (ready, held) = st.fresh.remove(i).expect("found above");
+                if held {
+                    st.waiting -= 1;
+                }
+                let Ready::Oneoff(run) = ready else {
+                    unreachable!("found as a one-off")
+                };
+                (run, error)
+            } else if let Some((i, error)) =
+                st.returning.iter_mut().enumerate().find_map(|(i, e)| {
+                    oneoff_of(e, token).and_then(|run| run.ending().map(|error| (i, error)))
+                })
+            {
+                let Some(Ready::Oneoff(run)) = st.returning.remove(i) else {
+                    unreachable!("found as a one-off")
+                };
+                (run, error)
+            } else {
+                return;
+            }
+        };
+        // Outside the lock: the answer goes out on the run's link.
+        if run.answer(error) {
+            let mut st = self.lock();
+            st.returning.push_back(Ready::Oneoff(run));
+            self.ready.notify_one();
+        }
+    }
+
+    fn park(&self, mut run: Box<OneoffRun>, at: Option<Instant>) {
         let mut st = self.lock();
+        // Under the lock: a later abort finds the run parked.
+        if let Some(error) = run.ending() {
+            drop(st);
+            if run.answer(error) {
+                // On a loop thread already: tear it down here.
+                run.turn();
+            }
+            return;
+        }
         // Under the lock: a send or close after this check finds the run parked.
         if run.has_news() || at.is_some_and(|at| at <= Instant::now()) {
             st.returning.push_back(Ready::Oneoff(run));
@@ -267,6 +360,9 @@ impl Loops {
             let ready = {
                 let mut st = self.lock();
                 loop {
+                    if self.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if let Some(ready) = st.returning.pop_front() {
                         break Some(ready);
                     }
@@ -311,13 +407,28 @@ impl Loops {
         unit.state.store(RUNNING, Ordering::SeqCst);
         let mut slot = unit.body.lock().unwrap_or_else(|p| p.into_inner());
         let body = slot.as_mut().expect("a queued unit has its body");
+        // A send that found the body in use left its sweep to this turn.
+        if unit.sweep.swap(false, Ordering::SeqCst) {
+            body.sweep_ended();
+        }
         let step = body.turn();
+        // A send that found the body in this turn left its sweep: answer
+        // now, before a Done drops the jobs it ends.
+        if unit.sweep.swap(false, Ordering::SeqCst) {
+            body.sweep_ended();
+        }
         if body.take_disposal() {
             self.trim_pending.store(true, Ordering::SeqCst);
         }
         let at = match step {
             Step::Done => {
-                let body = slot.take();
+                let mut body = slot.take();
+                // A sweep left since the last swap; a later one falls to the drop (Internal).
+                if unit.sweep.swap(false, Ordering::SeqCst) {
+                    if let Some(body) = body.as_mut() {
+                        body.sweep_ended();
+                    }
+                }
                 unit.state.store(DONE, Ordering::SeqCst);
                 drop(slot);
                 let had_isolate = body.as_ref().is_some_and(WarmBody::had_isolate);
@@ -396,6 +507,9 @@ impl Loops {
     fn time(self: Arc<Self>) {
         let mut st = self.lock();
         loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return;
+            }
             let now = Instant::now();
             // Dropped once the lock is released: one may be the last reference.
             let mut not_queued = Vec::new();
@@ -435,6 +549,14 @@ impl Loops {
                 None => self.timer.wait(st).unwrap_or_else(|p| p.into_inner()),
             };
         }
+    }
+}
+
+/// The one-off run `token` in a queue entry.
+fn oneoff_of(ready: &mut Ready, token: u64) -> Option<&mut OneoffRun> {
+    match ready {
+        Ready::Oneoff(run) if run.token() == token => Some(run),
+        _ => None,
     }
 }
 
@@ -483,6 +605,9 @@ struct WarmUnit {
     body: Mutex<Option<WarmBody>>,
     /// Set when the last sender went.
     closed: OnceLock<()>,
+    /// A Terminate or a lost connection came: a job it ends may still wait
+    /// in the channel.
+    sweep: AtomicBool,
 }
 
 impl WarmUnit {
@@ -542,28 +667,50 @@ impl RunEventSender {
         event: RoutedEvent,
     ) -> Result<(), crossbeam_channel::SendError<RoutedEvent>> {
         let returning = !matches!(event.event, RunEvent::Job(_));
+        let ends = end_error(&event.event).is_some();
         self.tx.send(event)?;
-        self.close.0.wake(returning);
+        let unit = &self.close.0;
+        if ends {
+            unit.sweep.store(true, Ordering::SeqCst);
+            // Not in a turn: answer a job it ends now; else the next turn does.
+            if let Ok(mut slot) = unit.body.try_lock() {
+                if unit.sweep.swap(false, Ordering::SeqCst) {
+                    if let Some(body) = slot.as_mut() {
+                        body.sweep_ended();
+                    }
+                }
+            }
+        }
+        unit.wake(returning);
         Ok(())
     }
 
-    /// No message waits.
+    /// No message waits, in the channel or taken out early.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.tx.is_empty()
+        // Held, no turn moves a message between the channel and the head.
+        let slot = self.close.0.body.lock().unwrap_or_else(|p| p.into_inner());
+        self.tx.is_empty() && slot.as_ref().is_none_or(WarmBody::taken_none)
     }
 }
 
 /// A warm instance's end of its channel.
 pub struct WarmEvents {
     rx: crossbeam_channel::Receiver<RoutedEvent>,
-    /// The next message, taken early to class the unit's next turn.
-    head: RefCell<Option<RoutedEvent>>,
+    /// Messages taken early, in order: to class the unit's next turn, or by
+    /// a sweep.
+    head: RefCell<VecDeque<RoutedEvent>>,
 }
 
 impl WarmEvents {
+    /// No message was taken out early.
+    #[cfg(test)]
+    pub(super) fn head_is_empty(&self) -> bool {
+        self.head.borrow().is_empty()
+    }
+
     pub(super) fn try_recv(&self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
-        match self.head.borrow_mut().take() {
+        match self.head.borrow_mut().pop_front() {
             Some(routed) => Ok(routed),
             None => self.rx.try_recv(),
         }
@@ -572,10 +719,89 @@ impl WarmEvents {
     /// Whether the next message is a job; `None` when none waits.
     pub(super) fn next_is_job(&self) -> Option<bool> {
         let mut head = self.head.borrow_mut();
-        if head.is_none() {
-            *head = self.rx.try_recv().ok();
+        if head.is_empty() {
+            head.extend(self.rx.try_recv().ok());
         }
-        head.as_ref().map(|r| matches!(r.event, RunEvent::Job(_)))
+        head.front().map(|r| matches!(r.event, RunEvent::Job(_)))
+    }
+
+    /// For each Terminate or lost connection waiting for a run `live` accepts:
+    /// drop that run's earlier messages, keep the end message, and return
+    /// it with its error, its arrival and the first earlier message's.
+    pub(super) fn take_before_end(
+        &self,
+        live: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, RunError, Instant, Option<Instant>)> {
+        let mut head = self.head.borrow_mut();
+        head.extend(self.rx.try_iter());
+        let mut ended = Vec::new();
+        let mut tokens = HashSet::new();
+        let mut firsts = HashMap::new();
+        for routed in head.iter() {
+            match end_error(&routed.event) {
+                Some(error) => {
+                    if !tokens.contains(&routed.token) && live(routed.token) {
+                        tokens.insert(routed.token);
+                        let first = firsts.get(&routed.token).copied();
+                        ended.push((routed.token, error, routed.at, first));
+                    }
+                }
+                None => {
+                    firsts.entry(routed.token).or_insert(routed.at);
+                }
+            }
+        }
+        if !ended.is_empty() {
+            let mut reached = HashSet::new();
+            head.retain(|routed| {
+                if !tokens.contains(&routed.token) || reached.contains(&routed.token) {
+                    return true;
+                }
+                let end = end_error(&routed.event).is_some();
+                if end {
+                    reached.insert(routed.token);
+                }
+                end
+            });
+        }
+        ended
+    }
+
+    /// Take out every waiting job a later Terminate or lost connection
+    /// ends, with that message and its error.
+    pub(super) fn take_ended(&self) -> Vec<(Box<CallJob>, RunError)> {
+        let mut head = self.head.borrow_mut();
+        head.extend(self.rx.try_iter());
+        let mut queued = HashSet::new();
+        let mut ended = HashMap::new();
+        for routed in head.iter() {
+            if matches!(routed.event, RunEvent::Job(_)) {
+                queued.insert(routed.token);
+            } else if queued.contains(&routed.token) {
+                if let Some(error) = end_error(&routed.event) {
+                    ended.entry(routed.token).or_insert(error);
+                }
+            }
+        }
+        if ended.is_empty() {
+            return Vec::new();
+        }
+        let mut jobs = Vec::new();
+        let mut kept = VecDeque::with_capacity(head.len());
+        for routed in head.drain(..) {
+            match routed.event {
+                RunEvent::Job(job) if ended.contains_key(&routed.token) => {
+                    jobs.push((job, routed.token));
+                }
+                // The job's other messages go with it.
+                RunEvent::Host(_) if ended.contains_key(&routed.token) => {}
+                event => kept.push_back(RoutedEvent { event, ..routed }),
+            }
+        }
+        *head = kept;
+        jobs.into_iter()
+            .map(|(job, token)| (job, ended.remove(&token).expect("collected above")))
+            .collect()
     }
 }
 
@@ -587,6 +813,8 @@ struct WakeCell {
     target: OnceLock<(Weak<Loops>, u64)>,
     /// When the last sender went.
     closed_at: OnceLock<Instant>,
+    /// A Terminate or a lost connection was sent.
+    ended: AtomicBool,
 }
 
 impl WakeCell {
@@ -594,6 +822,14 @@ impl WakeCell {
         if let Some((loops, token)) = self.target.get() {
             if let Some(loops) = loops.upgrade() {
                 loops.wake(*token);
+            }
+        }
+    }
+
+    fn end(&self) {
+        if let Some((loops, token)) = self.target.get() {
+            if let Some(loops) = loops.upgrade() {
+                loops.end_run(*token);
             }
         }
     }
@@ -620,8 +856,14 @@ pub struct OneoffSender {
 
 impl OneoffSender {
     pub fn send(&self, event: RoutedEvent) {
+        let ends = end_error(&event.event).is_some();
         if self.tx.send(event).is_ok() {
-            self.close.0.wake();
+            if ends {
+                self.close.0.ended.store(true, Ordering::SeqCst);
+                self.close.0.end();
+            } else {
+                self.close.0.wake();
+            }
         }
     }
 }
@@ -637,6 +879,11 @@ impl OneoffReceiver {
     /// An event is queued or every sender is gone.
     pub(super) fn has_news(&self) -> bool {
         !self.rx.is_empty() || self.cell.closed_at.get().is_some()
+    }
+
+    /// A Terminate or a lost connection was sent on the channel.
+    pub(super) fn ended(&self) -> bool {
+        self.cell.ended.load(Ordering::SeqCst)
     }
 
     /// When the last sender went, if it has.
@@ -673,7 +920,9 @@ mod tests {
     use crate::testval::TestValue as WireValue;
     use crate::types::{HostGlobalDef, TerminateMode};
     use crate::v8::testsupport::{bridge_resp_ok, get_default, test_io, TestHost};
-    use crate::v8::{init_platform, FailureOutput, Limits, OneoffRun, Output, RunError, RunIo};
+    use crate::v8::{
+        init_platform, FailureOutput, GraceStatus, Limits, OneoffRun, Output, RunError, RunIo,
+    };
 
     type Ended = (Result<Output, FailureOutput>, Option<u64>, Instant);
 
@@ -681,7 +930,7 @@ mod tests {
 
     fn loops(threads: usize, max_waiting: usize) -> Arc<Loops> {
         init_platform();
-        Loops::start(threads, max_waiting)
+        Loops::start(threads, max_waiting).expect("start core loops")
     }
 
     fn limits(cpu_time_ms: u32) -> Limits {
@@ -720,8 +969,9 @@ mod tests {
             Arc::new(NoopObserver),
             None,
             None,
-            Box::new(move |result, memory| {
+            Box::new(move |result, memory, _| {
                 tx.send((result, memory, Instant::now())).ok();
+                None
             }),
         ));
         rx
@@ -872,6 +1122,114 @@ mod tests {
     }
 
     #[test]
+    fn a_timer_due_after_the_wall_boundary_does_not_fire_after_a_core_wait() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 200;
+        let (run, host) = submit_io(
+            &loops,
+            "await new Promise(r => setTimeout(() => { myTool('fired'); r(); }, 300)); \
+             export default 1",
+            l,
+        );
+        let hog = start_hog(&loops, 450);
+        expect_cpu_kill(&hog);
+        let failure = run.recv_timeout(WAIT).unwrap().0.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 200.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+        assert!(
+            host.recv_timeout(Duration::from_millis(50)).is_none(),
+            "the timer fired past the wall"
+        );
+    }
+
+    #[test]
+    fn a_wall_boundary_inside_a_core_wait_ends_the_run_before_a_later_timer() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (run, host) = submit_io(
+            &loops,
+            "await new Promise(r => { setTimeout(() => {}, 10); \
+             setTimeout(() => { myTool('late'); r(); }, 300); }); export default 1",
+            l,
+        );
+        let hog = start_hog(&loops, 450);
+        expect_cpu_kill(&hog);
+        let failure = run.recv_timeout(WAIT).unwrap().0.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 100.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+        assert!(
+            host.recv_timeout(Duration::from_millis(50)).is_none(),
+            "the later timer fired past the wall"
+        );
+    }
+
+    #[test]
+    fn a_wall_boundary_inside_a_core_wait_ends_the_run_before_a_later_reply() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (run, host) = submit_io(
+            &loops,
+            "setTimeout(() => {}, 10); export default await myTool()",
+            l,
+        );
+        let id = call_id(&host);
+        let hog = start_hog(&loops, 450);
+        std::thread::sleep(Duration::from_millis(300));
+        host.send(bridge_resp_ok(id, &WireValue::Number(1.0)));
+        expect_cpu_kill(&hog);
+        let failure = run.recv_timeout(WAIT).unwrap().0.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 100.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+    }
+
+    #[test]
+    fn wall_counts_every_timer_after_a_core_wait() {
+        let loops = loops(1, MAX_WAITING);
+        let (run, _host) = submit_io(
+            &loops,
+            "await new Promise(r => { setTimeout(() => {}, 10); setTimeout(r, 150); }); \
+             export default 1",
+            limits(5_000),
+        );
+        let hog = start_hog(&loops, 450);
+        expect_cpu_kill(&hog);
+        let out = ok(run.recv_timeout(WAIT).unwrap());
+        assert!(
+            (140.0..300.0).contains(&out.wall_time_ms),
+            "wall {} ms, duration {} ms",
+            out.wall_time_ms,
+            out.duration_ms
+        );
+    }
+
+    #[test]
     fn an_abort_while_queued_for_a_first_turn_ends_the_run_before_it_starts() {
         let loops = loops(1, MAX_WAITING);
         let hog = start_hog(&loops, 400);
@@ -879,8 +1237,9 @@ mod tests {
         host.send(Inbound::Terminate {
             mode: TerminateMode::Soft,
         });
-        expect_cpu_kill(&hog);
-        let (result, memory, _) = queued.recv_timeout(WAIT).unwrap();
+        let hog_end = expect_cpu_kill(&hog);
+        let (result, memory, at) = queued.recv_timeout(WAIT).unwrap();
+        assert!(at < hog_end, "the abort waited for a core");
         let failure = result.unwrap_err();
         assert!(
             matches!(failure.error, RunError::Aborted),
@@ -892,24 +1251,49 @@ mod tests {
         assert!(host.recv_timeout(Duration::ZERO).is_none(), "the body ran");
     }
 
+    // Departs from 0.x `cpu_permit_abort_while_waiting_for_a_permit_lands_once_it_gets_one`.
     #[test]
-    fn an_abort_while_parked_lands_once_the_run_gets_a_core() {
-        let loops = loops(1, MAX_WAITING);
-        let (parked, host) = submit_io(&loops, "export default await myTool()", limits(5_000));
-        call_id(&host);
+    fn an_abort_while_parked_is_answered_without_a_core() {
+        for hard in [false, true] {
+            let loops = loops(1, MAX_WAITING);
+            let (parked, host) = submit_io(&loops, "export default await myTool()", limits(5_000));
+            call_id(&host);
+            let hog = start_hog(&loops, 400);
+            host.send(Inbound::Terminate {
+                mode: if hard {
+                    TerminateMode::Hard
+                } else {
+                    TerminateMode::Soft
+                },
+            });
+            let (result, memory, at) = parked.recv_timeout(WAIT).unwrap();
+            let hog_end = expect_cpu_kill(&hog);
+            assert!(at < hog_end, "hard={hard}: the abort waited for a core");
+            assert_eq!(memory, None, "hard={hard}: answered before the teardown");
+            let failure = result.unwrap_err();
+            assert!(
+                matches!(failure.error, RunError::Aborted),
+                "hard={hard}: {:?}",
+                failure.error
+            );
+        }
+    }
+
+    #[test]
+    fn an_aborted_queued_run_frees_its_place_at_once() {
+        let loops = loops(1, 1);
         let hog = start_hog(&loops, 400);
+        let (queued, host) = submit_io(&loops, "export default 1", limits(5_000));
+        assert!(loops.reserve().is_none(), "the queued run holds the place");
         host.send(Inbound::Terminate {
-            mode: TerminateMode::Soft,
+            mode: TerminateMode::Hard,
         });
+        let (result, _, at) = queued.recv_timeout(WAIT).unwrap();
+        assert!(matches!(result.unwrap_err().error, RunError::Aborted));
+        let freed = loops.reserve().is_some();
         let hog_end = expect_cpu_kill(&hog);
-        let (result, _, at) = parked.recv_timeout(WAIT).unwrap();
-        assert!(at >= hog_end, "the abort ran without a core");
-        let failure = result.unwrap_err();
-        assert!(
-            matches!(failure.error, RunError::Aborted),
-            "{:?}",
-            failure.error
-        );
+        assert!(at < hog_end, "the abort waited for a core");
+        assert!(freed, "the place was not freed");
     }
 
     #[test]
@@ -949,7 +1333,7 @@ mod tests {
                 Arc::new(NoopObserver),
                 None,
                 None,
-                Box::new(|_, _| {}),
+                Box::new(|_, _, _| None),
             ))
         };
         let (mut moving, mut steady) = (new_run(), new_run());
@@ -1351,6 +1735,94 @@ mod tests {
     }
 
     #[test]
+    fn warm_wall_counts_every_timer_after_a_core_wait() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function two() { \
+                    await new Promise(r => { setTimeout(() => {}, 10); setTimeout(r, 150); }); \
+                    return 1 }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, _host) = channel_link();
+        let (_, done) = warm_call(&handle, 1, "two", Vec::new(), &link, limits(5_000));
+        let hog = start_hog(&loops, 450);
+        expect_cpu_kill(&hog);
+        let ended = done.recv_timeout(WAIT).expect("the call ends");
+        assert_eq!(warm_value(&ended), 1.0);
+        let wall = ended.0.result.as_ref().map(|o| o.wall_time_ms).unwrap();
+        assert!((140.0..300.0).contains(&wall), "wall {wall} ms");
+    }
+
+    #[test]
+    fn a_warm_wall_boundary_inside_a_core_wait_ends_the_run_before_a_later_timer() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function late() { \
+                    await new Promise(r => { setTimeout(() => {}, 10); \
+                    setTimeout(() => { tool(); r(); }, 300); }); return 1 }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (_, done) = warm_call(&handle, 1, "late", Vec::new(), &link, l);
+        let hog = start_hog(&loops, 450);
+        expect_cpu_kill(&hog);
+        let ended = done.recv_timeout(WAIT).expect("the call ends");
+        assert!(
+            matches!(warm_error(&ended), RunError::WallTimeout),
+            "{:?}",
+            warm_error(&ended)
+        );
+        let wall = ended
+            .0
+            .result
+            .as_ref()
+            .map_err(|f| f.wall_time_ms)
+            .unwrap_err();
+        assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+        assert!(
+            !host
+                .try_iter()
+                .any(|(_, msg)| matches!(msg, Outbound::BridgeCall { .. })),
+            "the later timer fired past the wall"
+        );
+    }
+
+    #[test]
+    fn an_abort_of_a_queued_warm_call_is_answered_without_a_core() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(
+            &loops,
+            "export function quick() { return 7 }".to_string(),
+            0,
+        );
+        let (link, _host) = channel_link();
+        let (_, done) = warm_call(&handle, 1, "quick", Vec::new(), &link, limits(5_000));
+        done.recv_timeout(WAIT).expect("the first call ends");
+        let hog = start_hog(&loops, 600);
+        let (token, done) = warm_call(&handle, 2, "quick", Vec::new(), &link, limits(5_000));
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .ok();
+        let ended = done
+            .recv_timeout(Duration::from_millis(300))
+            .expect("answered before the hog ends");
+        assert!(
+            matches!(warm_error(&ended), RunError::Aborted),
+            "{:?}",
+            warm_error(&ended)
+        );
+        assert!(!ended.0.tainted, "the instance stays reusable");
+        assert!(ended.0.swept, "it feeds no sample");
+        expect_cpu_kill(&hog);
+        let (_, done) = warm_call(&handle, 3, "quick", Vec::new(), &link, limits(5_000));
+        assert_eq!(warm_value(&done.recv_timeout(WAIT).unwrap()), 7.0);
+    }
+
+    #[test]
     fn a_cpu_kill_and_a_heap_kill_of_warm_instances_leave_their_neighbours_running() {
         let loops = loops(2, MAX_WAITING);
         let mut neighbours = Vec::new();
@@ -1514,6 +1986,42 @@ mod tests {
     }
 
     #[test]
+    fn an_abort_of_a_parked_warm_call_is_answered_without_a_core() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, host) = channel_link();
+        let (token, call_id, waiting) = wait_on_tool(&handle, &link, &host);
+        let hog = start_hog(&loops, 600);
+        // A reply that came first must not run the aborted call's code.
+        reply(&handle, token, call_id);
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Hard,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        let ended = waiting
+            .recv_timeout(Duration::from_millis(300))
+            .expect("answered before the hog ends");
+        assert!(
+            matches!(warm_error(&ended), RunError::Aborted),
+            "{:?}",
+            warm_error(&ended)
+        );
+        expect_cpu_kill(&hog);
+        let (_, done) = warm_call(&handle, 2, "one", Vec::new(), &link, limits(5_000));
+        assert_eq!(warm_value(&done.recv_timeout(WAIT).unwrap()), 1.0);
+        let results = host
+            .try_iter()
+            .filter(|(addr, msg)| *addr == Addr::Run(1) && matches!(msg, Outbound::Result { .. }))
+            .count();
+        assert_eq!(results, 1, "the aborted call was answered twice");
+    }
+
+    #[test]
     fn a_reply_behind_a_warm_backlog_does_not_hold_back_a_new_run() {
         let loops = loops(1, MAX_WAITING);
         let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
@@ -1622,5 +2130,610 @@ mod tests {
             split < 3.0 * single,
             "with {SHORT_TURNS} timer turns the run took {split:.1} ms of CPU, in one turn {single:.1} ms"
         );
+    }
+
+    // ── Answers without a core ──────────────────────────────────────────────
+
+    /// [`submit`], counting answers; the flag is set once the run's isolate
+    /// is gone (at the answer when it never had one).
+    fn submit_counted(
+        loops: &Arc<Loops>,
+        code: &str,
+        limits: Limits,
+    ) -> (
+        crossbeam_channel::Receiver<Ended>,
+        TestHost,
+        Arc<AtomicBool>,
+    ) {
+        let (io, host) = test_io();
+        let ticket = loops.reserve().expect("room for one more run");
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let freed = Arc::new(AtomicBool::new(false));
+        let on_freed = Arc::clone(&freed);
+        ticket.submit(OneoffRun::new(
+            code.to_string(),
+            "<iso4>".to_string(),
+            limits,
+            vec![HostGlobalDef::bridge("myTool")],
+            Vec::new(),
+            io,
+            0,
+            Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+            Arc::new(NoopObserver),
+            None,
+            None,
+            Box::new(move |result, memory, torn_down| {
+                tx.send((result, memory, Instant::now())).ok();
+                if torn_down {
+                    on_freed.store(true, Ordering::SeqCst);
+                    return None;
+                }
+                Some(Box::new(move || on_freed.store(true, Ordering::SeqCst)))
+            }),
+        ));
+        (rx, host, freed)
+    }
+
+    #[test]
+    fn an_answered_run_holds_its_isolate_until_the_teardown() {
+        let loops = loops(1, MAX_WAITING);
+        let (done, host, freed) =
+            submit_counted(&loops, "export default await myTool()", limits(5_000));
+        call_id(&host);
+        let hog = start_hog(&loops, 400);
+        host.send(Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        });
+        let (result, _, _) = done.recv_timeout(WAIT).expect("answered");
+        assert!(matches!(result.unwrap_err().error, RunError::Aborted));
+        assert!(
+            !freed.load(Ordering::SeqCst),
+            "freed before the isolate was torn down"
+        );
+        expect_cpu_kill(&hog);
+        let gone = Instant::now() + WAIT;
+        while !freed.load(Ordering::SeqCst) {
+            assert!(Instant::now() < gone, "never freed after the teardown");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_second_abort_of_an_answered_run_sends_no_second_answer() {
+        let loops = loops(1, MAX_WAITING);
+        let (done, host, _) =
+            submit_counted(&loops, "export default await myTool()", limits(5_000));
+        call_id(&host);
+        let hog = start_hog(&loops, 400);
+        for _ in 0..2 {
+            host.send(Inbound::Terminate {
+                mode: TerminateMode::Hard,
+            });
+        }
+        let first = done.recv_timeout(WAIT).expect("answered");
+        assert!(matches!(first.0.unwrap_err().error, RunError::Aborted));
+        expect_cpu_kill(&hog);
+        assert!(
+            done.recv_timeout(Duration::from_millis(200)).is_err(),
+            "answered twice"
+        );
+    }
+
+    #[test]
+    fn a_lost_connection_answers_a_queued_and_a_parked_run_without_a_core() {
+        let loops = loops(1, MAX_WAITING);
+        let (parked, parked_host, _) =
+            submit_counted(&loops, "export default await myTool()", limits(5_000));
+        call_id(&parked_host);
+        let hog = start_hog(&loops, 400);
+        let (queued, queued_host, _) =
+            submit_counted(&loops, "export default await myTool()", limits(5_000));
+        for host in [&parked_host, &queued_host] {
+            host.send(Inbound::ConnectionLost { detail: None });
+        }
+        let answers = [parked, queued].map(|done| done.recv_timeout(WAIT).expect("answered"));
+        let hog_end = expect_cpu_kill(&hog);
+        for (result, _, at) in answers {
+            assert!(at < hog_end, "the lost connection waited for a core");
+            let failure = result.unwrap_err();
+            assert!(
+                matches!(failure.error, RunError::Internal(_)),
+                "{:?}",
+                failure.error
+            );
+        }
+        assert!(
+            queued_host.recv_timeout(Duration::ZERO).is_none(),
+            "the queued body ran"
+        );
+    }
+
+    #[test]
+    fn an_abort_after_the_wall_boundary_ends_with_the_wall_timeout() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (done, host) = submit_io(&loops, "export default await myTool()", l);
+        call_id(&host);
+        let t0 = Instant::now();
+        let hog = start_hog(&loops, 500);
+        std::thread::sleep(Duration::from_millis(300).saturating_sub(t0.elapsed()));
+        host.send(Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        });
+        let (result, _, at) = done.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&hog);
+        assert!(at < hog_end, "the abort waited for a core");
+        let failure = result.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 100.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+    }
+
+    #[test]
+    fn a_timer_due_before_the_wall_fires_before_a_later_held_reply() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 200;
+        let (done, host) = submit_io(
+            &loops,
+            "myTool('a'); myTool('b'); await new Promise(r => setTimeout(r, 100)); \
+             export default 1",
+            l,
+        );
+        let (a, b) = (call_id(&host), call_id(&host));
+        let t0 = Instant::now();
+        let hog = start_hog(&loops, 450);
+        host.send(bridge_resp_ok(a, &WireValue::Number(1.0)));
+        std::thread::sleep(Duration::from_millis(250).saturating_sub(t0.elapsed()));
+        host.send(bridge_resp_ok(b, &WireValue::Number(2.0)));
+        expect_cpu_kill(&hog);
+        let out = ok(done.recv_timeout(WAIT).unwrap());
+        assert!(
+            (out.wall_time_ms - 100.0).abs() < 20.0,
+            "wall {} ms",
+            out.wall_time_ms
+        );
+    }
+
+    #[test]
+    fn a_held_reply_past_the_grace_wall_is_not_delivered() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.grace_ms = 150;
+        let (done, host) = submit_io(
+            &loops,
+            "const bg = Promise.all([myTool('a'), myTool('b')]); waitUntil(bg); \
+             export default await myTool('r')",
+            l,
+        );
+        let (a, b, r) = (call_id(&host), call_id(&host), call_id(&host));
+        let t0 = Instant::now();
+        let hog = start_hog(&loops, 500);
+        for (id, at) in [(r, 50), (a, 100), (b, 300)] {
+            std::thread::sleep(Duration::from_millis(at).saturating_sub(t0.elapsed()));
+            host.send(bridge_resp_ok(id, &WireValue::Number(1.0)));
+        }
+        expect_cpu_kill(&hog);
+        let out = ok(done.recv_timeout(WAIT).unwrap());
+        let bg = out.background.expect("a grace phase");
+        assert_eq!(bg.status, GraceStatus::Truncated);
+    }
+
+    #[test]
+    fn stopped_loops_end_their_threads() {
+        let loops = loops(2, MAX_WAITING);
+        loops.stop();
+        let gone = Instant::now() + WAIT;
+        while Arc::strong_count(&loops) > 1 {
+            assert!(Instant::now() < gone, "a loop thread kept running");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_swept_parked_warm_call_runs_no_more_js() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function late() { \
+                    setTimeout(() => tool('late'), 50); return await tool('wait'); }\n\
+                    export function one() { return 1; }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, host) = channel_link();
+        let (token, done) = warm_call(&handle, 1, "late", Vec::new(), &link, limits(5_000));
+        let t0 = Instant::now();
+        assert!(matches!(
+            host.recv_timeout(WAIT).expect("the call waits on tool"),
+            (_, Outbound::BridgeCall { .. })
+        ));
+        let hog = start_hog(&loops, 400);
+        std::thread::sleep(Duration::from_millis(60).saturating_sub(t0.elapsed()));
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        let ended = done.recv_timeout(WAIT).expect("answered");
+        assert!(matches!(warm_error(&ended), RunError::Aborted));
+        assert!(ended.0.started, "it ran its start turn");
+        assert!(ended.0.swept, "it feeds no sample");
+        assert_eq!(ended.0.memory_bytes, None, "no reading without a turn");
+        expect_cpu_kill(&hog);
+        let (_, next) = warm_call(&handle, 2, "one", Vec::new(), &link, limits(5_000));
+        assert_eq!(warm_value(&next.recv_timeout(WAIT).unwrap()), 1.0);
+        let after: Vec<_> = host
+            .try_iter()
+            .filter(|(addr, _)| *addr == Addr::Run(1))
+            .collect();
+        assert!(
+            matches!(after.as_slice(), [(_, Outbound::Result { .. })]),
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_held_warm_reply_past_the_grace_wall_is_not_delivered() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function g() { \
+                    const bg = Promise.all([tool(), tool()]); waitUntil(bg); return await tool(); }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.grace_ms = 150;
+        let (token, done) = warm_call(&handle, 1, "g", Vec::new(), &link, l);
+        let ids: Vec<u32> = (0..3)
+            .map(|_| match host.recv_timeout(WAIT).expect("a tool call") {
+                (_, Outbound::BridgeCall { call_id, .. }) => call_id,
+                (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+            })
+            .collect();
+        let t0 = Instant::now();
+        let hog = start_hog(&loops, 500);
+        for (id, at) in [(ids[2], 50), (ids[0], 100), (ids[1], 300)] {
+            std::thread::sleep(Duration::from_millis(at).saturating_sub(t0.elapsed()));
+            reply(&handle, token, id);
+        }
+        expect_cpu_kill(&hog);
+        let ended = done.recv_timeout(WAIT).expect("the call ends");
+        let bg = ended.0.result.as_ref().unwrap().background.as_ref();
+        assert_eq!(bg.expect("a grace phase").status, GraceStatus::Truncated);
+    }
+
+    #[test]
+    fn a_warm_abort_after_the_wall_boundary_ends_with_the_wall_timeout() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (token, done) = warm_call(&handle, 1, "wait", Vec::new(), &link, l);
+        let t0 = Instant::now();
+        host.recv_timeout(WAIT).expect("the call waits on tool");
+        let hog = start_hog(&loops, 500);
+        std::thread::sleep(Duration::from_millis(300).saturating_sub(t0.elapsed()));
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        let ended = done.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&hog);
+        assert!(ended.2 < hog_end, "the abort waited for a core");
+        assert!(
+            matches!(warm_error(&ended), RunError::WallTimeout),
+            "{:?}",
+            warm_error(&ended)
+        );
+        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
+        assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+    }
+
+    #[test]
+    fn an_abort_that_came_during_a_warm_turn_is_answered_after_it() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function busy() { const p = tool(); \
+                    let x = 0; for (let i = 0; i < 3e8; i++) x = (x + i) | 0; await p; return x; }\n\
+                    export function one() { return 1; }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, host) = channel_link();
+        let (busy, first) = warm_call(&handle, 1, "busy", Vec::new(), &link, limits(10_000));
+        // The tool call marks the busy turn begun; its loop outlasts the sends below.
+        let busy_call = match host.recv_timeout(WAIT).expect("the busy call calls tool") {
+            (_, Outbound::BridgeCall { call_id, .. }) => call_id,
+            (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+        };
+        let (token, second) = warm_call(&handle, 2, "one", Vec::new(), &link, limits(5_000));
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        let hog = submit(&loops, "for (;;) {}", limits(400), RunIo::None);
+        reply(&handle, busy, busy_call);
+        let first = first.recv_timeout(WAIT).expect("the busy call ends");
+        warm_value(&first);
+        let ended = second.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&hog);
+        assert!(ended.2 < hog_end, "the abort waited for another turn");
+        assert!(matches!(warm_error(&ended), RunError::Aborted));
+    }
+
+    #[test]
+    fn a_timer_due_before_the_wall_keeps_a_later_abort_aborted() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (done, host) = submit_io(
+            &loops,
+            "myTool(); await new Promise(r => setTimeout(r, 50)); export default 1",
+            l,
+        );
+        call_id(&host);
+        let t0 = Instant::now();
+        let hog = start_hog(&loops, 500);
+        std::thread::sleep(Duration::from_millis(300).saturating_sub(t0.elapsed()));
+        host.send(Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        });
+        let (result, _, at) = done.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&hog);
+        assert!(at < hog_end, "the abort waited for a core");
+        let failure = result.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::Aborted),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 50.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+    }
+
+    #[test]
+    fn a_warm_timer_due_before_the_wall_keeps_a_later_abort_aborted() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function t() { \
+                    tool(); await new Promise(r => setTimeout(r, 50)); return 1; }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (token, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
+        let t0 = Instant::now();
+        host.recv_timeout(WAIT).expect("the call calls tool");
+        let hog = start_hog(&loops, 500);
+        std::thread::sleep(Duration::from_millis(300).saturating_sub(t0.elapsed()));
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        let ended = done.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&hog);
+        assert!(ended.2 < hog_end, "the abort waited for a core");
+        assert!(
+            matches!(warm_error(&ended), RunError::Aborted),
+            "{:?}",
+            warm_error(&ended)
+        );
+        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
+        assert!((wall - 50.0).abs() < 20.0, "wall {wall} ms");
+    }
+
+    /// Parks on a tool reply, then calls the tool again and holds the core
+    /// until its CPU limit; returns its end, its host and the call id to reply to.
+    fn start_returning_hog(
+        loops: &Arc<Loops>,
+        cpu_time_ms: u32,
+    ) -> (crossbeam_channel::Receiver<Ended>, TestHost, u32) {
+        let (done, host) = submit_io(
+            loops,
+            "await myTool(); myTool(); for (;;) {}",
+            limits(cpu_time_ms),
+        );
+        let id = call_id(&host);
+        (done, host, id)
+    }
+
+    fn sleep_until(at: Instant) {
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    }
+
+    #[test]
+    fn an_abort_behind_a_held_reply_past_the_wall_ends_with_the_wall_timeout() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        // Queued behind the run once it returns, so the run's turn for A
+        // ends with B held and the run queued behind this hog. Parked before
+        // the run, so its start is not in the run's wait.
+        let (second, second_host, second_call) = start_returning_hog(&loops, 400);
+        let (done, host) = submit_io(
+            &loops,
+            "const a = myTool('a'), b = myTool('b'); await a; await b; export default 1",
+            l,
+        );
+        let (a, b) = (call_id(&host), call_id(&host));
+        let parked = Instant::now();
+        let first = start_hog(&loops, 300);
+        // A before the wall boundary, B well past it, both held behind `first`.
+        sleep_until(parked + Duration::from_millis(70));
+        host.send(bridge_resp_ok(a, &WireValue::Number(1.0)));
+        sleep_until(parked + Duration::from_millis(150));
+        host.send(bridge_resp_ok(b, &WireValue::Number(2.0)));
+        sleep_until(parked + Duration::from_millis(160));
+        second_host.send(bridge_resp_ok(second_call, &WireValue::Number(0.0)));
+        expect_cpu_kill(&first);
+        // Its second call: the run's turn for A ended, so the abort finds B held.
+        call_id(&second_host);
+        host.send(Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        });
+        let (result, _, at) = done.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&second);
+        assert!(at < hog_end, "the abort waited for a core");
+        let failure = result.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 100.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+    }
+
+    #[test]
+    fn a_warm_abort_behind_a_held_reply_past_the_wall_ends_with_the_wall_timeout() {
+        let loops = loops(1, MAX_WAITING);
+        let code = "export async function t() { \
+                    const a = tool(), b = tool(); await a; await b; return 1; }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        // Parked before the call, so its start is not in the call's wait.
+        let (second, second_host, second_call) = start_returning_hog(&loops, 400);
+        let (token, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
+        let mut calls = [0; 2];
+        for call in &mut calls {
+            *call = match host.recv_timeout(WAIT).expect("the call calls tool") {
+                (_, Outbound::BridgeCall { call_id, .. }) => call_id,
+                (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+            };
+        }
+        let parked = Instant::now();
+        let first = start_hog(&loops, 300);
+        // A before the wall boundary, B well past it, both held behind `first`.
+        sleep_until(parked + Duration::from_millis(70));
+        reply(&handle, token, calls[0]);
+        sleep_until(parked + Duration::from_millis(150));
+        reply(&handle, token, calls[1]);
+        sleep_until(parked + Duration::from_millis(160));
+        second_host.send(bridge_resp_ok(second_call, &WireValue::Number(0.0)));
+        expect_cpu_kill(&first);
+        // Its second call: the call's turn for A ended, so the abort finds B held.
+        call_id(&second_host);
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        let ended = done.recv_timeout(WAIT).expect("answered");
+        let hog_end = expect_cpu_kill(&second);
+        assert!(ended.2 < hog_end, "the abort waited for a core");
+        assert!(
+            matches!(warm_error(&ended), RunError::WallTimeout),
+            "{:?}",
+            warm_error(&ended)
+        );
+        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
+        assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+    }
+
+    /// Calls tool `b` when its turn begins, then computes for tens of ms.
+    const BUSY_AFTER_A: &str = "await a; const b = TOOL('b'); let x = 0; \
+                                for (let i = 0; i < 3e7; i++) x = (x + i) | 0;";
+
+    #[test]
+    fn an_abort_during_a_late_turn_past_the_wall_ends_with_the_wall_timeout() {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let code = format!(
+            "const a = myTool('a'); {} export default (await b) + x",
+            BUSY_AFTER_A.replace("TOOL", "myTool")
+        );
+        let (done, host) = submit_io(&loops, &code, l);
+        let a = call_id(&host);
+        let hog = start_hog(&loops, 300);
+        host.send(bridge_resp_ok(a, &WireValue::Number(1.0)));
+        call_id(&host);
+        host.send(Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        });
+        expect_cpu_kill(&hog);
+        let failure = done.recv_timeout(WAIT).expect("answered").0.unwrap_err();
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        assert!(
+            (failure.wall_time_ms - 100.0).abs() < 20.0,
+            "wall {} ms",
+            failure.wall_time_ms
+        );
+    }
+
+    #[test]
+    fn a_warm_abort_during_a_late_turn_past_the_wall_ends_with_the_wall_timeout() {
+        let loops = loops(1, MAX_WAITING);
+        let code = format!(
+            "export async function t() {{ const a = tool(); {} return (await b) + x; }}",
+            BUSY_AFTER_A.replace("TOOL", "tool")
+        );
+        let handle = spawn_warm(&loops, code, 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.wall_time_ms = 100;
+        let (token, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
+        let a = match host.recv_timeout(WAIT).expect("the call calls tool") {
+            (_, Outbound::BridgeCall { call_id, .. }) => call_id,
+            (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+        };
+        let hog = start_hog(&loops, 300);
+        reply(&handle, token, a);
+        host.recv_timeout(WAIT).expect("the late turn calls tool");
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::Terminate {
+                    mode: TerminateMode::Soft,
+                }),
+            ))
+            .expect("the instance takes the abort");
+        expect_cpu_kill(&hog);
+        let ended = done.recv_timeout(WAIT).expect("answered");
+        assert!(
+            matches!(warm_error(&ended), RunError::WallTimeout),
+            "{:?}",
+            warm_error(&ended)
+        );
+        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
+        assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
     }
 }

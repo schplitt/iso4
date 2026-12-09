@@ -848,12 +848,8 @@ impl WarmRegistry {
         inner.pressure_pass(usage, self.warm_budget_bytes);
     }
 
-    /// One run released its instance. The instance goes idle when its last
-    /// run leaves; tainted instances, instances of a disposed prefix and
-    /// instances that finished over their soft line
-    /// `policy::SOFT_LINE_STRIKES` times running are marked dead — no new
-    /// joins — and dropped once drained (the loops dispose the isolate). Clean completions feed the prefix's demand EWMAs.
-    /// The soft line fails nobody — not this run, not its co-residents.
+    /// [`Self::release_with`] with a sample.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)] // the release facts, all scalars
     pub fn release(
         &self,
@@ -865,20 +861,50 @@ impl WarmRegistry {
         cpu_time_ms: f64,
         prefix_alive: bool,
     ) {
+        self.release_with(
+            prefix_id,
+            instance_id,
+            outcome_tainted,
+            Some((Some(memory_bytes), wall_time_ms, cpu_time_ms)),
+            prefix_alive,
+        );
+    }
+
+    /// One run released its instance. The instance goes idle when its last
+    /// run leaves; tainted instances, instances of a disposed prefix and
+    /// instances that finished over their soft line
+    /// `policy::SOFT_LINE_STRIKES` times running are marked dead — no new
+    /// joins — and dropped once drained (the loops dispose the isolate).
+    /// The soft line fails nobody — not this run, not its co-residents.
+    /// `sample` (memory, wall, CPU) is `None` for a call answered before it
+    /// started or by an abort sweep: it feeds nothing. An untainted `Some`
+    /// feeds the slot sample and demand EWMAs on a live prefix (else only
+    /// the recompute count), and its memory, when `Some`, the soft-line
+    /// strike and the idle reading.
+    pub fn release_with(
+        &self,
+        prefix_id: &str,
+        instance_id: u64,
+        outcome_tainted: bool,
+        sample: Option<(Option<u64>, f64, f64)>,
+        prefix_alive: bool,
+    ) {
+        let started = sample.is_some();
+        let (memory, wall_time_ms, cpu_time_ms) = sample.unwrap_or_default();
         let usage = self.sample_usage();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
         // A disposed prefix's last runs must not feed a reused id's demand.
-        let counts = !outcome_tainted && prefix_alive;
+        let counts = started && !outcome_tainted && prefix_alive;
         if counts {
             inner.note_slot_sample(Some(prefix_id), wall_time_ms, cpu_time_ms);
-        } else if !outcome_tainted {
+        } else if started && !outcome_tainted {
             inner.count_release(Instant::now());
         }
         if let Some(entry) = inner.prefixes.get_mut(prefix_id) {
             if counts {
                 entry.demand.cpu_ms.update(cpu_time_ms);
-                if memory_bytes > 0 {
+                if let Some(memory_bytes) = memory.filter(|m| *m > 0) {
                     entry.demand.memory_bytes.update(memory_bytes as f64);
                 }
             }
@@ -887,7 +913,9 @@ impl WarmRegistry {
                 inst.in_flight = inst.in_flight.saturating_sub(1);
                 // A tainted reading is taken after a terminate, so it says
                 // nothing about memory: no strike.
-                if !outcome_tainted && inst.caps.soft_bytes > 0 {
+                if let Some(memory_bytes) =
+                    memory.filter(|_| started && !outcome_tainted && inst.caps.soft_bytes > 0)
+                {
                     let over = memory_bytes > inst.caps.soft_bytes;
                     let (strikes, retire) = policy::soft_strike(inst.soft_strikes, over);
                     inst.soft_strikes = strikes;
@@ -905,7 +933,9 @@ impl WarmRegistry {
                     }
                 } else if inst.in_flight == 0 {
                     inst.handle.last_used = Instant::now();
-                    inst.handle.memory_bytes = memory_bytes;
+                    if let Some(memory_bytes) = memory {
+                        inst.handle.memory_bytes = memory_bytes;
+                    }
                     // This call outlived the last settle; the instance takes
                     // a fresh one when the idle stretch is long enough.
                     inst.handle.load.clear_settled_memory();
@@ -1075,7 +1105,7 @@ mod tests {
     /// One instance of `prefix` on the process's loops.
     fn spawn_test(prefix: Arc<PrefixData>, hard_memory_mb: u32) -> Option<InstanceHandle> {
         spawn_instance(
-            &sandbox::core_loops(),
+            &sandbox::core_loops().expect("core loops"),
             prefix,
             hard_memory_mb,
             test_brand_key(),
@@ -1175,7 +1205,15 @@ mod tests {
             Ok(o) => o.cpu_time_ms,
             Err(f) => f.cpu_time_ms,
         };
-        reg.release(prefix, a.id, out.tainted, out.memory_bytes, 0.0, cpu, true);
+        reg.release(
+            prefix,
+            a.id,
+            out.tainted,
+            out.memory_bytes.unwrap(),
+            0.0,
+            cpu,
+            true,
+        );
     }
 
     #[test]
@@ -1236,7 +1274,15 @@ mod tests {
         let registry = WarmRegistry::new(0, 0);
         let a1 = att(acquire(&registry, "p0", TEST_CAP));
         let outcome = call_via(&a1, bump_job());
-        registry.release("p0", a1.id, true, outcome.memory_bytes, 0.0, 0.0, true);
+        registry.release(
+            "p0",
+            a1.id,
+            true,
+            outcome.memory_bytes.unwrap(),
+            0.0,
+            0.0,
+            true,
+        );
 
         // Nothing idle — the next acquire spawns fresh, state reset.
         let a2 = att(acquire(&registry, "p0", TEST_CAP));
@@ -1312,7 +1358,11 @@ mod tests {
             let a = att(registry.acquire("p", 0, lines, &spawn));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "between the lines nobody fails");
-            assert!(out.memory_bytes > soft, "{}", out.memory_bytes);
+            assert!(
+                out.memory_bytes.unwrap() > soft,
+                "{}",
+                out.memory_bytes.unwrap()
+            );
             seen.push(bump_value(&out));
             release_outcome(&registry, "p", &a, &out);
         }
@@ -1352,7 +1402,11 @@ mod tests {
             let a = att(registry.acquire("p", 0, lines, &spawn));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "call {expected} failed");
-            assert!(out.memory_bytes <= soft, "{}", out.memory_bytes);
+            assert!(
+                out.memory_bytes.unwrap() <= soft,
+                "{}",
+                out.memory_bytes.unwrap()
+            );
             assert_eq!(bump_value(&out), f64::from(expected), "never retired");
             release_outcome(&registry, "p", &a, &out);
         }
@@ -1942,7 +1996,7 @@ mod tests {
         let outcome = call_via(&a, churn_job());
         assert!(!outcome.tainted);
         assert_eq!(bump_value(&outcome), 1.0);
-        let at_release = outcome.memory_bytes;
+        let at_release = outcome.memory_bytes.unwrap();
         release_outcome(&registry, "p0", &a, &outcome);
         assert_eq!(
             registry.stats().idle_memory_bytes,
@@ -2121,6 +2175,7 @@ mod tests {
                    export function spin() { for (;;) {} }\n\
                    export function dynImport() { try { import('lodash') } catch {} return 1 }\n\
                    export async function spinAfterTool() { await tool(); for (;;) {} }\n\
+                   export async function busyAfterTool(c) { await tool(); const p = tool(); busy(c); return await p }\n\
                    export function busy(c) { let x = 0; for (let i = 0; i < c; i++) x = (x + i) & 1048575; return x }"
                 .to_string(),
             filename: None,
@@ -3258,31 +3313,31 @@ mod tests {
     }
 
     #[test]
-    fn a_terminate_queued_behind_its_job_lands_at_the_first_boundary() {
-        // One ordered channel (#170): a Terminate can never overtake its
-        // run's job — FIFO delivers the job first, the run starts, and the
-        // abort lands at the next turn boundary as a clean abandon. Queue
-        // both while the loop is inside another run's turn so they are
-        // dequeued back to back.
+    fn a_terminate_queued_behind_its_job_answers_it_without_starting_it() {
+        // A Terminate behind its run's job in the instance's channel takes
+        // the job out and answers it; the run never starts.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
         let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
-        // Park the loop on a first run so the instance is live.
+        // A first run whose turn after its tool reply computes for a while.
         let first = submit_session_job(
             &handle,
             31,
-            "viaTool",
-            vec![TestValue::Number(1.0)],
+            "busyAfterTool",
+            vec![TestValue::Number(600_000_000.0)],
             Arc::clone(&link),
             &counter,
             sandbox::Limits::default(),
         );
         let (_, c1) = read_bridge_call(&server);
+        first.send(bridge_response_event(c1, 10.0));
+        // Its second tool call: that turn holds the instance while the job
+        // and its Terminate are queued, so no turn takes the job first.
+        let (_, c2) = read_bridge_call(&server);
 
-        // hangBump bumps the counter, then suspends on tool() — so the run
-        // observably STARTS before the queued Terminate reaches it.
+        // hangBump bumps the counter, then suspends on tool(): a start shows.
         let b = submit_session_job(
             &handle,
             32,
@@ -3307,16 +3362,16 @@ mod tests {
         ));
 
         // The instance stayed healthy and the co-resident is untouched; the
-        // aborted run's start turn really ran (its bump is visible).
-        first.send(bridge_response_event(c1, 10.0));
+        // aborted run never started (no bump).
+        first.send(bridge_response_event(c2, 10.0));
         let out_first = first.outcome.recv().expect("first run completes");
         assert!(!out_first.tainted);
         let outcome = handle.call(bump_job());
         assert!(!outcome.tainted);
         assert_eq!(
             bump_value(&outcome),
-            2.0,
-            "hangBump's start turn ran before the queued Terminate landed"
+            1.0,
+            "hangBump ran after its Terminate"
         );
     }
 

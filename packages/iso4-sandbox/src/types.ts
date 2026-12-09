@@ -1223,7 +1223,7 @@ export interface PrefixCallOptions<
    * `status: 'aborted'` carrying the runtime's real partial telemetry.
    *
    * A soft abort cannot reach code that never yields: a synchronous loop
-   * with no `cpuTimeMs` cap keeps its thread until a hard abort
+   * with no `cpuTimeMs` cap keeps its core until a hard abort
    * ({@link hardAbortSignal}) or dispose. Bound such code with `cpuTimeMs`.
    */
   signal?: AbortSignal
@@ -1287,7 +1287,7 @@ export interface RunOptions {
    * `status: 'aborted'` carrying the runtime's real partial telemetry.
    *
    * A soft abort cannot reach code that never yields: a synchronous loop
-   * with no `cpuTimeMs` cap keeps its thread until a hard abort
+   * with no `cpuTimeMs` cap keeps its core until a hard abort
    * ({@link hardAbortSignal}) or dispose. Bound such code with `cpuTimeMs`.
    */
   signal?: AbortSignal
