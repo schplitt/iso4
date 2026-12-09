@@ -58,7 +58,7 @@ network policy; `fetch` is a host-configured bridge global like any other.
 - `src/v8/` is the engine: `mod.rs` only lists the modules and re-exports
   (outside code imports from `crate::v8` only; the submodules are private);
   `runloop.rs` holds the run entry points and the turn loop; `instance.rs`
-  the owner thread that serves a warm instance; `isolate.rs` creates
+  a warm instance's turns on the core loops; `isolate.rs` creates
   isolates and warm instance cores;
   `runtable.rs` keys everything a native callback reaches by the owning run
   and carries that run's token through its continuations; `exceptions.rs`

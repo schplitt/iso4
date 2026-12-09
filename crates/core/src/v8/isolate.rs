@@ -72,11 +72,17 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
         v8::V8::set_entropy_source(fill_random);
         settings();
         ran = true;
+        // Keep concurrent recompilation on (no --single-threaded, --predictable or
+        // --no-concurrent-recompilation): code_install.cc re-requests its install.
+
         // As in workerd and on 0.x.
         v8::V8::set_flags_from_string("--noincremental-marking");
         // Buffers freed in the collection, so a refused request's retry sees them.
         // Remove with our own V8 build (Cloudflare external-memory patch).
         v8::V8::set_flags_from_string("--no-concurrent-array-buffer-sweeping");
+        // Sparkplug's install request is lost on relock and code_install.cc does not
+        // re-request it, so Sparkplug compiles inline; measured no slower.
+        v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
         // Before initialize: V8 can run out of memory before any isolate exists.
         crate::native::set_fatal_callbacks();
         // ICU data comes with the prebuilt V8, statically linked. Nothing to
@@ -762,10 +768,11 @@ pub(super) fn install_dynamic_import(isolate: &mut v8::OwnedIsolate, reason: &Ar
 /// Tracks how much CPU the guest's own thread has burned.
 ///
 /// `enter()` / `leave()` bracket each period when V8 is actually running JS
-/// — one epoch per turn in the instance loop, entered when a turn starts
-/// executing and left at turn exit, so time parked between turns (bridge
-/// waits, queueing) is never counted. Compile/instantiate time is excluded
-/// by entering only right before `module.evaluate()` in the start turn.
+/// — one epoch per turn, entered when a turn starts executing and left at
+/// turn exit, on whichever core loop thread runs the turn, so time parked
+/// between turns (bridge waits, waits for a core) is never counted.
+/// Compile/instantiate time is excluded by entering only right before
+/// `module.evaluate()` in the start turn.
 ///
 /// The epoch reads the executing thread's CPU clock, not the wall clock, so
 /// time descheduled behind other threads is not charged. An epoch opens and
@@ -850,32 +857,31 @@ pub(crate) fn elapsed_ms(start: std::time::Instant) -> f64 {
 /// Everything that lives as long as an isolate: the isolate itself, its
 /// context, the once-per-instance installs (console, web runtime, async
 /// context), and the evaluated prefix module. One-off runs build the same
-/// state per run (`OneoffRun`); warm instances retain an
-/// `InstanceCore` across calls on a dedicated owner thread.
-pub struct InstanceCore {
+/// state per run (`OneoffRun`); a warm instance builds one, then keeps it
+/// across calls as a [`SharedCore`] that takes turns on the core loops.
+pub struct InstanceCore<I = v8::OwnedIsolate> {
     // Field order is drop order: the Globals must die before the isolate.
     pub(super) context: v8::Global<v8::Context>,
     pub(super) prefix_module: v8::Global<v8::Module>,
-    pub(super) isolate: v8::OwnedIsolate,
+    pub(super) isolate: I,
     /// Per-run state table. The once-per-instance native installs (console,
     /// web runtime, waitUntil, bridge stubs) hold a raw pointer into this
     /// Box (stable address) and route by the attributed run token.
-    pub(super) run_table: Box<RunTable>,
+    pub(super) run_table: CoreTable,
     /// Termination-reason slot shared with the near-heap callback and the
     /// ArrayBuffer allocator, which are registered once per isolate. Reset
     /// per call — the reason a [`ReasonCell`] replaced the old `OnceLock`.
     pub(super) reason: Arc<ReasonCell>,
     /// The allocator state; the allocator holds its own reference too. Its
     /// `used` counter accumulates across calls: the cap is per instance.
-    #[allow(dead_code)]
-    alloc_state: Arc<BudgetAllocState>,
+    pub(super) alloc_state: Arc<BudgetAllocState>,
     /// The near-heap callback's data; declared after `isolate` so it drops after it.
     #[allow(dead_code)]
     near_heap: Box<NearHeapData>,
     /// Bridge-stub identity slots (see [`super::bridge::StubSlot`]): the pointees of every
     /// stub `Function` ever created in this context. Per-run bindings live
     /// in the run table; these Boxes only carry the name + table pointer.
-    pub(super) stub_slots: StubSlots,
+    pub(super) stub_slots: CoreStubs,
     /// The instance's watchdog registration (see [`InstanceGuard`]): warm-up
     /// and every turn of every call publish their budgets through it.
     pub(super) guard: InstanceGuard,
@@ -888,6 +894,100 @@ pub struct InstanceCore {
     pub(super) last_culprit_run_id: u32,
     /// The OOM handler's data; declared after `isolate` so it drops after it.
     pub(crate) oom: Box<OomRecord>,
+}
+
+/// An [`InstanceCore`] whose isolate is shared: any core loop thread may lock
+/// it for one turn.
+pub(super) type SharedCore = InstanceCore<v8::SharedIsolate>;
+
+/// The core's run table, movable with a shared core.
+pub(super) struct CoreTable(Box<RunTable>);
+
+// SAFETY: covers the table's `Cell`s, `RefCell`s and the `Rc`s in its run
+// entries. A shared core lives in a warm unit's body; only the loop thread
+// holding the unit (its state machine and the body's Mutex admit one) touches
+// them, itself or through native callbacks under the isolate's Locker it
+// holds, and only a loop thread drops the body (outside locks, in the Done
+// branch). No `Rc` clone outlives one callback outside the table.
+unsafe impl Send for CoreTable {}
+
+impl std::ops::Deref for CoreTable {
+    type Target = RunTable;
+    fn deref(&self) -> &RunTable {
+        &self.0
+    }
+}
+
+/// The core's bridge-stub slots, movable with a shared core.
+pub(super) struct CoreStubs(StubSlots);
+
+// SAFETY: covers each `StubSlot`'s raw pointer into the core's `CoreTable`,
+// a Box that moves with it and keeps its heap address. Read and dropped only
+// as `CoreTable` is: by the loop thread holding the unit.
+unsafe impl Send for CoreStubs {}
+
+impl std::ops::Deref for CoreStubs {
+    type Target = StubSlots;
+    fn deref(&self) -> &StubSlots {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CoreStubs {
+    fn deref_mut(&mut self) -> &mut StubSlots {
+        &mut self.0
+    }
+}
+
+impl InstanceCore {
+    /// Share the isolate so it can take turns on the core loops. Called on
+    /// the thread that created it; the error carries the reason.
+    pub(super) fn into_shared(self) -> Result<SharedCore, String> {
+        let InstanceCore {
+            context,
+            prefix_module,
+            isolate,
+            run_table,
+            reason,
+            alloc_state,
+            near_heap,
+            stub_slots,
+            guard,
+            warmup_logs_pending,
+            last_culprit_run_id,
+            oom,
+        } = self;
+        // Rule for code that runs on a shared isolate: no v8::Weak, no cppgc.
+        // SAFETY: the isolate is still on its creating thread (`OwnedIsolate`
+        // is !Send). What hangs off it is Send or touched only under its
+        // Locker, as for a one-off (`OneoffRun::first_turn`), plus the
+        // `SoftLine` slot (a u64) and the prefix's `StubSlot` Boxes, owned by
+        // this core and moved with it.
+        let isolate = match unsafe { isolate.try_into_shared() } {
+            Ok(shared) => shared,
+            Err(e) => {
+                let detail = format!("could not share the instance's isolate: {e}");
+                // The Globals go before the isolate, as the field order says.
+                drop((context, prefix_module));
+                drop(e.into_isolate());
+                return Err(detail);
+            }
+        };
+        Ok(SharedCore {
+            context,
+            prefix_module,
+            isolate,
+            run_table,
+            reason,
+            alloc_state,
+            near_heap,
+            stub_slots,
+            guard,
+            warmup_logs_pending,
+            last_culprit_run_id,
+            oom,
+        })
+    }
 }
 
 /// Build an isolate with the heap cap, budget ArrayBuffer allocator, and
@@ -993,8 +1093,8 @@ pub struct PrefixSpec<'a> {
 
 /// Build a fresh isolate + context, run the boot fixups, and
 /// evaluate the prefix — all under the fixed warm-up budget. This is the
-/// cold-start half of a warm instance; `serve_instance` is the per-call
-/// half. A guard fired during warm-up reports `ERR_WARMUP_LIMIT` (the
+/// cold-start half of a warm instance; its `WarmBody` turns are the
+/// per-call half. A guard fired during warm-up reports `ERR_WARMUP_LIMIT` (the
 /// caller's limits are not armed, so neither timeout code would be honest);
 /// blowing the heap cap keeps `ERR_MEMORY_LIMIT`.
 pub fn create_instance_core(
@@ -1071,11 +1171,11 @@ pub fn create_instance_core(
                 context,
                 prefix_module,
                 isolate,
-                run_table,
+                run_table: CoreTable(run_table),
                 reason,
                 alloc_state,
                 near_heap,
-                stub_slots: StubSlots::new(),
+                stub_slots: CoreStubs(StubSlots::new()),
                 guard,
                 warmup_logs_pending: true,
                 last_culprit_run_id: 0,
@@ -1214,7 +1314,7 @@ pub(super) fn heap_check(
 
 /// One full collection when an instance goes idle — V8's own memory reducer
 /// never runs here: nothing pumps the platform loop.
-pub(super) fn settle_heap(isolate: &mut v8::OwnedIsolate) {
+pub(super) fn settle_heap(isolate: &mut v8::Isolate) {
     isolate.low_memory_notification();
 }
 

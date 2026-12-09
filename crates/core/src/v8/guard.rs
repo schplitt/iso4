@@ -61,8 +61,7 @@ struct GuardShared {
 /// E1 ruling 2's "one guard thread per instance"): arming a turn registers
 /// its earliest deadline on the watchdog heap; clearing bumps the arm
 /// generation so the registered entry goes stale. An idle instance holds no
-/// live entry and costs no wakeups — and no thread: the owner thread is the
-/// only thread a warm instance keeps.
+/// live entry and costs no wakeups, and no thread.
 pub struct InstanceGuard {
     shared: Arc<GuardShared>,
 }

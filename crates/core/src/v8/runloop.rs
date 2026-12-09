@@ -48,11 +48,11 @@ use crate::v8::streams::{
 };
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
-    alloc_run_token, CpuBudget, FailureOutput, GuardCtl, InstanceCore, Limits, OutStreamTable,
-    PendingWork, RunError, RunTable, RuntimeErrorData, StreamTable,
+    alloc_run_token, CpuBudget, FailureOutput, GuardCtl, Limits, OutStreamTable, PendingWork,
+    RunError, RunTable, RuntimeErrorData, StreamTable,
 };
 #[cfg(test)]
-use crate::v8::{create_instance_core, PrefixSpec};
+use crate::v8::{create_instance_core, InstanceCore, PrefixSpec};
 
 // ── Output types ─────────────────────────────────────────────────────────────
 
@@ -594,6 +594,7 @@ impl OneoffRun {
         };
         let mut locker = shared.lock();
         alloc_state.relocked();
+        crate::native::request_code_install(&mut locker);
 
         // Setup runs under the run's budgets too, so a guard firing mid-setup
         // reports the timeout, not the step it interrupted.
@@ -718,6 +719,7 @@ impl OneoffRun {
         let rs = &mut live.turn.rs;
         let mut locker = live.isolate.lock();
         live.alloc.relocked();
+        crate::native::request_code_install(&mut locker);
         let facts = RunFacts {
             call: self.call.as_ref(),
             reason: &live.reason,
@@ -931,12 +933,6 @@ impl RoutedEvent {
     }
 }
 
-/// Sender half of an instance channel. A one-off run has a private channel
-/// (its token is the only one that ever appears, and it never carries Job or
-/// Retire); a warm instance has ONE channel for everything — jobs, all of
-/// its runs' events, Retire — so per-run ordering is channel FIFO (#170).
-pub type RunEventSender = crossbeam_channel::Sender<RoutedEvent>;
-
 /// Where a run's host messages come from and where its own go.
 pub enum RunIo {
     /// A private event channel (one-off runs): the frontend feeds this
@@ -977,8 +973,8 @@ pub(super) enum RunSource {
 // deliver one frame to it, observe a deadline), run a microtask checkpoint,
 // scan the run's root promise, and leave. Nobody holds the isolate between
 // turns — a run's continuation state lives in [`RunState`], not on the
-// stack — so any number of runs can be suspended on one instance while the
-// owner thread waits for the next event. (The #81 design; this replaces the
+// stack — so any number of runs can be suspended on one instance while it
+// waits for the next event. (The #81 design; this replaces the
 // per-call blocking poll loop and the separate grace phase.)
 
 /// Per-call parameters for [`begin_call`] — bundled so one-off runs
@@ -2674,8 +2670,7 @@ pub(super) fn capped_grace_error(name: String, message: String) -> (String, Stri
 
 // ── Warm instances ────────────────────────────────────────────────────
 
-/// One call forwarded to an instance owner thread (or run by a one-off
-/// worker). Owns everything a run needs: the code/call, the limits, the
+/// One call forwarded to a warm instance. Owns everything a run needs: the code/call, the limits, the
 /// per-call bridge defs, and the run's I/O.
 pub struct CallJob {
     /// The run's table token. 0 = let the runtime allocate one; the session
@@ -2694,7 +2689,7 @@ pub struct CallJob {
     pub call: types::CallSpec,
     /// Per-run identity for the early Result.
     pub epilogue: Option<EpilogueSpec>,
-    /// Registry bookkeeping run on the instance thread when the run
+    /// Registry bookkeeping run on the instance's loop thread when the run
     /// finishes, before its completion goes out on the link. Owns the
     /// outcome; direct callers use it to receive the outcome.
     pub release: Option<ReleaseHook>,
@@ -2703,7 +2698,7 @@ pub struct CallJob {
     pub ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
 }
 
-/// The release hook a [`CallJob`] can carry: runs on the instance thread
+/// The release hook a [`CallJob`] can carry: runs on the instance's loop thread
 /// when the run finishes and owns the outcome.
 pub type ReleaseHook = Box<dyn FnOnce(CallOutcome) + Send>;
 
@@ -2726,10 +2721,8 @@ pub struct CallOutcome {
 
 /// Whether a turn was interrupted mid-JS — the instance-wide taint test
 /// (E1 ruling 3): a fired guard, or a termination flag still pending.
-pub(super) fn instance_tainted(core: &mut InstanceCore) -> bool {
-    core.reason.get().is_some()
-        || core.reason.bare_terminate()
-        || core.isolate.is_execution_terminating()
+pub(super) fn instance_tainted(reason: &ReasonCell, isolate: &mut v8::Isolate) -> bool {
+    reason.get().is_some() || reason.bare_terminate() || isolate.is_execution_terminating()
 }
 
 /// Run one export call on a retained instance: fresh guards and CPU budget
@@ -2789,7 +2782,7 @@ pub fn run_call_on_core(
     // The placeholder re-arm below runs `define_own_property` — which never
     // invokes user accessors — but defence in depth: any path that can
     // execute sandbox-authored code on this thread must be under a budget,
-    // or hostile prefix or run code could hang the owner thread forever.
+    // or hostile prefix or run code could hang its thread forever.
     // (run_call_phase re-arms this target per turn and clears it while the
     // run is parked.)
     let cancel_handle = core.isolate.thread_safe_handle();
@@ -2867,8 +2860,8 @@ pub fn run_call_on_core(
     close_out_streams(out_streams_ptr, "run ended");
     // Remove the run's entry: stub Functions sandbox code stashed now fail
     // the token lookup and throw, a between-calls waitUntil throws, and the
-    // entry's Globals (resolvers, pending promises) drop here, on the owner
-    // thread, between turns.
+    // entry's Globals (resolvers, pending promises) drop here, on the thread
+    // that holds the isolate, between turns.
     core.run_table.runs.borrow_mut().remove(&token);
     core.run_table.current_token.set(0);
 
@@ -2898,7 +2891,7 @@ pub fn run_call_on_core(
     // a boundary wall expiry, a socket death, a direct-abandon abort, an
     // ordinary uncaught exception — leaves the instance trustworthy and
     // reusable.
-    let tainted = instance_tainted(core);
+    let tainted = instance_tainted(&core.reason, &mut core.isolate);
     // Nothing may carry an unconsumed terminate into the next call.
     core.isolate.cancel_terminate_execution();
 
@@ -4430,7 +4423,7 @@ mod tests {
     /// Finding 2: run code can plant a hostile accessor under a bridge-global name;
     /// the next call's placeholder re-arm must overwrite it WITHOUT invoking
     /// the setter. Pre-fix the re-arm went through `[[Set]]`, so a
-    /// looping setter hung the owner thread (only bounded, post-guards-move,
+    /// looping setter hung the instance's thread (only bounded, post-guards-move,
     /// by the CPU guard).
     #[test]
     fn hostile_setter_under_a_bridge_name_does_not_hijack_rearm() {

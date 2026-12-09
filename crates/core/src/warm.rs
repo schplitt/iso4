@@ -1,19 +1,15 @@
 //! Warm instance registry: prefix id → pool of resident isolates.
 //!
 //! Every prepared prefix is served by warm instances. An instance is one
-//! isolate with the prefix already evaluated, owned cradle-to-grave by a
-//! dedicated OS thread — rusty_v8 pins isolates to their creating thread
-//! (`OwnedIsolate` is `!Send`, `Drop` asserts current-thread ownership, no
-//! `Locker` is exposed), so the owner thread is the only place the isolate
-//! can be created, called into, and dropped. The owner thread runs the
-//! per-instance turn loop (`v8::serve_instance`): jobs, token-tagged inbound
-//! frames (demux-routed) and the registry's Retire all arrive on the
-//! handle's ONE ordered channel — a run's job always precedes its frames
-//! (#170) — and any number of session runs can be
-//! suspended on one instance at once. Session dispatch never blocks — a
-//! job's release hook gives the instance back and its completion goes out
-//! on the run's link; only the direct API (`InstanceHandle::call`, tests)
-//! waits for the outcome.
+//! isolate with the prefix already evaluated, a unit on the core loops
+//! (`v8::core_loops`): any loop thread locks it for one turn. Jobs,
+//! token-tagged inbound frames (demux-routed) and the registry's Retire all
+//! arrive on the handle's ONE ordered channel — a run's job always precedes
+//! its frames (#170) — and any number of session runs can be suspended on
+//! one instance at once. Session dispatch never blocks — a job's release
+//! hook gives the instance back and its completion goes out on the run's
+//! link; only the direct API (`InstanceHandle::call`, tests) waits for the
+//! outcome.
 //!
 //! Capacity model (v4, full rationale: DESIGN.md §13.2.1): metered
 //! by this child's own RSS (`rss.rs`) against lines drawn from the
@@ -40,10 +36,9 @@ use crate::prefix::PrefixData;
 use crate::rss;
 use crate::v8 as sandbox;
 
-/// A live warm instance as the registry sees it: the channel to its owner
-/// thread plus the metadata eviction needs. Dropping the handle sends a
-/// Retire message; the owner thread then exits (once its in-flight runs
-/// drain) and disposes the isolate on the thread that created it.
+/// A live warm instance as the registry sees it: its channel plus the
+/// metadata eviction needs. Dropping the handle sends a Retire message; the
+/// instance is disposed once its in-flight runs drain.
 pub struct InstanceHandle {
     /// The instance's ONE channel: jobs and run-tagged events share it, so
     /// a run's job always precedes its frames (FIFO, #170). The demux tags
@@ -56,8 +51,8 @@ pub struct InstanceHandle {
     /// score. 0 until a call finishes, so an instance that never served
     /// scores nothing despite its ~1.7 MB.
     pub memory_bytes: u64,
-    /// The owner loop's shared signals — join routing's saturation input
-    /// and the settled idle memory.
+    /// The instance's shared signals — join routing's busy input and the
+    /// settled idle memory.
     load: Arc<sandbox::InstanceLoad>,
 }
 
@@ -88,9 +83,9 @@ impl AttachedInstance {
 
 impl InstanceHandle {
     /// Run one call on this instance and wait for the outcome; the job's
-    /// own release hook is replaced. A dead owner thread (panic during the
-    /// call) reports an internal failure with `tainted: true`, so the
-    /// caller evicts it like any other taint.
+    /// own release hook is replaced. A gone instance reports an internal
+    /// failure with `tainted: true`, so the caller evicts it like any other
+    /// taint.
     #[cfg(test)]
     pub fn call(&self, mut job: sandbox::CallJob) -> sandbox::CallOutcome {
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -129,7 +124,7 @@ impl InstanceHandle {
 impl Drop for InstanceHandle {
     /// Retirement signal: the loop stops accepting work and exits once its
     /// in-flight runs drain. An explicit message rather than sender-count
-    /// disconnect, so a leaked sender clone can never strand the thread.
+    /// disconnect, so a leaked sender clone can never strand the instance.
     fn drop(&mut self) {
         self.msgs
             .send(sandbox::RoutedEvent::new(0, sandbox::RunEvent::Retire))
@@ -137,142 +132,32 @@ impl Drop for InstanceHandle {
     }
 }
 
-/// Spawn the owner thread for one instance of `prefix`. The isolate is
-/// created lazily on the first job so a creation failure surfaces as that
-/// call's result (warm-up still runs under its own fixed budget — the
-/// failure is reported to, not billed to, the triggering call).
-///
-/// Thread spawn itself can fail (process resource exhaustion); that error
-/// is the caller's to answer — it runs on the session demux, where a panic
-/// would cost the whole connection instead of the one run.
+/// Put one instance of `prefix` on `loops`; `None` once every first-turn
+/// place is taken. The isolate is created on the first job's turn, so a
+/// creation failure surfaces as that call's result (warm-up still runs
+/// under its own fixed budget — the failure is reported to, not billed to,
+/// the triggering call).
 ///
 /// `brand_key` is the spawning session's descriptor brand key; it is per
 /// sandbox (every connection of one host sends the same token), so installing
 /// the spawner's key covers every later call routed to this instance.
 pub fn spawn_instance(
+    loops: &Arc<sandbox::Loops>,
     prefix: Arc<PrefixData>,
     hard_memory_mb: u32,
     brand_key: String,
-) -> std::io::Result<InstanceHandle> {
-    let (tx, rx) = crossbeam_channel::unbounded::<sandbox::RoutedEvent>();
+) -> Option<InstanceHandle> {
     let load = Arc::new(sandbox::InstanceLoad::new());
-    let thread_load = Arc::clone(&load);
-    std::thread::Builder::new()
-        .name("iso4-warm-instance".to_string())
-        .spawn(move || instance_main(prefix, hard_memory_mb, brand_key, rx, thread_load))?;
-    Ok(InstanceHandle {
-        msgs: tx,
+    let unit_load = Arc::clone(&load);
+    let msgs = loops.reserve()?.warm(move |events| {
+        sandbox::WarmBody::new(events, prefix, hard_memory_mb, brand_key, unit_load)
+    });
+    Some(InstanceHandle {
+        msgs,
         last_used: Instant::now(),
         memory_bytes: 0,
         load,
     })
-}
-
-fn instance_main(
-    prefix: Arc<PrefixData>,
-    hard_memory_mb: u32,
-    brand_key: String,
-    events: crossbeam_channel::Receiver<sandbox::RoutedEvent>,
-    load: Arc<sandbox::InstanceLoad>,
-) {
-    // The isolate is created lazily on the first job so a creation failure
-    // surfaces as that call's result. The first message is always a job:
-    // the dispatcher enqueues a run's job before any of its events can
-    // route, and Retire only means eviction before ever serving.
-    let mut first_job = loop {
-        match events.recv() {
-            Ok(routed) => match routed.event {
-                sandbox::RunEvent::Job(msg) => break msg,
-                sandbox::RunEvent::Retire => return,
-                _ => {
-                    debug_assert!(false, "instance event before its first job");
-                }
-            },
-            Err(_) => return, // evicted before ever serving
-        }
-    };
-    let spec = sandbox::PrefixSpec {
-        code: &prefix.code,
-        filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
-        globals: &prefix.globals,
-    };
-    let mut core = match sandbox::create_instance_core(
-        spec,
-        &prefix.declared_imports,
-        hard_memory_mb,
-        sandbox::OomRunLabel {
-            prefix_id: Some(prefix.id),
-            run: sandbox::OomRun::ColdStart(first_job.epilogue.map(|e| e.run_id).unwrap_or(0)),
-        },
-        // Host-type descriptors deserialized in the instance — call args,
-        // bridge responses, the cold-start replay of stored data globals —
-        // rehydrate only when stamped with this key.
-        Some(brand_key),
-    ) {
-        Ok(c) => c,
-        Err(f) => {
-            // Warm-up failed — report it as this call's outcome, then answer
-            // every run that joined this instance the same way until the
-            // registry drops the handle on taint and the channel closes.
-            // Only the prefix's own, repeatable failures mark it broken;
-            // the warm-up budget and the heap cap depend on load.
-            let prefix_failed = matches!(
-                f.error,
-                sandbox::RunError::RuntimeError(_)
-                    | sandbox::RunError::ModuleNotFound(_)
-                    | sandbox::RunError::Import(_)
-                    | sandbox::RunError::PrefixBridgeCall(_)
-                    | sandbox::RunError::PrefixDidNotSettle(_)
-            );
-            let outcome = |f: &sandbox::FailureOutput| sandbox::CallOutcome {
-                result: Err(f.clone()),
-                tainted: true,
-                memory_bytes: 0,
-                prefix_failed,
-            };
-            let link = first_job.io.link();
-            sandbox::finish_job(&mut first_job, link, outcome(&f));
-            while let Ok(routed) = events.recv() {
-                if let sandbox::RunEvent::Job(mut job) = routed.event {
-                    let link = job.io.link();
-                    sandbox::finish_job(&mut job, link, outcome(&f));
-                }
-            }
-            return;
-        }
-    };
-
-    // The per-instance turn loop: jobs, routed frames, deadlines — any
-    // number of session runs suspended at once (#125).
-    sandbox::serve_instance(
-        &mut core,
-        &prefix.globals,
-        &prefix.declared_imports,
-        first_job,
-        &events,
-        &load,
-        prefix.heap.soft_memory_mb,
-    );
-    // The loop ended — the registry evicted this instance (taint, eviction,
-    // dispose) or the process is shutting down. The isolate drops here, on
-    // the thread that created it, as rusty_v8 requires.
-    core.oom.set_run(sandbox::OomRun::None);
-    drop(core);
-    // Disposal is where the memory actually comes back; glibc holds the
-    // freed arenas until asked.
-    trim_malloc_arenas();
-}
-
-/// Return free malloc arenas to the OS so the RSS meter — the signal
-/// every watermark acts on — sees the disposal.
-fn trim_malloc_arenas() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: no arguments to get wrong, and glibc takes the arena locks
-    // itself. Its one precondition is the call site: never from a signal
-    // handler or a malloc hook. This is an ordinary thread about to exit.
-    unsafe {
-        libc::malloc_trim(0);
-    }
 }
 
 /// What `acquire` hands the session thread.
@@ -288,9 +173,10 @@ pub enum Acquired {
     /// nothing is joinable. Fail the run with `ERR_CAPACITY_MEMORY` carrying this
     /// message; no registry state was taken.
     Refused(String),
-    /// The instance thread could not be spawned (process resource
-    /// exhaustion). Fail the run as internal; no registry state was taken.
-    SpawnFailed(std::io::Error),
+    /// A new instance is needed, nothing is joinable, and every first-turn
+    /// place on the core loops is taken. Fail the run with
+    /// `ERR_CAPACITY_CPU`; no registry state was taken.
+    RefusedCpu,
 }
 
 /// A point-in-time snapshot of the registry for `stats()`. Counts are
@@ -495,7 +381,7 @@ pub(crate) fn seed_slot_allowance(cores: usize) {
 
 /// One pooled instance as the registry tracks it. `in_flight == 0` = idle
 /// (evictable); `dead` = tainted or prefix-disposed — no new attachments,
-/// the handle drops (owner thread exits) once the last run releases.
+/// the handle drops (the instance is disposed) once the last run releases.
 struct Instance {
     id: u64,
     handle: InstanceHandle,
@@ -765,16 +651,16 @@ impl WarmRegistry {
     /// join-or-spawn from the prefix's demand EWMAs (spawn on CPU demand,
     /// ceiling at cores; routing packs onto the fullest non-saturated
     /// instance, spilling over to a spawn and then to the least-utilized).
-    /// Spawns are gated by the shedding latch and the admission line —
-    /// joins never are (they add no memory). `spawn` runs under the
-    /// registry lock: thread creation only, the isolate boots lazily on
-    /// the owner thread.
+    /// Spawns are gated by the shedding latch, the admission line and a
+    /// first-turn place on the core loops — joins never are. `spawn` runs
+    /// under the registry lock and returns `None` when no place is free; the
+    /// isolate boots on the instance's first turn.
     pub fn acquire(
         &self,
         prefix_id: &str,
         prefix_alias: u64,
         caps: HeapCaps,
-        spawn: &dyn Fn() -> std::io::Result<InstanceHandle>,
+        spawn: &dyn Fn() -> Option<InstanceHandle>,
     ) -> Acquired {
         let run_cap_bytes = caps.hard_bytes;
         let usage = self.sample_usage();
@@ -790,7 +676,7 @@ impl WarmRegistry {
             entry.alias = prefix_alias;
         }
         entry.demand.note_arrival(now);
-        // Instances whose owner thread retired itself while idle.
+        // Instances that retired themselves while idle.
         let pooled = entry.instances.len();
         entry
             .instances
@@ -844,9 +730,8 @@ impl WarmRegistry {
             if let Err(refusal) = self.admit(usage, run_cap_bytes) {
                 return Acquired::Refused(refusal);
             }
-            let handle = match spawn() {
-                Ok(h) => h,
-                Err(e) => return Acquired::SpawnFailed(e),
+            let Some(handle) = spawn() else {
+                return Acquired::RefusedCpu;
             };
             inner.total += 1;
             if !admit_warm {
@@ -895,22 +780,21 @@ impl WarmRegistry {
             cores: sandbox::core_count(),
         });
 
-        let join = if (wants_spawn || target.is_none()) && can_spawn {
-            None // spawn: demanded, or spillover past saturated targets
+        // Spawn when demanded, or spill over past saturated targets; with
+        // no first-turn place free, join instead: a join is never refused.
+        let spawned = if (wants_spawn || target.is_none()) && can_spawn {
+            spawn()
         } else {
-            target.or_else(|| policy::join_fallback(&facts))
+            None
         };
-        match join {
-            Some(fact_idx) => {
+        match (spawned, target.or_else(|| policy::join_fallback(&facts))) {
+            (None, Some(fact_idx)) => {
                 let inst = &mut entry.instances[joinable[fact_idx]];
                 inst.in_flight += 1;
                 Acquired::Attached(attachment(inst))
             }
-            None => {
-                let handle = match spawn() {
-                    Ok(h) => h,
-                    Err(e) => return Acquired::SpawnFailed(e),
-                };
+            (None, None) => unreachable!("join_fallback picks from a non-empty joinable"),
+            (Some(handle), _) => {
                 inner.total += 1;
                 inner.next_instance_id += 1;
                 entry.instances.push(Instance {
@@ -945,8 +829,8 @@ impl WarmRegistry {
     }
 
     /// A one-off run finished. Also the release path for `Cold` instances:
-    /// the session drops the handle instead of pooling it, and the owner
-    /// thread disposes the isolate asynchronously — the ledger decrements
+    /// the session drops the handle instead of pooling it, and the loops
+    /// dispose the isolate asynchronously — the ledger decrements
     /// slightly ahead of the actual memory release, which the next usage
     /// sample absorbs.
     /// @param tainted the run was terminated — its timings describe the
@@ -968,8 +852,7 @@ impl WarmRegistry {
     /// run leaves; tainted instances, instances of a disposed prefix and
     /// instances that finished over their soft line
     /// `policy::SOFT_LINE_STRIKES` times running are marked dead — no new
-    /// joins — and dropped once drained (the owner thread exits and disposes
-    /// the isolate). Clean completions feed the prefix's demand EWMAs.
+    /// joins — and dropped once drained (the loops dispose the isolate). Clean completions feed the prefix's demand EWMAs.
     /// The soft line fails nobody — not this run, not its co-residents.
     #[allow(clippy::too_many_arguments)] // the release facts, all scalars
     pub fn release(
@@ -1023,8 +906,8 @@ impl WarmRegistry {
                 } else if inst.in_flight == 0 {
                     inst.handle.last_used = Instant::now();
                     inst.handle.memory_bytes = memory_bytes;
-                    // This call outlived the last settle; the owner thread
-                    // takes a fresh one when the idle stretch is long enough.
+                    // This call outlived the last settle; the instance takes
+                    // a fresh one when the idle stretch is long enough.
                     inst.handle.load.clear_settled_memory();
                     inner.idle_total += 1;
                 }
@@ -1052,7 +935,7 @@ impl WarmRegistry {
             inst.dead = true;
             if inst.in_flight == 0 {
                 dropped += 1;
-                false // handle drops → owner thread exits
+                false // handle drops → the instance is disposed
             } else {
                 true
             }
@@ -1189,6 +1072,16 @@ mod tests {
         crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN])
     }
 
+    /// One instance of `prefix` on the process's loops.
+    fn spawn_test(prefix: Arc<PrefixData>, hard_memory_mb: u32) -> Option<InstanceHandle> {
+        spawn_instance(
+            &sandbox::core_loops(),
+            prefix,
+            hard_memory_mb,
+            test_brand_key(),
+        )
+    }
+
     fn bump_job() -> CallJob {
         CallJob {
             token: 0,
@@ -1216,9 +1109,9 @@ mod tests {
     }
 
     #[test]
-    fn instance_thread_serves_calls_and_keeps_state() {
+    fn an_instance_serves_calls_and_keeps_state() {
         sandbox::init_platform();
-        let handle = spawn_instance(counter_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(counter_prefix(), 0).expect("spawn instance");
         for expected in 1..=3 {
             let outcome = handle.call(bump_job());
             assert!(!outcome.tainted);
@@ -1245,9 +1138,7 @@ mod tests {
     }
 
     fn acquire_caps(reg: &WarmRegistry, prefix: &str, caps: HeapCaps) -> Acquired {
-        reg.acquire(prefix, 0, caps, &|| {
-            spawn_instance(counter_prefix(), 0, test_brand_key())
-        })
+        reg.acquire(prefix, 0, caps, &|| spawn_test(counter_prefix(), 0))
     }
 
     fn att(acquired: Acquired) -> AttachedInstance {
@@ -1255,7 +1146,7 @@ mod tests {
             Acquired::Attached(a) => a,
             Acquired::Cold(_) => panic!("expected Attached, got Cold"),
             Acquired::Refused(msg) => panic!("expected Attached, got Refused: {msg}"),
-            Acquired::SpawnFailed(e) => panic!("expected Attached, got SpawnFailed: {e}"),
+            Acquired::RefusedCpu => panic!("expected Attached, got RefusedCpu"),
         }
     }
 
@@ -1415,7 +1306,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let spawn = || spawn_instance(Arc::clone(&prefix), 128, test_brand_key());
+        let spawn = || spawn_test(Arc::clone(&prefix), 128);
         let mut seen = Vec::new();
         for _ in 0..3 {
             let a = att(registry.acquire("p", 0, lines, &spawn));
@@ -1456,7 +1347,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let spawn = || spawn_instance(Arc::clone(&prefix), 48, test_brand_key());
+        let spawn = || spawn_test(Arc::clone(&prefix), 48);
         for expected in 1..=12 {
             let a = att(registry.acquire("p", 0, lines, &spawn));
             let out = call_via(&a, bump_job());
@@ -1494,7 +1385,7 @@ mod tests {
                 declared_globals: Vec::new(),
                 declared_imports: Vec::new(),
             });
-            let spawn = || spawn_instance(Arc::clone(&prefix), hard_mb, test_brand_key());
+            let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
             for expected in 1..=12 {
                 let a = att(registry.acquire("p", 0, lines, &spawn));
                 let out = call_via(&a, bump_job());
@@ -1600,8 +1491,8 @@ mod tests {
 
     // ── Join vs spawn (#77) ────────────────────────────────────────────────
     //
-    // Accounting-only: instances are spawned but never called (the owner
-    // thread builds its isolate lazily), and the demand EWMAs are fed with
+    // Accounting-only: instances are spawned but never called (an instance
+    // builds its isolate on its first job), and the demand EWMAs are fed with
     // hand-picked telemetry through `release`.
 
     #[test]
@@ -2046,7 +1937,7 @@ mod tests {
         };
         let registry = WarmRegistry::new(0, 0);
         let a = att(registry.acquire("p0", 0, caps(TEST_CAP), &|| {
-            spawn_instance(Arc::clone(&garbage), 0, test_brand_key())
+            spawn_test(Arc::clone(&garbage), 0)
         }));
         let outcome = call_via(&a, churn_job());
         assert!(!outcome.tainted);
@@ -2129,9 +2020,7 @@ mod tests {
         // v1 passed the store lookup; then dispose and a v2 prepare of the same id
         // happened before v1's acquire spawned its instance.
         registry.dispose_prefix("p");
-        let v1 = att(registry.acquire("p", 1, caps(TEST_CAP), &|| {
-            spawn_instance(counter_prefix(), 0, test_brand_key())
-        }));
+        let v1 = att(registry.acquire("p", 1, caps(TEST_CAP), &|| spawn_test(counter_prefix(), 0)));
         // Light measured demand already under v2's alias, so acquire keeps it:
         // without the alias filters v2 would join v1's instance.
         {
@@ -2143,7 +2032,7 @@ mod tests {
         let spawned = std::cell::Cell::new(false);
         let v2 = att(registry.acquire("p", 2, caps(TEST_CAP), &|| {
             spawned.set(true);
-            spawn_instance(counter_prefix(), 0, test_brand_key())
+            spawn_test(counter_prefix(), 0)
         }));
         assert!(spawned.get(), "v2 must spawn its own instance");
         assert_ne!(v2.id, v1.id, "v2 joined v1's instance");
@@ -2161,7 +2050,7 @@ mod tests {
         let registry = WarmRegistry::new(0, 0);
         let acquire_v = |alias| {
             att(registry.acquire("p", alias, caps(TEST_CAP), &|| {
-                spawn_instance(counter_prefix(), 0, test_brand_key())
+                spawn_test(counter_prefix(), 0)
             }))
         };
         let first = acquire_v(1);
@@ -2214,7 +2103,7 @@ mod tests {
 
     // ── The per-instance turn loop: interleaved session runs ──────────────
     //
-    // These drive `serve_instance` the way the session demux does: jobs
+    // These drive a warm instance the way the session demux does: jobs
     // with an in-memory link, bridge calls answered by the test, outcomes
     // read off each job's release hook. One instance, several runs in flight.
 
@@ -2409,8 +2298,7 @@ mod tests {
     fn one_instance_interleaves_two_runs_with_correct_attribution() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // Two runs, both suspended awaiting their bridge response.
@@ -2470,8 +2358,7 @@ mod tests {
     fn a_mid_turn_kill_resets_innocent_co_resident_runs() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // The innocent victim: suspended awaiting a bridge response.
@@ -2526,8 +2413,7 @@ mod tests {
     fn a_dynamic_import_resets_innocent_co_resident_runs() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let victim = submit_session_job(
@@ -2581,7 +2467,7 @@ mod tests {
         // clean StreamEnd, and the run concludes.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(stream_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2637,7 +2523,7 @@ mod tests {
     fn an_outbound_stream_waits_for_credit_past_the_initial_window() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(stream_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         const TOTAL: usize = 300_000;
@@ -2696,7 +2582,7 @@ mod tests {
     fn an_invalid_chunk_fails_the_stream_not_the_run() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(stream_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2744,7 +2630,7 @@ mod tests {
     fn a_host_cancel_runs_the_generators_finally_and_frees_the_run() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(stream_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2793,7 +2679,7 @@ mod tests {
             sandbox::OUT_IDLE_OVERRIDE_MS.store(0, Ordering::Relaxed);
         });
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_instance(stream_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(stream_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -2864,8 +2750,7 @@ mod tests {
         // cause `abort` and the culprit's wire id.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // The innocent victim: suspended awaiting a bridge response.
@@ -2934,8 +2819,7 @@ mod tests {
     fn an_abort_abandons_the_run_and_the_instance_survives() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // Suspend a run mid-bridge after it bumped the counter, then abort.
@@ -2977,8 +2861,7 @@ mod tests {
         // deliberately narrows the old taint-on-WallTimeout).
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
@@ -3032,8 +2915,7 @@ mod tests {
         // queue.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let b = submit_session_job(
@@ -3124,8 +3006,7 @@ mod tests {
         // after A's wall has passed; A must still settle with its value.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let started = Instant::now();
@@ -3204,8 +3085,7 @@ mod tests {
         // deadline that expired while the engine was busy elsewhere.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let started = Instant::now();
@@ -3285,8 +3165,7 @@ mod tests {
         // stamped after it — overdue work beats admitting new runs.
         sandbox::init_platform();
         let (link, _server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(timer_order_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(timer_order_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let started = Instant::now();
@@ -3387,8 +3266,7 @@ mod tests {
         // dequeued back to back.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // Park the loop on a first run so the instance is live.
@@ -3448,8 +3326,7 @@ mod tests {
         // invariant (its run concluded); the loop discards it loudly and
         // stays healthy — nothing is remembered, nothing leaks.
         sandbox::init_platform();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let outcome = handle.call(bump_job());
         assert_eq!(bump_value(&outcome), 1.0);
 
@@ -3492,8 +3369,7 @@ mod tests {
         // old failure depended on select order.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle =
-            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         // One settled probe fixes the call-id sequence: viaTool consumes
@@ -3567,7 +3443,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let dead = spawn_instance(throwing, 0, test_brand_key()).expect("spawn instance");
+        let dead = spawn_test(throwing, 0).expect("spawn instance");
         let first = dead.call(bump_job());
         assert!(first.tainted);
         assert!(first.prefix_failed);
@@ -3598,7 +3474,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let handle = spawn_instance(heavy, 32, test_brand_key()).expect("spawn instance");
+        let handle = spawn_test(heavy, 32).expect("spawn instance");
         let outcome = handle.call(bump_job());
         assert!(outcome.tainted);
         assert!(!outcome.prefix_failed, "the heap cap depends on load");
@@ -3611,7 +3487,7 @@ mod tests {
     #[test]
     fn a_failed_warm_up_answers_every_queued_job_with_the_failure() {
         sandbox::init_platform();
-        // A prefix that cannot warm up: the owner thread responds with the
+        // A prefix that cannot warm up: the instance responds with the
         // warm-up failure to the triggering job and to every job that joins
         // before the handle drops; after the drop a call is dead-instance.
         let looping = Arc::new(PrefixData {
@@ -3624,7 +3500,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
         });
-        let dead = spawn_instance(looping, 0, test_brand_key()).expect("spawn instance");
+        let dead = spawn_test(looping, 0).expect("spawn instance");
         let first = dead.call(bump_job());
         assert!(first.tainted);
         // The budget is load-dependent: it never marks the prefix broken.
@@ -3641,7 +3517,7 @@ mod tests {
         ));
         let sender = dead.sender();
         drop(dead);
-        // The registry dropped the handle: the thread drains and exits, and a
+        // The registry dropped the handle: the instance drains and ends, and a
         // leaked sender gets the dead-instance outcome instead of hanging.
         std::thread::sleep(Duration::from_millis(50));
         let (tx, rx) = crossbeam_channel::bounded(1);

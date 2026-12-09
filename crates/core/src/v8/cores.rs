@@ -1,17 +1,26 @@
-//! The core loops: `cores` threads share one ready queue of one-off runs.
-//! A thread takes the next run, locks its isolate, runs one turn and parks
-//! the run until an event, a deadline or a closed channel wakes it.
+//! The core loops: `cores` threads share one ready queue of one-off runs
+//! and warm instances. A thread takes the next one, locks its isolate, runs
+//! one turn and parks it until an event, a deadline or a closed channel
+//! wakes it.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::v8::runloop::{OneoffRun, RoutedEvent, Step};
+use crate::v8::instance::WarmBody;
+use crate::v8::runloop::{OneoffRun, RoutedEvent, RunEvent, Step};
 
-/// One-offs that may wait for their first turn before new ones are refused
-/// with `ERR_CAPACITY_CPU`.
+/// One-offs and new warm instances that may wait for their first turn
+/// before new ones are refused with `ERR_CAPACITY_CPU`.
 pub const MAX_WAITING: usize = 1024;
+
+/// The least time between two returns of freed memory to the OS.
+const TRIM_EVERY: Duration = Duration::from_millis(250);
 
 /// The loop threads and their shared queue. Never shut down: the threads
 /// hold it for the process's life.
@@ -22,18 +31,33 @@ pub struct Loops {
     /// The timer thread waits here for an earlier deadline.
     timer: Condvar,
     max_waiting: usize,
+    /// An isolate was disposed and the memory not yet trimmed.
+    trim_pending: AtomicBool,
+    #[cfg(test)]
+    trims: AtomicUsize,
+}
+
+/// What a loop thread takes a turn for.
+enum Ready {
+    Oneoff(Box<OneoffRun>),
+    Warm(Arc<WarmUnit>),
 }
 
 struct State {
-    /// Runs back from a wait: served before `fresh`.
-    returning: VecDeque<Box<OneoffRun>>,
-    /// Runs waiting for their first turn.
-    fresh: VecDeque<Box<OneoffRun>>,
-    /// Runs in `fresh` plus reserved places not yet submitted.
+    /// Runs back from a wait, and warm instances with a reply or a live
+    /// run's deadline: served before `fresh`.
+    returning: VecDeque<Ready>,
+    /// First turns, warm instances with a new job or idle work; `true`
+    /// marks an entry that holds a first-turn place.
+    fresh: VecDeque<(Ready, bool)>,
+    /// Places held in `fresh` plus reserved places not yet submitted.
     waiting: usize,
     parked: HashMap<u64, Parked>,
-    /// Parked deadlines by run token; an entry is live only while it equals
-    /// its run's `Parked::at`.
+    /// Idle warm instances' next deadlines by unit id, and whether the
+    /// deadline is a live run's.
+    timed: HashMap<u64, (Instant, Weak<WarmUnit>, bool)>,
+    /// Parked deadlines by run token or unit id; an entry is live only while
+    /// it equals its run's `Parked::at` or its unit's `timed` entry.
     deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
 }
 
@@ -56,8 +80,38 @@ impl Ticket {
         let loops = self.loops.take().expect("a ticket is submitted once");
         run.wake_on(&loops);
         let mut st = loops.lock();
-        st.fresh.push_back(Box::new(run));
+        st.fresh.push_back((Ready::Oneoff(Box::new(run)), true));
         loops.ready.notify_one();
+    }
+
+    /// Put a warm instance on the loops. Its first message queues it for a
+    /// first turn in this ticket's place.
+    pub fn warm(self, body: impl FnOnce(WarmEvents) -> WarmBody) -> RunEventSender {
+        let loops = Arc::clone(self.loops.as_ref().expect("an unsubmitted ticket"));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let events = WarmEvents {
+            rx,
+            head: RefCell::new(None),
+        };
+        let unit = Arc::new(WarmUnit {
+            id: crate::v8::alloc_run_token(),
+            state: AtomicU8::new(IDLE),
+            loops,
+            live: AtomicBool::new(false),
+            has_place: AtomicBool::new(true),
+            place: Mutex::new(Some(self)),
+            body: Mutex::new(Some(body(events))),
+            closed: OnceLock::new(),
+        });
+        RunEventSender {
+            tx,
+            close: Arc::new(WarmClose(unit)),
+        }
+    }
+
+    /// The queued entry holds the place now.
+    fn keep(mut self) {
+        self.loops = None;
     }
 }
 
@@ -89,11 +143,15 @@ impl Loops {
                 fresh: VecDeque::new(),
                 waiting: 0,
                 parked: HashMap::new(),
+                timed: HashMap::new(),
                 deadlines: BinaryHeap::new(),
             }),
             ready: Condvar::new(),
             timer: Condvar::new(),
             max_waiting,
+            trim_pending: AtomicBool::new(false),
+            #[cfg(test)]
+            trims: AtomicUsize::new(0),
         });
         for i in 0..threads.max(1) {
             let me = Arc::clone(&loops);
@@ -132,7 +190,7 @@ impl Loops {
     fn wake(&self, token: u64) {
         let mut st = self.lock();
         if let Some(p) = st.parked.remove(&token) {
-            st.returning.push_back(p.run);
+            st.returning.push_back(Ready::Oneoff(p.run));
             self.ready.notify_one();
         }
     }
@@ -141,79 +199,383 @@ impl Loops {
         let mut st = self.lock();
         // Under the lock: a send or close after this check finds the run parked.
         if run.has_news() || at.is_some_and(|at| at <= Instant::now()) {
-            st.returning.push_back(run);
+            st.returning.push_back(Ready::Oneoff(run));
             self.ready.notify_one();
             return;
         }
         let token = run.token();
-        // Past twice the parked runs plus 1024 entries, keep one live entry per
-        // parked run: the heap stays O(parked) and compaction amortized O(1).
-        if st.deadlines.len() > 2 * st.parked.len() + 1024 {
-            let State {
-                deadlines, parked, ..
-            } = &mut *st;
-            let mut kept = HashSet::new();
-            deadlines.retain(|&Reverse((at, t))| {
-                parked.get(&t).is_some_and(|p| p.at == Some(at)) && kept.insert(t)
-            });
-        }
         if let Some(at) = at {
-            let earlier = st.deadlines.peek().is_none_or(|Reverse((e, _))| at < *e);
-            st.deadlines.push(Reverse((at, token)));
-            if earlier {
-                self.timer.notify_one();
-            }
+            self.add_deadline(&mut st, at, token);
         }
         st.parked.insert(token, Parked { run, at });
     }
 
+    fn add_deadline(&self, st: &mut State, at: Instant, key: u64) {
+        // Past twice the live keys plus 1024 entries, keep one entry per live
+        // key: the heap stays O(live keys), compaction amortized O(1).
+        if st.deadlines.len() > 2 * (st.parked.len() + st.timed.len()) + 1024 {
+            let State {
+                deadlines,
+                parked,
+                timed,
+                ..
+            } = st;
+            let mut kept = HashSet::new();
+            deadlines.retain(|&Reverse((at, t))| {
+                (parked.get(&t).is_some_and(|p| p.at == Some(at))
+                    || timed.get(&t).is_some_and(|w| w.0 == at))
+                    && kept.insert(t)
+            });
+        }
+        let earlier = st.deadlines.peek().is_none_or(|Reverse((e, _))| at < *e);
+        st.deadlines.push(Reverse((at, key)));
+        if earlier {
+            self.timer.notify_one();
+        }
+    }
+
+    /// Queue a warm instance that went Queued: its first turn in its place;
+    /// later among the returning when `returning` (its next turn serves a
+    /// run in flight), else on `fresh` without a place.
+    fn enqueue(&self, st: &mut State, unit: Arc<WarmUnit>, returning: bool) {
+        st.timed.remove(&unit.id);
+        // Swapped under `st`: only the first queueing locks `place`.
+        let place = if unit.has_place.swap(false, Ordering::SeqCst) {
+            unit.place.lock().unwrap_or_else(|p| p.into_inner()).take()
+        } else {
+            None
+        };
+        match place {
+            Some(ticket) => {
+                ticket.keep();
+                st.fresh.push_back((Ready::Warm(unit), true));
+            }
+            None if returning => st.returning.push_back(Ready::Warm(unit)),
+            None => st.fresh.push_back((Ready::Warm(unit), false)),
+        }
+        self.ready.notify_one();
+    }
+
+    /// Queue a unit straight from its turn for another one.
+    fn requeue(&self, st: &mut State, unit: Arc<WarmUnit>, returning: bool) {
+        unit.state.store(QUEUED, Ordering::SeqCst);
+        self.enqueue(st, unit, returning);
+    }
+
     fn serve(self: Arc<Self>) {
         loop {
-            let mut run = {
+            let ready = {
                 let mut st = self.lock();
                 loop {
-                    if let Some(run) = st.returning.pop_front() {
-                        break run;
+                    if let Some(ready) = st.returning.pop_front() {
+                        break Some(ready);
                     }
-                    if let Some(run) = st.fresh.pop_front() {
-                        st.waiting -= 1;
-                        break run;
+                    if let Some((ready, held)) = st.fresh.pop_front() {
+                        if held {
+                            st.waiting -= 1;
+                        }
+                        break Some(ready);
                     }
-                    st = self.ready.wait(st).unwrap_or_else(|p| p.into_inner());
+                    // Idle with a trim pending: wake when it is due.
+                    st = match self.trim_due() {
+                        Some(due) => {
+                            let wait = due.saturating_duration_since(Instant::now());
+                            if wait.is_zero() {
+                                break None;
+                            }
+                            self.ready
+                                .wait_timeout(st, wait)
+                                .unwrap_or_else(|p| p.into_inner())
+                                .0
+                        }
+                        None => self.ready.wait(st).unwrap_or_else(|p| p.into_inner()),
+                    };
                 }
             };
-            match run.turn() {
-                Step::Park(at) => self.park(run, at),
-                Step::Done => drop(run),
+            match ready {
+                Some(Ready::Oneoff(mut run)) => match run.turn() {
+                    Step::Park(at) => self.park(run, at),
+                    Step::Done => drop(run),
+                },
+                Some(Ready::Warm(unit)) => self.warm_turn(unit),
+                None => {}
             }
+            self.trim_if_due();
         }
+    }
+
+    /// One turn of a warm instance, then requeue it, park it Idle with its
+    /// next deadline, or dispose of it.
+    fn warm_turn(&self, unit: Arc<WarmUnit>) {
+        debug_assert_eq!(unit.state.load(Ordering::SeqCst), QUEUED);
+        unit.state.store(RUNNING, Ordering::SeqCst);
+        let mut slot = unit.body.lock().unwrap_or_else(|p| p.into_inner());
+        let body = slot.as_mut().expect("a queued unit has its body");
+        let step = body.turn();
+        if body.take_disposal() {
+            self.trim_pending.store(true, Ordering::SeqCst);
+        }
+        let at = match step {
+            Step::Done => {
+                let body = slot.take();
+                unit.state.store(DONE, Ordering::SeqCst);
+                drop(slot);
+                let had_isolate = body.as_ref().is_some_and(WarmBody::had_isolate);
+                // Disposes the isolate, outside every lock.
+                drop(body);
+                if had_isolate {
+                    self.trim_pending.store(true, Ordering::SeqCst);
+                }
+                return;
+            }
+            Step::Park(at) => at,
+        };
+        let live = body.has_live_runs();
+        // Before it can go Idle: a close then classes by it.
+        unit.live.store(live, Ordering::SeqCst);
+        let due = at.is_some_and(|at| at <= Instant::now());
+        // Classed by the message its next turn takes; without one, a close or
+        // due deadline serves runs in flight if there are any.
+        let returning = match body.next_is_job() {
+            Some(job) => Some(!job),
+            None => (due || unit.closed.get().is_some()).then_some(live),
+        };
+        // Under `slot` (one loop thread per body): the turn may have locked
+        // the state too, never the other way round.
+        let mut st = self.lock();
+        if let Some(returning) = returning {
+            self.requeue(&mut st, Arc::clone(&unit), returning);
+            return;
+        }
+        // A send or close since the peek left NEWS: class by what came.
+        if unit
+            .state
+            .compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            let returning = body.next_is_job().map_or(live, |job| !job);
+            self.requeue(&mut st, Arc::clone(&unit), returning);
+            return;
+        }
+        if let Some(at) = at {
+            st.timed.insert(unit.id, (at, Arc::downgrade(&unit), live));
+            self.add_deadline(&mut st, at, unit.id);
+        }
+    }
+
+    /// When this loop's pending trim is due; `None` when none is pending.
+    fn trim_due(&self) -> Option<Instant> {
+        if !self.trim_pending.load(Ordering::SeqCst) {
+            return None;
+        }
+        let last = *TRIMMED_AT.lock().unwrap_or_else(|p| p.into_inner());
+        Some(last.map_or_else(Instant::now, |t| t + TRIM_EVERY))
+    }
+
+    /// Trim if a disposal is pending and the process has not trimmed within
+    /// `TRIM_EVERY`; a later turn or idle wake retries. Call outside every lock.
+    fn trim_if_due(&self) {
+        if !self.trim_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut at = TRIMMED_AT.lock().unwrap_or_else(|p| p.into_inner());
+            if at.is_some_and(|t| now < t + TRIM_EVERY) {
+                return;
+            }
+            *at = Some(now);
+            // Cleared before the trim: a disposal after this sets it again.
+            self.trim_pending.store(false, Ordering::SeqCst);
+        }
+        trim_malloc_arenas();
+        #[cfg(test)]
+        self.trims.fetch_add(1, Ordering::SeqCst);
     }
 
     fn time(self: Arc<Self>) {
         let mut st = self.lock();
         loop {
             let now = Instant::now();
-            while let Some(&Reverse((at, token))) = st.deadlines.peek() {
+            // Dropped once the lock is released: one may be the last reference.
+            let mut not_queued = Vec::new();
+            while let Some(&Reverse((at, key))) = st.deadlines.peek() {
                 if at > now {
                     break;
                 }
                 st.deadlines.pop();
-                if st.parked.get(&token).is_some_and(|p| p.at == Some(at)) {
-                    let p = st.parked.remove(&token).expect("checked above");
-                    st.returning.push_back(p.run);
+                if st.parked.get(&key).is_some_and(|p| p.at == Some(at)) {
+                    let p = st.parked.remove(&key).expect("checked above");
+                    st.returning.push_back(Ready::Oneoff(p.run));
                     self.ready.notify_one();
+                } else if st.timed.get(&key).is_some_and(|w| w.0 == at) {
+                    let (_, unit, live) = st.timed.remove(&key).expect("checked above");
+                    if let Some(unit) = unit.upgrade() {
+                        if unit.mark_queued() {
+                            self.enqueue(&mut st, unit, live);
+                        } else {
+                            not_queued.push(unit);
+                        }
+                    }
                 }
+            }
+            if !not_queued.is_empty() {
+                drop(st);
+                drop(not_queued);
+                st = self.lock();
             }
             st = match st.deadlines.peek() {
                 Some(&Reverse((at, _))) => {
+                    let wait = at.saturating_duration_since(Instant::now());
                     self.timer
-                        .wait_timeout(st, at.saturating_duration_since(now))
+                        .wait_timeout(st, wait)
                         .unwrap_or_else(|p| p.into_inner())
                         .0
                 }
                 None => self.timer.wait(st).unwrap_or_else(|p| p.into_inner()),
             };
         }
+    }
+}
+
+/// When the process last returned freed memory to the OS.
+static TRIMMED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Return free malloc arenas to the OS so the RSS meter — the signal
+/// every watermark acts on — sees a disposal.
+fn trim_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no arguments to get wrong, and glibc takes the arena locks
+    // itself. Its one precondition is the call site: never from a signal
+    // handler or a malloc hook. This is a loop thread after a turn.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+// ── A warm instance on the loops ────────────────────────────────────────────
+
+/// Waiting for a message or deadline; nothing queued.
+const IDLE: u8 = 0;
+/// In a queue for a turn.
+const QUEUED: u8 = 1;
+/// In a turn.
+const RUNNING: u8 = 2;
+/// In a turn, and a message came meanwhile.
+const NEWS: u8 = 3;
+/// Disposed.
+const DONE: u8 = 4;
+
+/// A warm instance as one schedulable unit, however many runs it serves.
+/// Its state admits one loop thread at a time to its body.
+struct WarmUnit {
+    /// Its key on the deadline heap, from the run-token space.
+    id: u64,
+    state: AtomicU8,
+    loops: Arc<Loops>,
+    /// Runs were in flight when it last parked: a close then serves them.
+    live: AtomicBool,
+    /// `place` still holds the ticket.
+    has_place: AtomicBool,
+    /// The first-turn place, until the first wake queues the unit.
+    place: Mutex<Option<Ticket>>,
+    /// `None` once disposed.
+    body: Mutex<Option<WarmBody>>,
+    /// Set when the last sender went.
+    closed: OnceLock<()>,
+}
+
+impl WarmUnit {
+    /// Idle → Queued; a unit in a turn is marked to take another.
+    fn mark_queued(&self) -> bool {
+        let mut s = self.state.load(Ordering::SeqCst);
+        loop {
+            let next = match s {
+                IDLE => QUEUED,
+                RUNNING => NEWS,
+                _ => return false,
+            };
+            match self
+                .state
+                .compare_exchange(s, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next == QUEUED,
+                Err(now) => s = now,
+            }
+        }
+    }
+
+    /// The waker's message, or the close, is the head of an empty channel:
+    /// `returning` classes the turn that takes it.
+    fn wake(self: &Arc<Self>, returning: bool) {
+        if self.mark_queued() {
+            let mut st = self.loops.lock();
+            self.loops.enqueue(&mut st, Arc::clone(self), returning);
+        }
+    }
+}
+
+/// Marks the channel closed and wakes the unit when the last sender drops.
+struct WarmClose(Arc<WarmUnit>);
+
+impl Drop for WarmClose {
+    fn drop(&mut self) {
+        self.0.closed.set(()).ok();
+        self.0.wake(self.0.live.load(Ordering::SeqCst));
+    }
+}
+
+/// A warm instance's one ordered channel: jobs, all of its runs' events and
+/// the registry's Retire, so per-run ordering is channel FIFO. A send wakes
+/// the instance, and so does dropping the last clone.
+#[derive(Clone)]
+pub struct RunEventSender {
+    // Before `close`: the channel is disconnected when the last wake fires.
+    tx: crossbeam_channel::Sender<RoutedEvent>,
+    close: Arc<WarmClose>,
+}
+
+impl RunEventSender {
+    /// `Err` gives the event back once the instance is gone.
+    pub fn send(
+        &self,
+        event: RoutedEvent,
+    ) -> Result<(), crossbeam_channel::SendError<RoutedEvent>> {
+        let returning = !matches!(event.event, RunEvent::Job(_));
+        self.tx.send(event)?;
+        self.close.0.wake(returning);
+        Ok(())
+    }
+
+    /// No message waits.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.tx.is_empty()
+    }
+}
+
+/// A warm instance's end of its channel.
+pub struct WarmEvents {
+    rx: crossbeam_channel::Receiver<RoutedEvent>,
+    /// The next message, taken early to class the unit's next turn.
+    head: RefCell<Option<RoutedEvent>>,
+}
+
+impl WarmEvents {
+    pub(super) fn try_recv(&self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
+        match self.head.borrow_mut().take() {
+            Some(routed) => Ok(routed),
+            None => self.rx.try_recv(),
+        }
+    }
+
+    /// Whether the next message is a job; `None` when none waits.
+    pub(super) fn next_is_job(&self) -> Option<bool> {
+        let mut head = self.head.borrow_mut();
+        if head.is_none() {
+            *head = self.rx.try_recv().ok();
+        }
+        head.as_ref().map(|r| matches!(r.event, RunEvent::Job(_)))
     }
 }
 
@@ -762,5 +1124,503 @@ mod tests {
             assert_eq!(get_default(&out), Some((tag + 1).to_string()));
             drop(responder.join().unwrap());
         }
+    }
+
+    // ── Warm instances on the loops ─────────────────────────────────────────
+
+    use crate::link::{channel_link, Addr, HostLink};
+    use crate::prefix::PrefixData;
+    use crate::types::CallSpec;
+    use crate::v8::{CallJob, CallOutcome, EpilogueSpec, RunEvent};
+    use crate::warm::{spawn_instance, InstanceHandle};
+
+    /// A warm instance of `code` with a declared `tool` bridge global.
+    fn spawn_warm(loops: &Arc<Loops>, code: String, hard_memory_mb: u32) -> InstanceHandle {
+        let prefix = Arc::new(PrefixData {
+            id: 0,
+            code,
+            filename: None,
+            hash: [0; 16],
+            heap: Default::default(),
+            globals: Vec::new(),
+            declared_globals: vec!["tool".to_string()],
+            declared_imports: Vec::new(),
+        });
+        let key =
+            crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
+        spawn_instance(loops, prefix, hard_memory_mb, key).expect("a first-turn place")
+    }
+
+    /// The outcome, the loop thread that concluded the run, and when.
+    type WarmEnded = (CallOutcome, String, Instant);
+
+    /// Send a job calling `export(args)` as `run_id`, its `tool` calls going
+    /// out on `link`. Returns the run's token and its end.
+    fn warm_call(
+        handle: &InstanceHandle,
+        run_id: u32,
+        export: &str,
+        args: Vec<WireValue>,
+        link: &Arc<dyn HostLink>,
+        limits: Limits,
+    ) -> (u64, crossbeam_channel::Receiver<WarmEnded>) {
+        let token = crate::v8::alloc_run_token();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let job = CallJob {
+            token,
+            limits,
+            globals: vec![HostGlobalDef::bridge("tool")],
+            io: RunIo::Instance {
+                link: Arc::clone(link),
+            },
+            observer: Arc::new(NoopObserver),
+            call_id_counter: Arc::new(AtomicU32::new(0)),
+            call: CallSpec {
+                export_path: export.to_string(),
+                args_blob: crate::testval::to_blob(&WireValue::Array(args)),
+            },
+            epilogue: Some(EpilogueSpec {
+                run_id,
+                report_memory: false,
+            }),
+            release: Some(Box::new(move |outcome| {
+                let thread = std::thread::current().name().unwrap_or("").to_string();
+                tx.send((outcome, thread, Instant::now())).ok();
+            })),
+            ctl_slot: None,
+        };
+        handle
+            .sender()
+            .send(RoutedEvent::new(token, RunEvent::Job(Box::new(job))))
+            .expect("the instance takes the job");
+        (token, rx)
+    }
+
+    /// Answers every `tool` call of a run with its run id until `results`
+    /// runs have ended.
+    fn answer_warm(
+        handle: &InstanceHandle,
+        host: crossbeam_channel::Receiver<(Addr, Outbound)>,
+        tokens: HashMap<u32, u64>,
+        results: usize,
+    ) -> std::thread::JoinHandle<()> {
+        let events = handle.sender();
+        std::thread::spawn(move || {
+            let mut ended = 0;
+            while ended < results {
+                let (addr, msg) = host.recv_timeout(WAIT).expect("the instance sends");
+                let Addr::Run(run_id) = addr;
+                match msg {
+                    Outbound::BridgeCall { call_id, .. } => {
+                        let reply = bridge_resp_ok(call_id, &WireValue::Number(f64::from(run_id)));
+                        events
+                            .send(RoutedEvent::new(tokens[&run_id], RunEvent::Host(reply)))
+                            .ok();
+                    }
+                    Outbound::Result { .. } | Outbound::RunComplete { .. } => ended += 1,
+                    _ => {}
+                }
+            }
+        })
+    }
+
+    fn warm_value(ended: &WarmEnded) -> f64 {
+        let out = ended
+            .0
+            .result
+            .as_ref()
+            .unwrap_or_else(|f| panic!("expected success, got {:?}", f.error));
+        match crate::testval::from_blob(&out.exports) {
+            WireValue::Number(n) => n,
+            other => panic!("expected a number, got {other:?}"),
+        }
+    }
+
+    fn warm_error(ended: &WarmEnded) -> &RunError {
+        match &ended.0.result {
+            Err(f) => &f.error,
+            Ok(_) => panic!("expected a failure"),
+        }
+    }
+
+    /// Timers and host calls interleaved with compute, checking the
+    /// instance's own global after every wait.
+    fn hop_code(inst: u32) -> String {
+        format!(
+            "globalThis.inst = {inst};\n\
+             export async function work(tag) {{\n\
+               let sum = 0;\n\
+               for (let k = 0; k < 4; k++) {{\n\
+                 if (k % 2) {{ await new Promise((r) => setTimeout(r, 1)); }}\n\
+                 else {{ const v = await tool(); if (v !== tag) throw new Error('reply ' + v); }}\n\
+                 let x = 0; for (let i = 0; i < 20000; i++) x = (x + i) | 0;\n\
+                 if (globalThis.inst !== {inst}) throw new Error('state leaked: ' + globalThis.inst);\n\
+                 sum += k;\n\
+               }}\n\
+               return {inst} * 1000 + tag * 10 + sum;\n\
+             }}\n\
+             export function spin() {{ for (;;) {{}} }}\n\
+             export function grow() {{ const keep = []; for (;;) keep.push('x'.repeat(1_000_000)); }}"
+        )
+    }
+
+    #[test]
+    fn warm_instances_hop_between_loops_and_keep_their_own_state() {
+        let loops = loops(3, MAX_WAITING);
+        let mut all = Vec::new();
+        for inst in 1..=8u32 {
+            let handle = spawn_warm(&loops, hop_code(inst), 0);
+            let (link, host) = channel_link();
+            let mut tokens = HashMap::new();
+            let mut runs = Vec::new();
+            for tag in 1..=4u32 {
+                let (token, done) = warm_call(
+                    &handle,
+                    tag,
+                    "work",
+                    vec![WireValue::Number(f64::from(tag))],
+                    &link,
+                    limits(5_000),
+                );
+                tokens.insert(tag, token);
+                runs.push((tag, done));
+            }
+            let host = answer_warm(&handle, host, tokens, runs.len());
+            all.push((inst, handle, runs, host));
+        }
+        for (inst, handle, runs, host) in all {
+            for (tag, done) in runs {
+                let ended = done.recv_timeout(WAIT).expect("the run ends");
+                assert_eq!(warm_value(&ended), f64::from(inst * 1000 + tag * 10 + 6));
+                assert!(ended.1.starts_with("iso4-core-"), "ran on {:?}", ended.1);
+            }
+            host.join().unwrap();
+            drop(handle);
+        }
+    }
+
+    #[test]
+    fn a_warm_instance_moves_to_another_loop_and_keeps_its_state() {
+        let loops = loops(2, MAX_WAITING);
+        let (link, _host) = channel_link();
+        let handle = spawn_warm(
+            &loops,
+            "let n = 0; export function bump() { return ++n; }".to_string(),
+            0,
+        );
+        // The hog holds one loop, so the first job runs on the other.
+        let first_hog = start_hog(&loops, 800);
+        let (_, first) = warm_call(&handle, 1, "bump", Vec::new(), &link, limits(5_000));
+        let first = first.recv_timeout(WAIT).expect("the first job ends");
+        // A second hog takes that loop; the next job waits for the first hog's.
+        let second_hog = start_hog(&loops, 1_500);
+        let (_, second) = warm_call(&handle, 2, "bump", Vec::new(), &link, limits(5_000));
+        expect_cpu_kill(&first_hog);
+        let second = second.recv_timeout(WAIT).expect("the second job ends");
+        assert_eq!((warm_value(&first), warm_value(&second)), (1.0, 2.0));
+        assert_ne!(first.1, second.1, "both turns ran on one loop thread");
+        expect_cpu_kill(&second_hog);
+    }
+
+    #[test]
+    fn a_new_run_is_not_held_back_by_a_warm_backlog() {
+        let loops = loops(1, MAX_WAITING);
+        let (link, _host) = channel_link();
+        let handle = spawn_warm(&loops, "export function one() { return 1; }".to_string(), 0);
+        // Long enough to cover queueing 300 jobs on a slow runner.
+        let hog = start_hog(&loops, 2_000);
+        let jobs: Vec<_> = (1..=300u32)
+            .map(|run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1)
+            .collect();
+        let oneoff = submit(&loops, "export default 7", limits(0), RunIo::None);
+        expect_cpu_kill(&hog);
+        let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
+        let ended: Vec<_> = jobs
+            .iter()
+            .map(|done| done.recv_timeout(WAIT).expect("the job ends").2)
+            .collect();
+        // FIFO on `fresh`: the warm unit's first turn, the one-off, then the rest.
+        assert!(
+            ended[0] < oneoff_at,
+            "the warm instance lost its first turn"
+        );
+        assert!(
+            oneoff_at < ended[1],
+            "the one-off waited for the warm backlog"
+        );
+    }
+
+    #[test]
+    fn a_cpu_kill_and_a_heap_kill_of_warm_instances_leave_their_neighbours_running() {
+        let loops = loops(2, MAX_WAITING);
+        let mut neighbours = Vec::new();
+        for inst in 1..=4u32 {
+            let handle = spawn_warm(&loops, hop_code(inst), 0);
+            let (link, host) = channel_link();
+            let (token, done) = warm_call(
+                &handle,
+                1,
+                "work",
+                vec![WireValue::Number(1.0)],
+                &link,
+                limits(5_000),
+            );
+            let host = answer_warm(&handle, host, HashMap::from([(1, token)]), 1);
+            neighbours.push((inst, handle, done, host));
+        }
+        let (link, _host) = channel_link();
+        let spinner = spawn_warm(&loops, hop_code(90), 0);
+        let (_, spin) = warm_call(&spinner, 1, "spin", Vec::new(), &link, limits(200));
+        let grower = spawn_warm(&loops, hop_code(91), 32);
+        let (_, grow) = warm_call(&grower, 1, "grow", Vec::new(), &link, limits(10_000));
+
+        let ended = spin.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(warm_error(&ended), RunError::CpuTimeout),
+            "{:?}",
+            warm_error(&ended)
+        );
+        assert!(ended.0.tainted, "a mid-turn CPU kill taints the instance");
+        let ended = grow.recv_timeout(WAIT).unwrap();
+        assert!(
+            matches!(warm_error(&ended), RunError::MemoryLimit),
+            "{:?}",
+            warm_error(&ended)
+        );
+        for (inst, handle, done, host) in neighbours {
+            let ended = done.recv_timeout(WAIT).expect("the neighbour ends");
+            assert_eq!(warm_value(&ended), f64::from(inst * 1000 + 16));
+            assert!(!ended.0.tainted);
+            host.join().unwrap();
+            drop(handle);
+        }
+    }
+
+    #[test]
+    fn a_retire_racing_a_queued_turn_ends_the_instance_after_its_runs() {
+        let loops = loops(1, MAX_WAITING);
+        // A parked run on an instance whose handle drops before the reply.
+        let parked = spawn_warm(&loops, hop_code(1), 0);
+        let (link, host) = channel_link();
+        let (token, parked_done) = warm_call(
+            &parked,
+            7,
+            "work",
+            vec![WireValue::Number(7.0)],
+            &link,
+            limits(5_000),
+        );
+        let late = parked.sender();
+        let parked_host = answer_warm(&parked, host, HashMap::from([(7, token)]), 1);
+        let hog = start_hog(&loops, 300);
+        // Queued behind the hog: each job, then its handle's Retire.
+        let (link, _host) = channel_link();
+        let queued: Vec<_> = (2..=6u32)
+            .map(|inst| {
+                let handle = spawn_warm(&loops, hop_code(inst), 0);
+                let sender = handle.sender();
+                let (_, done) = warm_call(&handle, 1, "spin", Vec::new(), &link, limits(1));
+                drop(handle);
+                (sender, done)
+            })
+            .collect();
+        drop(parked);
+        expect_cpu_kill(&hog);
+        let ended = parked_done.recv_timeout(WAIT).expect("the parked run ends");
+        assert_eq!(warm_value(&ended), 1076.0);
+        parked_host.join().unwrap();
+        for (_, done) in &queued {
+            let ended = done
+                .recv_timeout(WAIT)
+                .expect("a queued job runs before its Retire");
+            assert!(matches!(warm_error(&ended), RunError::CpuTimeout));
+        }
+        // Retired and drained: each instance is disposed, so a late send fails.
+        for sender in queued.iter().map(|q| &q.0).chain([&late]) {
+            let gone = Instant::now() + WAIT;
+            while sender.send(RoutedEvent::new(0, RunEvent::Retire)).is_ok() {
+                assert!(
+                    Instant::now() < gone,
+                    "a retired instance outlived its runs"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Every first-turn place came back, and these disposals trimmed.
+        assert_eq!(loops.lock().waiting, 0);
+        wait_for_trim(&loops);
+    }
+
+    /// Wait until a loop thread of `loops` trimmed.
+    fn wait_for_trim(loops: &Loops) {
+        let gone = Instant::now() + WAIT;
+        while loops.trims.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < gone, "the disposal was never trimmed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_disposal_inside_the_trim_interval_is_trimmed_once_due() {
+        let loops = loops(1, MAX_WAITING);
+        let (link, _host) = channel_link();
+        let handle = spawn_warm(&loops, "export function one() { return 1; }".to_string(), 0);
+        let (_, done) = warm_call(&handle, 1, "one", Vec::new(), &link, limits(5_000));
+        done.recv_timeout(WAIT).expect("the job ends");
+        let sender = handle.sender();
+        // As if the process trimmed a moment from now: no trim before `due`.
+        let due = {
+            let mut at = TRIMMED_AT.lock().unwrap();
+            let last = Instant::now() + Duration::from_secs(1);
+            *at = Some(last);
+            last + TRIM_EVERY
+        };
+        drop(handle);
+        let gone = Instant::now() + WAIT;
+        while sender.send(RoutedEvent::new(0, RunEvent::Retire)).is_ok() {
+            assert!(Instant::now() < gone, "the instance outlived its handle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let trims = loops.trims.load(Ordering::SeqCst);
+        if Instant::now() < due {
+            assert_eq!(trims, 0, "a trim inside the interval");
+        }
+        wait_for_trim(&loops);
+        assert!(Instant::now() >= due);
+    }
+
+    const WAITS_FOR_TOOL: &str = "export async function wait() { return await tool(); }\n\
+                                  export function one() { return 1; }";
+
+    /// Start `wait` as run 1 and return its token, its tool call's id and its end.
+    fn wait_on_tool(
+        handle: &InstanceHandle,
+        link: &Arc<dyn HostLink>,
+        host: &crossbeam_channel::Receiver<(Addr, Outbound)>,
+    ) -> (u64, u32, crossbeam_channel::Receiver<WarmEnded>) {
+        let (token, done) = warm_call(handle, 1, "wait", Vec::new(), link, limits(5_000));
+        match host.recv_timeout(WAIT).expect("the run calls tool") {
+            (_, Outbound::BridgeCall { call_id, .. }) => (token, call_id, done),
+            (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+        }
+    }
+
+    fn reply(handle: &InstanceHandle, token: u64, call_id: u32) {
+        let reply = bridge_resp_ok(call_id, &WireValue::Number(9.0));
+        handle
+            .sender()
+            .send(RoutedEvent::new(token, RunEvent::Host(reply)))
+            .expect("the instance takes the reply");
+    }
+
+    #[test]
+    fn a_reply_behind_a_warm_backlog_does_not_hold_back_a_new_run() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, host) = channel_link();
+        let (token, call_id, waiting) = wait_on_tool(&handle, &link, &host);
+        // Long enough to cover queueing 300 jobs on a slow runner.
+        let hog = start_hog(&loops, 2_000);
+        let jobs: Vec<_> = (2..=301u32)
+            .map(|run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1)
+            .collect();
+        reply(&handle, token, call_id);
+        let oneoff = submit(&loops, "export default 7", limits(0), RunIo::None);
+        expect_cpu_kill(&hog);
+        let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
+        let ended: Vec<_> = jobs
+            .iter()
+            .map(|done| done.recv_timeout(WAIT).expect("the job ends").2)
+            .collect();
+        let waited = waiting.recv_timeout(WAIT).expect("the waiting run ends");
+        assert_eq!(warm_value(&waited), 9.0);
+        // Jobs FIFO on `fresh` with the one-off; the reply once it is the head.
+        assert!(ended[0] < oneoff_at, "the warm instance lost its turn");
+        assert!(
+            oneoff_at < ended[1],
+            "the one-off waited for the warm backlog"
+        );
+        assert!(ended[299] < waited.2, "the reply overtook the jobs");
+    }
+
+    #[test]
+    fn a_reply_at_the_head_goes_before_new_runs() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, host) = channel_link();
+        let (token, call_id, waiting) = wait_on_tool(&handle, &link, &host);
+        let hog = start_hog(&loops, 300);
+        let (_, job) = warm_call(&handle, 2, "one", Vec::new(), &link, limits(5_000));
+        reply(&handle, token, call_id);
+        let oneoff = submit(&loops, "export default 7", limits(0), RunIo::None);
+        expect_cpu_kill(&hog);
+        let job_at = job.recv_timeout(WAIT).expect("the job ends").2;
+        let waited = waiting.recv_timeout(WAIT).expect("the waiting run ends");
+        let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
+        assert_eq!(warm_value(&waited), 9.0);
+        assert!(job_at < waited.2, "the reply overtook the job");
+        assert!(
+            waited.2 < oneoff_at,
+            "the reply at the head waited behind a new run"
+        );
+    }
+
+    /// A hot numeric loop: about 20 ns an iteration unoptimized, under 1 with TurboFan.
+    const HOT: &str = "function step(i) { return Math.sqrt(i) * 1.0001 + (i & 7); }\n\
+        export function burst(n) { let s = 0; for (let i = 0; i < n; i++) s += step(i); return s; }";
+    /// Short bursts with gaps get the loop tiered up while the isolate is
+    /// unlocked; unfixed, it then stays unoptimized (measured 12x and more).
+    const SHORT: u32 = 1_000;
+    const SHORT_TURNS: u32 = 300;
+    const LONG: u32 = 50_000_000;
+
+    fn warm_cpu(handle: &InstanceHandle, link: &Arc<dyn HostLink>, n: u32) -> f64 {
+        let args = vec![WireValue::Number(f64::from(n))];
+        let (_, done) = warm_call(handle, 1, "burst", args, link, limits(5_000));
+        let ended = done.recv_timeout(WAIT).expect("the burst ends");
+        warm_value(&ended);
+        ended.0.result.as_ref().unwrap().cpu_time_ms
+    }
+
+    #[test]
+    fn warm_calls_reach_optimized_code_across_relocks() {
+        let loops = loops(1, MAX_WAITING);
+        let (link, _host) = channel_link();
+        let single = warm_cpu(&spawn_warm(&loops, HOT.to_string(), 0), &link, LONG);
+        let handle = spawn_warm(&loops, HOT.to_string(), 0);
+        for _ in 0..SHORT_TURNS {
+            warm_cpu(&handle, &link, SHORT);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let split = warm_cpu(&handle, &link, LONG);
+        assert!(
+            split < 3.0 * single,
+            "after {SHORT_TURNS} short calls the loop took {split:.1} ms, on a fresh instance {single:.1} ms"
+        );
+    }
+
+    #[test]
+    fn a_one_off_reaches_optimized_code_across_timer_turns() {
+        let code = |wait: &str| {
+            format!(
+                "function step(i) {{ return Math.sqrt(i) * 1.0001 + (i & 7); }}\n\
+                 function burst(n) {{ let s = 0; for (let i = 0; i < n; i++) s += step(i); return s; }}\n\
+                 let s = 0;\n\
+                 for (let t = 0; t < {SHORT_TURNS}; t++) {{ s += burst({SHORT}); {wait} }}\n\
+                 s += burst({LONG});\n\
+                 export default s;"
+            )
+        };
+        let loops = loops(1, MAX_WAITING);
+        let cpu = |code: String| {
+            let done = submit(&loops, &code, limits(10_000), RunIo::None);
+            ok(done.recv_timeout(WAIT).expect("the run ends")).cpu_time_ms
+        };
+        let single = cpu(code(""));
+        let split = cpu(code("await new Promise((r) => setTimeout(r, 2));"));
+        assert!(
+            split < 3.0 * single,
+            "with {SHORT_TURNS} timer turns the run took {split:.1} ms of CPU, in one turn {single:.1} ms"
+        );
     }
 }

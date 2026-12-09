@@ -63,7 +63,7 @@ iso4/                              ← workspace root
     types/                         ← iso4-types (lib): plain shared types, no V8, no sockets
       src/lib.rs                   ← limits, prefix shape, calls, bridge records, error payloads
     core/                          ← iso4-core (lib): the engine
-      build.rs                     ← builds the startup snapshot (compiles the core modules in) + the two .cc files
+      build.rs                     ← builds the startup snapshot (compiles the core modules in) + the .cc files
       benches/micro.rs             ← criterion micro suite
       tests/wpt/                   ← vendored WPT URL corpus
       src/
@@ -74,8 +74,8 @@ iso4/                              ← workspace root
         v8/                        ← the engine core
           mod.rs                   ← module list and re-exports only; outside code imports `crate::v8::X`, submodules private
           runloop.rs               ← run entry points, run I/O, the turn loop, output assembly
-          cores.rs                 ← the core loops: one thread per core, the shared ready queue, parking and waking one-off runs
-          instance.rs              ← the owner thread serving a warm instance: queue, deadlines, completions, taint sweep
+          cores.rs                 ← the core loops: one thread per core, the shared ready queue, parking and waking one-off runs and warm instances
+          instance.rs              ← a warm instance's turns on the core loops: queue, deadlines, completions, taint sweep
           isolate.rs               ← isolate creation: platform, limits, budgets, warm InstanceCore
           runtable.rs              ← per-run state table, run tokens, attribution, the load meter, the CPED rider
           exceptions.rs            ← thrown V8 values to RunError: capped text, syntax errors, error fields
@@ -96,6 +96,7 @@ iso4/                              ← workspace root
         snapshot.rs                ← build-time startup snapshot: create, boot, external refs
         clock_platform.cc          ← V8 platform whose wall clock is the isolate's frozen clock
         oom_handler.cc             ← binds V8's data-carrying OOM handler + the process-wide OOM callback
+        code_install.cc            ← re-requests V8's background code install after a top-level lock (build.rs checks V8's source)
         policy.rs, rss.rs          ← eviction/pressure decisions + RSS reader
         types.rs, errors.rs        ← re-export of iso4-types; RunError, FailureOutput, codes/names/messages
         blob.rs, webcodec.rs       ← V8 serialization, host-type descriptors
@@ -205,7 +206,7 @@ Toolchain:
 - **cargo** (Rust stable) for the workspace under `crates/`. Every `pnpm
   *:native` script passes `--manifest-path crates/Cargo.toml`; the binary is
   built with `--package iso4-server`. `crates/core/build.rs` also compiles
-  `src/clock_platform.cc` and `src/oom_handler.cc` against the vendored V8
+  its `src/*.cc` files against the vendored V8
   headers and Chromium's libc++; on Linux that needs `clang++` (g++ cannot
   compile those headers). V8 calls missing from rusty_v8 go in core's C++
   when the prebuilt `librusty_v8.a` already exports them: rusty_v8's own

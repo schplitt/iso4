@@ -1523,7 +1523,7 @@ export interface WaitUntilResult {
    */
   wallTimeMs: number
   /**
-   * CPU burned on the instance thread during the grace phase, ms.
+   * CPU burned by the instance's turns during the grace phase, ms.
    */
   cpuTimeMs: number
   /**
@@ -1902,9 +1902,10 @@ export type RunErrorCode =
      */
   | 'ERR_CAPACITY_MEMORY'
     /**
-     * The runtime refused this one-off run because 1,024 runs were already
-     * waiting for their first turn on a CPU. Nothing ran; retrying later is
-     * safe.
+     * The runtime refused this run because it needed a new isolate (a
+     * one-off, or a prefix run with no instance to join) and 1,024 were
+     * already waiting for their first turn on a CPU. Nothing ran; retrying
+     * later is safe.
      */
   | 'ERR_CAPACITY_CPU'
     /**

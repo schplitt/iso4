@@ -681,7 +681,15 @@ gets its whole allowance and simply takes longer in wall terms, with
 `wallTimeMs` still bounding it. What a thread clock cannot see is V8's own
 background threads (GC, compilation); that work is real but unattributable —
 V8 does not say which pool thread served which isolate — so the reported
-figure runs modestly under true cost rather than wildly over it.
+figure runs modestly under true cost rather than wildly over it. TurboFan
+and Maglev compiles stay in the background: a top-level lock clears V8's
+request to install their code, so after every lock the runtime asks again
+(`crates/core/src/code_install.cc`). Sparkplug's install request is lost the
+same way and is not re-requested, so Sparkplug compiles inline and is counted
+here. Turning all background compiles off instead, which a workerd comment
+says Cloudflare's internal embedder does, would put every compile into this
+figure and the allowance formula; measured, it cost one-off runs 7-19%
+throughput.
 
 **Wall time** (`wallTimeMs`) caps the run's OWN logic time: execution plus
 async waits, each wait counted until its answer arrives at the runtime. It
