@@ -15,6 +15,7 @@ extern "C" {
         data: *mut std::ffi::c_void,
     );
     fn iso4_set_fatal_memory_error_callback(callback: ::v8::OomErrorCallback);
+    fn iso4_request_code_install(isolate: ::v8::UnsafeRawIsolatePtr);
     fn iso4_new_budget_allocator(
         handle: *const std::ffi::c_void,
         vtable: *const ::v8::RustAllocatorVtable<std::ffi::c_void>,
@@ -84,4 +85,11 @@ pub(crate) fn set_fatal_callbacks() {
     // SAFETY: stores a function pointer in a V8 global.
     unsafe { iso4_set_fatal_memory_error_callback(crate::v8::fatal_memory_error_cb) }
     ::v8::V8::set_fatal_error_handler(crate::v8::v8_fatal_error_cb);
+}
+
+/// After a top-level lock: re-requests V8's background code installs, which the
+/// lock clears (`code_install.cc`). `build.rs` defines a no-op.
+pub(crate) fn request_code_install(isolate: &mut ::v8::Isolate) {
+    // SAFETY: a live isolate, locked by the caller.
+    unsafe { iso4_request_code_install(isolate.as_raw_isolate_ptr()) }
 }

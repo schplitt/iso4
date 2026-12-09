@@ -55,7 +55,8 @@ pub struct Caller {
 pub enum Refusal {
     /// The memory admission line.
     Capacity(String),
-    /// `MAX_WAITING` one-offs already wait for their first turn on a core.
+    /// `MAX_WAITING` one-offs and new warm instances already wait for their
+    /// first turn on a core.
     CapacityCpu,
     /// No such prefix here: never prepared, disposed, or prepared with another hash.
     PrefixUnknown(String),
@@ -732,9 +733,12 @@ impl Engine {
         let token = sandbox::alloc_run_token();
         let ctl = Arc::new(OnceLock::new());
 
-        // Cold = shedding with nothing to join; Refused = the admission line.
+        // Cold = shedding with nothing to join; Refused = the admission line;
+        // RefusedCpu = no first-turn place for a new instance.
+        let loops = self.loops.get_or_init(sandbox::core_loops);
         let spawn = || {
             warm::spawn_instance(
+                loops,
                 Arc::clone(&prefix_data),
                 prefix_data.heap.hard_memory_mb,
                 caller.brand_key.clone(),
@@ -755,12 +759,7 @@ impl Engine {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),
-            warm::Acquired::SpawnFailed(e) => {
-                crate::log!("[iso4-v8] PrefixRun {run_id} — failed to spawn instance thread: {e}");
-                return Err(Refusal::Internal(format!(
-                    "failed to spawn instance thread: {e}"
-                )));
-            }
+            warm::Acquired::RefusedCpu => return Err(Refusal::CapacityCpu),
         };
         let msgs_tx = match &taken {
             Taken::Pooled(att) => att.sender(),
@@ -777,7 +776,7 @@ impl Engine {
             heap: prefix_data.heap,
         });
 
-        // Runs on the instance thread before the completion goes out, so the
+        // Runs on the instance's loop thread before the completion goes out, so the
         // host's next run on this prefix finds the instance back in the
         // pool. An instance of a since-disposed prefix is dropped, not
         // pooled (lock order prefixes → warm).
@@ -848,8 +847,8 @@ impl Engine {
                         );
                     }
                     Taken::Cold(handle) => {
-                        // Never pooled: dropping the handle ends the owner
-                        // thread and its isolate; give back the one-off slot.
+                        // Never pooled: dropping the handle disposes the
+                        // instance; give back the one-off slot.
                         drop(handle);
                         engine
                             .warm
@@ -892,9 +891,9 @@ impl Engine {
 
         let msg = sandbox::RoutedEvent::new(token, sandbox::RunEvent::Job(job));
         if let Err(e) = msgs_tx.send(msg) {
-            // The instance thread died before accepting the job: finish it
-            // here, which releases and answers on the caller's link.
-            crate::log!("[iso4-v8] PrefixRun {run_id} — instance thread dead before dispatch");
+            // The instance ended before accepting the job: finish it here,
+            // which releases and answers on the caller's link.
+            crate::log!("[iso4-v8] PrefixRun {run_id} — instance gone before dispatch");
             if let sandbox::RunEvent::Job(mut job) = e.0.event {
                 let link = job.io.link();
                 sandbox::finish_job(&mut job, link, sandbox::dead_instance_outcome());
@@ -912,7 +911,7 @@ fn is_alias(entry: &PrefixEntry, alias: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{channel_link, Addr, NoopObserver};
+    use crate::link::{channel_link, Addr, Inbound, NoopObserver};
 
     #[test]
     fn the_keeper_isolate_is_on_by_default() {
@@ -1270,5 +1269,158 @@ mod tests {
         engine.dispose_prefix("b");
         let ids: Vec<String> = engine.list_prefixes().into_iter().map(|p| p.id).collect();
         assert_eq!(ids, ["a", "c"]);
+    }
+
+    // ── ERR_CAPACITY_CPU for prefix runs ───────────────────────────────────
+
+    type Host = crossbeam_channel::Receiver<(Addr, Outbound)>;
+
+    fn new_caller() -> (Caller, Host) {
+        let (link, host) = channel_link();
+        let caller = Caller {
+            link,
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        (caller, host)
+    }
+
+    fn recv(host: &Host) -> Outbound {
+        host.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a message")
+            .1
+    }
+
+    fn call_id(host: &Host) -> u32 {
+        match recv(host) {
+            Outbound::BridgeCall { call_id, .. } => call_id,
+            other => panic!("expected a BridgeCall, got {other:?}"),
+        }
+    }
+
+    /// The error code of a failed Result, or `None` for a success.
+    fn result_code(host: &Host) -> Option<String> {
+        match recv(host) {
+            Outbound::Result {
+                completion: types::RunCompletion::Failure(f),
+            } => Some(f.error.code),
+            Outbound::Result { .. } => None,
+            other => panic!("expected a Result, got {other:?}"),
+        }
+    }
+
+    fn one_off(engine: &Arc<Engine>, run_id: u32, code: &str, cpu_time_ms: u32) -> Host {
+        let (caller, host) = new_caller();
+        engine
+            .run(
+                types::RunRequest {
+                    run_id,
+                    code: code.to_string(),
+                    filename: None,
+                    heap: types::HeapLimits::default(),
+                    limits: types::RunLimits {
+                        cpu_time_ms,
+                        wall_time_ms: 20_000,
+                        ..Default::default()
+                    },
+                    globals: vec![types::HostGlobalDef::bridge("tool")],
+                    imports: Vec::new(),
+                    call: None,
+                },
+                &caller,
+                &mut |_| {},
+            )
+            .expect("the one-off is admitted");
+        host
+    }
+
+    /// Holds the only core and the only first-turn place: a one-off that
+    /// spins from its BridgeCall, and one queued behind it.
+    fn fill_the_core(engine: &Arc<Engine>, run_id: u32) -> (Host, Host) {
+        let hog = one_off(engine, run_id, "tool(); for (;;) {}", 400);
+        call_id(&hog);
+        let queued = one_off(engine, run_id + 1, "export default 1", 0);
+        (hog, queued)
+    }
+
+    fn drain_the_core(hog: &Host, queued: &Host) {
+        assert_eq!(result_code(hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
+        assert_eq!(result_code(queued), None);
+    }
+
+    fn prefix_call(engine: &Arc<Engine>, run_id: u32) -> Result<(RunHandle, Host), Refusal> {
+        let (caller, host) = new_caller();
+        let req = types::PrefixRunRequest {
+            run_id,
+            prefix_id: "p".to_string(),
+            hash: [0; 16],
+            limits: types::RunLimits::default(),
+            globals: vec![types::HostGlobalDef::bridge("tool")],
+            import_rebinds: Vec::new(),
+            call: types::CallSpec {
+                export_path: "wait".to_string(),
+                args_blob: crate::testval::to_blob(&crate::testval::TestValue::Array(Vec::new())),
+            },
+        };
+        let mut handle = None;
+        engine.prefix_run(req, &caller, &mut |h| handle = Some(h))?;
+        Ok((handle.expect("registered"), host))
+    }
+
+    fn answer(handle: &RunHandle, host: &Host) {
+        let call_id = call_id(host);
+        handle.deliver(Inbound::BridgeResponse {
+            call_id,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        assert_eq!(result_code(host), None);
+    }
+
+    #[test]
+    fn only_a_first_prefix_instance_is_refused_with_err_capacity_cpu() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::with_loops(0, 0, sandbox::Loops::start(1, 1)));
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+
+        let (hog, queued) = fill_the_core(&engine, 1);
+        assert!(matches!(prefix_call(&engine, 3), Err(Refusal::CapacityCpu)));
+        drain_the_core(&hog, &queued);
+
+        // The first instance, parked on its host call.
+        let (first, first_host) = prefix_call(&engine, 4).expect("a place is free");
+        let first_call = call_id(&first_host);
+
+        // A join needs no place, even when a spawn would want one.
+        let (hog, queued) = fill_the_core(&engine, 5);
+        let (joined, joined_host) = prefix_call(&engine, 7).expect("a join is never refused");
+        first.deliver(Inbound::BridgeResponse {
+            call_id: first_call,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        drain_the_core(&hog, &queued);
+        assert_eq!(result_code(&first_host), None);
+        answer(&joined, &joined_host);
+
+        // Reuse of the idle instance needs no place either.
+        let (hog, queued) = fill_the_core(&engine, 8);
+        let (reused, reused_host) = prefix_call(&engine, 10).expect("reuse is never refused");
+        drain_the_core(&hog, &queued);
+        answer(&reused, &reused_host);
+        assert_eq!(engine.stats().warm_idle, 1, "one instance served all three");
     }
 }
