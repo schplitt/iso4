@@ -1104,7 +1104,9 @@ source's `cancel(reason)` runs as one budgeted turn — an async-generator
 body gets `iterator.return()`, so `finally` blocks run (at yield
 suspension points; a generator blocked mid-`await` queues the return,
 exactly as in Node). Stream termination NEVER taints the instance. Stream
-frames arriving for a completed run are discarded. During the post-Result
+frames arriving for a completed run are discarded. A run aborted or swept
+while it waits for a core can send its `Result` before its `StreamCancel`
+or `StreamEnd` frames; the client discards those. During the post-Result
 phase (§5.8) streams flow like bridge traffic.
 
 ### 5.6 Diagnostic log payloads

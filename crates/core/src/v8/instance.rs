@@ -22,9 +22,9 @@ use crate::v8::isolate::{
 };
 use crate::v8::runloop::{
     begin_call, boundary_close, boundary_deadline, conclude_grace_wall, counted_wall_ms,
-    earliest_timer, end_turn, enter_turn, grace_wall_due, handle_loop_event, instance_tainted,
-    leave_turn, next_deadline, stream_idle_turn, CallPhaseCtx, LoopEvent, RunEntry, RunFacts,
-    RunPhase, RunState, ScanOutcome, Step,
+    earliest_timer, end_turn, enter_turn, grace_wall_instant, handle_loop_event, instance_tainted,
+    leave_turn, next_deadline, queued_failure, stream_idle_turn, wall_before_event, CallPhaseCtx,
+    LoopEvent, RunEntry, RunFacts, RunPhase, RunState, ScanOutcome, Step, TablePtr,
 };
 use crate::v8::runtable::{RunCallState, LOAD_WINDOW_MS};
 use crate::v8::streams::{close_out_streams, close_run_streams, out_idle_deadline};
@@ -42,16 +42,13 @@ use crate::v8::{
 struct LiveRun {
     rs: LiveState,
     job: Box<CallJob>,
+    /// A sweep answered it: none of its JS runs again, and its end message
+    /// concludes it without a second answer.
+    answered: bool,
 }
 
 /// A suspended run's state, moved between loop threads with its unit.
 struct LiveState(RunState);
-
-// SAFETY: `RunState`'s raw pointers point into the core's `CoreTable` (a Box
-// that moves with it). It lives in a warm unit's body: only the loop thread
-// holding the unit (its state machine and the body's Mutex admit one) reads
-// it, and only a loop thread drops the body (outside locks, in the Done branch).
-unsafe impl Send for LiveState {}
 
 impl std::ops::Deref for LiveState {
     type Target = RunState;
@@ -95,8 +92,8 @@ fn conclude_run(
             f.bridge_calls = records;
         }
     }
-    close_run_streams(live.rs.0.streams);
-    close_out_streams(live.rs.0.out_streams, "run ended");
+    close_run_streams(live.rs.0.streams.0);
+    close_out_streams(live.rs.0.out_streams.0, "run ended");
     run_table.runs.borrow_mut().remove(&live.rs.token);
     // Between turns: nothing may carry an unconsumed terminate into later work.
     isolate.cancel_terminate_execution();
@@ -104,8 +101,10 @@ fn conclude_run(
     let outcome = CallOutcome {
         result,
         tainted,
-        memory_bytes: finish.memory,
+        memory_bytes: Some(finish.memory),
         prefix_failed: false,
+        started: true,
+        swept: false,
     };
     finish_job(&mut live.job, live.rs.link.take(), outcome);
 }
@@ -114,13 +113,9 @@ fn conclude_run(
 /// bookkeeping.
 pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: CallOutcome) {
     let run_id = job.epilogue.map(|e| e.run_id).unwrap_or(0);
-    let msg = link.as_ref().map(|_| {
-        completion_message(
-            &outcome.result,
-            Some(outcome.memory_bytes),
-            outcome.prefix_failed,
-        )
-    });
+    let msg = link
+        .as_ref()
+        .map(|_| completion_message(&outcome.result, outcome.memory_bytes, outcome.prefix_failed));
     let release = job.release.take();
     finish_run(link.as_deref(), run_id, msg, || {
         if let Some(release) = release {
@@ -135,8 +130,10 @@ fn refuse_job(job: &mut CallJob, failure: FailureOutput, prefix_failed: bool) {
     let outcome = CallOutcome {
         result: Err(failure),
         tainted: true,
-        memory_bytes: 0,
+        memory_bytes: Some(0),
         prefix_failed,
+        started: false,
+        swept: false,
     };
     finish_job(job, link, outcome);
 }
@@ -164,8 +161,10 @@ pub(crate) fn dead_instance_outcome() -> CallOutcome {
             bridge_calls: Vec::new(),
         }),
         tainted: true,
-        memory_bytes: 0,
+        memory_bytes: Some(0),
         prefix_failed: false,
+        started: true,
+        swept: false,
     }
 }
 
@@ -315,7 +314,7 @@ fn peek_valid_deadline(
         let valid = live
             .iter()
             .find(|l| l.rs.token == token)
-            .is_some_and(|l| next_deadline(&l.rs) == Some(at));
+            .is_some_and(|l| !l.answered && next_deadline(&l.rs) == Some(at));
         if valid {
             return Some((at, token));
         }
@@ -327,7 +326,7 @@ fn peek_valid_deadline(
 /// turn (see [`RunTable::timers_touched`]), one entry per run.
 fn drain_touched_timers(table: &RunTable, live: &[LiveRun], deadlines: &mut DeadlineHeap) {
     for token in std::mem::take(&mut *table.timers_touched.borrow_mut()) {
-        if let Some(l) = live.iter().find(|l| l.rs.token == token) {
+        if let Some(l) = live.iter().find(|l| l.rs.token == token && !l.answered) {
             if let Some(at) = next_deadline(&l.rs) {
                 deadlines.push(std::cmp::Reverse((at, token)));
             }
@@ -409,7 +408,11 @@ fn sweep_expired_deadlines(
         let mut l = live.swap_remove(idx);
         if matches!(l.rs.phase, RunPhase::Grace(_)) {
             let now = std::time::Instant::now();
-            if let Some(d) = out_idle_deadline(&l.rs).filter(|d| *d <= now) {
+            // Whichever is due first; the idle allowance on a tie.
+            let wall = grace_wall_instant(&l.rs).filter(|b| *b <= now);
+            if let Some(d) =
+                out_idle_deadline(&l.rs).filter(|d| *d <= now && wall.is_none_or(|b| *d <= b))
+            {
                 // Stream idle allowance: a real turn (guest cancel cleanup).
                 note_turn_owner(t, &l.job);
                 enter_turn(&mut l.rs, d);
@@ -449,10 +452,10 @@ fn sweep_expired_deadlines(
             }
             // waitUntil wall: bookkeeping — the phase may stay open for
             // streams.
-            if grace_wall_due(&l.rs, now) {
+            if let Some(b) = wall {
                 // Counted grace time reaches its cap exactly here.
                 note_turn_owner(t, &l.job);
-                enter_turn(&mut l.rs, at);
+                enter_turn(&mut l.rs, b);
                 match conclude_grace_wall(&mut l.rs) {
                     Some(output) => {
                         conclude_run(t.isolate, t.run_table, l, Ok(output), false);
@@ -546,6 +549,57 @@ impl WarmBody {
     /// Whether the next message is a job; `None` when none waits.
     pub(super) fn next_is_job(&self) -> Option<bool> {
         self.events.next_is_job()
+    }
+
+    /// No message was taken out of the channel early.
+    #[cfg(test)]
+    pub(super) fn taken_none(&self) -> bool {
+        self.events.head_is_empty()
+    }
+
+    /// Answer every job still in the channel that a Terminate or a lost
+    /// connection ended, without starting it.
+    pub(super) fn sweep_ended(&mut self) {
+        for (mut job, error) in self.events.take_ended() {
+            let link = job.io.link();
+            let outcome = CallOutcome {
+                result: Err(queued_failure(error)),
+                tainted: false,
+                memory_bytes: None,
+                prefix_failed: false,
+                started: false,
+                swept: true,
+            };
+            finish_job(&mut job, link, outcome);
+        }
+        // A parked run is answered now too; its end message stays for the
+        // turn that concludes it without a second answer.
+        let Stage::Serving(serving) = &mut self.stage else {
+            return;
+        };
+        let answerable = |token: u64| {
+            serving.live.iter().any(|l| {
+                l.rs.token == token && !l.answered && !matches!(l.rs.phase, RunPhase::Grace(_))
+            })
+        };
+        for (token, error, at, first) in self.events.take_before_end(answerable) {
+            let l = serving
+                .live
+                .iter_mut()
+                .find(|l| l.rs.token == token)
+                .expect("answerable checked it");
+            l.answered = true;
+            let outcome = CallOutcome {
+                result: Err(l.rs.fail_parked(error, Some(at), first)),
+                tainted: false,
+                memory_bytes: None,
+                prefix_failed: false,
+                started: true,
+                swept: true,
+            };
+            let link = l.rs.link.take();
+            finish_job(&mut l.job, link, outcome);
+        }
     }
 
     /// Whether a turn since the last call disposed of an isolate.
@@ -899,6 +953,12 @@ fn serve_message(
                 return false;
             };
             let mut l = live.swap_remove(idx);
+            if l.answered {
+                // Its end message: conclude it without running its JS.
+                let failure = l.rs.fail(RunError::Aborted);
+                conclude_run(t.isolate, t.run_table, l, Err(failure), false);
+                return false;
+            }
             let event = match event {
                 RunEvent::Host(Inbound::ConnectionLost { detail }) => {
                     LoopEvent::SourceClosed(io::Error::new(
@@ -914,6 +974,21 @@ fn serve_message(
             // turn (settle → grace, a timer armed/fired/cleared)
             // re-queues below. Captured before the wait is folded.
             let queued_deadline = next_deadline(&l.rs);
+            if let Some(b) = wall_before_event(&l.rs, at) {
+                // Counted wall reaches its cap before this event arrived.
+                enter_turn(&mut l.rs, b);
+                let concluded = if matches!(l.rs.phase, RunPhase::Grace(_)) {
+                    conclude_grace_wall(&mut l.rs).map(Ok)
+                } else {
+                    Some(boundary_deadline(&mut l.rs))
+                };
+                if let Some(result) = concluded {
+                    conclude_run(t.isolate, t.run_table, l, result, false);
+                    drain_touched_timers(t.run_table, live, deadlines);
+                    return false;
+                }
+                leave_turn(&mut l.rs);
+            }
             // The wait ended when the event ARRIVED; the delivery lag
             // (a wait for a core included) was the loop's, not this run's.
             enter_turn(&mut l.rs, at);
@@ -1084,7 +1159,7 @@ fn dispatch_job(
             let l = LiveRun {
                 rs: LiveState(RunState {
                     token,
-                    table,
+                    table: TablePtr(table),
                     limits: job.limits,
                     start,
                     epilogue: job.epilogue,
@@ -1094,18 +1169,21 @@ fn dispatch_job(
                     bridge_log,
                     bridge_error: Arc::new(OnceLock::new()),
                     resolvers: Arc::new(Mutex::new(HashMap::new())),
-                    logs: logs_ptr,
-                    pending: pending_ptr,
-                    streams: streams_ptr,
-                    out_streams: out_streams_ptr,
-                    timers: timers_ptr,
+                    logs: TablePtr(logs_ptr),
+                    pending: TablePtr(pending_ptr),
+                    streams: TablePtr(streams_ptr),
+                    out_streams: TablePtr(out_streams_ptr),
+                    timers: TablePtr(timers_ptr),
                     phase: RunPhase::Starting,
                     counted: Duration::ZERO,
                     parked_at: start,
+                    turn_began: (start, start),
+                    backlog_from: start,
                     turn_entered: Some(start),
                     finish_memory: None,
                 }),
                 job,
+                answered: false,
             };
             conclude_run(t.isolate, t.run_table, l, Err(f), tainted_now);
         }
@@ -1113,6 +1191,7 @@ fn dispatch_job(
             let l = LiveRun {
                 rs: LiveState(rs),
                 job,
+                answered: false,
             };
             match outcome {
                 ScanOutcome::Finished(result) => {

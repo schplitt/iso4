@@ -318,11 +318,16 @@ pub(super) fn run_module(
         observer,
         epilogue,
         brand_key,
-        Box::new(move |result, memory| {
+        Box::new(move |result, memory, _| {
             done_tx.send((result, memory.unwrap_or(0))).ok();
+            None
         }),
     );
-    let Some(ticket) = crate::v8::cores::global().reserve() else {
+    let loops = match crate::v8::cores::global() {
+        Ok(loops) => loops,
+        Err(e) => return (Err(queued_failure(RunError::Internal(e))), 0),
+    };
+    let Some(ticket) = loops.reserve() else {
         return (Err(queued_failure(RunError::CapacityCpu)), 0);
     };
     ticket.submit(run);
@@ -331,9 +336,15 @@ pub(super) fn run_module(
 
 // ── One-off runs on the core loops ───────────────────────────────────────────
 
-/// Called once a one-off ends, after its isolate is gone: the result and the
-/// memory read before teardown (`None` when it never got an isolate).
-pub type OnDone = Box<dyn FnOnce(Result<Output, FailureOutput>, Option<u64>) + Send>;
+/// Called once when a one-off is answered: the result, the memory read before
+/// teardown (`None` when it never got an isolate or was answered without a
+/// turn), and whether its isolate is gone already. When not, the returned
+/// [`OnFreed`] runs once it is.
+pub type OnDone =
+    Box<dyn FnOnce(Result<Output, FailureOutput>, Option<u64>, bool) -> Option<OnFreed> + Send>;
+
+/// Runs once an answered one-off's isolate is torn down.
+pub type OnFreed = Box<dyn FnOnce() + Send>;
 
 /// What a turn on the core loops left the run as.
 pub(super) enum Step {
@@ -370,6 +381,8 @@ pub struct OneoffRun {
     brand_key: Option<String>,
     live: Option<Live>,
     on_done: Option<OnDone>,
+    /// Set while an answered run waits for its teardown.
+    on_freed: Option<OnFreed>,
 }
 
 /// A started one-off between turns. Field order is drop order: what points
@@ -393,11 +406,14 @@ struct TurnState {
     _stub_slots: StubSlots,
 }
 
-// SAFETY: `RunState` and `StubSlots` hold raw pointers into the run's
-// `TableBox`, which moves with them and keeps its heap address. They are
-// read only by the thread holding the isolate's Locker (a turn), or by the
-// thread that owns the run while it is in no queue.
-unsafe impl Send for TurnState {}
+/// A pointer into a run table, whose Box moves with the run or instance and
+/// keeps its heap address.
+pub(super) struct TablePtr<T>(pub(super) *const T);
+
+// SAFETY: read only by the thread holding the isolate's Locker (a turn), by
+// the thread that owns the run while it is in no queue, or by one holding
+// the warm unit's body Mutex while no turn runs (a sweep on a sender).
+unsafe impl<T> Send for TablePtr<T> {}
 
 struct TableBox {
     _table: Box<RunTable>,
@@ -409,8 +425,20 @@ struct TableBox {
 // temporary inside one callback, so none stays behind on another thread.
 unsafe impl Send for TableBox {}
 
+/// The error a Terminate or a lost connection ends its run with.
+pub(super) fn end_error(event: &RunEvent) -> Option<RunError> {
+    match event {
+        RunEvent::Host(Inbound::Terminate { .. }) => Some(RunError::Aborted),
+        RunEvent::Host(Inbound::ConnectionLost { detail }) => Some(RunError::Internal(format!(
+            "poll loop socket read: {}",
+            detail.as_deref().unwrap_or("connection closed")
+        ))),
+        _ => None,
+    }
+}
+
 /// A failure for a run that never got an isolate: no output, no clocks.
-fn queued_failure(error: RunError) -> FailureOutput {
+pub(super) fn queued_failure(error: RunError) -> FailureOutput {
     FailureOutput {
         error,
         stdout: Vec::new(),
@@ -464,6 +492,7 @@ impl OneoffRun {
             brand_key,
             live: None,
             on_done: Some(on_done),
+            on_freed: None,
         }
     }
 
@@ -486,9 +515,23 @@ impl OneoffRun {
     /// One turn: the first creates the isolate and starts the run, later
     /// ones deliver one event or deadline.
     pub(super) fn turn(&mut self) -> Step {
+        if self.on_done.is_none() {
+            // Answered without a turn: only the teardown is left.
+            if let Some(live) = self.live.as_mut() {
+                let _locker = live.isolate.lock();
+                live.guard.clear();
+                close_run_streams(live.turn.rs.streams.0);
+                close_out_streams(live.turn.rs.out_streams.0, "run ended");
+            }
+            self.live = None;
+            if let Some(freed) = self.on_freed.take() {
+                freed();
+            }
+            return Step::Done;
+        }
         let turned = if self.live.is_some() {
             self.next_turn()
-        } else if let Some(error) = self.queued_end() {
+        } else if let Some(error) = self.ending() {
             return self.end(Err(queued_failure(error)), None);
         } else {
             self.first_turn()
@@ -504,26 +547,53 @@ impl OneoffRun {
 
     fn end(&mut self, result: Result<Output, FailureOutput>, memory: Option<u64>) -> Step {
         if let Some(done) = self.on_done.take() {
-            done(result, memory);
+            self.on_freed = done(result, memory, self.live.is_none());
         }
         Step::Done
     }
 
-    /// A Terminate or a lost connection that came while the run waited for
-    /// its first turn ends it before anything runs; other events wait.
-    fn queued_end(&mut self) -> Option<RunError> {
-        let events = self.events.as_ref()?;
-        self.held.extend(events.rx.try_iter());
-        self.held.iter().find_map(|routed| match &routed.event {
-            RunEvent::Host(Inbound::Terminate { .. }) => Some(RunError::Aborted),
-            RunEvent::Host(Inbound::ConnectionLost { detail }) => {
-                Some(RunError::Internal(format!(
-                    "poll loop socket read: {}",
-                    detail.as_deref().unwrap_or("connection closed")
-                )))
+    /// The error a Terminate or a lost connection on the channel ends the run
+    /// with, before anything else it waits for; `None` in grace, where an
+    /// abort is a turn.
+    pub(super) fn ending(&mut self) -> Option<RunError> {
+        if let Some(live) = &self.live {
+            if matches!(live.turn.rs.phase, RunPhase::Grace(_)) {
+                return None;
             }
-            _ => None,
-        })
+        }
+        let events = self.events.as_ref()?;
+        if !events.ended() {
+            return None;
+        }
+        self.held.extend(events.rx.try_iter());
+        self.held.iter().find_map(|routed| end_error(&routed.event))
+    }
+
+    /// Answer a run that [`Self::ending`] ended, now and without a core.
+    /// `true` when its isolate still needs a teardown turn.
+    pub(super) fn answer(&mut self, error: RunError) -> bool {
+        if self.on_done.is_none() {
+            // Answered already; only the teardown is left.
+            return self.live.is_some();
+        }
+        let failure = match self.live.as_mut() {
+            None => queued_failure(error),
+            Some(live) => {
+                let at = self
+                    .held
+                    .iter()
+                    .find(|routed| end_error(&routed.event).is_some())
+                    .map(|routed| routed.at);
+                let first_held = self
+                    .held
+                    .front()
+                    .filter(|routed| end_error(&routed.event).is_none())
+                    .map(|routed| routed.at);
+                live.turn.rs.fail_parked(error, at, first_held)
+            }
+        };
+        self.end(Err(failure), None);
+        self.live.is_some()
     }
 
     /// Create the isolate, share it, and run setup plus the start turn
@@ -726,26 +796,14 @@ impl OneoffRun {
             guard: &live.guard,
             cancel_handle: &live.cancel_handle,
         };
-        let deadline = next_deadline(rs);
-        let outcome = match next_event(&mut self.held, self.events.as_ref(), deadline) {
-            // Cut the wait at the arrival, before any wait for a core.
-            Some((event, woke_at)) => {
-                enter_turn(rs, woke_at);
-                let outcome = handle_loop_event(&mut locker, &live.context, &facts, rs, event);
-                leave_turn(rs);
-                outcome
-            }
-            None if deadline.is_some_and(|d| d <= std::time::Instant::now()) => {
-                // A held event or close goes before the deadlines due after it.
-                let cut = self
-                    .held
-                    .front()
-                    .map(|routed| routed.at)
-                    .or_else(|| self.events.as_ref().and_then(OneoffReceiver::closed_at));
-                deadline_hit(&mut locker, &live.context, &facts, rs, cut)
-            }
-            None => None,
-        };
+        let outcome = deliver_next(
+            &mut locker,
+            &live.context,
+            &facts,
+            rs,
+            &mut self.held,
+            self.events.as_ref(),
+        );
         match outcome.or_else(|| after_turn(&facts, rs)) {
             Some(result) => {
                 let (result, memory) = conclude_run(&mut locker, &live.guard, rs, result);
@@ -753,6 +811,56 @@ impl OneoffRun {
             }
             None => Turned::Park(next_deadline(rs)),
         }
+    }
+}
+
+/// Deliver a single run's next event that arrived by its deadline, or serve
+/// its due deadlines. `Some` = the run finished.
+fn deliver_next(
+    isolate: &mut v8::Isolate,
+    context: &v8::Global<v8::Context>,
+    facts: &RunFacts<'_>,
+    rs: &mut RunState,
+    held: &mut VecDeque<RoutedEvent>,
+    events: Option<&OneoffReceiver>,
+) -> Option<Result<Output, FailureOutput>> {
+    if let Some(events) = events {
+        if held.is_empty() {
+            held.extend(events.rx.try_recv().ok());
+        }
+    }
+    if let Some(b) = held
+        .front()
+        .and_then(|routed| wall_before_event(rs, routed.at))
+    {
+        // Counted wall reaches its cap before the held event arrived.
+        enter_turn(rs, b);
+        if !matches!(rs.phase, RunPhase::Grace(_)) {
+            return Some(boundary_deadline(rs));
+        }
+        if let Some(output) = conclude_grace_wall(rs) {
+            return Some(Ok(output));
+        }
+        leave_turn(rs);
+    }
+    let deadline = next_deadline(rs);
+    match next_event(held, events, deadline) {
+        // Cut the wait at the arrival, before any wait for a core.
+        Some((event, woke_at)) => {
+            enter_turn(rs, woke_at);
+            let outcome = handle_loop_event(isolate, context, facts, rs, event);
+            leave_turn(rs);
+            outcome
+        }
+        None if deadline.is_some_and(|d| d <= std::time::Instant::now()) => {
+            // A held event or close goes before the deadlines due after it.
+            let cut = held
+                .front()
+                .map(|routed| routed.at)
+                .or_else(|| events.and_then(OneoffReceiver::closed_at));
+            deadline_hit(isolate, context, facts, rs, cut)
+        }
+        None => None,
     }
 }
 
@@ -834,8 +942,8 @@ fn conclude_run(
     conclude(
         isolate,
         guard,
-        rs.streams,
-        rs.out_streams,
+        rs.streams.0,
+        rs.out_streams.0,
         &rs.cpu_budget,
         &rs.bridge_log,
         rs.start,
@@ -1039,7 +1147,7 @@ pub(super) enum RunPhase {
 /// Loop-side state of one in-flight run.
 pub(super) struct RunState {
     pub(super) token: u64,
-    pub(super) table: *const RunTable,
+    pub(super) table: TablePtr<RunTable>,
     pub(super) limits: Limits,
     pub(super) start: std::time::Instant,
     pub(super) epilogue: Option<EpilogueSpec>,
@@ -1054,17 +1162,23 @@ pub(super) struct RunState {
     pub(super) resolvers: PendingResolvers,
     // Pointers into this run's table entry — valid while the entry lives
     // (the callers remove the entry only after the drive returns).
-    pub(super) logs: *const RefCell<LogBuffers>,
-    pub(super) pending: *const PendingWork,
-    pub(super) streams: *const StreamTable,
-    pub(super) out_streams: *const OutStreamTable,
-    pub(super) timers: *const RefCell<TimerTable>,
+    pub(super) logs: TablePtr<RefCell<LogBuffers>>,
+    pub(super) pending: TablePtr<PendingWork>,
+    pub(super) streams: TablePtr<StreamTable>,
+    pub(super) out_streams: TablePtr<OutStreamTable>,
+    pub(super) timers: TablePtr<RefCell<TimerTable>>,
     pub(super) phase: RunPhase,
     /// Counted logic time of the current phase: own turns + waits-to-arrival.
     /// Frozen for the run phase once grace begins (grace bills its own).
     pub(super) counted: Duration,
     /// When the run last parked; the next wait is counted from here.
     pub(super) parked_at: std::time::Instant,
+    /// When the current or last turn began, and when it would have begun
+    /// on a free core.
+    pub(super) turn_began: (std::time::Instant, std::time::Instant),
+    /// Where the last turn would have ended on a free core: a wait for what
+    /// came before that turn began counts from here.
+    pub(super) backlog_from: std::time::Instant,
     /// Set while a turn for this run executes on the thread.
     pub(super) turn_entered: Option<std::time::Instant>,
     /// The end-of-turn memory reading of the turn that finished the run.
@@ -1080,8 +1194,8 @@ pub(super) struct GraceState {
     output: Output,
     grace_start: std::time::Instant,
     /// The waitUntil wall budget — `None` for a phase entered only for
-    /// streaming. Erodes on counted grace time, so the boundary instant is
-    /// `parked_at + (cap − counted)` while parked.
+    /// streaming. Erodes on counted grace time; the boundary instant while
+    /// parked is where counted time reaches `cap` ([`counted_reaches`]).
     wall_cap: Option<Duration>,
     /// Counted grace logic time (the run's `counted` freezes at grace entry).
     counted: Duration,
@@ -1101,13 +1215,59 @@ impl RunState {
     /// The instance's run table.
     pub(super) fn table(&self) -> &RunTable {
         // SAFETY: `table` points at the instance-lifetime RunTable Box.
-        unsafe { &*self.table }
+        unsafe { &*self.table.0 }
     }
 
     /// Snapshot the run's console buffers for a failure result.
     pub(super) fn fail(&self, error: RunError) -> FailureOutput {
         // SAFETY: `logs` points into the run's live table entry.
-        failure(error, &unsafe { &*self.logs }.borrow(), self.start)
+        failure(error, &unsafe { &*self.logs.0 }.borrow(), self.start)
+    }
+
+    /// The failure a parked run ends with when a Terminate or a lost
+    /// connection that arrived at `at` is answered without a turn. A timer
+    /// or an earlier message (`first_held`) due by the wall boundary and by
+    /// `at` keeps `error`, counted to that item; else the wall timeout at
+    /// its boundary when that came first. A wall boundary reached in the
+    /// backlog before the first held message (or the abort) ends it there.
+    pub(super) fn fail_parked(
+        &mut self,
+        error: RunError,
+        at: Option<std::time::Instant>,
+        first_held: Option<std::time::Instant>,
+    ) -> FailureOutput {
+        let backlog_wall = first_held.or(at).and_then(|t| wall_before_event(self, t));
+        let (error, at) = match at {
+            // The boundary in the backlog before the held message, as a turn finds it.
+            Some(_) if backlog_wall.is_some() => (RunError::WallTimeout, backlog_wall),
+            Some(at) => {
+                let b = deadline_instant(self);
+                let cut = b.map_or(at, |b| b.min(at));
+                match earliest_timer(self).into_iter().chain(first_held).min() {
+                    Some(item) if item <= cut => (error, Some(item)),
+                    _ => match b {
+                        Some(b) if b < at => (RunError::WallTimeout, Some(b)),
+                        _ => (error, Some(at)),
+                    },
+                }
+            }
+            None => (error, None),
+        };
+        if let Some(at) = at {
+            enter_turn(self, at);
+        }
+        let mut failure = self.fail(error);
+        failure.wall_time_ms = counted_wall_ms(self);
+        failure.cpu_time_ms = self.cpu_budget.elapsed_ms_precise();
+        failure.bridge_calls = self
+            .bridge_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finalize(elapsed_ms(self.start));
+        if at.is_some() {
+            leave_turn(self);
+        }
+        failure
     }
 
     /// The budget the current phase bills JS execution to.
@@ -1123,12 +1283,21 @@ impl RunState {
 /// mark a turn as executing. Waits count only to the waking event's arrival
 /// (or a timer's due instant) — the delivery lag is the engine's.
 pub(super) fn enter_turn(rs: &mut RunState, woke_at: std::time::Instant) {
-    let wait = woke_at.saturating_duration_since(rs.parked_at);
+    // Behind a core wait, what came before the last turn began waited from
+    // that turn's end on a free core, not from its late park.
+    let from = if woke_at < rs.parked_at {
+        rs.backlog_from
+    } else {
+        rs.parked_at
+    };
+    let wait = woke_at.saturating_duration_since(from);
     match &mut rs.phase {
         RunPhase::Grace(g) => g.counted += wait,
         _ => rs.counted += wait,
     }
-    rs.turn_entered = Some(std::time::Instant::now());
+    let now = std::time::Instant::now();
+    rs.turn_began = (now, woke_at.max(from));
+    rs.turn_entered = Some(now);
 }
 
 /// Fold the finished turn's execution into the phase's counted time and park.
@@ -1140,7 +1309,49 @@ pub(super) fn leave_turn(rs: &mut RunState) {
             _ => rs.counted += exec,
         }
     }
-    rs.parked_at = std::time::Instant::now();
+    let now = std::time::Instant::now();
+    let (began, free_core) = rs.turn_began;
+    rs.backlog_from = free_core + now.saturating_duration_since(began);
+    rs.parked_at = now;
+}
+
+/// When a parked run's counted time grows by `remaining`: in the backlog
+/// if it gets there before a timer that was already due when the last turn
+/// began, else that long after the park.
+fn counted_reaches(rs: &RunState, remaining: Duration) -> std::time::Instant {
+    earliest_timer(rs)
+        .and_then(|due| before_backlog_item(rs, remaining, due))
+        .unwrap_or(rs.parked_at + remaining)
+}
+
+/// Where counted time grows by `remaining`, if that is before `item`, which
+/// arrived or came due before the last turn began.
+fn before_backlog_item(
+    rs: &RunState,
+    remaining: Duration,
+    item: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let reached = rs.backlog_from + remaining;
+    (item < rs.parked_at && reached < item).then_some(reached)
+}
+
+/// The phase's wall boundary (the waitUntil wall in grace), when it falls
+/// before an event that arrived at `at` during the last turn or its core
+/// wait and no timer is due first: the phase ends there before the event.
+pub(super) fn wall_before_event(
+    rs: &RunState,
+    at: std::time::Instant,
+) -> Option<std::time::Instant> {
+    let remaining = match &rs.phase {
+        RunPhase::Starting | RunPhase::Settling { .. } if rs.limits.wall_time_ms > 0 => {
+            Duration::from_millis(rs.limits.wall_time_ms as u64).saturating_sub(rs.counted)
+        }
+        RunPhase::Grace(g) if g.grace_status.is_none() => g.wall_cap?.saturating_sub(g.counted),
+        _ => return None,
+    };
+    let b = before_backlog_item(rs, remaining, at)?;
+    // A timer tying with the boundary fires first, as in `deadline_hit`.
+    earliest_timer(rs).is_none_or(|t| t > b).then_some(b)
 }
 
 /// The live (not yet folded) counted segment: the turn so far when
@@ -1205,7 +1416,8 @@ pub(super) enum RunEntry<'a> {
 /// The per-call half of a run on a retained instance (`run_call_on_core`),
 /// driven to its end on the calling thread: bridge stubs in, the prefix
 /// export called and settled, value blob out, grace driven — as turns over
-/// [`RunState`].
+/// [`RunState`]. Turns go through [`deliver_next`], as a one-off's on the
+/// loops; only the blocking wait between them is this driver's own.
 ///
 /// The caller owns the guard target for the START turn (it must already
 /// cover the pre-phase placeholder install); this function clears it when
@@ -1233,54 +1445,54 @@ fn run_call_phase(
         guard,
         cancel_handle: ctx.cancel_handle,
     };
-    let mut held = VecDeque::new();
+    let mut held: VecDeque<RoutedEvent> = VecDeque::new();
     loop {
         if let Some(result) = after_turn(&facts, &mut rs) {
             return stamp_wall(&rs, result);
         }
         let deadline = next_deadline(&rs);
-        let outcome = match next_event(&mut held, events.as_ref(), deadline) {
-            Some((event, woke_at)) => {
-                enter_turn(&mut rs, woke_at);
-                let outcome = handle_loop_event(isolate, context, &facts, &mut rs, event);
-                leave_turn(&mut rs);
-                outcome
-            }
-            None if deadline.is_some_and(|d| d <= std::time::Instant::now()) => {
-                // A held event or close goes before the deadlines due after it.
-                let cut = held
-                    .front()
-                    .map(|routed| routed.at)
-                    .or_else(|| events.as_ref().and_then(OneoffReceiver::closed_at));
-                deadline_hit(isolate, context, &facts, &mut rs, cut)
-            }
-            None => {
-                match (events.as_ref(), deadline) {
-                    (Some(events), Some(d)) => match events.rx.recv_deadline(d) {
-                        Ok(routed) => held.push_back(routed),
-                        // A close after `d` is not delivered before it: sleep to `d`.
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected)
-                            if events.closed_at().is_some_and(|c| c <= d) => {}
-                        Err(_) => std::thread::sleep(
-                            d.saturating_duration_since(std::time::Instant::now()),
-                        ),
-                    },
-                    (Some(events), None) => {
-                        if let Ok(routed) = events.rx.recv() {
-                            held.push_back(routed);
-                        }
-                    }
-                    (None, Some(d)) => {
+        let by_deadline = |at: std::time::Instant| deadline.is_none_or(|d| at <= d);
+        // Arrival order: a held event goes before anything on the channel.
+        let ready = match held.front() {
+            Some(routed) => by_deadline(routed.at),
+            None => events.as_ref().is_some_and(|events| {
+                !events.rx.is_empty() || events.closed_at().is_some_and(by_deadline)
+            }),
+        } || deadline.is_some_and(|d| d <= std::time::Instant::now());
+        let outcome = if ready {
+            deliver_next(
+                isolate,
+                context,
+                &facts,
+                &mut rs,
+                &mut held,
+                events.as_ref(),
+            )
+        } else {
+            // Nothing is due: block for the next event or deadline.
+            match (events.as_ref(), deadline) {
+                (Some(events), Some(d)) => match events.rx.recv_deadline(d) {
+                    Ok(routed) => held.push_back(routed),
+                    // A close after `d` is not delivered before it: sleep to `d`.
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+                        if events.closed_at().is_some_and(|c| c <= d) => {}
+                    Err(_) => {
                         std::thread::sleep(d.saturating_duration_since(std::time::Instant::now()))
                     }
-                    (None, None) => {
-                        unreachable!(
-                            "a run with no event source and no deadline ends in after_turn"
-                        )
+                },
+                (Some(events), None) => {
+                    if let Ok(routed) = events.rx.recv() {
+                        held.push_back(routed);
                     }
                 }
-                None
+                (None, Some(d)) => {
+                    std::thread::sleep(d.saturating_duration_since(std::time::Instant::now()))
+                }
+                (None, None) => {
+                    unreachable!("a run with no event source and no deadline ends in after_turn")
+                }
             }
+            None
         };
         if let Some(result) = outcome {
             return stamp_wall(&rs, result);
@@ -1330,7 +1542,7 @@ pub(super) fn begin_call(
     };
     let mut rs = RunState {
         token: ctx.token,
-        table: ctx.table,
+        table: TablePtr(ctx.table),
         limits: *ctx.limits,
         start: ctx.start,
         epilogue: ctx.epilogue,
@@ -1340,14 +1552,16 @@ pub(super) fn begin_call(
         bridge_log: Arc::clone(ctx.bridge_log),
         bridge_error: Arc::new(OnceLock::new()),
         resolvers: Arc::new(Mutex::new(HashMap::new())),
-        logs: ctx.logs,
-        pending: ctx.pending,
-        streams: ctx.streams,
-        out_streams: ctx.out_streams,
-        timers: ctx.timers,
+        logs: TablePtr(ctx.logs),
+        pending: TablePtr(ctx.pending),
+        streams: TablePtr(ctx.streams),
+        out_streams: TablePtr(ctx.out_streams),
+        timers: TablePtr(ctx.timers),
         phase: RunPhase::Starting,
         counted: Duration::ZERO,
         parked_at: ctx.start,
+        turn_began: (ctx.start, ctx.start),
+        backlog_from: ctx.start,
         turn_entered: Some(ctx.start),
         finish_memory: None,
     };
@@ -1419,9 +1633,10 @@ pub(super) fn end_turn(
     }
 }
 
-/// The single-run wait timed out: fire every due timer (none due after
-/// `cut`), then conclude the boundary if it too is due (a due timer beats
-/// the wall). `None` = still in flight; the caller re-waits.
+/// The single-run wait timed out: serve what is due by now (none due after
+/// `cut`) in order of its instant, as the instance loop's sweep does: a
+/// timer fires (a timer tying with the boundary first), a boundary ends the
+/// phase. `None` = still in flight; the caller re-waits.
 fn deadline_hit(
     isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
@@ -1432,9 +1647,10 @@ fn deadline_hit(
     loop {
         let now = std::time::Instant::now();
         let now = cut.map_or(now, |cut| cut.min(now));
-        if let Some(due) = earliest_timer(rs).filter(|t| *t <= now) {
+        let at = next_deadline(rs).filter(|at| *at <= now)?;
+        if earliest_timer(rs) == Some(at) {
             // The wait ended at the timer's due instant, not its late fire.
-            enter_turn(rs, due);
+            enter_turn(rs, at);
             let outcome = timer_turn(isolate, context, facts, rs);
             let outcome = end_turn(isolate, facts, rs, outcome);
             leave_turn(rs);
@@ -1448,7 +1664,11 @@ fn deadline_hit(
             // allowance (a real turn — guest cancel cleanup runs) and the
             // waitUntil wall (bookkeeping — the phase may stay open for
             // streams).
-            if let Some(d) = out_idle_deadline(rs).filter(|d| *d <= now) {
+            // Whichever is due first; the idle allowance on a tie.
+            let wall = grace_wall_instant(rs).filter(|b| *b <= now);
+            if let Some(d) =
+                out_idle_deadline(rs).filter(|d| *d <= now && wall.is_none_or(|b| *d <= b))
+            {
                 enter_turn(rs, d);
                 let outcome = stream_idle_turn(isolate, context, facts, rs);
                 let outcome = end_turn(isolate, facts, rs, outcome);
@@ -1458,7 +1678,7 @@ fn deadline_hit(
                     ScanOutcome::Continue => continue,
                 }
             }
-            if let Some(b) = grace_wall_instant(rs).filter(|b| *b <= now) {
+            if let Some(b) = wall {
                 // Counted grace time reaches its cap exactly here.
                 enter_turn(rs, b);
                 let concluded = conclude_grace_wall(rs);
@@ -1470,29 +1690,21 @@ fn deadline_hit(
             }
             return None;
         }
-        if let Some(b) = deadline_instant(rs).filter(|b| *b <= now) {
-            // Counted wall reaches its cap exactly at the boundary instant.
-            enter_turn(rs, b);
-            return Some(boundary_deadline(rs));
-        }
-        return None;
+        // Counted wall reaches its cap exactly at the boundary instant.
+        enter_turn(rs, at);
+        return Some(boundary_deadline(rs));
     }
 }
 
 /// The waitUntil wall's boundary instant while undecided: the counted grace
 /// time reaches its cap after `cap − counted` more parked waiting.
-fn grace_wall_instant(rs: &RunState) -> Option<std::time::Instant> {
+pub(super) fn grace_wall_instant(rs: &RunState) -> Option<std::time::Instant> {
     match &rs.phase {
         RunPhase::Grace(g) if g.grace_status.is_none() => g
             .wall_cap
-            .map(|cap| rs.parked_at + cap.saturating_sub(g.counted)),
+            .map(|cap| counted_reaches(rs, cap.saturating_sub(g.counted))),
         _ => None,
     }
-}
-
-/// Whether the phase's waitUntil wall is due (and still undecided).
-pub(super) fn grace_wall_due(rs: &RunState, now: std::time::Instant) -> bool {
-    grace_wall_instant(rs).is_some_and(|d| d <= now)
 }
 
 /// The waitUntil wall expired: record the truncation. Returns the finished
@@ -1594,14 +1806,13 @@ pub(super) fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, 
 
 /// The absolute instant of this run's current boundary deadline, if it has
 /// one. Wall budgets erode on COUNTED time, so the instant is fixed per park
-/// (`parked_at + remaining budget` — a parked run bills its wait 1:1 with
-/// real time) and moves later with each turn; a heap entry is stale exactly
-/// when it no longer equals this value.
+/// ([`counted_reaches`] the remaining budget) and moves with each turn; a
+/// heap entry is stale exactly when it no longer equals this value.
 fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
     match &rs.phase {
         RunPhase::Starting | RunPhase::Settling { .. } => (rs.limits.wall_time_ms > 0).then(|| {
             let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
-            rs.parked_at + cap.saturating_sub(rs.counted)
+            counted_reaches(rs, cap.saturating_sub(rs.counted))
         }),
         RunPhase::Grace(_) => {
             // The waitUntil wall (while that part is undecided) and the
@@ -1620,7 +1831,7 @@ fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
 /// left behind on the way.
 pub(super) fn earliest_timer(rs: &RunState) -> Option<std::time::Instant> {
     // SAFETY: `timers` points into the run's live table entry.
-    unsafe { &*rs.timers }.borrow_mut().peek_deadline()
+    unsafe { &*rs.timers.0 }.borrow_mut().peek_deadline()
 }
 
 /// The instant the loop must next wake for this run: phase boundary or
@@ -1746,13 +1957,13 @@ fn start_turn(
     // run code now can.
     // SAFETY: `pending` points at the run entry's PendingWork Box.
     unsafe {
-        *(*rs.pending).slot.borrow_mut() = Some(Vec::new());
+        *(*rs.pending.0).slot.borrow_mut() = Some(Vec::new());
     }
     // Arm the streamed-body registry for this run. The codec's rehydration
     // walk reaches it through the isolate's run table + current token.
     // SAFETY: `streams` points at the run entry's StreamTable Box.
     unsafe {
-        *(*rs.streams).slot.borrow_mut() = Some(StreamTableState {
+        *(*rs.streams.0).slot.borrow_mut() = Some(StreamTableState {
             streams: HashMap::new(),
             run_id: rs.epilogue.map(|e| e.run_id).unwrap_or(0),
             link: rs.link.clone(),
@@ -1765,7 +1976,7 @@ fn start_turn(
     if rs.epilogue.is_some() && rs.link.is_some() {
         // SAFETY: `out_streams` points at the run entry's OutStreamTable Box.
         unsafe {
-            *(*rs.out_streams).slot.borrow_mut() = Some(OutTableState {
+            *(*rs.out_streams.0).slot.borrow_mut() = Some(OutTableState {
                 streams: HashMap::new(),
                 next_id: 1,
                 run_id: rs.epilogue.map(|e| e.run_id).unwrap_or(0),
@@ -2028,7 +2239,7 @@ fn frame_turn(
             return finished(Err(rs.fail(RunError::Aborted)));
         }
         msg @ (Inbound::StreamChunk { .. } | Inbound::StreamEnd { .. }) => {
-            if let Err(e) = deliver_stream_frame(scope, rs.streams, msg) {
+            if let Err(e) = deliver_stream_frame(scope, rs.streams.0, msg) {
                 return finished(Err(rs.fail(e)));
             }
         }
@@ -2257,8 +2468,8 @@ pub(super) fn build_output_and_maybe_grace(
         exports,
         skipped_exports,
         // SAFETY: `logs` points into the run's live table entry.
-        stdout: unsafe { &*rs.logs }.borrow().stdout.clone(),
-        stderr: unsafe { &*rs.logs }.borrow().stderr.clone(),
+        stdout: unsafe { &*rs.logs.0 }.borrow().stdout.clone(),
+        stderr: unsafe { &*rs.logs.0 }.borrow().stderr.clone(),
         duration_ms: elapsed_ms(rs.start),
         // Stamped by the callers from the shared run state.
         wall_time_ms: 0.0,
@@ -2277,7 +2488,7 @@ pub(super) fn build_output_and_maybe_grace(
     // parts are done. A run with neither takes none of these branches.
     // SAFETY: `pending` points at the run entry's PendingWork Box.
     let has_pending = unsafe {
-        (*rs.pending)
+        (*rs.pending.0)
             .slot
             .borrow()
             .as_ref()
@@ -2347,7 +2558,7 @@ pub(super) fn build_output_and_maybe_grace(
     let run_record_count = run_records.len();
     {
         // SAFETY: transient exclusive access between JS executions.
-        let mut l = unsafe { &*rs.logs }.borrow_mut();
+        let mut l = unsafe { &*rs.logs.0 }.borrow_mut();
         l.stdout.clear();
         l.stderr.clear();
     }
@@ -2454,7 +2665,7 @@ fn grace_scan(
     let grace_undecided = matches!(&rs.phase, RunPhase::Grace(g) if g.grace_status.is_none());
     if grace_undecided {
         // SAFETY: `pending` points at the run entry's PendingWork Box.
-        let taken = unsafe { (*rs.pending).slot.borrow_mut().take() };
+        let taken = unsafe { (*rs.pending.0).slot.borrow_mut().take() };
         let mut still: Vec<v8::Global<v8::Promise>> = Vec::new();
         let mut first_error: Option<(String, String)> = None;
         for g in taken.unwrap_or_default() {
@@ -2477,7 +2688,7 @@ fn grace_scan(
         }
         let empty = still.is_empty();
         // Re-arm the slot with whatever is still pending.
-        unsafe { *(*rs.pending).slot.borrow_mut() = Some(still) };
+        unsafe { *(*rs.pending.0).slot.borrow_mut() = Some(still) };
         // Reading a rejection can run guest getters.
         if facts.reason.get().is_some() {
             return finished(Ok(finish_killed_grace(facts, rs)));
@@ -2535,7 +2746,7 @@ fn finish_killed_grace(facts: &RunFacts<'_>, rs: &mut RunState) -> Output {
 /// cancel, idle deadline, connection death) ran their guest cleanup
 /// already; this covers truncation, kills, and give-ups.
 pub(super) fn finish_post_phase(rs: &mut RunState) -> Output {
-    close_out_streams(rs.out_streams, "run ended");
+    close_out_streams(rs.out_streams.0, "run ended");
     let status = match &rs.phase {
         RunPhase::Grace(g) => g.grace_status.unwrap_or(GraceStatus::Truncated),
         _ => GraceStatus::Truncated,
@@ -2564,7 +2775,7 @@ fn finish_grace(rs: &mut RunState, status: GraceStatus) -> Output {
         .to_vec();
     let (stdout, stderr) = {
         // SAFETY: transient access between JS executions.
-        let mut l = unsafe { &*rs.logs }.borrow_mut();
+        let mut l = unsafe { &*rs.logs.0 }.borrow_mut();
         (std::mem::take(&mut l.stdout), std::mem::take(&mut l.stderr))
     };
 
@@ -2713,10 +2924,15 @@ pub struct CallOutcome {
     pub tainted: bool,
     /// Objects plus buffers after the call (`MemoryReading::memory`):
     /// reported on the Result frame, eviction scoring and idle stats.
-    pub memory_bytes: u64,
+    /// `None` for a call answered without a turn.
+    pub memory_bytes: Option<u64>,
     /// True only for a cold start whose prefix failed deterministically:
     /// the store marks the prefix broken and the result says `prefix_stage`.
     pub prefix_failed: bool,
+    /// False for a call answered before it started: it feeds no sample.
+    pub started: bool,
+    /// Answered by an abort sweep without a turn: it feeds no sample either.
+    pub swept: bool,
 }
 
 /// Whether a turn was interrupted mid-JS — the instance-wide taint test
@@ -2899,8 +3115,10 @@ pub fn run_call_on_core(
     CallOutcome {
         result,
         tainted,
-        memory_bytes: finish.memory,
+        memory_bytes: Some(finish.memory),
         prefix_failed: false,
+        started: true,
+        swept: false,
     }
 }
 
@@ -5300,8 +5518,9 @@ mod tests {
             Arc::new(crate::link::NoopObserver),
             None,
             None,
-            Box::new(move |result, _| {
+            Box::new(move |result, _, _| {
                 tx.send(result).ok();
+                None
             }),
         );
         (run, host, done)

@@ -376,8 +376,14 @@ impl Preloaded {
         if options.admission_line == AdmissionLine::Auto {
             engine.warm = engine.warm.with_derived_line();
         }
-        // The loop threads start after V8, as the Locker requires.
-        engine.loops.get_or_init(sandbox::core_loops);
+        // The loop threads start after V8, as the Locker requires. A failed
+        // start is retried by the next run, which is refused if it fails again.
+        match sandbox::core_loops() {
+            Ok(loops) => {
+                engine.loops.set(loops).ok();
+            }
+            Err(e) => crate::log!("[iso4-v8] {e}"),
+        }
         Ok(engine)
     }
 }
@@ -393,6 +399,18 @@ impl Engine {
         let engine = Self::new(warm_budget_bytes, hard_line_bytes);
         engine.loops.set(loops).ok();
         engine
+    }
+
+    /// The core loops, started on first use; a failed start refuses the run.
+    fn loops(&self) -> Result<&Arc<sandbox::Loops>, Refusal> {
+        if let Some(loops) = self.loops.get() {
+            return Ok(loops);
+        }
+        let loops = sandbox::core_loops().map_err(|e| {
+            crate::log!("[iso4-v8] {e}");
+            Refusal::Internal(e)
+        })?;
+        Ok(self.loops.get_or_init(|| loops))
     }
 
     /// For tests that start V8 lazily (`testing::engine`).
@@ -578,11 +596,7 @@ impl Engine {
                 .unwrap_or("-"),
         );
         let run_id = req.run_id;
-        let ticket = self
-            .loops
-            .get_or_init(sandbox::core_loops)
-            .reserve()
-            .ok_or(Refusal::CapacityCpu)?;
+        let ticket = self.loops()?.reserve().ok_or(Refusal::CapacityCpu)?;
         let run_cap_bytes = u64::from(req.heap.hard_memory_mb) * 1024 * 1024;
         self.warm
             .reserve_oneoff(run_cap_bytes)
@@ -601,7 +615,7 @@ impl Engine {
 
         let engine = Arc::clone(self);
         let link = Arc::clone(&caller.link);
-        let on_done: sandbox::OnDone = Box::new(move |result, memory_bytes| {
+        let on_done: sandbox::OnDone = Box::new(move |result, memory_bytes, torn_down| {
             match &result {
                 Ok(output) => {
                     trace!("[iso4-v8] run succeeded in {:.3}ms", output.duration_ms)
@@ -616,16 +630,20 @@ impl Engine {
                 Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
                 Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
             };
-            sandbox::finish_run(
-                Some(&*link),
-                run_id,
-                Some(sandbox::completion_message(&result, memory_bytes, false)),
-                || {
-                    engine
-                        .warm
-                        .release_oneoff(result.is_err(), wall_time_ms, cpu_time_ms)
-                },
-            );
+            let failed = result.is_err();
+            let release = move || {
+                engine
+                    .warm
+                    .release_oneoff(failed, wall_time_ms, cpu_time_ms)
+            };
+            let msg = Some(sandbox::completion_message(&result, memory_bytes, false));
+            if torn_down {
+                sandbox::finish_run(Some(&*link), run_id, msg, release);
+                return None;
+            }
+            // The memory reservation stays until the isolate is gone.
+            sandbox::finish_run(Some(&*link), run_id, msg, || {});
+            Some(Box::new(release) as sandbox::OnFreed)
         });
         ticket.submit(sandbox::OneoffRun::new(
             req.code,
@@ -735,7 +753,7 @@ impl Engine {
 
         // Cold = shedding with nothing to join; Refused = the admission line;
         // RefusedCpu = no first-turn place for a new instance.
-        let loops = self.loops.get_or_init(sandbox::core_loops);
+        let loops = self.loops()?;
         let spawn = || {
             warm::spawn_instance(
                 loops,
@@ -831,18 +849,17 @@ impl Engine {
                     Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
                     Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
                 };
+                let sampled = outcome.started && !outcome.swept;
                 match taken {
                     Taken::Pooled(att) => {
                         let store = engine.prefixes.lock().unwrap_or_else(|p| p.into_inner());
                         let prefix_alive =
                             store.get(&prefix_id).is_some_and(|e| is_alias(e, alias));
-                        engine.warm.release(
+                        engine.warm.release_with(
                             &prefix_id,
                             att.id,
                             outcome.tainted,
-                            outcome.memory_bytes,
-                            wall_time_ms,
-                            cpu_time_ms,
+                            sampled.then_some((outcome.memory_bytes, wall_time_ms, cpu_time_ms)),
                             prefix_alive,
                         );
                     }
@@ -850,9 +867,11 @@ impl Engine {
                         // Never pooled: dropping the handle disposes the
                         // instance; give back the one-off slot.
                         drop(handle);
-                        engine
-                            .warm
-                            .release_oneoff(outcome.tainted, wall_time_ms, cpu_time_ms);
+                        engine.warm.release_oneoff(
+                            outcome.tainted || !sampled,
+                            wall_time_ms,
+                            cpu_time_ms,
+                        );
                     }
                 }
                 match &outcome.result {
@@ -1382,7 +1401,11 @@ mod tests {
     #[test]
     fn only_a_first_prefix_instance_is_refused_with_err_capacity_cpu() {
         crate::v8::init_platform();
-        let engine = Arc::new(Engine::with_loops(0, 0, sandbox::Loops::start(1, 1)));
+        let engine = Arc::new(Engine::with_loops(
+            0,
+            0,
+            sandbox::Loops::start(1, 1).expect("start core loops"),
+        ));
         engine
             .prepare(
                 "p".to_string(),
@@ -1422,5 +1445,51 @@ mod tests {
         drain_the_core(&hog, &queued);
         answer(&reused, &reused_host);
         assert_eq!(engine.stats().warm_idle, 1, "one instance served all three");
+    }
+
+    #[test]
+    fn an_aborted_parked_one_off_holds_its_memory_reservation_until_its_teardown() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::with_loops(
+            0,
+            0,
+            sandbox::Loops::start(1, 4).expect("start core loops"),
+        ));
+        let (caller, host) = new_caller();
+        let mut handle = None;
+        engine
+            .run(
+                types::RunRequest {
+                    run_id: 1,
+                    code: "export default await tool()".to_string(),
+                    filename: None,
+                    heap: types::HeapLimits::default(),
+                    limits: types::RunLimits::default(),
+                    globals: vec![types::HostGlobalDef::bridge("tool")],
+                    imports: Vec::new(),
+                    call: None,
+                },
+                &caller,
+                &mut |h| handle = Some(h),
+            )
+            .expect("the one-off is admitted");
+        call_id(&host);
+        let hog = one_off(&engine, 2, "tool(); for (;;) {}", 400);
+        call_id(&hog);
+        handle.expect("registered").deliver(Inbound::Terminate {
+            mode: types::TerminateMode::Soft,
+        });
+        assert_eq!(result_code(&host).as_deref(), Some("ERR_ABORTED"));
+        assert_eq!(
+            engine.stats().oneoff_running,
+            2,
+            "released before the teardown"
+        );
+        assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
+        let gone = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while engine.stats().oneoff_running > 0 {
+            assert!(std::time::Instant::now() < gone, "never released");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

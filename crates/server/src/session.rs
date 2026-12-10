@@ -2043,13 +2043,14 @@ mod tests {
         ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Terminate, &terminate)
             .unwrap();
 
-        let (run_id, ok, text) = read_result(&mut host);
-        assert_eq!((run_id, ok), (1, false));
-        assert!(text.contains("ERR_CPU_TIMEOUT"), "{text}");
-        // A BridgeCall here instead fails `read_result`: the body ran.
+        // Answered without a core, before the hog ends.
         let (run_id, ok, text) = read_result(&mut host);
         assert_eq!((run_id, ok), (2, false));
         assert!(text.contains("ERR_ABORTED"), "{text}");
+        // A BridgeCall here instead fails `read_result`: the body ran.
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false));
+        assert!(text.contains("ERR_CPU_TIMEOUT"), "{text}");
     }
 
     #[test]

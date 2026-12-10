@@ -671,11 +671,11 @@ returns to the Rust event loop waiting for a host response. So
 is enforced by a thread that calls `isolate.terminate_execution()` when the
 bracketed CPU exceeds `cpuTimeMs`.
 
-A thread clock rather than wall (#196) because every instance runs on its own
-thread: N concurrent runs are N threads sharing the container's cores, and a
-wall bracket charges a run for the time it sat descheduled waiting for one.
-Measured on a 2-core pod, one compute run read 2.1 ms at 6 slots and 86.1 ms
-at 256 — the same guest code, the same ~5 ms of real work. So the same run
+A thread clock rather than wall (#196) because a turn's thread shares the
+container's cores with other threads, and a wall bracket charges a run for the
+time it sat descheduled waiting for one. Measured on a 2-core pod when every
+instance still ran on its own thread, one compute run read 2.1 ms at 6 slots
+and 86.1 ms at 256 — the same guest code, the same ~5 ms of real work. So the same run
 now reports the same figure whatever else is co-resident, and a starved run
 gets its whole allowance and simply takes longer in wall terms, with
 `wallTimeMs` still bounding it. What a thread clock cannot see is V8's own
@@ -1608,7 +1608,15 @@ it. Runs coming back from a wait go before new ones. A long CPU run keeps
 its thread until it ends or hits its CPU limit; there is no time-slicing.
 The wait before a run's first turn is in none of the three clocks (§4.1).
 Once 1,024 one-offs wait for a first turn the next is refused with
-`ERR_CAPACITY_CPU`. Nothing ran; the caller may retry later.
+`ERR_CAPACITY_CPU`. Nothing ran; the caller may retry later. An abort or a
+lost connection does not wait for a core: a queued or parked run leaves the
+queue at once, frees its place and answers `ERR_ABORTED`, as does a warm
+call queued or parked on its instance (0.x waited for a permit; a run in
+grace still takes a turn). A one-off that already had an isolate keeps its
+memory reservation until a core tears that isolate down. A parked run whose
+wall limit passed during the wait answers `ERR_WALL_TIMEOUT` instead, unless
+a timer or message came due first: then it answers the abort's own error,
+its wall counted to that item.
 
 A run that had to queue reports the wait on its own result as
 `queueWaitMs`; a run admitted straight away carries no such field, and the
