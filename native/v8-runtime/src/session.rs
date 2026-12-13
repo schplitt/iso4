@@ -478,6 +478,8 @@ struct RunRoute {
     /// The owning instance guard's cross-thread face, filled once the
     /// isolate exists.
     ctl: std::sync::Arc<std::sync::OnceLock<sandbox::GuardCtl>>,
+    /// A one-off's way out of the permit queue.
+    leave: Option<Arc<crate::permits::Leave>>,
 }
 
 /// This connection's in-flight runs, shared between the demux reader and the
@@ -665,6 +667,9 @@ pub fn handle_client(mut stream: UnixStream, shared: Arc<SharedState>) {
                         sandbox::RunEvent::ConnLost(None),
                     ))
                     .ok();
+                if let Some(leave) = route.leave {
+                    leave.now();
+                }
             }
         }
     }
@@ -893,6 +898,10 @@ fn route_terminate(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
             sandbox::RunEvent::Frame(frame),
         ))
         .ok();
+    // After the send, so a run that leaves the queue finds the Terminate.
+    if let Some(leave) = &route.leave {
+        leave.now();
+    }
     Ok(())
 }
 
@@ -925,6 +934,7 @@ fn insert_run_route(
     limits: &ipc::ResourceLimits,
     ctl: Arc<std::sync::OnceLock<sandbox::GuardCtl>>,
     frames: sandbox::RunEventSender,
+    leave: Option<Arc<crate::permits::Leave>>,
 ) {
     let mut runs = conn_runs.lock().unwrap_or_else(|p| p.into_inner());
     let replaced = runs.insert(
@@ -934,6 +944,7 @@ fn insert_run_route(
             frame_cap: frame_cap_for(limits),
             token,
             ctl,
+            leave,
         },
     );
     debug_assert!(replaced.is_none(), "run id checked before dispatch");
@@ -1026,6 +1037,7 @@ fn dispatch_oneoff_run(
         &payload.limits,
         Arc::clone(&ctl),
         events_tx,
+        Some(waiter.leave_handle()),
     );
 
     let worker_shared = Arc::clone(shared);
@@ -1044,8 +1056,10 @@ fn dispatch_oneoff_run(
                 report_heap: true,
             }));
             // Covers isolate create, every turn and teardown; parks release it.
-            let permit = waiter.enroll();
-            let queued_end = queued_abort(&conn_runs, run_id, &events);
+            // An abort or connection loss makes a queued run leave without one.
+            let permit = waiter.enroll_unless_left();
+            let queued_end = queued_abort(&conn_runs, run_id, &events)
+                .or(permit.is_none().then_some(sandbox::RunError::Aborted));
             let (result, memory_bytes) = match queued_end {
                 Some(error) => (
                     Err(sandbox::FailureOutput {
@@ -1416,6 +1430,7 @@ fn dispatch_prefix_run(
         &payload.limits,
         Arc::clone(&ctl),
         msgs_tx.clone(),
+        None,
     );
 
     // The completion hook, run on the instance thread when the run finishes:
@@ -2284,13 +2299,11 @@ mod tests {
         terminate.push(0); // soft
         ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Terminate, &terminate)
             .unwrap();
-        // The demux answers Stats in order, so the Terminate is routed by now.
-        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Stats, &[]).unwrap();
-        let stats = ipc::read_rust_to_ts_frame(&mut host).expect("a StatsResult frame");
-        assert_eq!(stats.message_type, ipc::RustToTsMessageType::StatsResult);
-        drop(held);
 
+        // Answered while the permit is still held.
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a Result frame");
+        drop(held);
         assert_eq!(
             frame.message_type,
             ipc::RustToTsMessageType::Result,
@@ -2303,6 +2316,73 @@ mod tests {
             text.contains("ERR_ABORTED"),
             "unexpected failure shape: {text}"
         );
+    }
+
+    #[test]
+    fn a_hard_abort_answers_a_queued_run_at_once_and_frees_its_place() {
+        sandbox::init_platform();
+        let pool = crate::permits::Permits::with_max_waiting(1, 2);
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let session_pool = Arc::clone(&pool);
+        std::thread::spawn(move || {
+            crate::permits::set_test_pool(session_pool);
+            handle_client(runtime, Arc::new(SharedState::new(0, 0)));
+        });
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate(crate::blob::probe().to_vec()),
+        )
+        .unwrap();
+        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let held = pool.acquire(crate::permits::Class::New);
+        for run_id in [1, 2] {
+            ipc::write_ts_to_rust_frame(
+                &mut host,
+                ipc::TsToRustMessageType::Run,
+                &run_payload(run_id, "export default 7", 10_000),
+            )
+            .unwrap();
+        }
+        let mut terminate = 1u32.to_be_bytes().to_vec();
+        terminate.push(1); // hard
+        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Terminate, &terminate)
+            .unwrap();
+
+        // The permit is still held: the answer must not wait for it.
+        let frame = ipc::read_rust_to_ts_frame(&mut host)
+            .expect("the queued run must be answered while the permit is held");
+        assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
+        let p = &frame.payload;
+        assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
+        assert_eq!(p[8], 0, "the aborted run must fail");
+        let text = String::from_utf8_lossy(p);
+        assert!(
+            text.contains("ERR_ABORTED"),
+            "unexpected failure shape: {text}"
+        );
+
+        // Its place is free again, and its ticket does not block run 2.
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(3, "export default 8", 10_000),
+        )
+        .unwrap();
+        drop(held);
+        let mut done = Vec::new();
+        for _ in 0..2 {
+            let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a Result frame");
+            assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
+            let p = &frame.payload;
+            assert_eq!(p[8], 1, "{}", String::from_utf8_lossy(p));
+            done.push(u32::from_be_bytes(p[0..4].try_into().unwrap()));
+        }
+        done.sort_unstable();
+        assert_eq!(done, [2, 3]);
     }
 
     #[test]

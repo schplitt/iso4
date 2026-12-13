@@ -2,8 +2,9 @@
 //! thread holds one while it computes and gives it back while it parks.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Runs that may wait for a permit before new ones are refused.
@@ -30,6 +31,8 @@ struct State {
     new_serving: u64,
     return_next: u64,
     return_serving: u64,
+    /// New tickets whose waiter left the queue before its turn.
+    new_left: BTreeSet<u64>,
 }
 
 /// One held permit; dropping it gives it back.
@@ -41,6 +44,13 @@ pub struct Permit {
 /// [`Waiter::enroll`] gets one; dropping it uncounts the run.
 pub struct Waiter {
     pool: Arc<Permits>,
+    leave: Arc<Leave>,
+}
+
+/// Makes a [`Waiter`] still in the queue leave it at once.
+pub struct Leave {
+    pool: Arc<Permits>,
+    set: AtomicBool,
 }
 
 impl Permits {
@@ -56,6 +66,7 @@ impl Permits {
                 new_serving: 0,
                 return_next: 0,
                 return_serving: 0,
+                new_left: BTreeSet::new(),
             }),
             changed: Condvar::new(),
             waiting: AtomicUsize::new(0),
@@ -72,10 +83,20 @@ impl Permits {
             .ok()?;
         Some(Waiter {
             pool: Arc::clone(self),
+            leave: Arc::new(Leave {
+                pool: Arc::clone(self),
+                set: AtomicBool::new(false),
+            }),
         })
     }
 
     pub fn acquire(self: &Arc<Self>, class: Class) -> Permit {
+        self.acquire_unless(class, None)
+            .expect("no leave flag, so a permit")
+    }
+
+    /// [`Self::acquire`], or `None` once `leave` is set while still queued.
+    fn acquire_unless(self: &Arc<Self>, class: Class, leave: Option<&Leave>) -> Option<Permit> {
         let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let ticket = match class {
             Class::New => {
@@ -95,19 +116,30 @@ impl Permits {
             if my_turn && s.free > 0 {
                 break;
             }
+            if leave.is_some_and(|l| l.set.load(Ordering::Acquire)) {
+                debug_assert_eq!(class, Class::New, "only first permits can be left");
+                s.new_left.insert(ticket);
+                s.skip_left();
+                drop(s);
+                self.changed.notify_all();
+                return None;
+            }
             s = self.changed.wait(s).unwrap_or_else(|p| p.into_inner());
         }
         s.free -= 1;
         match class {
-            Class::New => s.new_serving += 1,
+            Class::New => {
+                s.new_serving += 1;
+                s.skip_left();
+            }
             Class::Return => s.return_serving += 1,
         }
         if s.free > 0 {
             self.changed.notify_all();
         }
-        Permit {
+        Some(Permit {
             pool: Arc::clone(self),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -120,6 +152,14 @@ impl Permits {
     fn tickets(&self) -> (u64, u64) {
         let s = self.state.lock().unwrap();
         (s.new_next, s.return_next)
+    }
+}
+
+impl State {
+    fn skip_left(&mut self) {
+        while self.new_left.remove(&self.new_serving) {
+            self.new_serving += 1;
+        }
     }
 }
 
@@ -136,6 +176,28 @@ impl Waiter {
     /// Take this thread's permit, as [`enroll`]; the run stops counting as waiting.
     pub fn enroll(self) -> Enrolled {
         enroll(&self.pool)
+    }
+
+    /// [`Self::enroll`], or `None` at once when [`Leave::now`] is called first.
+    pub fn enroll_unless_left(self) -> Option<Enrolled> {
+        let permit = self.pool.acquire_unless(Class::New, Some(&self.leave))?;
+        SLOT.with(|s| *s.borrow_mut() = Slot::Held(permit));
+        Some(Enrolled(PhantomData))
+    }
+
+    /// The handle that makes this waiter leave the queue.
+    pub fn leave_handle(&self) -> Arc<Leave> {
+        Arc::clone(&self.leave)
+    }
+}
+
+impl Leave {
+    /// Make the waiter leave the queue if it is still in it; no effect after.
+    pub fn now(&self) {
+        self.set.store(true, Ordering::Release);
+        // Taking the lock orders the flag before a waiter's next check.
+        drop(self.pool.state.lock().unwrap_or_else(|p| p.into_inner()));
+        self.pool.changed.notify_all();
     }
 }
 
@@ -365,6 +427,42 @@ mod tests {
         drop((enrolled, second, third));
         assert_eq!(pool.waiting.load(Ordering::SeqCst), 0);
         assert_eq!(pool.free(), 1);
+    }
+
+    #[test]
+    fn a_waiter_that_leaves_frees_its_place_and_its_turn() {
+        let pool = Permits::with_max_waiting(1, 3);
+        let held = pool.acquire(Class::New);
+        let (tx, rx) = mpsc::channel();
+        let spawn_waiter = |tag: &'static str| {
+            let (waiter, tx) = (pool.reserve().unwrap(), tx.clone());
+            std::thread::spawn(move || {
+                let _p = waiter.enroll();
+                tx.send(tag).unwrap();
+            })
+        };
+        let first = spawn_waiter("first");
+        wait_for_tickets(&pool, (2, 0));
+        // The middle waiter leaves: not at the head of the queue.
+        let middle = pool.reserve().unwrap();
+        let leave = middle.leave_handle();
+        let middle = std::thread::spawn(move || middle.enroll_unless_left().is_some());
+        wait_for_tickets(&pool, (3, 0));
+        let last = spawn_waiter("last");
+        wait_for_tickets(&pool, (4, 0));
+
+        leave.now();
+        assert!(
+            !middle.join().unwrap(),
+            "the waiter must leave without a permit"
+        );
+        assert_eq!(pool.waiting.load(Ordering::SeqCst), 2);
+        drop(held);
+        first.join().unwrap();
+        last.join().unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["first", "last"]);
+        assert_eq!(pool.free(), 1);
+        drop(pool.acquire(Class::New));
     }
 
     #[test]
