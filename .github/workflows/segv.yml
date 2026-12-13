@@ -26,13 +26,15 @@ jobs:
       - run: node scripts/prepare-v8.ts
       - name: Build tests
         run: |
-          cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib --no-run 2>&1 | tee build.log
-          grep -oE '\(/[^)]*iso4_core-[0-9a-f]+\)' build.log | tr -d '()' | head -1 > bin.txt
+          cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib --no-run --message-format=json > build.json
+          jq -r 'select(.executable != null and .target.name == "iso4_core") | .executable' build.json | head -1 > bin.txt
           cat bin.txt
       - name: Loop with core dumps
         working-directory: crates/core
         run: |
+          set +e
           B=$(cat ../../bin.txt)
+          test -x "$B" || exit 2
           sudo sysctl -w kernel.core_pattern=/tmp/core.%p
           ulimit -c unlimited
           crashed=0
