@@ -1527,7 +1527,11 @@ needs a new thread (a one-off, or a new warm instance with nothing to join)
 is counted from dispatch until it gets its first permit, and once 1,024 runs
 are counted the next one is refused with `ERR_CAPACITY_CPU` before its
 thread starts. Nothing ran; the caller may retry later. Reuse of and joining
-an existing warm instance start no thread and are never refused.
+an existing warm instance start no thread and are never refused. A one-off
+still waiting for its first permit leaves the queue at once on an abort
+(soft or hard), answering `ERR_ABORTED` without a core, or on connection
+loss; either way it frees its place and its memory reservation. A new warm
+instance's first permit wait does not leave early yet.
 
 #### 6.4.1 The concurrency number is derived, not configured
 
