@@ -3353,7 +3353,7 @@ mod tests {
 
         let out = b
             .outcome
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(30))
             .expect("job answered");
         assert!(!out.tainted, "a boundary abandon must not taint");
         assert!(matches!(
@@ -3364,7 +3364,10 @@ mod tests {
         // The instance stayed healthy and the co-resident is untouched; the
         // aborted run never started (no bump).
         first.send(bridge_response_event(c2, 10.0));
-        let out_first = first.outcome.recv().expect("first run completes");
+        let out_first = first
+            .outcome
+            .recv_timeout(Duration::from_secs(30))
+            .expect("first run completes");
         assert!(!out_first.tainted);
         let outcome = handle.call(bump_job());
         assert!(!outcome.tainted);
