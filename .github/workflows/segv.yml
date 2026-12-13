@@ -10,7 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        threads: [2, 4, 8, 16, 32]
+        rep: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
@@ -38,8 +39,8 @@ jobs:
           sudo sysctl -w kernel.core_pattern=/tmp/core.%p
           ulimit -c unlimited
           crashed=0
-          for i in $(seq 1 25); do
-            $B --test-threads=4 > /tmp/run.log 2>&1; rc=$?
+          for i in $(seq 1 40); do
+            $B --test-threads=${{ matrix.threads }} > /tmp/run.log 2>&1; rc=$?
             echo "run $i rc=$rc $(grep -E '^test result' /tmp/run.log)"
             if [ $rc -ne 0 ] && [ $rc -ne 101 ]; then
               crashed=1
