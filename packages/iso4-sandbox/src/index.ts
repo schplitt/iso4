@@ -503,7 +503,8 @@ function waitUntilResultFrom(report: DecodedRunComplete | undefined): WaitUntilR
 }
 
 /**
- * The `ResourceLimits` fields the wire carries as a `u32`; `0` disables each.
+ * The `ResourceLimits` fields the wire carries as a `u32`; `0` disables each,
+ * except `cpuTimeMs` and `wallTimeMs`, which must be at least 1.
  */
 const U32_LIMIT_FIELDS = [
   'cpuTimeMs',
@@ -530,9 +531,10 @@ function validateLimits(limits: ResourceLimits | undefined): void {
     throw new TypeError('[@iso4/sandbox] limits must be an object')
   for (const field of U32_LIMIT_FIELDS) {
     const value: unknown = limits[field]
-    if (value !== undefined && !(Number.isInteger(value) && (value as number) >= 0 && (value as number) <= U32_MAX)) {
+    const min = field === 'cpuTimeMs' || field === 'wallTimeMs' ? 1 : 0
+    if (value !== undefined && !(Number.isInteger(value) && (value as number) >= min && (value as number) <= U32_MAX)) {
       throw new TypeError(
-        `[@iso4/sandbox] limits.${field} must be an integer from 0 to ${U32_MAX}`,
+        `[@iso4/sandbox] limits.${field} must be an integer from ${min} to ${U32_MAX}`,
       )
     }
   }

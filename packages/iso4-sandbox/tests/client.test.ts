@@ -699,7 +699,7 @@ describe('RuntimeIpcClient', () => {
     // The success arm caught serializeHostValue but not the encode+write that
     // follows, and the trailing .catch discarded it — so no BridgeResponse was
     // ever written and the sandbox's awaited promise never settled. The run then
-    // hung to the wall deadline, or forever under `wallTimeMs: 0`.
+    // hung to the wall deadline.
     const enc = (s: string): Buffer => {
       const b = Buffer.from(s, 'utf8')
       const h = Buffer.allocUnsafe(4)

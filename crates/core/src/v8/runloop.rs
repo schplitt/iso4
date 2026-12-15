@@ -734,9 +734,9 @@ impl RunState {
         }
     }
 
-    /// How long the loop may wait for this run: wall budget while settling
-    /// (None = uncapped), the phase deadlines in grace (waitUntil wall /
-    /// stream idle), or its earliest timer — whichever is sooner.
+    /// How long the loop may wait for this run: wall budget while settling,
+    /// the phase deadlines in grace (waitUntil wall / stream idle), or its
+    /// earliest timer — whichever is sooner. None only in grace with neither.
     fn next_timeout(&self) -> Option<Duration> {
         let now = std::time::Instant::now();
         let boundary = deadline_instant(self).map(|at| {
@@ -1288,10 +1288,10 @@ pub(super) fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, 
 /// when it no longer equals this value.
 fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
     match &rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } => (rs.limits.wall_time_ms > 0).then(|| {
+        RunPhase::Starting | RunPhase::Settling { .. } => {
             let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
-            rs.parked_at + cap.saturating_sub(rs.counted)
-        }),
+            Some(rs.parked_at + cap.saturating_sub(rs.counted))
+        }
         RunPhase::Grace(_) => {
             // The waitUntil wall (while that part is undecided) and the
             // outbound-stream idle deadline, whichever is sooner.
@@ -1335,6 +1335,18 @@ fn start_turn(
     facts: &RunFacts<'_>,
     rs: &mut RunState,
 ) -> ScanOutcome {
+    // Every run path enters here: a zero CPU or wall limit is refused.
+    for (field, value) in [
+        ("cpuTimeMs", rs.limits.cpu_time_ms),
+        ("wallTimeMs", rs.limits.wall_time_ms),
+    ] {
+        if value == 0 {
+            return finished(Err(rs.fail(RunError::InvalidPayload(format!(
+                "limits.{field} must be > 0"
+            )))));
+        }
+    }
+
     v8::scope!(let scope, isolate);
     let context_local = v8::Local::new(scope, context);
     let scope = &mut v8::ContextScope::new(scope, context_local);
@@ -2076,18 +2088,12 @@ pub(super) fn build_output_and_maybe_grace(
     };
 
     // ── Grace budgets ────────────────────────────────────────────────────
-    // CPU: a fresh allotment sized like the run's, or grace_ms when the run
-    // is CPU-unlimited, so a tight loop inside a continuation is always
-    // bounded. The guard writes the REAL reason cell and terminates — a
+    // CPU: a fresh allotment sized like the run's, so a tight loop inside a
+    // continuation is always bounded. The guard writes the REAL reason cell and terminates — a
     // mid-turn kill is a taint, per the fired-guard doctrine. Wall: the
     // grace deadline is a loop boundary — stopping between turns is clean
     // and does not taint.
     let grace_start = std::time::Instant::now();
-    let grace_cpu_cap = if rs.limits.cpu_time_ms > 0 {
-        rs.limits.cpu_time_ms
-    } else {
-        rs.limits.grace_ms
-    };
     rs.phase = RunPhase::Grace(Box::new(GraceState {
         output,
         grace_start,
@@ -2101,7 +2107,7 @@ pub(super) fn build_output_and_maybe_grace(
             Some(GraceStatus::Settled)
         },
         grace_cpu: Arc::new(CpuBudget::new()),
-        grace_cpu_cap,
+        grace_cpu_cap: rs.limits.cpu_time_ms,
         error: None,
         early_result_sent,
         run_record_count,
@@ -2303,11 +2309,9 @@ impl<'a> TurnGuard<'a> {
             RunPhase::Starting | RunPhase::Settling { .. } => GuardTarget {
                 budget: Arc::clone(&rs.cpu_budget),
                 cpu_cap_ms: rs.limits.cpu_time_ms,
-                // Enforced mid-turn too, so a synchronous spin under
-                // `cpuTimeMs: 0` still dies at the wall (E2 ruling closing
-                // the boundary-only gap). Mid-turn the counted clock runs
-                // 1:1 with real time, so the remaining budget is an instant.
-                wall_deadline: (rs.limits.wall_time_ms > 0).then(|| {
+                // Enforced mid-turn too. Mid-turn the counted clock runs 1:1
+                // with real time, so the remaining budget is an instant.
+                wall_deadline: Some({
                     let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
                     std::time::Instant::now() + cap.saturating_sub(rs.counted)
                 }),

@@ -123,8 +123,8 @@ export type { ResourceLimits }
  * Hard aborts always answer promptly (a suspended run is abandoned on the
  * spot, executing JS is interrupted mid-turn), so no answer within this
  * window means the runtime cannot answer at all (wedged process). SOFT
- * aborts arm no fallback: a run spinning with no `cpuTimeMs` cap
- * legitimately cannot answer one until its own limits end the turn, and
+ * aborts arm no fallback: a run spinning synchronously until its `cpuTimeMs`
+ * cap legitimately cannot answer one until its own limits end the turn, and
  * tearing the connection down for that would fail every co-resident run of
  * a healthy runtime.
  */
@@ -620,7 +620,7 @@ export class RuntimeIpcClient {
    * is interrupted mid-execution, the instance survives, and a real
    * `ERR_ABORTED` `Result` (carrying duration, CPU time, and the bridge
    * records collected so far) flows back through the router. No fallback
-   * timer: a run spinning synchronously with no `cpuTimeMs` cap legitimately
+   * timer: a run spinning synchronously until its `cpuTimeMs` cap legitimately
    * cannot answer a soft abort until its own limits end the turn — that is
    * the documented soft-abort contract, and tearing the connection down for
    * it would fail every co-resident run for a healthy runtime.
@@ -1495,11 +1495,8 @@ export class RuntimeIpcClient {
         // Encoding or writing the response itself failed — most reachably
         // `encodeFrame`'s 64 MiB ceiling on a large handler return value.
         // Nothing was written, so the sandbox's awaited bridge promise
-        // never settles and the run hangs until the wall deadline, or
-        // forever under the supported `wallTimeMs: 0` (Rust installs
-        // neither a read timeout nor a wall-guard thread in that case, and
-        // freezes the CPU accumulator while parked). Answer with the
-        // failure instead: a small payload where the original was not.
+        // never settles and the run hangs until the wall deadline. Answer
+        // with the failure instead: a small payload where the original was not.
         //
         // Safe to send late. This handler is orphaned when the run
         // completes without it, and Rust discards responses for callIds it

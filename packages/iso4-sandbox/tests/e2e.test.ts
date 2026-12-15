@@ -5475,17 +5475,27 @@ describe('limits validation', () => {
     fields.flatMap((field) => bad.map(([kind, value]) => [entry, field, kind, value, invoke] as const)))
 
   test.each(cases)('%s refuses a %s that is %s', async (_entry, field, _kind, value, invoke) => {
+    const min = field === 'cpuTimeMs' || field === 'wallTimeMs' ? 1 : 0
     await expect(invoke({ [field]: value } as never))
       .rejects
-      .toThrow(new TypeError(`[@iso4/sandbox] limits.${field} must be an integer from 0 to 4294967295`))
+      .toThrow(new TypeError(`[@iso4/sandbox] limits.${field} must be an integer from ${min} to 4294967295`))
+  })
+
+  const zeroCases = entryPoints.flatMap(([entry, invoke]) =>
+    (['cpuTimeMs', 'wallTimeMs'] as const).map((field) => [entry, field, invoke] as const))
+
+  test.each(zeroCases)('%s refuses a %s of 0', async (_entry, field, invoke) => {
+    await expect(invoke({ [field]: 0 } as never))
+      .rejects
+      .toThrow(new TypeError(`[@iso4/sandbox] limits.${field} must be an integer from 1 to 4294967295`))
   })
 
   test.each(entryPoints)('%s refuses a limits value that is not an object', async (_entry, invoke) => {
     await expect(invoke(null as never)).rejects.toThrow(/limits must be an object/)
   })
 
-  test.each(entryPoints)('%s accepts 0 and the u32 maximum', async (_entry, invoke) => {
-    await expect(invoke({ cpuTimeMs: 0, maxStdoutBytes: 2 ** 32 - 1 } as never)).resolves.toBeDefined()
+  test.each(entryPoints)('%s accepts 0 for the other fields and the u32 maximum', async (_entry, invoke) => {
+    await expect(invoke({ maxStderrBytes: 0, maxBridgeCalls: 0, graceMs: 0, maxStdoutBytes: 2 ** 32 - 1, cpuTimeMs: 2 ** 32 - 1, wallTimeMs: 2 ** 32 - 1 } as never)).resolves.toBeDefined()
   })
 
   test('a memoryMb above the u32 range is refused, not a RangeError', async () => {

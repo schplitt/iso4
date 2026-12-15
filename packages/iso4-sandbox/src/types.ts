@@ -94,9 +94,11 @@ export interface OneOffResourceLimits extends ResourceLimits {
  * runtime wins.
  *
  * A field set to `0` is not the same as leaving it unset: `0` explicitly
- * disables that limit, whereas unset yields the runtime default.
+ * disables that limit, whereas unset yields the runtime default. `cpuTimeMs`
+ * and `wallTimeMs` cannot be disabled and reject `0`.
  *
- * Every field must be an integer from `0` to `2³² − 1`. Anything else
+ * Every field must be an integer from `0` to `2³² − 1`, except `cpuTimeMs`
+ * and `wallTimeMs`, which must be from `1` to `2³² − 1`. Anything else
  * (negative, fractional, `NaN`, `Infinity`, a non-number) rejects the call
  * with a `TypeError` before anything runs.
  */
@@ -107,6 +109,7 @@ export interface ResourceLimits {
    * imports) is excluded, and so is time the thread spends descheduled while
    * co-resident runs use the cores: a run gets its full allowance however
    * busy the host is, and `wallTimeMs` bounds how long that may take.
+   * Must be at least 1: the CPU limit cannot be disabled.
    * @default 5_000
    */
   cpuTimeMs?: number
@@ -114,6 +117,7 @@ export interface ResourceLimits {
   /**
    * Cap on the run's own logic time — execution + async waits (the result's
    * `wallTimeMs`). Engine time for co-resident runs doesn't count.
+   * Must be at least 1: the wall limit cannot be disabled.
    * @default 30_000
    */
   wallTimeMs?: number
@@ -1223,8 +1227,8 @@ export interface PrefixCallOptions<
    * `status: 'aborted'` carrying the runtime's real partial telemetry.
    *
    * A soft abort cannot reach code that never yields: a synchronous loop
-   * with no `cpuTimeMs` cap keeps its thread until a hard abort
-   * ({@link hardAbortSignal}) or dispose. Bound such code with `cpuTimeMs`.
+   * keeps its thread until its CPU or wall limit fires, a hard abort
+   * ({@link hardAbortSignal}), or dispose.
    */
   signal?: AbortSignal
   /**
@@ -1287,8 +1291,8 @@ export interface RunOptions {
    * `status: 'aborted'` carrying the runtime's real partial telemetry.
    *
    * A soft abort cannot reach code that never yields: a synchronous loop
-   * with no `cpuTimeMs` cap keeps its thread until a hard abort
-   * ({@link hardAbortSignal}) or dispose. Bound such code with `cpuTimeMs`.
+   * keeps its thread until its CPU or wall limit fires, a hard abort
+   * ({@link hardAbortSignal}), or dispose.
    */
   signal?: AbortSignal
   /**

@@ -45,7 +45,8 @@ pub struct HeapLimits {
 /// The per-run limits besides the heap, with runtime defaults already
 /// resolved: each field is the caller's explicit value or, when the caller
 /// left it unset on the wire, the corresponding `DEFAULT_*` constant. A
-/// field of zero means the limit is explicitly disabled (no cap).
+/// field of zero means the limit is explicitly disabled (no cap), except
+/// `cpu_time_ms` and `wall_time_ms`, which are never zero.
 #[derive(Debug, Clone)]
 pub struct RunLimits {
     pub cpu_time_ms: u32,
@@ -327,8 +328,8 @@ pub struct RunErrorPayload {
 pub enum ResetCause {
     Cpu,
     Memory,
-    /// The culprit's wall deadline fired mid-turn (possible when its CPU is
-    /// uncapped — the guard enforces min(cpu, wall) inside a turn).
+    /// The culprit's wall deadline fired mid-turn (the guard enforces
+    /// min(cpu, wall) inside a turn).
     Wall,
     Abort,
     Internal,

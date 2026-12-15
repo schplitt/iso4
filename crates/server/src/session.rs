@@ -1979,9 +1979,9 @@ mod tests {
 
     #[test]
     fn hard_terminate_kills_a_cpu_bound_oneoff_mid_turn() {
-        // A synchronous spin with `cpuTimeMs: 0` can only be stopped by the
-        // HARD abort's mid-turn kill (`GuardCtl::abort_executing`) — a soft
-        // (routed) Terminate would sit unread forever, and the wall here is
+        // A synchronous spin under a 60 s CPU cap can only be stopped early by
+        // the HARD abort's mid-turn kill (`GuardCtl::abort_executing`) — a soft
+        // (routed) Terminate would sit unread, and the wall here is
         // 10 s. The prompt ERR_ABORTED (not ERR_WALL_TIMEOUT, not a hang)
         // proves the route's token reaches the one-off's guard.
         iso4_core::testing::init_platform();
@@ -1989,7 +1989,7 @@ mod tests {
         ipc::write_ts_to_rust_frame(
             &mut host,
             ipc::TsToRustMessageType::Run,
-            &run_payload_with_cpu(1, "for (;;) {}", Some(0), 10_000),
+            &run_payload_with_cpu(1, "for (;;) {}", Some(60_000), 10_000),
         )
         .unwrap();
         // Give the worker time to boot its isolate and enter the spin.
@@ -2029,7 +2029,7 @@ mod tests {
             &run_payload_with_cpu(
                 1,
                 "export default await tool().then(() => { for (;;) {} })",
-                Some(0),
+                Some(60_000),
                 10_000,
             ),
         )

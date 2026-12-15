@@ -1588,12 +1588,13 @@ describe('imports failure paths', () => {
 // un-enforced infinite loop would hang the whole test suite.
 
 describe('resource limits (Phase 3/8)', () => {
-  test('zero limits accepted — run completes', async () => {
-    const result = await runtime.run({
-      code: 'export default 42',
-      limits: { cpuTimeMs: 0, wallTimeMs: 0 },
-    })
-    expect(result.ok).toBe(true)
+  test('a zero CPU or wall limit is refused', async () => {
+    await expect(runtime.run({ code: 'export default 42', limits: { cpuTimeMs: 0 } }))
+      .rejects
+      .toThrow(new TypeError('[@iso4/sandbox] limits.cpuTimeMs must be an integer from 1 to 4294967295'))
+    await expect(runtime.run({ code: 'export default 42', limits: { wallTimeMs: 0 } }))
+      .rejects
+      .toThrow(new TypeError('[@iso4/sandbox] limits.wallTimeMs must be an integer from 1 to 4294967295'))
   })
 
   test('explicit limits — run completes within them', async () => {

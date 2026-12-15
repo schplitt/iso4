@@ -356,9 +356,11 @@ Every call to `runtime.run(opts)`:
 ```
 
 Every field is an integer from 0 to 2³²−1, because the wire carries each as a
-`u32`. `0` disables a limit (for `cpuTimeMs` and `wallTimeMs` too, which
-then do not arm their guard), `graceMs: 0` turns off the grace phase, and
-`memoryMb: 0` is uncapped. The client
+`u32`. `0` disables a limit, `graceMs: 0` turns off the grace phase, and
+`memoryMb: 0` is uncapped. `cpuTimeMs` and `wallTimeMs` cannot be disabled:
+each is an integer from 1 to 2³²−1, and every side refuses `0` (the client
+with a `TypeError`, the server decoder as a malformed payload, core with
+`ERR_INTERNAL`). The client
 checks every field at `sandbox.run()`, `readExports()`, `prepare()`,
 and `prefix.call()` and throws a `TypeError` for a negative,
 fractional, non-finite, non-number or out-of-range value. That is a setup
@@ -759,8 +761,7 @@ normally. Zero disables the cap.
 and the early Result shipped, background work registered with `waitUntil`
 keeps running under its own budgets — this wall cap for the whole registered
 set (enforced as a loop deadline of the instance's turn loop, so a boundary
-stop is clean), plus a fresh CPU allotment sized like `cpuTimeMs` (or `graceMs` when
-CPU is uncapped) whose guard terminates a runaway continuation mid-turn — a
+stop is clean), plus a fresh CPU allotment sized like `cpuTimeMs` whose guard terminates a runaway continuation mid-turn — a
 taint on a warm instance, like any fired guard. `maxBridgeCalls` keeps
 counting on the run's counter through grace, so one run has one bridge
 budget. Grace wall and CPU time are metered separately and reported on the
@@ -3224,9 +3225,9 @@ interrupted mid-JS — so the warm instance is NOT tainted, keeps its state,
 and co-resident runs are untouched. The `Result` is a real `ERR_ABORTED`
 carrying `durationMs`, `cpuTimeMs`, and the bridge records collected so
 far. The one thing a soft abort cannot reach is a synchronous stretch that
-never yields: with no `cpuTimeMs` cap such a turn runs until a hard abort
-or dispose (documented in `internal/LIMITATIONS.md` and on the option's
-JSDoc). No fallback timer is armed — an unanswered soft abort is a
+never yields: such a turn runs until its CPU or wall limit ends it, or a
+hard abort or dispose (documented in `internal/LIMITATIONS.md` and on the
+option's JSDoc). No fallback timer is armed — an unanswered soft abort is a
 legitimate state, not a wedged runtime.
 
 **Hard abort (`hardAbortSignal` — the opt-in escalation).** Mode `1`. The
