@@ -53,7 +53,6 @@ jobs:
         # machine and needs .cargo/config.toml's linux link flags (host builds only).
         include:
           - { platform: darwin-arm64,    runner: macos-latest }
-          - { platform: darwin-x64,      runner: macos-15-intel }
           - { platform: linux-x64-gnu,   runner: ubuntu-latest }
           - { platform: linux-arm64-gnu, runner: ubuntu-24.04-arm }
     steps:
@@ -69,11 +68,7 @@ jobs:
         with:
           node-version: 26
       - run: node scripts/prepare-v8.ts
-      # V8's bundled libc++ headers need a newer clang than these images default to.
-      - if: matrix.platform == 'darwin-x64'
-        run: |
-          brew install llvm@21
-          echo "$(brew --prefix llvm@21)/bin" >> "$GITHUB_PATH"
+      # V8's bundled libc++ headers need a newer clang than this image has.
       # Official LLVM release tarball, pinned by sha256.
       - if: matrix.platform == 'linux-arm64-gnu'
         env:
@@ -122,7 +117,7 @@ jobs:
           path: .artifacts
       - name: Place binaries in platform packages
         run: |
-          for platform in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu; do
+          for platform in darwin-arm64 linux-x64-gnu linux-arm64-gnu; do
             dest="packages/iso4-v8-${platform}/bin"
             mkdir -p "$dest"
             cp ".artifacts/iso4-v8-${platform}/iso4-v8" "$dest/iso4-v8"
