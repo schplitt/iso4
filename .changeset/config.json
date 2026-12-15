@@ -6,7 +6,6 @@
     [
       "@iso4/sandbox",
       "@iso4/v8-darwin-arm64",
-      "@iso4/v8-darwin-x64",
       "@iso4/v8-linux-x64-gnu",
       "@iso4/v8-linux-arm64-gnu"
     ]
