@@ -16,9 +16,9 @@ index 039bde074b..5bc3a6a7a4 100644
  use std::ops::Deref;
  use std::ptr::NonNull;
 +use std::sync::Arc;
+ use std::sync::atomic::AtomicUsize;
+ use std::sync::atomic::Ordering;
  
- use crate::Data;
- use crate::Isolate;
 @@ -314,15 +315,17 @@ impl<'s, T> Local<'s, T> {
  #[derive(Debug)]
  pub struct Global<T> {
@@ -207,6 +207,50 @@ index 039bde074b..5bc3a6a7a4 100644
      } else {
        None
      }
+@@ -1307,7 +1335,8 @@
+ fn assert_set_in_isolate(set_in: &AtomicUsize, isolate: &Isolate) {
+   let set_in = set_in.load(Ordering::Relaxed);
+   assert!(
+-    set_in == 0 || set_in == isolate.global_liveness().as_ptr() as usize,
++    set_in == 0
++      || set_in == isolate.global_liveness() as *const IsolateLiveness as usize,
+     "attempt to get a handle in an Isolate other than the one it was set in"
+   );
+ }
+@@ -1319,8 +1348,8 @@
+ pub struct TracedReference<T> {
+   data: [u8; crate::binding::v8__TracedReference_SIZE],
+   // The address of the `IsolateLiveness` of the isolate the reference was set
+-  // in, or 0 if it is empty. Unlike isolate addresses, these are never
+-  // reused.
++  // in, or 0 if it is empty. Unlike isolate addresses, these are reused only
++  // after the isolate is disposed and its last `Global` dropped.
+   isolate: AtomicUsize,
+   _phantom: PhantomData<T>,
+ }
+@@ -1374,7 +1403,7 @@
+   ) {
+     assert_set_in_isolate(&self.isolate, scope);
+     let isolate = match data {
+-      Some(_) => scope.global_liveness().as_ptr() as usize,
++      Some(_) => scope.global_liveness() as *const IsolateLiveness as usize,
+       None => 0,
+     };
+     self.isolate.store(isolate, Ordering::Relaxed);
+@@ -1430,9 +1459,10 @@
+   }
+ 
+   pub fn set<'s>(&self, scope: &PinScope<'s, '_, ()>, data: Local<'s, T>) {
+-    self
+-      .isolate
+-      .store(scope.global_liveness().as_ptr() as usize, Ordering::Relaxed);
++    self.isolate.store(
++      scope.global_liveness() as *const IsolateLiveness as usize,
++      Ordering::Relaxed,
++    );
+     unsafe {
+       v8__Eternal__Set(
+         self as *const Self as *mut Eternal<Data>,
 diff --git a/src/isolate.rs b/src/isolate.rs
 index 827cff933a..ea0b3d8976 100644
 --- a/src/isolate.rs

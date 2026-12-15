@@ -520,7 +520,7 @@ apply to the build-time snapshot too (`build.rs` starts V8 through the same
 teardown rests only on incremental marking being off; the callback's data
 lifetime and its teardown grant cover that case either way.
 
-Under that flag V8 15.2 does not reliably collect when ArrayBuffer memory
+Under that flag V8 (measured on 15.2) does not reliably collect when ArrayBuffer memory
 grows, so dead buffers would pile up (an uncapped loop reached 2.4 GB). The allocator
 copies workerd's rule from its V8 patch (`HandleExternalMemoryInterrupt`):
 the base is its counted bytes at the last full GC, lowered whenever the
@@ -2532,7 +2532,7 @@ eviction.
 
 **Threading.** rusty_v8 pins isolates to their creating thread
 (`OwnedIsolate` is `!Send`, `Drop` asserts current-thread ownership and
-reverse creation order — re-verified on v8 152.2.0; the crate's opt-in
+reverse creation order — re-verified on v8 158.1.0; the crate's opt-in
 cross-thread path, `unsafe try_into_shared()` into a lockable
 `SharedIsolate`, is a separate type this runtime deliberately does not use —
 see the #80 record).
