@@ -1,17 +1,5 @@
 # @iso4/sandbox
 
-## 0.11.1
-
-### Patch Changes
-
-- c79d704: fix(native): answer an aborted run that waits for a CPU at once
-
-  A hard abort of a run still waiting for a free CPU no longer drops the connection and fails the other runs on it. Such a run now ends with `ERR_ABORTED` right away on a soft or hard abort.
-
-- 0ad8b1e: fix: update V8 from 15.2 to 15.8 for security fixes
-
-  The runtime binary now ships V8 15.8.62.23 instead of 15.2.124.1, which carries the V8 security fixes released since July 2026. Nothing changes in the API or the wire format.
-
 ## 0.11.0
 
 ### Minor Changes

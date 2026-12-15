@@ -82,10 +82,10 @@ detail of the `@iso4/sandbox` npm package. Release binaries are built by the
 placed into the corresponding `@iso4/v8-<platform>` npm packages before
 `changeset publish` runs.
 
-Platform packages: `@iso4/v8-darwin-arm64`, `@iso4/v8-darwin-x64`,
+Platform packages: `@iso4/v8-darwin-arm64`,
 `@iso4/v8-linux-x64-gnu`, `@iso4/v8-linux-arm64-gnu`.
 
-Platform packages: `@iso4/v8-darwin-arm64`, `@iso4/v8-darwin-x64`, `@iso4/v8-linux-x64-gnu`, `@iso4/v8-linux-arm64-gnu`.
+Platform packages: `@iso4/v8-darwin-arm64`, `@iso4/v8-linux-x64-gnu`, `@iso4/v8-linux-arm64-gnu`.
 
 ## Wire protocol versioning
 

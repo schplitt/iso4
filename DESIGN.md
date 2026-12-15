@@ -1762,9 +1762,8 @@ iso4/
       src/utils.ts                  ← @iso4/sandbox/utils — name rules, no client code
     iso4-fetch/                     ← @iso4/fetch — hardened fetch helpers
     iso4-v8-darwin-arm64/           ← @iso4/v8-darwin-arm64 — native Rust binary
-    iso4-v8-darwin-x64/             ← (one package per supported platform;
-    iso4-v8-linux-arm64-gnu/           binaries are built in CI, not committed)
-    iso4-v8-linux-x64-gnu/
+    iso4-v8-linux-arm64-gnu/        ← (one package per supported platform;
+    iso4-v8-linux-x64-gnu/             binaries are built in CI, not committed)
     iso4-fs/, iso4-crypto/          ← (future) node:* stub factories
   native/
     v8-runtime/                     ← Rust source for the V8 host binary
