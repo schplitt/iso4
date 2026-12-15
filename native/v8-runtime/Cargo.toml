@@ -26,7 +26,7 @@ harness = false
 
 [dependencies]
 # Embedded V8 via the official rusty_v8 crate
-v8 = "152.2"
+v8 = "158.1"
 
 # Lock-free channels between session, writer, and timeout threads
 crossbeam-channel = "0.5"
@@ -51,7 +51,7 @@ seccompiler = "=0.5.0"
 # build.rs compiles the runtime modules to create the startup snapshot, so it
 # needs every dependency they use.
 [build-dependencies]
-v8 = "152.2"
+v8 = "158.1"
 # Compiles src/clock_platform.cc against the vendored V8 headers.
 cc = "1"
 crossbeam-channel = "0.5"

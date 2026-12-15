@@ -7,7 +7,7 @@
 
 namespace {
 
-// Same layout as rusty_v8's `#[repr(C)] RustAllocatorVtable`.
+// Same layout as the first four fields of rusty_v8's `RustAllocatorVtable`.
 struct Vtable {
   void* (*allocate)(void* handle, size_t length);
   void* (*allocate_uninitialized)(void* handle, size_t length);

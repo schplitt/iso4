@@ -544,6 +544,8 @@ static BUDGET_ALLOC_VTABLE: v8::RustAllocatorVtable<BudgetAllocState> = v8::Rust
     allocate_uninitialized: budget_alloc_alloc_uninit,
     free: budget_alloc_free,
     drop: budget_alloc_drop,
+    // budget_allocator.cc reads only the fields above and serves the cap itself.
+    max_allocation_size: None,
 };
 
 /// The isolate's allocator; it holds its own reference to `state`.
