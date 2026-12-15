@@ -1,5 +1,23 @@
 # @iso4/sandbox
 
+## 0.12.0
+
+### Minor Changes
+
+- 7c6582d: feat!: drop Intel Mac (darwin-x64) support
+
+  `@iso4/v8-darwin-x64` is no longer published, so `@iso4/sandbox` now throws "Unsupported platform" on Intel Macs. Stay on 0.11.0 there.
+
+### Patch Changes
+
+- 7c6582d: fix(native): answer an aborted run that waits for a CPU at once
+
+  A hard abort of a run still waiting for a free CPU no longer drops the connection and fails the other runs on it. Such a run now ends with `ERR_ABORTED` right away on a soft or hard abort.
+
+- 7c6582d: fix: update V8 from 15.2 to 15.8 for security fixes
+
+  The runtime binary now ships V8 15.8.62.23 instead of 15.2.124.1, which carries the V8 security fixes released since July 2026. Nothing changes in the API or the wire format.
+
 ## 0.11.0
 
 ### Minor Changes
