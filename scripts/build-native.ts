@@ -80,9 +80,6 @@ function currentPlatformPackage(): string {
   if (process.platform === 'darwin' && process.arch === 'arm64') {
     return 'iso4-v8-darwin-arm64'
   }
-  if (process.platform === 'darwin' && process.arch === 'x64') {
-    return 'iso4-v8-darwin-x64'
-  }
   if (process.platform === 'linux' && process.arch === 'arm64') {
     return 'iso4-v8-linux-arm64-gnu'
   }
@@ -92,6 +89,6 @@ function currentPlatformPackage(): string {
 
   throw new Error(
     `Unsupported native build platform: ${process.platform}/${process.arch}. `
-    + '@iso4/sandbox supports darwin/arm64, darwin/x64, linux/arm64, and linux/x64.',
+    + '@iso4/sandbox supports darwin/arm64, linux/arm64, and linux/x64.',
   )
 }

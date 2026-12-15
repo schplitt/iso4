@@ -45,12 +45,6 @@ function platformBinaryPackage(): PlatformBinaryPackage {
       binarySpecifier: '@iso4/v8-darwin-arm64/bin/iso4-v8',
     }
   }
-  if (process.platform === 'darwin' && process.arch === 'x64') {
-    return {
-      packageName: '@iso4/v8-darwin-x64',
-      binarySpecifier: '@iso4/v8-darwin-x64/bin/iso4-v8',
-    }
-  }
   if (process.platform === 'linux' && process.arch === 'arm64') {
     return {
       packageName: '@iso4/v8-linux-arm64-gnu',
@@ -66,6 +60,6 @@ function platformBinaryPackage(): PlatformBinaryPackage {
 
   throw new Error(
     `Unsupported platform: ${process.platform}/${process.arch}. `
-    + '@iso4/sandbox supports darwin/arm64, darwin/x64, linux/arm64, and linux/x64.',
+    + '@iso4/sandbox supports darwin/arm64, linux/arm64, and linux/x64.',
   )
 }
