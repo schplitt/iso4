@@ -2662,7 +2662,7 @@ eviction.
 
 **Threading.** rusty_v8 pins isolates to their creating thread
 (`OwnedIsolate` is `!Send`, `Drop` asserts current-thread ownership and
-reverse creation order — re-verified on v8 152.2.0; the crate's opt-in
+reverse creation order — re-verified on v8 158.1.0; the crate's opt-in
 cross-thread path, `unsafe try_into_shared()` into a lockable
 `SharedIsolate`, is a separate type this runtime deliberately does not use —
 see the #80 record).

@@ -29,7 +29,7 @@ test-support = ["iso4-types/test-support"]
 iso4-types = { path = "../types" }
 
 # Embedded V8 via the official rusty_v8 crate
-v8 = "152.2"
+v8 = "158.1"
 
 # Lock-free channels between the run threads and the watchdog
 crossbeam-channel = "0.5"
@@ -50,7 +50,7 @@ unicode-ident = "1"
 # needs every dependency they use.
 [build-dependencies]
 iso4-types = { path = "../types" }
-v8 = "152.2"
+v8 = "158.1"
 # Compiles src/clock_platform.cc against the vendored V8 headers.
 cc = "1"
 crossbeam-channel = "0.5"

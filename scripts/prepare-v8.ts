@@ -10,8 +10,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import process from 'node:process'
 
-const VERSION = '152.2.0'
-const SHA256 = 'a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888'
+const VERSION = '158.1.0'
+const SHA256 = '9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f'
 
 const cratesDir = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'crates')
 const vendorDir = join(cratesDir, 'vendor')

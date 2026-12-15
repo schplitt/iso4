@@ -1,12 +1,13 @@
 Free the IsolateLiveness cell when its last reference drops.
-Upstream: https://github.com/denoland/rusty_v8/pull/2076 (src/ hunks only).
+Upstream: https://github.com/denoland/rusty_v8/pull/2076 (src/ hunks only), rebased on 158:
+TracedReference and Eternal record the cell's address via ptr::from_ref.
 Applied to the v8 crate by scripts/prepare-v8.ts; delete once a release ships it.
 
 diff --git a/src/handle.rs b/src/handle.rs
-index 039bde074b..5bc3a6a7a4 100644
+index 5eacbed..4268c7b 100644
 --- a/src/handle.rs
 +++ b/src/handle.rs
-@@ -4,10 +4,11 @@ use std::ffi::c_void;
+@@ -4,12 +4,13 @@ use std::ffi::c_void;
  use std::hash::Hash;
  use std::hash::Hasher;
  use std::marker::PhantomData;
@@ -15,11 +16,13 @@ index 039bde074b..5bc3a6a7a4 100644
  use std::mem::transmute;
  use std::ops::Deref;
  use std::ptr::NonNull;
+ use std::sync::atomic::AtomicUsize;
+ use std::sync::atomic::Ordering;
 +use std::sync::Arc;
  
  use crate::Data;
  use crate::Isolate;
-@@ -314,15 +315,17 @@ impl<'s, T> Local<'s, T> {
+@@ -324,15 +325,17 @@ impl<'s, T> Local<'s, T> {
  #[derive(Debug)]
  pub struct Global<T> {
    data: NonNull<T>,
@@ -41,7 +44,7 @@ index 039bde074b..5bc3a6a7a4 100644
    }
  
    /// Construct a new Global from an existing Handle.
-@@ -330,22 +333,31 @@ impl<T> Global<T> {
+@@ -340,22 +343,31 @@ impl<T> Global<T> {
    pub fn new(isolate: &Isolate, handle: impl Handle<Data = T>) -> Self {
      let HandleInfo { data, host } = handle.get_handle_info();
      host.assert_match_isolate(isolate);
@@ -80,7 +83,7 @@ index 039bde074b..5bc3a6a7a4 100644
        let data = v8__Global__New((*isolate).as_real_ptr(), data) as *const T;
        let data = NonNull::new_unchecked(data as *mut _);
        Self {
-@@ -363,16 +375,22 @@ impl<T> Global<T> {
+@@ -373,16 +385,22 @@ impl<T> Global<T> {
    /// collected.
    #[inline(always)]
    pub fn into_raw(self) -> NonNull<T> {
@@ -107,7 +110,7 @@ index 039bde074b..5bc3a6a7a4 100644
      Self {
        data,
        isolate_liveness,
-@@ -407,7 +425,7 @@ impl<T> Global<T> {
+@@ -417,7 +435,7 @@ impl<T> Global<T> {
  
    #[inline(always)]
    fn get_handle_host(&self) -> HandleHost {
@@ -116,7 +119,7 @@ index 039bde074b..5bc3a6a7a4 100644
      NonNull::new(isolate)
        .map_or(HandleHost::DisposedIsolate, HandleHost::Isolate)
    }
-@@ -418,36 +436,45 @@ impl<T> Global<T> {
+@@ -447,36 +465,45 @@ pub(crate) fn assert_locals_in_isolate_of(isolate_handle: &IsolateHandle) {
  // its Locker), or that are guarded through `IsolateLiveness`: `clone`,
  // `eq` and `hash` assert the current thread may touch the isolate, and
  // `drop` releases the cell immediately when it may, deferring to the
@@ -179,7 +182,7 @@ index 039bde074b..5bc3a6a7a4 100644
      }
    }
  }
-@@ -598,7 +625,7 @@ impl<T: Hash> Hash for Global<T> {
+@@ -627,7 +654,7 @@ impl<T: Hash> Hash for Global<T> {
    fn hash<H: Hasher>(&self, state: &mut H) {
      // Hashing may call into V8 (e.g. `Object::GetIdentityHash`, which can
      // mutate the object), so it needs the same gate as any other access.
@@ -188,7 +191,7 @@ index 039bde074b..5bc3a6a7a4 100644
        panic!("can't hash Global after its host Isolate has been disposed");
      }
      self.assert_access_allowed();
-@@ -881,7 +908,7 @@ impl<T> Weak<T> {
+@@ -911,7 +938,7 @@ impl<T> Weak<T> {
      // isolate's lock, racing the `WeakData` owned by this (non-Send)
      // handle on its home thread.
      assert!(
@@ -197,7 +200,7 @@ index 039bde074b..5bc3a6a7a4 100644
        "v8::Weak is not supported on shared isolates"
      );
    }
-@@ -1035,7 +1062,8 @@ impl<T> Weak<T> {
+@@ -1065,7 +1092,8 @@ impl<T> Weak<T> {
      if let Some(data) = self.get_pointer() {
        let handle_host: HandleHost = (&self.isolate_handle).into();
        handle_host.assert_match_isolate(isolate);
@@ -207,11 +210,53 @@ index 039bde074b..5bc3a6a7a4 100644
      } else {
        None
      }
+@@ -1307,7 +1335,8 @@ impl FinalizerMap {
+ fn assert_set_in_isolate(set_in: &AtomicUsize, isolate: &Isolate) {
+   let set_in = set_in.load(Ordering::Relaxed);
+   assert!(
+-    set_in == 0 || set_in == isolate.global_liveness().as_ptr() as usize,
++    set_in == 0
++      || set_in == std::ptr::from_ref(isolate.global_liveness()) as usize,
+     "attempt to get a handle in an Isolate other than the one it was set in"
+   );
+ }
+@@ -1319,8 +1348,8 @@ fn assert_set_in_isolate(set_in: &AtomicUsize, isolate: &Isolate) {
+ pub struct TracedReference<T> {
+   data: [u8; crate::binding::v8__TracedReference_SIZE],
+   // The address of the `IsolateLiveness` of the isolate the reference was set
+-  // in, or 0 if it is empty. Unlike isolate addresses, these are never
+-  // reused.
++  // in, or 0 if it is empty. The cell is freed with its last reference, so
++  // the address can be reused only after that isolate and its Globals are gone.
+   isolate: AtomicUsize,
+   _phantom: PhantomData<T>,
+ }
+@@ -1374,7 +1403,7 @@ impl<T> TracedReference<T> {
+   ) {
+     assert_set_in_isolate(&self.isolate, scope);
+     let isolate = match data {
+-      Some(_) => scope.global_liveness().as_ptr() as usize,
++      Some(_) => std::ptr::from_ref(scope.global_liveness()) as usize,
+       None => 0,
+     };
+     self.isolate.store(isolate, Ordering::Relaxed);
+@@ -1432,7 +1461,10 @@ impl<T> Eternal<T> {
+   pub fn set<'s>(&self, scope: &PinScope<'s, '_, ()>, data: Local<'s, T>) {
+     self
+       .isolate
+-      .store(scope.global_liveness().as_ptr() as usize, Ordering::Relaxed);
++      .store(
++        std::ptr::from_ref(scope.global_liveness()) as usize,
++        Ordering::Relaxed,
++      );
+     unsafe {
+       v8__Eternal__Set(
+         self as *const Self as *mut Eternal<Data>,
 diff --git a/src/isolate.rs b/src/isolate.rs
-index 827cff933a..ea0b3d8976 100644
+index 53273d5..6a7edfe 100644
 --- a/src/isolate.rs
 +++ b/src/isolate.rs
-@@ -1094,8 +1094,17 @@ impl Isolate {
+@@ -1111,8 +1111,17 @@ impl Isolate {
    }
  
    #[inline(always)]
@@ -231,7 +276,7 @@ index 827cff933a..ea0b3d8976 100644
    }
  
    /// See [`IsolateHandle::terminate_execution`]
-@@ -1221,7 +1230,9 @@ impl Isolate {
+@@ -1238,7 +1247,9 @@ impl Isolate {
    /// Drains any guaranteed finalizers V8's teardown GC may have
    /// registered, then drops the annex box. `ANNEX_SLOT` is not cleared
    /// because the isolate is gone — its embedder data storage no longer
@@ -242,7 +287,7 @@ index 827cff933a..ea0b3d8976 100644
    ///
    /// # Safety
    ///
-@@ -2242,7 +2253,14 @@ pub(crate) struct IsolateAnnex {
+@@ -2279,7 +2290,14 @@ pub(crate) struct IsolateAnnex {
    finalizer_map: FinalizerMap,
    maybe_snapshot_creator: Option<SnapshotCreator>,
    isolate_handle: IsolateHandle,
@@ -258,7 +303,7 @@ index 827cff933a..ea0b3d8976 100644
    /// Number of live `Weak` handles, maintained so `try_into_shared()` can
    /// reject isolates with outstanding weaks (their GC callbacks are not
    /// thread-safe against the owning `Weak`).
-@@ -2255,17 +2273,13 @@ pub(crate) struct IsolateAnnex {
+@@ -2292,17 +2310,13 @@ pub(crate) struct IsolateAnnex {
  
  impl IsolateAnnex {
    fn new(isolate: &Isolate, create_param_allocations: Box<dyn Any>) -> Self {
@@ -277,7 +322,7 @@ index 827cff933a..ea0b3d8976 100644
        live_weak_count: 0,
        has_embedder_cpp_heap: false,
      }
-@@ -2273,7 +2287,7 @@ impl IsolateAnnex {
+@@ -2310,7 +2324,7 @@ impl IsolateAnnex {
  
    #[inline(always)]
    fn global_liveness(&self) -> &IsolateLiveness {
@@ -286,7 +331,7 @@ index 827cff933a..ea0b3d8976 100644
    }
  
    #[inline(always)]
-@@ -2550,6 +2564,14 @@ impl IsolateLiveness {
+@@ -2587,6 +2601,14 @@ impl IsolateLiveness {
    }
  }
  
@@ -301,7 +346,7 @@ index 827cff933a..ea0b3d8976 100644
  impl Debug for IsolateAnnex {
    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
      f.debug_struct("IsolateAnnex")
-@@ -2891,7 +2913,7 @@ impl OwnedIsolate {
+@@ -2928,7 +2950,7 @@ impl OwnedIsolate {
  
      unsafe {
        let isolate_handle = self.thread_safe_handle();
@@ -311,7 +356,7 @@ index 827cff933a..ea0b3d8976 100644
        let cxx_isolate = self.cxx_isolate;
        forget(self);
 diff --git a/src/locker.rs b/src/locker.rs
-index f283e54f1e..e76d4198da 100644
+index f283e54..e76d419 100644
 --- a/src/locker.rs
 +++ b/src/locker.rs
 @@ -191,10 +191,7 @@ impl Drop for SharedIsolateInner {
