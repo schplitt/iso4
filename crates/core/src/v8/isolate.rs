@@ -507,6 +507,7 @@ pub(super) static BUDGET_ALLOC_VTABLE: v8::RustAllocatorVtable<BudgetAllocState>
         allocate_uninitialized: budget_alloc_alloc_uninit,
         free: budget_alloc_free,
         drop: budget_alloc_drop,
+        max_allocation_size: None,
     };
 
 /// Near-heap-limit callback registered when `limits.hard_memory_mb > 0`.
