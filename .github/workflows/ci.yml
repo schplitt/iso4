@@ -64,7 +64,7 @@ jobs:
             fi
             rm -f /tmp/core.*
           done; }
-          run full 10
+          run full 20
           run skip_heap_kill 3 --skip heap_kill
           exit $traced
 

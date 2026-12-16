@@ -1359,7 +1359,7 @@ mod tests {
     fn fill_the_core(engine: &Arc<Engine>, run_id: u32) -> (Host, Host) {
         let hog = one_off(engine, run_id, "tool(); for (;;) {}", 400);
         call_id(&hog);
-        let queued = one_off(engine, run_id + 1, "export default 1", 0);
+        let queued = one_off(engine, run_id + 1, "export default 1", 5_000);
         (hog, queued)
     }
 

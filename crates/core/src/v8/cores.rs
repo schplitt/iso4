@@ -1028,7 +1028,7 @@ mod tests {
     fn at_most_cores_runs_compute_at_once() {
         let loops = loops(2, MAX_WAITING);
         let hogs = [start_hog(&loops, 300), start_hog(&loops, 300)];
-        let short = submit(&loops, "export default 7", limits(0), RunIo::None);
+        let short = submit(&loops, "export default 7", limits(5_000), RunIo::None);
         let ended = short.recv_timeout(WAIT).expect("the short run ends");
         let first_hog_end = hogs.iter().map(expect_cpu_kill).min().unwrap();
         assert!(
@@ -1300,8 +1300,8 @@ mod tests {
     fn runs_are_refused_once_max_waiting_wait_for_a_first_turn() {
         let loops = loops(1, 2);
         let hog = start_hog(&loops, 300);
-        let first = submit(&loops, "export default 1", limits(0), RunIo::None);
-        let second = submit(&loops, "export default 2", limits(0), RunIo::None);
+        let first = submit(&loops, "export default 1", limits(5_000), RunIo::None);
+        let second = submit(&loops, "export default 2", limits(5_000), RunIo::None);
         assert!(
             loops.reserve().is_none(),
             "a third waiting run must be refused"
@@ -1322,7 +1322,7 @@ mod tests {
             Box::new(OneoffRun::new(
                 "export default 1".to_string(),
                 "<iso4>".to_string(),
-                limits(0),
+                limits(5_000),
                 Vec::new(),
                 Vec::new(),
                 RunIo::None,
@@ -1385,7 +1385,7 @@ mod tests {
         let id = call_id(&host);
         let hog = start_hog(&loops, 300);
         // Queued first, while the hog holds the only core.
-        let fresh = submit(&loops, "export default 2", limits(0), RunIo::None);
+        let fresh = submit(&loops, "export default 2", limits(5_000), RunIo::None);
         host.send(bridge_resp_ok(id, &WireValue::Number(1.0)));
         expect_cpu_kill(&hog);
         let returned_at = returning.recv_timeout(WAIT).unwrap().2;
@@ -1402,7 +1402,7 @@ mod tests {
         let hog = start_hog(&loops, 300);
         // Submitted from this thread, so queued A, B, C while the hog holds the core.
         let runs = ["export default 1", "export default 2", "export default 3"]
-            .map(|code| submit(&loops, code, limits(0), RunIo::None));
+            .map(|code| submit(&loops, code, limits(5_000), RunIo::None));
         expect_cpu_kill(&hog);
         let ended: Vec<_> = runs
             .iter()
@@ -1716,7 +1716,7 @@ mod tests {
         let jobs: Vec<_> = (1..=300u32)
             .map(|run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1)
             .collect();
-        let oneoff = submit(&loops, "export default 7", limits(0), RunIo::None);
+        let oneoff = submit(&loops, "export default 7", limits(5_000), RunIo::None);
         expect_cpu_kill(&hog);
         let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
         let ended: Vec<_> = jobs
@@ -2033,7 +2033,7 @@ mod tests {
             .map(|run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1)
             .collect();
         reply(&handle, token, call_id);
-        let oneoff = submit(&loops, "export default 7", limits(0), RunIo::None);
+        let oneoff = submit(&loops, "export default 7", limits(5_000), RunIo::None);
         expect_cpu_kill(&hog);
         let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
         let ended: Vec<_> = jobs
@@ -2060,7 +2060,7 @@ mod tests {
         let hog = start_hog(&loops, 300);
         let (_, job) = warm_call(&handle, 2, "one", Vec::new(), &link, limits(5_000));
         reply(&handle, token, call_id);
-        let oneoff = submit(&loops, "export default 7", limits(0), RunIo::None);
+        let oneoff = submit(&loops, "export default 7", limits(5_000), RunIo::None);
         expect_cpu_kill(&hog);
         let job_at = job.recv_timeout(WAIT).expect("the job ends").2;
         let waited = waiting.recv_timeout(WAIT).expect("the waiting run ends");
