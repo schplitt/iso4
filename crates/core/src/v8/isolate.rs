@@ -83,6 +83,9 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
         // Sparkplug's install request is lost on relock and code_install.cc does not
         // re-request it, so Sparkplug compiles inline; measured no slower.
         v8::V8::set_flags_from_string("--no-concurrent-sparkplug");
+        if let Ok(f) = std::env::var("ISO4_DEBUG_V8_FLAGS") {
+            v8::V8::set_flags_from_string(&f);
+        }
         // Before initialize: V8 can run out of memory before any isolate exists.
         crate::native::set_fatal_callbacks();
         // ICU data comes with the prebuilt V8, statically linked. Nothing to
