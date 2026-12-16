@@ -7,6 +7,43 @@ on:
   pull_request:
 
 jobs:
+  hunt409:
+    name: Hunt 409 (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+      - name: Loop core tests via cargo, core dump on crash
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
+          sudo sysctl -w kernel.core_pattern=/tmp/core.%p
+          ulimit -c unlimited
+          node scripts/prepare-v8.ts
+          cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib --no-run --message-format=json > /tmp/build.json
+          BIN=$(jq -r 'select(.executable != null and .target.name == "iso4_core" and (.target.kind|index("lib"))) | .executable' /tmp/build.json | head -1)
+          for i in 1 2 3 4 5 6; do
+            rc=0; cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib > /tmp/run.log 2>&1 || rc=$?
+            echo "run=$i rc=$rc $(grep -E '^test result' /tmp/run.log)"
+            core=$(ls /tmp/core.* 2>/dev/null | head -1)
+            if [ -n "$core" ]; then
+              grep -E '\.\.\. ' /tmp/run.log | tail -12
+              gdb -q -batch -ex 'p $_siginfo' -ex 'info registers' -ex 'x/16i $pc-40' -ex 'bt 30' -ex 'info proc mappings' -ex 'thread apply all bt 25' "$BIN" "$core" 2>&1 | grep -vE '^\[New LWP|^warning:' | head -4000
+              exit 1
+            fi
+          done
+
   ci:
     name: Build & Test
     runs-on: ubuntu-latest
