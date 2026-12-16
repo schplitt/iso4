@@ -23,8 +23,8 @@ pub(super) struct GuardTarget {
     /// 0 = no CPU cap.
     pub(super) cpu_cap_ms: u32,
     /// Absolute wall deadline, enforced mid-turn too, so a synchronous spin
-    /// under `cpuTimeMs: 0` still dies at the wall (E2 ruling closing the
-    /// boundary-only gap). `None` = no wall cap this turn.
+    /// dies at the wall even when the CPU cap is larger. `None` = no wall cap
+    /// this turn.
     pub(super) wall_deadline: Option<std::time::Instant>,
 }
 
@@ -426,13 +426,61 @@ mod tests {
             "export default 42",
             "<test>",
             Limits {
-                cpu_time_ms: 0,
-                wall_time_ms: 0,
+                max_export_bytes: 0,
+                max_stdout_bytes: 0,
+                max_stderr_bytes: 0,
+                max_bridge_call_bytes: 0,
+                max_bridge_calls: 0,
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(get_default(&out).as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn a_zero_cpu_or_wall_limit_is_refused() {
+        for (field, limits) in [
+            (
+                "cpuTimeMs",
+                Limits {
+                    cpu_time_ms: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "wallTimeMs",
+                Limits {
+                    wall_time_ms: 0,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let expected = format!("limits.{field} must be > 0");
+            let oneoff = run_code("export default 42", "<test>", limits)
+                .map_err(|f| f.error)
+                .unwrap_err();
+            assert!(
+                matches!(&oneoff, RunError::InvalidPayload(m) if *m == expected),
+                "one-off: got {oneoff:?}"
+            );
+            let prefix = prepared("export function f() { return 1 }", &[], &[]);
+            let call = execute_with_prefix(
+                prefix,
+                limits,
+                &[],
+                &[],
+                RunIo::None,
+                Arc::new(AtomicU32::new(0)),
+                &call_spec("f", &[]),
+            )
+            .map_err(|f| f.error)
+            .unwrap_err();
+            assert!(
+                matches!(&call, RunError::InvalidPayload(m) if *m == expected),
+                "prefix call: got {call:?}"
+            );
+        }
     }
 
     #[test]
@@ -556,16 +604,14 @@ mod tests {
     }
 
     #[test]
-    fn wall_limit_kills_a_sync_spin_even_with_cpu_uncapped() {
-        // The instance guard enforces min(remaining CPU, remaining wall)
-        // MID-turn (E2 ruling): with `cpuTimeMs: 0` the wall deadline is the
-        // only thing that can stop a synchronous spin, and it must not wait
-        // for a turn boundary that never comes.
+    fn wall_limit_kills_a_sync_spin_under_a_larger_cpu_cap() {
+        // The guard enforces min(remaining CPU, remaining wall) MID-turn: the
+        // wall must not wait for a turn boundary that never comes.
         let err = run_code(
             "for (;;) {}",
             "<test>",
             Limits {
-                cpu_time_ms: 0,
+                cpu_time_ms: 60_000,
                 wall_time_ms: 200,
                 ..Default::default()
             },

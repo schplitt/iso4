@@ -762,14 +762,15 @@ explicitly set; the runtime fills any absent field from its own defaults (it
 owns the default safety posture — the numbers below live in
 `crates/types/src/lib.rs` as the source of truth). An **absent** field
 means "apply the runtime default"; an **explicit `0`** means "no limit" and is
-distinct from absent.
+distinct from absent. `cpuTimeMs` and `wallTimeMs` are the exception: they
+are never `0`, and a frame that carries `0` for either is a malformed payload.
 
 | Field                | Encoding        | Default  | Notes                                                                                                                                                |
 | -------------------- | --------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `memoryMb`           | `Optional<u32>` | `128`    | `HeapLimits`. The **soft line** — the retirement trigger, not a kill. Zero = no soft line (and, with `hardMemoryMb` absent, no cap at all).          |
 | `hardMemoryMb`       | `Optional<u32>` | derived  | `HeapLimits`. The **hard line** — the terminating memory line, objects plus buffers. Absent = derived from `memoryMb` (see below). Zero = uncapped.  |
-| `cpuTimeMs`          | `Optional<u32>` | `5000`   | Zero = no limit.                                                                                                                                     |
-| `wallTimeMs`         | `Optional<u32>` | `30000`  | Caps the run's own logic time (the result's `wallTimeMs`): execution + async waits, each counted to its answer's arrival. Zero = no limit.           |
+| `cpuTimeMs`          | `Optional<u32>` | `5000`   | Never zero: an explicit `0` is a malformed payload and closes the connection.                                                                        |
+| `wallTimeMs`         | `Optional<u32>` | `30000`  | Caps the run's own logic time (the result's `wallTimeMs`): execution + async waits, each counted to its answer's arrival. Never zero.                |
 | `maxExportBytes`     | `Optional<u32>` | `16 MiB` | Max byte length of the exports value blob. Zero = no limit. Violation → `ERR_EXPORT_TOO_LARGE`.                                                      |
 | `maxStdoutBytes`     | `Optional<u32>` | `1 MiB`  | Max bytes captured across all stdout lines. Zero = no limit. Lines that would exceed the cap are silently dropped.                                   |
 | `maxStderrBytes`     | `Optional<u32>` | `1 MiB`  | Max bytes captured across all stderr lines. Zero = no limit. Lines that would exceed the cap are silently dropped.                                   |
@@ -1384,8 +1385,8 @@ are unaffected. The fallback case is deliberate: the runtime answers a
 hard `Terminate` in well under the window unless the child is wedged, and a
 wedged child had already doomed every run on the connection. SOFT
 `Terminate`s arm no fallback: a soft abort is a request delivered at the
-run's next turn boundary, and a run executing a synchronous stretch with no
-`cpuTimeMs` cap legitimately cannot answer one until its own limits end the
+run's next turn boundary, and a run executing a synchronous stretch
+legitimately cannot answer one until its own limits end the
 turn — tearing the connection down for that would fail co-resident runs of
 a healthy runtime.
 

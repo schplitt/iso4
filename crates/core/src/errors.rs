@@ -80,9 +80,7 @@ pub(crate) fn codec_error_to_run_error(error: crate::webcodec::CodecError) -> Ru
 /// All the ways an execution can fail.
 #[derive(Debug, Clone)]
 pub enum RunError {
-    /// Payload bytes are not valid UTF-8.
-    /// For a frontend whose payload parsing fails — not yet wired up.
-    #[allow(dead_code)]
+    /// A run request the runtime refuses, such as a zero CPU or wall limit.
     InvalidPayload(String),
     /// Uncaught exception thrown during execution.
     RuntimeError(Box<RuntimeErrorData>),

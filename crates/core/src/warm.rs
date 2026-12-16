@@ -3019,6 +3019,29 @@ mod tests {
         assert_eq!(bump_value(&outcome), 2.0);
     }
 
+    #[test]
+    fn a_warm_instance_refuses_a_zero_cpu_or_wall_limit() {
+        sandbox::init_platform();
+        let handle =
+            spawn_instance(interleave_prefix(), 0, test_brand_key()).expect("spawn instance");
+        for field in ["cpuTimeMs", "wallTimeMs"] {
+            let mut job = bump_job();
+            match field {
+                "cpuTimeMs" => job.limits.cpu_time_ms = 0,
+                _ => job.limits.wall_time_ms = 0,
+            }
+            let outcome = handle.call(job);
+            assert!(!outcome.tainted, "a refusal does not taint");
+            let err = outcome.result.unwrap_err().error;
+            assert!(
+                matches!(&err, sandbox::RunError::InvalidPayload(m) if *m == format!("limits.{field} must be > 0")),
+                "got {err:?}"
+            );
+        }
+        // Neither refused call ran: the first real bump sees n = 0.
+        assert_eq!(bump_value(&handle.call(bump_job())), 1.0);
+    }
+
     /// A benign event for run 22: a StreamChunk for a stream it never opened
     /// is ignored, but delivering it still costs a turn.
     fn ignored_chunk_for_22() -> sandbox::RunEvent {

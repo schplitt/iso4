@@ -1183,11 +1183,20 @@ impl<'a> PayloadReader<'a> {
 
     /// Read a `RunLimits` block: eight `Optional<u32>` fields, in wire
     /// order. Any field the client left absent is filled from the runtime
-    /// default, so the returned struct is fully resolved. An explicit `0` is
-    /// preserved (it disables that limit). See `docs/protocol.md` §5.2.
+    /// default, so the returned struct is fully resolved. `cpuTimeMs` and
+    /// `wallTimeMs` must be > 0; an explicit `0` in any other field disables
+    /// that limit. See `docs/protocol.md` §5.2.
     fn read_run_limits(&mut self) -> io::Result<RunLimits> {
         let cpu_time_ms = self.read_optional_u32()?.unwrap_or(DEFAULT_CPU_TIME_MS);
         let wall_time_ms = self.read_optional_u32()?.unwrap_or(DEFAULT_WALL_TIME_MS);
+        for (field, value) in [("cpuTimeMs", cpu_time_ms), ("wallTimeMs", wall_time_ms)] {
+            if value == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("limits.{field} must be > 0"),
+                ));
+            }
+        }
         let max_export_bytes = self
             .read_optional_u32()?
             .unwrap_or(DEFAULT_MAX_EXPORT_BYTES);
@@ -2604,6 +2613,31 @@ mod tests {
     }
 
     #[test]
+    fn parse_run_payload_rejects_a_zero_cpu_or_wall_limit() {
+        for (field, cpu, wall) in [("cpuTimeMs", Some(0), None), ("wallTimeMs", None, Some(0))] {
+            let mut v = Vec::new();
+            push_u32(&mut v, 1); // run_id
+            v.push(0); // key: absent
+            push_string(&mut v, "x"); // code
+            v.push(0); // no filename
+            push_optional_u32(&mut v, None); // memory_mb
+            push_optional_u32(&mut v, None); // hard_memory_mb
+            push_optional_u32(&mut v, cpu); // cpu_time_ms
+            push_optional_u32(&mut v, wall); // wall_time_ms
+            for _ in 0..6 {
+                push_optional_u32(&mut v, None); // the other six limits
+            }
+            push_u32(&mut v, 0); // globals count
+            push_u32(&mut v, 0); // imports count
+            v.push(0); // call: absent
+
+            let e = parse_run_payload(&v).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(e.to_string(), format!("limits.{field} must be > 0"));
+        }
+    }
+
+    #[test]
     fn parse_run_payload_with_globals() {
         let mut v = Vec::new();
         push_u32(&mut v, 1); // run_id
@@ -3066,6 +3100,30 @@ mod tests {
         push_u32(&mut v, 0); // globals count
         push_u32(&mut v, 0); // rebinds count
         assert!(parse_prefix_run_payload(&v).is_err());
+    }
+
+    #[test]
+    fn parse_prefix_run_payload_rejects_a_zero_cpu_or_wall_limit() {
+        for (field, cpu, wall) in [("cpuTimeMs", Some(0), None), ("wallTimeMs", None, Some(0))] {
+            let mut v = Vec::new();
+            push_u32(&mut v, 1); // run_id
+            push_string(&mut v, "prefix-0"); // prefix_id
+            v.extend_from_slice(&[7; 16]); // hash
+            push_optional_u32(&mut v, cpu); // cpu_time_ms
+            push_optional_u32(&mut v, wall); // wall_time_ms
+            for _ in 0..6 {
+                push_optional_u32(&mut v, None); // the other six limits
+            }
+            push_u32(&mut v, 0); // globals count
+            push_u32(&mut v, 0); // rebinds count
+            push_string(&mut v, "default"); // call: export path
+            push_u32(&mut v, 3); // argsBlob: value slot
+            v.extend_from_slice(&[0xff, 0x0f, 0x41]);
+
+            let e = parse_prefix_run_payload(&v).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(e.to_string(), format!("limits.{field} must be > 0"));
+        }
     }
 
     #[test]

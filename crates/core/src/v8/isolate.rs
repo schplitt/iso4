@@ -96,8 +96,9 @@ fn fill_random(buf: &mut [u8]) -> bool {
 
 // ── Limits ───────────────────────────────────────────────────────────────────
 
-/// Resource limits for a single run. Zero means "no limit" for that field.
-#[derive(Clone, Copy, Default)]
+/// Resource limits for a single run. Zero means "no limit" for that field,
+/// except CPU and wall time, which are never zero (a run with 0 is refused).
+#[derive(Clone, Copy)]
 pub struct Limits {
     pub wall_time_ms: u32,
     pub cpu_time_ms: u32,
@@ -125,6 +126,22 @@ pub struct Limits {
     ///. Zero disables the epilogue: registered background work dies at
     /// settle, exactly the pre-waitUntil behavior.
     pub grace_ms: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            wall_time_ms: types::DEFAULT_WALL_TIME_MS,
+            cpu_time_ms: types::DEFAULT_CPU_TIME_MS,
+            hard_memory_mb: 0,
+            max_export_bytes: 0,
+            max_stdout_bytes: 0,
+            max_stderr_bytes: 0,
+            max_bridge_call_bytes: 0,
+            max_bridge_calls: 0,
+            grace_ms: 0,
+        }
+    }
 }
 
 impl Limits {
