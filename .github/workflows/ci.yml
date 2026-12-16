@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
           sudo sysctl -w kernel.core_pattern=/tmp/core.%p
           ulimit -c unlimited
-          grep -o -m1 -w 'pku\|ospke' /proc/cpuinfo | sort -u
+          echo "cpu: $(grep -m1 'model name' /proc/cpuinfo) pku=$(grep -c -m1 -w pku /proc/cpuinfo) ospke=$(grep -c -m1 -w ospke /proc/cpuinfo)"
           node scripts/prepare-v8.ts
           cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib --no-run --message-format=json > /tmp/build.json
           BIN=$(jq -r 'select(.executable != null and .target.name == "iso4_core" and (.target.kind|index("lib"))) | .executable' /tmp/build.json | head -1)
