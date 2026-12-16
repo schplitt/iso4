@@ -43,6 +43,31 @@ jobs:
       - name: Build
         run: pnpm build:dev
 
+      - name: Debug 409 core tests, core dump on SIGSEGV
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
+          sudo sysctl -w kernel.core_pattern=/tmp/core.%p
+          ulimit -c unlimited
+          cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib --no-run --message-format=json > /tmp/build.json
+          BIN=$(jq -r 'select(.executable != null and .target.name == "iso4_core") | .executable' /tmp/build.json | head -1)
+          echo "binary: $BIN"
+          cd crates/core
+          traced=0
+          run() { label=$1; n=$2; shift 2; for i in $(seq 1 $n); do
+            rc=0; "$BIN" "$@" > /tmp/run.log 2>&1 || rc=$?
+            echo "mode=$label run=$i rc=$rc $(grep -E '^test result' /tmp/run.log)"
+            if [ "$rc" -ge 128 ] && [ $traced = 0 ]; then
+              traced=1
+              grep -E '\.\.\. ' /tmp/run.log | tail -12
+              core=$(ls /tmp/core.* | head -1)
+              gdb -q -batch -ex 'p $_siginfo._sifields._sigfault.si_addr' -ex 'info registers' -ex 'x/16i $pc-40' -ex 'bt 30' -ex 'thread apply all bt 25' "$BIN" "$core" 2>&1 | grep -vE '^\[New LWP|^warning:' | head -2500
+            fi
+            rm -f /tmp/core.*
+          done; }
+          run full 10
+          run skip_heap_kill 3 --skip heap_kill
+          exit $traced
+
       # Runs cargo test (Rust unit tests) + vitest across all packages,
       # including integration.test.ts and e2e.test.ts which spawn the binary.
       - name: Test
