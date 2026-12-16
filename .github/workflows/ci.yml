@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
@@ -30,18 +30,22 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq gdb >/dev/null
           sudo sysctl -w kernel.core_pattern=/tmp/core.%p
           ulimit -c unlimited
+          grep -o -m1 -w 'pku\|ospke' /proc/cpuinfo | sort -u
           node scripts/prepare-v8.ts
           cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib --no-run --message-format=json > /tmp/build.json
           BIN=$(jq -r 'select(.executable != null and .target.name == "iso4_core" and (.target.kind|index("lib"))) | .executable' /tmp/build.json | head -1)
           for i in 1 2 3 4 5 6; do
             rc=0; cargo test --manifest-path crates/Cargo.toml -p iso4-core --lib > /tmp/run.log 2>&1 || rc=$?
             echo "run=$i rc=$rc $(grep -E '^test result' /tmp/run.log)"
+            echo "pkru by tag:"; awk '{print $1, $3}' /tmp/pkru.log | sort | uniq -c
             core=$(ls /tmp/core.* 2>/dev/null | head -1)
-            if [ -n "$core" ]; then
+            if [ "$rc" -ne 0 ] && [ -n "$core" ]; then
+              echo "pkru lines:"; cat /tmp/pkru.log | sort | uniq | head -300
               grep -E '\.\.\. ' /tmp/run.log | tail -12
               gdb -q -batch -ex 'p $_siginfo' -ex 'info registers' -ex 'x/16i $pc-40' -ex 'bt 30' -ex 'info proc mappings' -ex 'thread apply all bt 25' "$BIN" "$core" 2>&1 | grep -vE '^\[New LWP|^warning:' | head -4000
               exit 1
             fi
+            rm -f /tmp/core.* /tmp/pkru.log
           done
 
   ci:

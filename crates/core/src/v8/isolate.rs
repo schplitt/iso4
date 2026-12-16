@@ -89,8 +89,10 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
         // load here: a missing one aborts the process on the first
         // locale-aware call, which the Intl tests cover.
         let platform = crate::native::new_platform().make_shared();
+        crate::v8::cores::pkru_probe("before_v8_init");
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
+        crate::v8::cores::pkru_probe("after_v8_init");
     });
     ran
 }

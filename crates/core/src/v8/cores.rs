@@ -356,6 +356,7 @@ impl Loops {
     }
 
     fn serve(self: Arc<Self>) {
+        pkru_probe("loop_start");
         loop {
             let ready = {
                 let mut st = self.lock();
@@ -403,6 +404,7 @@ impl Loops {
     /// One turn of a warm instance, then requeue it, park it Idle with its
     /// next deadline, or dispose of it.
     fn warm_turn(&self, unit: Arc<WarmUnit>) {
+        pkru_probe("warm_turn");
         debug_assert_eq!(unit.state.load(Ordering::SeqCst), QUEUED);
         unit.state.store(RUNNING, Ordering::SeqCst);
         let mut slot = unit.body.lock().unwrap_or_else(|p| p.into_inner());
@@ -548,6 +550,23 @@ impl Loops {
                 }
                 None => self.timer.wait(st).unwrap_or_else(|p| p.into_inner()),
             };
+        }
+    }
+}
+
+/// Throwaway probe: this thread's PKRU, logged with a tag.
+pub(crate) fn pkru_probe(tag: &str) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*OK.get_or_init(|| std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|c| c.contains(" ospke"))) {
+            return;
+        }
+        let pkru: u32;
+        unsafe { std::arch::asm!("rdpkru", in("ecx") 0, out("eax") pkru, out("edx") _) };
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/pkru.log") {
+            let _ = writeln!(f, "{tag} lwp={} pkru={pkru:#010x}", unsafe { libc::syscall(libc::SYS_gettid) });
         }
     }
 }
