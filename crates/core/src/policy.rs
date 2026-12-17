@@ -12,8 +12,8 @@
 //! The warm budget (`memoryBudgetMb` → `--warm-budget-bytes`, celld's
 //! `CELLD_MAX_RSS_MB` shape, 0 disables) is the ceiling: the child's RSS
 //! at/above it latches shedding — evict idle instances by score AND stop
-//! pooling new ones (a run without an idle instance goes cold one-off;
-//! reuse stays allowed, it adds no memory) — and the latch releases at 4/5
+//! pooling new ones (a run without an instance goes cold one-off; idle
+//! reuse stays allowed, it adds no memory; `warm.rs` refuses joins) — and the latch releases at 4/5
 //! of the ceiling, the hysteresis gap that stops evict/admit flapping. There
 //! is deliberately NO instance-count cap (celld defaults its resident
 //! ceiling to `usize::MAX`; a default count cap caused them eviction
@@ -118,8 +118,8 @@ pub struct PressureFacts {
 ///
 /// While `shedding` is true the caller also refuses to pool NEW instances
 /// (celld: a node over its ceiling "may keep serving on the isolates it
-/// already has, but must not build another") — reuse of existing warmth
-/// stays allowed, it adds no memory. Shedding and the admission stop are
+/// already has, but must not build another") — idle reuse of existing
+/// warmth stays allowed, it adds no memory. Shedding and the admission stop are
 /// deliberately ONE state, not two marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PressureVerdict {

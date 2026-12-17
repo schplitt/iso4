@@ -1983,17 +1983,6 @@ To be resolved as we build, not blocking the start:
   `limits.maxStderrBytes`. Caps are per call, also on a warm instance.
   `console.*` written by *prefix* code is covered in §13.2.1.
 
-- **A call joins a warm instance by CPU only, never by memory.** Open, not
-  investigated. A second instance of a prefix opens only when every live
-  one runs JS and a core is free. Memory plays no part,
-  so calls that wait on I/O and hold data all join one instance: ten calls
-  holding 15 MB each are 150 MB against one `memoryMb`, though each alone
-  is fine. The only reaction comes afterwards (soft line: retire after two
-  finishes; hard line: the run fails). Cloudflare also sends every request
-  of a Worker on a machine to one isolate and replaces it when over the
-  limit; whether it diverts requests before that is not public. Candidate:
-  do not join an instance already over its soft line when another may open.
-
 - **Prefix store LRU cap.** Still open, still unimplemented: prepared
   prefixes (source, declared shape, and optional V8 code cache) live in
   the Rust process's memory. The code cache counts toward child RSS and
@@ -2620,8 +2609,10 @@ prefix-aware acquire policy uses):
   container into an OOM kill. Refused runs fail with `ERR_CAPACITY_MEMORY`,
   deliberately unqueued: a queue is more memory exactly when there is
   none. Uncapped runs (`memoryMb: 0`) are refused already from the budget
-  mark — their worst case has no arithmetic. Reuse of an existing warm
-  instance is never refused for memory; it adds none.
+  mark — their worst case has no arithmetic. Reuse of an idle warm
+  instance is never refused for memory; it adds none. A join of an instance
+  that already serves runs is refused with `ERR_CAPACITY_MEMORY` while the
+  child's RSS is at or above the budget; an idle instance is taken first.
 
 **Prefix-aware acquire (#77): join or spawn.** A run goes to the most
 recently used instance of its prefix that is not running JS: idle, or with
@@ -2630,7 +2621,8 @@ line for one. When every instance runs JS and a core is free (more loop
 threads wait than the line holds entries), another instance opens, up to
 one per core. Otherwise the run joins the instance with the fewest runs,
 ties to the most recently used. Spawns are gated by the shedding latch and
-the admission line; joins add no isolate. Attach refuses only
+the admission line; joins add no isolate, and a join of a busy instance
+needs memory below the budget. Attach refuses only
 two things: dead (tainted/retiring) instances and a heap-cap mismatch — the
 `(soft, hard)` pair, so instances retiring at different points are not
 interchangeable. Joins and reuses still need a first-turn place on the core

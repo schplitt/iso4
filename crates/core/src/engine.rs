@@ -776,8 +776,9 @@ impl Engine {
         let token = sandbox::alloc_run_token();
         let ctl = Arc::new(OnceLock::new());
 
-        // Cold = shedding with nothing to join; Refused = the admission line;
-        // RefusedCpu = no first-turn place for the new instance or the join.
+        // Cold = shedding with no instance; Refused = the admission line, or a
+        // join at the budget; RefusedCpu = no first-turn place for the new
+        // instance or the join.
         let loops = self.loops()?;
         // The job holds its place until its first turn, whether it spawns,
         // joins or reuses.

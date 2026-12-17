@@ -18,7 +18,8 @@
 //! new; release at 4/5), and the hard admission line (90% of limit −
 //! reserve) refuses CREATING an isolate that could tip the container —
 //! refused runs fail, never queue; uncapped runs are refused from the
-//! budget mark. Reuse is never gated. Every acquire/release samples RSS
+//! budget mark. Joining an instance with runs needs RSS below the budget;
+//! idle reuse is never gated. Every acquire/release samples RSS
 //! and folds it through `policy.rs`.
 //! Running instances are never evicted; no instance-count cap exists.
 //!
@@ -171,9 +172,9 @@ pub enum Acquired {
     /// Shedding with no live instance to join: fresh unpooled isolate for
     /// this call only. Run it, then DROP the handle and `release_oneoff`.
     Cold(InstanceHandle),
-    /// The memory admission refuses a new isolate, nothing idle exists and
-    /// nothing is joinable. Fail the run with `ERR_CAPACITY_MEMORY` carrying this
-    /// message; no registry state was taken.
+    /// The memory admission refuses a new isolate or a join, and nothing idle
+    /// exists. Fail the run with `ERR_CAPACITY_MEMORY` carrying this
+    /// message; no instance or run counter was taken.
     Refused(String),
     /// Every first-turn place on the core loops is taken, for a new instance
     /// or a reuse or join. Fail the run with `ERR_CAPACITY_CPU`; no instance
@@ -651,7 +652,8 @@ impl WarmRegistry {
     /// used instance not running JS; else, when `core_free`, spawn another (at
     /// most cores per prefix); else join the instance with the fewest runs.
     /// Spawns are gated by the shedding latch, the admission line and a
-    /// first-turn place on the core loops; a reuse or join by a place only.
+    /// first-turn place on the core loops; joins (an instance with runs) need
+    /// memory below the budget and a place; idle reuse needs a place only.
     /// `spawn` and `join` run under the registry lock and fail when no place
     /// is free; the isolate boots on the instance's first turn.
     pub fn acquire(
@@ -736,13 +738,15 @@ impl WarmRegistry {
             return Acquired::Attached(attachment(entry.instances.last().unwrap()));
         }
 
+        // A join adds a run to an instance with runs; it needs memory below the budget.
+        let join_admitted = usage.is_none_or(|u| u < self.warm_budget_bytes);
         // In a turn or queued for one = running JS; an idle instance's turn is a settle.
         let free = usable
             .iter()
             .copied()
             .filter(|&pos| {
                 let i = &entry.instances[pos];
-                i.in_flight == 0 || !i.handle.msgs.running_js()
+                i.in_flight == 0 || (join_admitted && !i.handle.msgs.running_js())
             })
             .max_by_key(|&pos| entry.instances[pos].handle.last_used);
 
@@ -783,10 +787,19 @@ impl WarmRegistry {
                 })
                 .expect("usable is not empty")
         });
+        let inst = &mut entry.instances[pos];
+        if inst.in_flight > 0 && !join_admitted {
+            const MB: u64 = 1024 * 1024;
+            return Acquired::Refused(format!(
+                "no capacity to join a busy warm instance: measured iso4 memory ({} MB) \
+                 is at or above the budget ({} MB, set by memoryBudgetMb)",
+                usage.unwrap_or(0) / MB,
+                self.warm_budget_bytes / MB,
+            ));
+        }
         if !join() {
             return Acquired::RefusedCpu;
         }
-        let inst = &mut entry.instances[pos];
         if inst.in_flight == 0 {
             inner.idle_total = inner.idle_total.saturating_sub(1);
         }
@@ -1745,9 +1758,9 @@ mod tests {
 
     #[test]
     fn the_memory_wall_joins_instead_of_refusing() {
-        // A spawn is due but the admission line refuses the isolate: the
-        // run joins the busy instance — joining is never memory-gated.
-        let registry = WarmRegistry::new(0, 900 * TEST_MB);
+        // A spawn is due but the admission line refuses the isolate: below
+        // the budget the run joins the busy instance.
+        let registry = WarmRegistry::new(880 * TEST_MB, 900 * TEST_MB);
         registry.set_usage_for_test(800 * TEST_MB);
         let cap = 64 * TEST_MB;
         let a1 = att(acquire(&registry, "p", cap));
@@ -1755,9 +1768,70 @@ mod tests {
         // A further isolate would cross the line (850 + 64 > 900).
         registry.set_usage_for_test(850 * TEST_MB);
         let a2 = att(acquire(&registry, "p", cap));
-        assert_eq!(a2.id, a1.id, "over the line the run joins, never fails");
+        assert_eq!(a2.id, a1.id, "below the budget the run joins");
         registry.release("p", a1.id, false, cap, 0.0, 0.0, true);
         registry.release("p", a2.id, false, cap, 0.0, 0.0, true);
+    }
+
+    #[test]
+    fn a_join_at_the_budget_is_refused() {
+        let registry = WarmRegistry::new(100 * TEST_MB, 0);
+        registry.inner.lock().unwrap().cores = 1;
+        registry.set_usage_for_test(50 * TEST_MB);
+        let a1 = att(acquire(&registry, "p", TEST_CAP));
+        let a2 = att(acquire(&registry, "p", TEST_CAP));
+        assert_eq!(a2.id, a1.id, "below the budget a call joins");
+        registry.set_usage_for_test(100 * TEST_MB);
+        for js in [false, true] {
+            running(&registry, "p", a1.id, js);
+            let Acquired::Refused(msg) = acquire(&registry, "p", TEST_CAP) else {
+                panic!("a join at the budget must be refused (running JS: {js})");
+            };
+            assert!(
+                msg.contains("join a busy warm instance")
+                    && msg.contains("(100 MB) is at or above the budget (100 MB"),
+                "message names the join and the budget: {msg}"
+            );
+        }
+        assert_eq!(registry.stats().warm_runs, 2, "a refusal takes nothing");
+        running(&registry, "p", a1.id, false);
+        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
+    }
+
+    #[test]
+    fn at_the_budget_an_idle_instance_is_taken_over_a_waiting_one() {
+        let registry = WarmRegistry::new(100 * TEST_MB, 0);
+        registry.inner.lock().unwrap().cores = 4;
+        registry.set_usage_for_test(50 * TEST_MB);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let i = att(acquire(&registry, "p", TEST_CAP));
+            running(&registry, "p", i.id, true);
+            ids.push(i.id);
+        }
+        let (a, idle) = (ids[0], [ids[1], ids[2]]);
+        for id in idle {
+            running(&registry, "p", id, false);
+            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+        }
+        // a waits on I/O and is the most recently used.
+        running(&registry, "p", a, false);
+        {
+            let mut inner = registry.inner.lock().unwrap();
+            let inst = inner.prefixes.get_mut("p").unwrap();
+            let inst = inst.instances.iter_mut().find(|i| i.id == a).unwrap();
+            inst.handle.last_used = Instant::now();
+        }
+        // The pass evicts one idle instance; the other takes the call.
+        registry.set_usage_for_test(100 * TEST_MB);
+        let next = att(acquire(&registry, "p", TEST_CAP));
+        assert!(
+            idle.contains(&next.id),
+            "at the budget only idle reuse is open"
+        );
+        registry.release("p", next.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release("p", a, false, TEST_MB, 0.0, 0.0, true);
     }
 
     #[test]
