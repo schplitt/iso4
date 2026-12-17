@@ -8,8 +8,8 @@
  * vanishes on eviction (taint, LRU, dispose). One-off `sandbox.run()` is
  * untouched: always a fresh isolate.
  *
- * Single-slot sandboxes make reuse and eviction deterministic; the
- * concurrency tests use two slots.
+ * Calls run one after another unless a test fires them together, which keeps
+ * reuse and eviction deterministic.
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
@@ -22,7 +22,7 @@ describe('warm instances', () => {
   let single: Sandbox
 
   beforeAll(async () => {
-    single = await createSandbox({ maxConcurrentRuns: 1 })
+    single = await createSandbox()
   })
 
   afterAll(async () => {
@@ -68,10 +68,9 @@ describe('warm instances', () => {
   test('no count cap: warming another prefix displaces nothing', async () => {
     // The earlier count-based eviction is gone — celld's stance (their
     // resident ceiling defaults to unlimited after a default count cap
-    // caused eviction churn). Even with a single run slot and a budget far
-    // above RSS, warming B leaves A resident; only RSS pressure
+    // caused eviction churn). Even with a budget far above RSS, warming B leaves A resident; only RSS pressure
     // (capacity.test.ts) or dispose() evicts.
-    await using tiny = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 4096 })
+    await using tiny = await createSandbox({ memoryBudgetMb: 4096 })
     await using prefixA = await tiny.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixB = await tiny.prepare({ id: crypto.randomUUID(), code: COUNTER })
 
@@ -230,7 +229,7 @@ describe('warm instances: concurrency', () => {
   let dual: Sandbox
 
   beforeAll(async () => {
-    dual = await createSandbox({ maxConcurrentRuns: 2 })
+    dual = await createSandbox()
   })
 
   afterAll(async () => {

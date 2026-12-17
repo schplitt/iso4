@@ -265,7 +265,7 @@ pub struct Engine {
     /// Numeric prefix aliases for the crash line; ids come from the host.
     next_alias: AtomicU64,
     /// Every prefix run is served by a resident instance from here; one-off
-    /// runs share its slot accounting.
+    /// runs share its isolate accounting.
     warm: warm::WarmRegistry,
     admission_line_bytes: u64,
     /// The core loops one-off runs take turns on; the process's own unless a
@@ -328,7 +328,7 @@ impl Engine {
 
 impl Preloaded {
     /// Once per process: stores the settings, starts V8, parks the keeper
-    /// isolate, runs the blob probe and seeds the slot allowance.
+    /// isolate, and runs the blob probe.
     pub fn start(self) -> Result<Engine, StartError> {
         let options = self.options;
         let budget = self.warm_budget_bytes;
@@ -366,8 +366,6 @@ impl Preloaded {
         }
         // The handshake then compares bytes: no isolate per connection.
         crate::blob::probe();
-        // Cold start: one run per core until a completed run reports its shape.
-        warm::seed_slot_allowance(sandbox::core_count());
 
         let line = match options.admission_line {
             AdmissionLine::Auto => container::admission_line_bytes(),
@@ -435,12 +433,6 @@ impl Engine {
             host_reserve_bytes: container::host_reserve_bytes(),
             admission_line_bytes: self.admission_line_bytes,
         }
-    }
-
-    /// Runs the host may keep in flight now; 0 = no opinion yet. Process-wide:
-    /// one engine per process.
-    pub fn slot_allowance(&self) -> u32 {
-        warm::slot_allowance()
     }
 
     /// Answer a run refused before it started: one bare failure on the caller's
@@ -628,16 +620,7 @@ impl Engine {
                     failure.error
                 ),
             }
-            let (wall_time_ms, cpu_time_ms) = match &result {
-                Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
-                Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
-            };
-            let failed = result.is_err();
-            let release = move || {
-                engine
-                    .warm
-                    .release_oneoff(failed, wall_time_ms, cpu_time_ms)
-            };
+            let release = move || engine.warm.release_oneoff();
             let msg = Some(sandbox::completion_message(&result, memory_bytes, false));
             if torn_down {
                 sandbox::finish_run(Some(&*link), run_id, msg, release);
@@ -858,10 +841,6 @@ impl Engine {
                         }
                     }
                 }
-                let (wall_time_ms, cpu_time_ms) = match &outcome.result {
-                    Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
-                    Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
-                };
                 let sampled = outcome.started && !outcome.swept;
                 match taken {
                     Taken::Pooled(att) => {
@@ -872,19 +851,15 @@ impl Engine {
                             &prefix_id,
                             att.id,
                             outcome.tainted,
-                            sampled.then_some((outcome.memory_bytes, wall_time_ms, cpu_time_ms)),
+                            sampled.then_some(outcome.memory_bytes),
                             prefix_alive,
                         );
                     }
                     Taken::Cold(handle) => {
                         // Never pooled: dropping the handle disposes the
-                        // instance; give back the one-off slot.
+                        // instance; release it like a one-off.
                         drop(handle);
-                        engine.warm.release_oneoff(
-                            outcome.tainted || !sampled,
-                            wall_time_ms,
-                            cpu_time_ms,
-                        );
+                        engine.warm.release_oneoff();
                     }
                 }
                 match &outcome.result {

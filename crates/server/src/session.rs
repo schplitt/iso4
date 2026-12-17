@@ -90,8 +90,6 @@ fn send_hello(
 struct ConnLink {
     outbox: ipc::Outbox,
     runs: ConnRuns,
-    /// Read per completion for the slot allowance it carries.
-    engine: Arc<Engine>,
 }
 
 impl HostLink for ConnLink {
@@ -133,11 +131,7 @@ impl HostLink for ConnLink {
             ),
             Outbound::Result { completion } => (
                 ipc::RustToTsMessageType::Result,
-                wire::encode_run_completion_payload(
-                    run_id,
-                    completion,
-                    self.engine.slot_allowance(),
-                ),
+                wire::encode_run_completion_payload(run_id, completion),
                 Vec::new(),
             ),
             Outbound::RunComplete { report } => (
@@ -519,7 +513,6 @@ pub fn handle_client(
         link: Arc::new(ConnLink {
             outbox: outbox.clone(),
             runs: Arc::clone(&conn_runs),
-            engine: Arc::clone(&engine),
         }),
         observer: Arc::new(NoopObserver),
         // Bridge call ids never repeat on this connection, across runs.
@@ -1436,15 +1429,14 @@ mod tests {
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         let run_id = u32::from_be_bytes(p[0..4].try_into().unwrap());
-        // p[4..8] is slotAllowance.
         assert_eq!(
-            p[8], 1,
+            p[4], 1,
             "run {run_id} must succeed, payload says ok = {}",
-            p[8]
+            p[4]
         );
-        assert_eq!(p[9], 1);
-        let blob_len = u32::from_be_bytes(p[10..14].try_into().unwrap()) as usize;
-        let exports = testval::from_blob(&p[14..14 + blob_len]);
+        assert_eq!(p[5], 1);
+        let blob_len = u32::from_be_bytes(p[6..10].try_into().unwrap()) as usize;
+        let exports = testval::from_blob(&p[10..10 + blob_len]);
         (run_id, exports)
     }
 
@@ -1497,7 +1489,7 @@ mod tests {
         let p = &frame.payload;
         (
             u32::from_be_bytes(p[0..4].try_into().unwrap()),
-            p[8] == 1,
+            p[4] == 1,
             String::from_utf8_lossy(p).into_owned(),
         )
     }
@@ -1707,7 +1699,7 @@ mod tests {
         .unwrap();
         let failed = ipc::read_rust_to_ts_frame(&mut host).expect("a Result");
         assert_eq!(failed.message_type, ipc::RustToTsMessageType::Result);
-        assert_eq!(failed.payload[8], 0, "the cold start must fail");
+        assert_eq!(failed.payload[4], 0, "the cold start must fail");
 
         let default = types::HeapLimits::default();
         let (soft, hard) = (default.soft_memory_mb, default.hard_memory_mb);
@@ -1816,7 +1808,7 @@ mod tests {
             let refusal = ipc::read_rust_to_ts_frame(&mut host).expect("a refusal Result");
             assert_eq!(refusal.message_type, ipc::RustToTsMessageType::Result);
             assert_eq!(&refusal.payload[0..4], &1u32.to_be_bytes());
-            assert_eq!(refusal.payload[8], 0, "the run must fail");
+            assert_eq!(refusal.payload[4], 0, "the run must fail");
             let text = String::from_utf8_lossy(&refusal.payload);
             assert!(text.contains("ERR_INTERNAL"), "{text}");
             let expected = format!("run 1 carries {said}, which does not match this runtime");
@@ -2009,7 +2001,7 @@ mod tests {
             u32::from_be_bytes(failure.payload[0..4].try_into().unwrap()),
             1
         );
-        assert_eq!(failure.payload[8], 0, "run 1 must fail on its allowance");
+        assert_eq!(failure.payload[4], 0, "run 1 must fail on its allowance");
 
         ipc::write_ts_to_rust_frame(
             &mut host,
@@ -2116,7 +2108,7 @@ mod tests {
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
-        assert_eq!(p[8], 0, "the aborted run must fail");
+        assert_eq!(p[4], 0, "the aborted run must fail");
         let text = String::from_utf8_lossy(p);
         assert!(
             text.contains("ERR_ABORTED"),
@@ -2165,7 +2157,7 @@ mod tests {
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
-        assert_eq!(p[8], 0, "the aborted run must fail");
+        assert_eq!(p[4], 0, "the aborted run must fail");
         let text = String::from_utf8_lossy(p);
         assert!(
             text.contains("ERR_ABORTED"),
@@ -2216,7 +2208,7 @@ mod tests {
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
-        assert_eq!(p[8], 0, "the aborted run must fail");
+        assert_eq!(p[4], 0, "the aborted run must fail");
         let text = String::from_utf8_lossy(p);
         assert!(
             text.contains("ERR_ABORTED"),

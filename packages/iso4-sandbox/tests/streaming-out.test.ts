@@ -19,7 +19,7 @@ describe('outbound streaming bodies', () => {
   let sandbox: Sandbox
 
   beforeAll(async () => {
-    sandbox = await createSandbox({ maxConcurrentRuns: 4 })
+    sandbox = await createSandbox()
   })
 
   afterAll(async () => {

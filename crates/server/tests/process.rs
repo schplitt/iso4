@@ -223,23 +223,6 @@ fn hello_reports_the_id_kind_and_key_flags() {
     }
 }
 
-#[test]
-fn cores_floors_and_caps_the_first_allowance() {
-    let (_spawned, mut stream) = spawn(&["--cores", "37"]);
-    authenticate(&mut stream);
-    send_run(&mut stream, "export default 1", None);
-    let body = loop {
-        let body = read_frame(&mut stream);
-        if body[0] == 0x02 {
-            break body;
-        }
-    };
-    // Result: type, u32 runId, u32 slotAllowance. Completion 1 recomputes:
-    // cores is the floor, and early growth is capped at 50x cores.
-    let slots = u32::from_be_bytes(body[5..9].try_into().unwrap());
-    assert!((37..=37 * 50).contains(&slots), "{slots}");
-}
-
 /// A throwaway process standing in for Node; killed and reaped on drop.
 struct FakeNode(Child);
 

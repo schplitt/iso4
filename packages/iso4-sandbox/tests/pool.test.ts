@@ -1,20 +1,18 @@
 /**
- * Run admission and connection sharing, as two separate concerns:
+ * Connection sharing:
  *
- * - `SlotPool` caps runs executing at once and queues the rest FIFO —
- *   capacity is an admission number, never a set of objects. The slot frees
- *   at the run's Result; waitUntil grace work holds none.
  * - `ConnectionRegistry` shares connections up to `RUNS_PER_CONNECTION`
  *   concurrent runs each, opens another lazily when all are full, and drops
  *   broken ones so the next caller opens a replacement — a transient connect
  *   failure fails one run instead of permanently costing capacity. Surplus
  *   connections are closed once idle past the TTL.
- * - `RunPool` composes them: a slot plus a shared connection per run.
+ * - `RunPool` hands each run a shared connection. It holds no gate and no
+ *   queue: the runtime refuses what it cannot take.
  */
 
 import { describe, expect, test, vi } from 'vitest'
 
-import { ConnectionRegistry, IDLE_CONNECTION_TTL_MS, QueueFullError, RUNS_PER_CONNECTION, RunPool, SlotPool } from '../src/pool'
+import { ConnectionRegistry, IDLE_CONNECTION_TTL_MS, RUNS_PER_CONNECTION, RunPool } from '../src/pool'
 import { RunAbortedError } from '../src/client'
 import type { RuntimeIpcClient } from '../src/client'
 
@@ -35,10 +33,10 @@ function fakeClient(usable = true): RuntimeIpcClient & { usable: boolean, load: 
 }
 
 /**
- * Hold one of the pool's run slots until `release()` is called. `started`
- * resolves once the callback is genuinely running — `withClient` awaits the
- * slot and the connection, so that is microtasks later than this call.
- * @param pool the pool to hold a slot of
+ * Hold a run on the pool until `release()` is called. `started` resolves
+ * once the callback is genuinely running — `withClient` awaits the
+ * connection, so that is microtasks later than this call.
+ * @param pool the pool to run on
  * @param onRelease ran inside the callback, after the release and before it returns
  */
 function hold(pool: RunPool, onRelease?: () => void): {
@@ -60,191 +58,6 @@ function hold(pool: RunPool, onRelease?: () => void): {
   })
   return { started, release: () => release(), done }
 }
-
-describe('SlotPool admission', () => {
-  test('admits up to capacity and queues the rest FIFO', async () => {
-    const slots = new SlotPool(2, 1000)
-    await slots.acquire()
-    await slots.acquire()
-    expect(slots.queueDepth).toBe(0)
-
-    const order: number[] = []
-    const third = slots.acquire().then(() => order.push(3))
-    const fourth = slots.acquire().then(() => order.push(4))
-    expect(slots.queueDepth).toBe(2)
-
-    slots.release()
-    await third
-    slots.release()
-    await fourth
-    // FIFO: the longest-queued caller got the first freed slot.
-    expect(order).toEqual([3, 4])
-    expect(slots.queueDepth).toBe(0)
-  })
-
-  test('reports the wait to a caller that queued, nothing to one that did not', async () => {
-    const slots = new SlotPool(1, 1000)
-    // A free slot is handed over without reading a clock.
-    await expect(slots.acquire()).resolves.toBeUndefined()
-
-    const queued = slots.acquire()
-    await new Promise((resolve) => {
-      setTimeout(resolve, 20)
-    })
-    slots.release()
-
-    const waited = await queued
-    expect(waited).toBeGreaterThanOrEqual(15)
-  })
-
-  test('an already-aborted signal is rejected before admission or queueing', async () => {
-    // `addEventListener` never fires for a signal that already aborted, so
-    // without the entry check a pre-aborted caller (its AbortSignal.timeout
-    // expired during argument serialization, say) would sit queued until an
-    // unrelated run freed a slot.
-    const slots = new SlotPool(1, 1000)
-    const controller = new AbortController()
-    controller.abort(new Error('expired before admission'))
-
-    // Rejected even though capacity is free — the run must not be admitted.
-    await expect(slots.acquire(controller.signal)).rejects.toBeInstanceOf(RunAbortedError)
-
-    // The free slot was not consumed by the rejected caller.
-    await expect(slots.acquire()).resolves.toBeUndefined()
-  })
-
-  test('a queued caller is released by its AbortSignal', async () => {
-    const slots = new SlotPool(1, 1000)
-    await slots.acquire()
-    const controller = new AbortController()
-
-    const queued = slots.acquire(controller.signal)
-    controller.abort(new Error('caller went away'))
-
-    await expect(queued).rejects.toBeInstanceOf(RunAbortedError)
-  })
-
-  test('an aborted waiter leaves the queue, so the slot goes to the next caller', async () => {
-    const slots = new SlotPool(1, 1000)
-    await slots.acquire()
-    const controller = new AbortController()
-
-    const abandoned = slots.acquire(controller.signal)
-    const waiting = slots.acquire()
-
-    controller.abort()
-    await expect(abandoned).rejects.toBeInstanceOf(RunAbortedError)
-
-    slots.release()
-    // Admitted from the queue, so it resolves with its wait, not `undefined`.
-    await expect(waiting).resolves.toBeTypeOf('number')
-  })
-
-  test('queueDepth counts only callers still waiting', async () => {
-    const slots = new SlotPool(1, 1000)
-    await slots.acquire()
-    const controller = new AbortController()
-
-    const queued = slots.acquire(controller.signal)
-    expect(slots.queueDepth).toBe(1)
-
-    controller.abort()
-    await expect(queued).rejects.toBeInstanceOf(RunAbortedError)
-    expect(slots.queueDepth).toBe(0)
-  })
-
-  test('dispose rejects queued callers and refuses new ones', async () => {
-    const slots = new SlotPool(1, 1000)
-    await slots.acquire()
-    const queued = slots.acquire()
-
-    slots.dispose()
-    await expect(queued).rejects.toThrow(/runtime disposed/)
-    await expect(slots.acquire()).rejects.toThrow(/runtime is disposed/)
-  })
-
-  test('sheds callers past the queue bound with a QueueFullError', async () => {
-    const slots = new SlotPool(1, 2)
-    await slots.acquire()
-    const q1 = slots.acquire()
-    const q2 = slots.acquire()
-    expect(slots.queueDepth).toBe(2)
-
-    // The bound: the third waiter is shed immediately, queue untouched.
-    await expect(slots.acquire()).rejects.toBeInstanceOf(QueueFullError)
-    await expect(slots.acquire()).rejects.toThrow(/maxQueuedRuns: 2/)
-    expect(slots.queueDepth).toBe(2)
-
-    // Shedding is depth-based, not permanent: a freed slot drains the
-    // queue and admission resumes.
-    slots.release()
-    await q1
-    expect(slots.queueDepth).toBe(1)
-    const q3 = slots.acquire()
-    expect(slots.queueDepth).toBe(2)
-    slots.release()
-    await q2
-    slots.release()
-    await q3
-  })
-
-  test('a zero queue bound fails every caller past the slots immediately', async () => {
-    const slots = new SlotPool(1, 0)
-    await slots.acquire()
-    await expect(slots.acquire()).rejects.toBeInstanceOf(QueueFullError)
-    slots.release()
-    await slots.acquire() // free slot: admitted without queueing
-  })
-
-  test('growing the capacity admits queued callers at once', async () => {
-    const slots = new SlotPool(1, 10)
-    await slots.acquire()
-    let second = false
-    const queued = slots.acquire().then(() => {
-      second = true
-    })
-    await Promise.resolve()
-    expect(second).toBe(false)
-
-    slots.setCapacity(3)
-    await queued
-    expect(second).toBe(true)
-    expect(slots.limit).toBe(3)
-    // The third slot the new capacity opened is genuinely free.
-    await slots.acquire()
-  })
-
-  test('shrinking never interrupts a run: the count walks down as they finish', async () => {
-    const slots = new SlotPool(4, 10)
-    for (let i = 0; i < 4; i++)
-      await slots.acquire()
-
-    let admitted = false
-    const queued = slots.acquire().then(() => {
-      admitted = true
-    })
-    slots.setCapacity(2)
-
-    // Two completions only bring the four in flight down to the new number;
-    // neither may be handed to the caller waiting behind them.
-    slots.release()
-    slots.release()
-    await Promise.resolve()
-    expect(admitted).toBe(false)
-
-    // The third frees a slot under the new capacity.
-    slots.release()
-    await queued
-    expect(admitted).toBe(true)
-  })
-
-  test('a capacity below one is ignored rather than deadlocking the pool', async () => {
-    const slots = new SlotPool(2, 10)
-    slots.setCapacity(0)
-    expect(slots.limit).toBe(2)
-    await slots.acquire()
-  })
-})
 
 describe('ConnectionRegistry', () => {
   test('shares one connection up to the run cap, then reports full', async () => {
@@ -411,9 +224,9 @@ describe('ConnectionRegistry', () => {
   })
 })
 
-describe('RunPool composition', () => {
-  test('never runs more than the slot capacity, even when acquires race', async () => {
-    const pool = new RunPool(2, 1000, async () => fakeClient())
+describe('RunPool', () => {
+  test('runs every caller at once: no gate, no queue', async () => {
+    const pool = new RunPool(async () => fakeClient())
 
     let peak = 0
     let open = 0
@@ -426,33 +239,25 @@ describe('RunPool composition', () => {
       open--
     })))
 
-    expect(peak).toBeLessThanOrEqual(2)
+    expect(peak).toBe(8)
   })
 
-  test('hands the run its queue wait, undefined when it never queued', async () => {
-    const pool = new RunPool(1, 1000, async () => fakeClient())
-    const seen: Array<number | undefined> = []
+  test('an already-aborted signal never takes a connection', async () => {
+    const connect = vi.fn(async () => fakeClient())
+    const pool = new RunPool(connect)
+    const controller = new AbortController()
+    controller.abort(new Error('expired before the send'))
 
-    const first = pool.withClient(async (_client, queueWaitMs) => {
-      seen.push(queueWaitMs)
-      await new Promise((r) => {
-        setTimeout(r, 20)
-      })
-    })
-    const second = pool.withClient(async (_client, queueWaitMs) => {
-      seen.push(queueWaitMs)
-    })
-    await Promise.all([first, second])
-
-    expect(seen[0]).toBeUndefined()
-    expect(seen[1]).toBeGreaterThanOrEqual(15)
+    await expect(pool.withClient(async (c) => c, controller.signal)).rejects.toBeInstanceOf(RunAbortedError)
+    await expect(pool.withClient(async (c) => c, undefined, controller.signal)).rejects.toBeInstanceOf(RunAbortedError)
+    expect(connect).not.toHaveBeenCalled()
   })
 
   test('concurrent runs below the cap share one connection', async () => {
     // The fakes never report load, so every run packs onto the first
     // connection — multiplexing, not one socket per run.
     const connect = vi.fn(async () => fakeClient())
-    const pool = new RunPool(2, 1000, connect)
+    const pool = new RunPool(connect)
     expect(pool.openConnections).toBe(0)
 
     const first = hold(pool)
@@ -478,7 +283,7 @@ describe('RunPool composition', () => {
     const connect = vi.fn()
       .mockResolvedValueOnce(full)
       .mockResolvedValueOnce(fresh)
-    const pool = new RunPool(8, 1000, connect)
+    const pool = new RunPool(connect)
 
     const seen: RuntimeIpcClient[] = []
     await pool.withClient(async (c) => {
@@ -494,69 +299,39 @@ describe('RunPool composition', () => {
     expect(pool.openConnections).toBe(2)
   })
 
-  test('a connect failure fails that run and frees its slot for the next', async () => {
+  test('a connect failure fails that run only; the next opens a fresh connection', async () => {
     const fresh = fakeClient()
     const connect = vi.fn()
       .mockRejectedValueOnce(new Error('child is gone'))
       .mockResolvedValueOnce(fresh)
-    const pool = new RunPool(1, 1000, connect)
+    const pool = new RunPool(connect)
 
     await expect(pool.withClient(async (c) => c)).rejects.toThrow(/child is gone/)
-    // The slot was given back, so the next call is not stuck behind the failure.
     await expect(pool.withClient(async (c) => c)).resolves.toBe(fresh)
   })
 
-  test('a queued caller gets a fresh connection when the previous one broke mid-run', async () => {
+  test('the next caller gets a fresh connection when the previous one broke mid-run', async () => {
     const dying = fakeClient(true)
     const fresh = fakeClient()
     const connect = vi.fn()
       .mockResolvedValueOnce(dying)
       .mockResolvedValueOnce(fresh)
-    const pool = new RunPool(1, 1000, connect)
+    const pool = new RunPool(connect)
 
     const held = hold(pool, () => {
       dying.usable = false
     })
     await held.started
-
-    const queued = pool.withClient(async (c) => c)
-    expect(pool.queueDepth).toBe(1)
-
     held.release()
     await held.done
-    await expect(queued).resolves.toBe(fresh)
+
+    await expect(pool.withClient(async (c) => c)).resolves.toBe(fresh)
     expect(dying.dispose).toHaveBeenCalled()
   })
 
-  test('the slot frees at the Result: grace-phase work admits the next caller', async () => {
-    // A run whose Result reported pending waitUntil work settles its caller
-    // (fn returns) while the run keeps going runtime-side. The slot must
-    // free right there — admission caps foreground execution, and the grace
-    // frames ride the shared connection without holding capacity (#127).
-    const client = fakeClient()
-    const pool = new RunPool(1, 1000, vi.fn().mockResolvedValue(client))
-
-    // Simulate the grace phase: the run is still routed on the connection
-    // after its caller resolved.
-    await pool.withClient(async () => {
-      client.load = 1
-    })
-    const queued = pool.withClient(async (c) => c)
-    await expect(queued).resolves.toBe(client)
-    expect(pool.queueDepth).toBe(0)
-  })
-
-  test('dispose rejects queued callers', async () => {
-    const pool = new RunPool(1, 1000, async () => fakeClient())
-    const held = hold(pool)
-    await held.started
-    const queued = pool.withClient(async (c) => c)
-
-    const disposed = pool.dispose()
-    await expect(queued).rejects.toThrow(/runtime disposed/)
-
-    held.release()
-    await held.done
-    await disposed
+  test('dispose refuses new callers', async () => {
+    const pool = new RunPool(async () => fakeClient())
+    await pool.dispose()
+    await expect(pool.withClient(async (c) => c)).rejects.toThrow(/runtime is disposed/)
   })
 })

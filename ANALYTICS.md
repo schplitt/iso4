@@ -50,14 +50,13 @@ roughly 32× faster per call for any workload with more than one run.
 - Code changes per call (agent-generated).
 - Each run: postfix compiled fresh → execute → serialize exports → done.
 - Isolation critical — untrusted code, must survive crashes.
-- Concurrency via pool: N callers each get their own slot and run in parallel.
+- Concurrency: N callers run in parallel.
 - **Hot path at ~0.5 ms is already fine for interactive agents.**
   Even at 10 concurrent agents, 0.5 ms/call is invisible compared to LLM
   inference and tool I/O.
 - A cluster of multiple Rust processes _may_ become necessary at very high
-  agent concurrency (hundreds of simultaneous runs), but a single binary with
-  `maxConcurrentRuns` equal to CPU count handles typical MCP multi-agent workloads
-  without any additional complexity.
+  agent concurrency (hundreds of simultaneous runs), but a single binary
+  handles typical MCP multi-agent workloads without any additional complexity.
 
 ### 2.2 Analytics / static transforms (@iso4/embed)
 

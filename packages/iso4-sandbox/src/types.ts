@@ -7,8 +7,9 @@
  * Prefix runs are served by resident warm instances, which skip isolate
  * boot and prefix evaluation on reuse; a one-off `sandbox.run({ code })`
  * always gets a fresh isolate.
- * Multiple concurrent callers each get their own pool slot and run in
- * parallel. See DESIGN.md §1 and §13.
+ * Concurrent callers run in parallel; the runtime refuses a run it cannot
+ * take with `ERR_CAPACITY_CPU` or `ERR_CAPACITY_MEMORY`. See DESIGN.md §1
+ * and §13.
  */
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -610,45 +611,6 @@ export type RebindHostModule<T> = T extends HostExportFunction
 
 export interface SandboxOptions {
   /**
-   * Pin how many runs execute at once, overriding the number the runtime
-   * derives for itself. Callers past it queue FIFO, honouring their
-   * `AbortSignal` while they wait (`AbortSignal.timeout()` composes as a
-   * queue-wait bound — there is no separate timeout option).
-   *
-   * **Leave this unset unless you have measured this workload on this
-   * hardware.** By default the runtime sizes concurrency from the shape of
-   * the runs it is serving and follows that shape as it changes; a fixed
-   * number cannot. Set it when you need a hard ceiling — to leave cores to
-   * the host app, or because you know the workload better than a
-   * measurement of it would.
-   *
-   * An admission number, not a socket count and not an isolate count: the
-   * runs spread over a variable number of shared isolates, and co-resident
-   * runs share that isolate's `memoryMb` heap cap between them.
-   *
-   * Must be an integer ≥ 1 — anything else throws at `createSandbox()`
-   * (`0` would queue every run forever).
-   */
-  maxConcurrentRuns?: number
-
-  /**
-   * How many callers may wait for a run slot before new ones are shed with
-   * `ERR_QUEUE_FULL`. Every queued caller holds its serialized arguments,
-   * so an unbounded queue turns sustained overload into a host
-   * out-of-memory crash.
-   *
-   * A fixed bound, deliberately not a multiple of the concurrency: that
-   * number now moves with the workload, and a shed threshold moving with it
-   * would tighten exactly when load rises.
-   *
-   * `0` is valid: no queue at all. Must be an integer ≥ 0. Bounds queue
-   * depth* only — a queued caller's wait *time* is bounded by its own
-   * `AbortSignal`.
-   * @default 10_000
-   */
-  maxQueuedRuns?: number
-
-  /**
    * Default cap on memory each isolate can use, in megabytes: objects and
    * buffers together (the V8 heap plus all external `ArrayBuffer`
    * allocations), checked when each step of a run ends. Also determines
@@ -694,9 +656,10 @@ export interface SandboxOptions {
    * of the mark (hysteresis, so eviction doesn't flap). Reusing an idle warm
    * instance is never refused for memory; it adds no memory. A run that
    * would join a warm instance already serving runs fails with
-   * `ERR_CAPACITY_MEMORY` at/above the mark. Correctness never depends on warmth; the only observable cost of eviction is
-   * cold-start latency. There is no instance-count cap — concurrency is
-   * bounded by `maxConcurrentRuns`, memory by this mark.
+   * `ERR_CAPACITY_MEMORY` at/above the mark. Correctness never depends on
+   * warmth; the only observable cost of eviction is cold-start latency. There is no instance-count cap — concurrency is
+   * bounded by the runtime's CPU admission (`ERR_CAPACITY_CPU`), memory by
+   * this mark.
    *
    * Above the budget sits one more, non-configurable line: the runtime
    * never CREATES an isolate when its own RSS plus the run's `memoryMb`
@@ -750,7 +713,7 @@ export interface SandboxOptions {
 /**
  * A point-in-time capacity/usage snapshot from `sandbox.stats()`.
  * The runtime-side numbers are mutually consistent (taken under one
- * registry lock); `queueDepth` is a separate host-side read taken after
+ * registry lock); `openConnections` is a host-side read taken after
  * the round trip. All of it is stale the moment it returns —
  * diagnostics, not synchronization.
  */
@@ -762,24 +725,13 @@ export interface SandboxStats {
    */
   activeRuns: number
   /**
-   * Callers queued for a free run slot (`maxConcurrentRuns` runs are
-   * already executing).
-   */
-  queueDepth: number
-  /**
-   * Runs admitted concurrently right now. Follows the runtime's own figure
-   * as the workload changes, unless `maxConcurrentRuns` pinned it.
-   */
-  slotLimit: number
-  /**
    * Host-side count of runtime connections as the pool tracks them (the
    * dedicated `stats()` control connection not included). Runs are
    * multiplexed onto shared connections — several concurrent runs per
    * connection, another opened only when all are at the internal
    * per-connection cap — and connections are kept for the process lifetime,
    * so this rises to roughly the concurrency high-water mark divided by the
-   * cap and stays there. Capacity is `maxConcurrentRuns`, an admission
-   * number decoupled from sockets. It is a ledger, not a per-read socket
+   * cap and stays there. It is a ledger, not a per-read socket
    * probe: a connection that died stays counted until the next run
    * observes and replaces it.
    */
@@ -939,10 +891,10 @@ export interface Sandbox {
   ) => Promise<Prefix<G, M>>
 
   /**
-   * A point-in-time capacity/usage snapshot: active runs, queue
-   * depth, warm-instance counts and their measured memory. Served over a
-   * dedicated control connection, so it answers even while every run slot
-   * is busy. See {@link SandboxStats}.
+   * A point-in-time capacity/usage snapshot: active runs,
+   * warm-instance counts and their measured memory. Served over a
+   * dedicated control connection, so it answers even while every run
+   * connection is busy. See {@link SandboxStats}.
    */
   stats: () => Promise<SandboxStats>
 
@@ -1107,7 +1059,7 @@ export interface Prefix<
   /**
    * Release this handle. Subsequent call() calls on it reject with
    * `ERR_PREFIX_DISPOSED`, and so do this handle's calls that were not sent
-   * to the runtime yet: one queued for a slot or a connection at once, one
+   * to the runtime yet: one waiting for a connection, one
    * still serializing its arguments once they have been read. This
    * handle's calls already running finish (`mode: 'graceful'`, the default)
    * or are hard-aborted like a fired `hardAbortSignal` (`mode: 'abort'`):
@@ -1221,8 +1173,8 @@ export interface PrefixCallOptions<
    */
   limits?: ResourceLimits
   /**
-   * Abort the run. Firing this is always SOFT: while queued the caller is
-   * dequeued; a running run is abandoned at its next execution boundary —
+   * Abort the run. Firing this is always SOFT: a run not sent yet is never
+   * sent, one waiting in the runtime's line never starts; a running run is abandoned at its next execution boundary —
    * nothing is interrupted mid-execution, the warm instance survives, and
    * co-resident runs are untouched. The result resolves with
    * `status: 'aborted'` carrying the runtime's real partial telemetry.
@@ -1237,7 +1189,7 @@ export interface PrefixCallOptions<
    * wherever it is: executing JS is terminated immediately, and when that
    * lands mid-execution the shared instance is discarded and co-resident
    * runs fail with `ERR_INSTANCE_RESET` (cause `abort`). On a run that is
-   * queued or suspended it degrades to the same clean abandon as `signal`,
+   * waiting or suspended it degrades to the same clean abandon as `signal`,
    * so firing it is never worse than a soft abort. Typical use: fire
    * `signal` first, then this after your own patience runs out.
    */
@@ -1285,8 +1237,8 @@ export interface RunOptions {
   globals?: HostGlobals
   imports?: Imports
   /**
-   * Abort the run. Firing this is always SOFT: while queued the caller is
-   * dequeued; a running run is abandoned at its next execution boundary —
+   * Abort the run. Firing this is always SOFT: a run not sent yet is never
+   * sent, one waiting in the runtime's line never starts; a running run is abandoned at its next execution boundary —
    * nothing is interrupted mid-execution, the warm instance survives, and
    * co-resident runs are untouched. The result resolves with
    * `status: 'aborted'` carrying the runtime's real partial telemetry.
@@ -1301,7 +1253,7 @@ export interface RunOptions {
    * wherever it is: executing JS is terminated immediately, and when that
    * lands mid-execution the shared instance is discarded and co-resident
    * runs fail with `ERR_INSTANCE_RESET` (cause `abort`). On a run that is
-   * queued or suspended it degrades to the same clean abandon as `signal`,
+   * waiting or suspended it degrades to the same clean abandon as `signal`,
    * so firing it is never worse than a soft abort. Typical use: fire
    * `signal` first, then this after your own patience runs out.
    */
@@ -1412,10 +1364,6 @@ export interface CallSuccess {
    * (GC, compilation) are not attributable to a run and are not included.
    */
   cpuTimeMs: number
-  /**
-   * See {@link RunSuccess.queueWaitMs}.
-   */
-  queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
    * Memory the isolate holds after the call, in bytes: the JavaScript
@@ -1610,18 +1558,6 @@ export interface RunSuccess {
    */
   cpuTimeMs: number
   /**
-   * How long this run waited on the host for a free run slot
-   * (`maxConcurrentRuns`), before its frame was sent. Absent when a slot was
-   * free and the run went straight out. Milliseconds with microsecond
-   * resolution.
-   *
-   * The wait sits outside the other three clocks, which the runtime measures
-   * from dispatch onwards — end to end, a caller sees this plus
-   * {@link durationMs} plus frame transit. Rising `queueWaitMs` is the sign
-   * that admission, not the code, is the bottleneck.
-   */
-  queueWaitMs?: number
-  /**
    * One entry per bridge call the sandbox attempted, in attempt order —
    * including attempts that never reached the host (see
    * {@link BridgeCallFailureReason}). Recorded by the Rust runtime.
@@ -1662,11 +1598,6 @@ export interface RunFailure {
    */
   wallTimeMs: number
   cpuTimeMs: number
-  /**
-   * See {@link RunSuccess.queueWaitMs}. Absent on a run that failed before
-   * admission — `ERR_QUEUE_FULL` is refused at the bound without waiting.
-   */
-  queueWaitMs?: number
   bridgeCalls: BridgeCallEntry[]
   /**
    * Memory the isolate holds after the run, in bytes: the JavaScript
@@ -1903,9 +1834,8 @@ export type RunErrorCode =
      * join a warm instance already serving runs while memory is at or
      * above the budget (`memoryBudgetMb`). The message
      * carries the measured numbers. Nothing ran; retrying after memory
-     * frees is safe. Concurrency overload is `ERR_QUEUE_FULL` or
-     * `ERR_CAPACITY_CPU`, not this: the capacity limits are separate, and
-     * only this one is memory.
+     * frees is safe. Concurrency overload is `ERR_CAPACITY_CPU`, not this:
+     * the capacity limits are separate, and only this one is memory.
      */
   | 'ERR_CAPACITY_MEMORY'
     /**
@@ -1916,12 +1846,6 @@ export type RunErrorCode =
      * already admitted keep going. Nothing ran; retrying later is safe.
      */
   | 'ERR_CAPACITY_CPU'
-    /**
-     * Shed at the host-side queue bound: `maxQueuedRuns` callers were
-     * already waiting for a run slot. Never reached the runtime; telemetry
-     * is zero. Retry when load falls, or raise `maxQueuedRuns`.
-     */
-  | 'ERR_QUEUE_FULL'
     /**
      * Prefix top-level evaluation never settled — nothing in the isolate
      * can resolve the awaited promise while a prefix evaluates. Reported on

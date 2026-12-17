@@ -1,14 +1,14 @@
 /**
  * \@iso4/sandbox - public entry point.
  *
- * Spawns the Rust V8 subprocess, admits runs through a slot pool over
- * lazily opened UDS connections, and exposes the `Sandbox` + `Prefix` API.
+ * Spawns the Rust V8 subprocess, sends runs over lazily opened, shared UDS
+ * connections, and exposes the `Sandbox` + `Prefix` API.
  */
 
 import { Buffer } from 'node:buffer'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { rmSync } from 'node:fs'
-import { availableParallelism, tmpdir, totalmem } from 'node:os'
+import { tmpdir, totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { spawn } from 'node:child_process'
@@ -19,7 +19,7 @@ import { resolveRuntimeBinary } from './binary'
 import type { RunIdCounter } from './client'
 import { ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
-import { QueueFullError, RunPool } from './pool'
+import { RunPool } from './pool'
 import {
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
@@ -117,15 +117,6 @@ export type {
   WaitUntilResult,
 } from './types'
 
-/**
- * Default queue bound. Fixed rather than a multiple of the concurrency,
- * which now moves with the workload: a threshold that moved with it would
- * tighten exactly when load rises. Sits above the ~8 k concurrent runs one
- * host process was measured to sustain, so it bounds memory without
- * shedding work the sandbox could still have taken.
- */
-const DEFAULT_MAX_QUEUED_RUNS = 10_000
-
 // The only host environment the child gets; `*` matches by prefix.
 const CHILD_ENV = ['TZ', 'LANG', 'RUST_BACKTRACE', 'LC_*', 'ISO4_*']
 
@@ -136,42 +127,20 @@ const CHILD_ENV = ['TZ', 'LANG', 'RUST_BACKTRACE', 'LC_*', 'ISO4_*']
 let nextChildId = 1
 
 export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> {
-  if (options !== undefined && 'maxIsolates' in options) {
-    // Untyped callers would otherwise silently fall back to the default
-    // concurrency — the same removal contract as `limits.memoryMb`.
-    throw new TypeError(
-      '[@iso4/sandbox] maxIsolates was removed: capacity admits runs, not '
-      + 'connections — set maxConcurrentRuns instead (same default: '
-      + 'os.availableParallelism())',
-    )
+  // Removed options throw rather than being silently ignored by untyped
+  // callers — the same removal contract as `limits.memoryMb`.
+  for (const removed of ['maxIsolates', 'maxConcurrentRuns', 'maxQueuedRuns']) {
+    if (options !== undefined && removed in options) {
+      throw new TypeError(
+        `[@iso4/sandbox] ${removed} was removed: the runtime admits runs itself `
+        + 'and refuses the ones it cannot take with ERR_CAPACITY_CPU or ERR_CAPACITY_MEMORY',
+      )
+    }
   }
   const binaryPath = resolveRuntimeBinary(options)
   validateMemoryMb(options?.memoryMb, 'memoryMb')
   const hostReserveMb = resolveHostReserveMb(options?.hostReserveMb)
   const warmBudgetBytes = resolveWarmBudgetBytes(options?.memoryBudgetMb, hostReserveMb)
-  // Pinned or adaptive: an explicit number is enforced for the process
-  // lifetime and the runtime's allowance is ignored; otherwise the sandbox
-  // starts at one run per core and follows what the runtime reports.
-  const pinnedConcurrency = options?.maxConcurrentRuns
-  const maxConcurrentRuns = pinnedConcurrency ?? availableParallelism()
-  if (!Number.isInteger(maxConcurrentRuns) || maxConcurrentRuns < 1) {
-    // 0 or a negative value would queue every run forever (total deadlock),
-    // and a fractional value admits more runs than documented.
-    throw new TypeError(
-      '[@iso4/sandbox] maxConcurrentRuns must be an integer >= 1',
-    )
-  }
-  if (pinnedConcurrency !== undefined)
-    warnIfSlotsOutrunMemory(maxConcurrentRuns, options?.memoryMb, warmBudgetBytes, hostReserveMb)
-  const maxQueuedRuns = options?.maxQueuedRuns ?? DEFAULT_MAX_QUEUED_RUNS
-  if (!Number.isInteger(maxQueuedRuns) || maxQueuedRuns < 0) {
-    // 0 is valid (no queue: slots full = fail immediately); fractional or
-    // negative bounds are nonsense.
-    throw new TypeError(
-      '[@iso4/sandbox] maxQueuedRuns must be an integer >= 0',
-    )
-  }
-
   // Access control on the socket is the directory it lives in: a fresh
   // owner-only (0700) directory per sandbox, so the kernel refuses any other
   // local user at connect time. Same model as workerd, postgres and
@@ -189,8 +158,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   // The runtime needs two capacity facts: the warm budget (the shedding
   // mark it holds its own RSS against) and the host reserve its admission
   // line subtracts from the container limit, so both lines share one base.
-  // Concurrency is bounded by this host's slot pool;
-  // there is no instance-count cap (celld's stance — their resident
+  // There is no instance-count cap (celld's stance — their resident
   // ceiling defaults to unlimited).
   const proc = spawn(binaryPath, [
     '--socket',
@@ -220,10 +188,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   // `createSandbox` would otherwise collect one of those per attempt.
   try {
     // Run connections open lazily, on demand, and are reused for the process
-    // lifetime — capacity is the slot pool's admission number, not a set of
-    // sockets (see `pool.ts`). Nothing connects eagerly here except the
+    // lifetime (see `pool.ts`). Nothing connects eagerly here except the
     // control connection below.
-    let pool: RunPool
     // One counter for every connection to this child, so `run=N` names one run.
     const runIds: RunIdCounter = { last: 0 }
     const connect = (): Promise<RuntimeIpcClient> =>
@@ -231,17 +197,12 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
         socketPath,
         descriptorToken,
         runIds,
-        // Every Result carries the runtime's current allowance; an explicit
-        // maxConcurrentRuns pins the number and ignores it.
-        onSlotAllowance: pinnedConcurrency === undefined
-          ? (allowance) => pool.setSlotLimit(allowance)
-          : undefined,
       })
-    pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, connect)
+    const pool = new RunPool(connect)
 
     // Dedicated control connection for `stats()`: it never enters the
-    // pool, so a capacity snapshot answers even while every run slot is busy —
-    // exactly when it is most wanted. Opened eagerly, it is also the one
+    // pool, so a capacity snapshot answers even while every run connection is
+    // busy — exactly when it is most wanted. Opened eagerly, it is also the one
     // handshake `createSandbox` performs — a version or V8-format mismatch
     // still fails here, at creation, instead of at the first run.
     const statsClient = await connectAtStartup(connect, socketPath, proc)
@@ -358,55 +319,6 @@ function defaultMemoryBudgetMb(hostReserveMb: number): number {
 function containerLimitMb(): number {
   const constrained = process.constrainedMemory?.() || Number.POSITIVE_INFINITY
   return Math.min(constrained, totalmem()) / (1024 * 1024)
-}
-
-/**
- * The memory one run may reach, in megabytes — what capacity planning has to
- * reserve for a slot. The worst case is a prefix instance's TERMINATING line,
- * band included; a one-off's is the bare cap. An unset `memoryMb` reaches the
- * child as 128 (the runtime's `types.rs` `DEFAULT_MEMORY_MB`). `0` = uncapped,
- * which has no arithmetic.
- * @param memoryMb
- */
-function runCeilingMb(memoryMb: number | MemoryLimit | undefined): number {
-  return hardCeilingMb(memoryMb) ?? 128 + heapBandMb(128)
-}
-
-/**
- * Explicit knobs that promise more concurrent heap than this container can
- * hold (#144). Warns, never throws: the ceiling is a worst case, and a
- * workload whose runs stay well under it may never feel this.
- * @param maxConcurrentRuns the explicit slot count
- * @param memoryMb
- * @param warmBudgetBytes
- * @param hostReserveMb
- */
-function warnIfSlotsOutrunMemory(
-  maxConcurrentRuns: number,
-  memoryMb: number | MemoryLimit | undefined,
-  warmBudgetBytes: number,
-  hostReserveMb: number,
-): void {
-  const ceilingMb = runCeilingMb(memoryMb)
-  const budgetMb = Math.floor(warmBudgetBytes / (1024 * 1024))
-  // memoryMb: 0 (uncapped) has no ceiling; a sub-megabyte budget floors to 0.
-  if (ceilingMb <= 0 || budgetMb <= 0)
-    return
-  const wantMb = maxConcurrentRuns * ceilingMb
-  if (wantMb <= budgetMb)
-    return
-  const lineMb = Math.floor((containerLimitMb() - hostReserveMb) * 0.9)
-  let consequence = `over the ${budgetMb} MB memory budget — warm instances are `
-    + `evicted to hold the mark; lower maxConcurrentRuns or memoryMb, or raise `
-    + `memoryBudgetMb`
-  if (wantMb > lineMb) {
-    consequence = `over the runtime's ${lineMb} MB admission line — runs that need `
-      + `a new isolate fail with ERR_CAPACITY_MEMORY; lower maxConcurrentRuns or memoryMb`
-  }
-  process.stderr.write(
-    `[@iso4/sandbox] maxConcurrentRuns ${maxConcurrentRuns} × a ${ceilingMb} MB `
-    + `heap ceiling = ${wantMb} MB, ${consequence}\n`,
-  )
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -604,31 +516,6 @@ function validateMemoryMb(value: number | MemoryLimit | undefined, where: string
 }
 
 /**
- * Headroom above a managed cap before the terminating line — mirrors
- * `iso4_types::heap_band_mb` in the runtime, which is the source of truth (the
- * wire sends the cap, not the band; this copy only sizes host-side
- * defaults). Geometric mean of the cap and 8 MB: 8 → +8, 128 → +32.
- * @param capMb
- */
-function heapBandMb(capMb: number): number {
-  return capMb <= 0 ? 0 : Math.round(Math.sqrt(8 * capMb))
-}
-
-/**
- * The terminating ceiling a cap implies for a REUSED instance — the widest
- * of the two paths, so the number capacity planning reserves. A one-off's
- * ceiling is the bare cap (no band).
- * @param value a resolved `memoryMb` setting
- */
-function hardCeilingMb(value: number | MemoryLimit | undefined): number | undefined {
-  if (value === undefined)
-    return undefined
-  if (typeof value === 'number')
-    return value + heapBandMb(value)
-  return value.hard
-}
-
-/**
  * Split a `memoryMb` setting into the two wire fields. A plain number is
  * managed — the runtime derives the terminating line from it, so no override
  * is sent; the object form sends both explicitly, with an absent `soft`
@@ -643,42 +530,6 @@ function heapCapsForWire(
   if (typeof value === 'number')
     return { memoryMb: value }
   return { memoryMb: value.soft ?? 0, hardMemoryMb: value.hard }
-}
-
-/**
- * The failed result for a run shed at the host-side queue bound
- * (`maxQueuedRuns`). Nothing reached the runtime, so telemetry is genuinely
- * zero. Distinct from `ERR_CAPACITY_MEMORY` (the runtime's memory admission):
- * this wall is queue depth, that one is memory.
- * @param error the pool's refusal, carrying the bound in its message
- */
-function queueFullResult(error: QueueFullError): RunFailure {
-  return {
-    status: 'failed',
-    ok: false,
-    error: { code: 'ERR_QUEUE_FULL', name: 'Error', message: error.message },
-    stdout: [],
-    stderr: [],
-    durationMs: 0,
-    wallTimeMs: 0,
-    cpuTimeMs: 0,
-    bridgeCalls: [],
-  }
-}
-
-/**
- * Stamp what the run waited for its slot onto its result. Absent when it
- * never queued; an aborted run reports no time of its own either.
- * @param result the run's outcome
- * @param queueWaitMs the wait the pool measured
- */
-function withQueueWait<T extends RunResult | CallResult>(
-  result: T,
-  queueWaitMs: number | undefined,
-): T {
-  if (queueWaitMs !== undefined && result.status !== 'aborted')
-    result.queueWaitMs = queueWaitMs
-  return result
 }
 
 function desyncResult(error: ProtocolDesyncError): RunFailure {
@@ -753,7 +604,7 @@ class SandboxImpl implements Sandbox {
   private readonly pool: RunPool
   /**
    * Control connection for `stats()` — outside the pool so a snapshot
-   * answers even when every run slot is busy.
+   * answers even when every run connection is busy.
    */
   private readonly statsClient: RuntimeIpcClient
   private readonly socketPath: string
@@ -871,7 +722,7 @@ class SandboxImpl implements Sandbox {
             exportPath: options.call.export,
             argsBlob: await serializeHostValue(options.call.args ?? [], this.brandKey, streams),
           }
-      return await this.pool.withClient(async (client, queueWaitMs) => {
+      return await this.pool.withClient(async (client) => {
         // Every global is installed natively by the runtime, so user code
         // always starts at line 1.
         const raw = await client.runRawCode(options.code, {
@@ -914,7 +765,7 @@ class SandboxImpl implements Sandbox {
           if (options.hardAbortSignal?.aborted)
             return abortedResult(options.hardAbortSignal.reason, decoded)
         }
-        return withQueueWait(decoded, queueWaitMs)
+        return decoded
       }, options.signal, options.hardAbortSignal)
     } catch (error) {
       // Failure before or during the exchange: nothing will pump these
@@ -923,8 +774,6 @@ class SandboxImpl implements Sandbox {
       streams.releaseAll()
       if (error instanceof RunAbortedError)
         return abortedResult(error.reason)
-      if (error instanceof QueueFullError)
-        return queueFullResult(error)
       if (error instanceof ProtocolDesyncError)
         return desyncResult(error)
       throw error
@@ -933,14 +782,12 @@ class SandboxImpl implements Sandbox {
 
   /**
    * A capacity/usage snapshot from the runtime's registry merged with the
-   * host pool's queue counter. See {@link Sandbox.stats}.
+   * host pool's connection count. See {@link Sandbox.stats}.
    */
   async stats(): Promise<SandboxStats> {
     const raw = await this.statsClient.stats()
     return {
       activeRuns: raw.oneoffRunning + raw.warmRuns,
-      slotLimit: this.pool.slotLimit,
-      queueDepth: this.pool.queueDepth,
       openConnections: this.pool.openConnections,
       warmInstances: raw.warmBusy + raw.warmIdle,
       idleInstances: raw.warmIdle,
@@ -1158,7 +1005,7 @@ implements Prefix<G, M> {
   private _error: RunError | undefined
   /**
    * This handle's calls not settled yet. `dispose()` aborts a call's
-   * controller: before the send it dequeues the call, after it hard-aborts.
+   * controller: before the send it cancels the call, after it hard-aborts.
    */
   private readonly openCalls = new Set<{ controller: AbortController, sent: boolean }>()
 
@@ -1290,7 +1137,7 @@ implements Prefix<G, M> {
         exportPath: options.export,
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
-      return await this.pool.withClient(async (client, queueWaitMs) => {
+      return await this.pool.withClient(async (client) => {
         // Disposed while waiting for a connection: never sent.
         if (open.controller.signal.aborted)
           throw open.controller.signal.reason
@@ -1338,7 +1185,7 @@ implements Prefix<G, M> {
           if (hardAbortSignal.aborted)
             return abortedResult(hardAbortSignal.reason, decoded)
         }
-        return withQueueWait(decoded, queueWaitMs)
+        return decoded
       }, options.signal, hardAbortSignal)
     } catch (error) {
       streams.releaseAll()
@@ -1347,8 +1194,6 @@ implements Prefix<G, M> {
         throw open.controller.signal.reason
       if (error instanceof RunAbortedError)
         return abortedResult(error.reason)
-      if (error instanceof QueueFullError)
-        return queueFullResult(error)
       if (error instanceof ProtocolDesyncError)
         return desyncResult(error)
       throw error
