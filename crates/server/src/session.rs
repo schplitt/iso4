@@ -1458,6 +1458,50 @@ mod tests {
         )
     }
 
+    /// [`open_session`] on an engine whose one-offs share `threads` core
+    /// loops, refused once `max_waiting` wait for their first turn.
+    fn open_session_on_cores(
+        threads: usize,
+        max_waiting: usize,
+    ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let engine = Arc::new(iso4_core::testing::engine_on_cores(
+            0,
+            0,
+            threads,
+            max_waiting,
+        ));
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            handle_client(runtime, engine, facts(None), Arc::default());
+            let _ = done_tx.send(());
+        });
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec()),
+        )
+        .unwrap();
+        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+        (host, done_rx)
+    }
+
+    /// A one-off that holds a core from its BridgeCall until its CPU limit.
+    const HOG: &str = "tool(); for (;;) {}";
+
+    /// Read one Result frame: (runId, ok, payload text).
+    fn read_result(host: &mut UnixStream) -> (u32, bool, String) {
+        let frame = ipc::read_rust_to_ts_frame(host).expect("a Result frame");
+        assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
+        let p = &frame.payload;
+        (
+            u32::from_be_bytes(p[0..4].try_into().unwrap()),
+            p[8] == 1,
+            String::from_utf8_lossy(p).into_owned(),
+        )
+    }
+
     /// Handshake on an open connection; returns after the Hello.
     fn open_session() -> (UnixStream, crossbeam_channel::Receiver<()>) {
         open_keyed_session(None)
@@ -1975,6 +2019,73 @@ mod tests {
         .unwrap();
         let (run_id, _exports) = read_success_result(&mut host);
         assert_eq!(run_id, 2, "the co-resident run completes normally");
+    }
+
+    #[test]
+    fn an_abort_while_queued_for_a_first_turn_ends_the_run_before_it_starts() {
+        let (mut host, _done) = open_session_on_cores(1, 1024);
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload_with_cpu(1, HOG, Some(500), 10_000),
+        )
+        .unwrap();
+        assert_eq!(read_bridge_call(&mut host).0, 1, "the hog holds the core");
+        // Its sync body would send a BridgeCall if it ran.
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(2, "export default await tool()", 10_000),
+        )
+        .unwrap();
+        let mut terminate = 2u32.to_be_bytes().to_vec();
+        terminate.push(0); // soft
+        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Terminate, &terminate)
+            .unwrap();
+
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false));
+        assert!(text.contains("ERR_CPU_TIMEOUT"), "{text}");
+        // A BridgeCall here instead fails `read_result`: the body ran.
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (2, false));
+        assert!(text.contains("ERR_ABORTED"), "{text}");
+    }
+
+    #[test]
+    fn a_oneoff_is_refused_with_err_capacity_cpu_once_too_many_wait_for_a_first_turn() {
+        let (mut host, _done) = open_session_on_cores(1, 1);
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload_with_cpu(1, HOG, Some(500), 10_000),
+        )
+        .unwrap();
+        assert_eq!(read_bridge_call(&mut host).0, 1, "the hog holds the core");
+        for run_id in [2, 3] {
+            ipc::write_ts_to_rust_frame(
+                &mut host,
+                ipc::TsToRustMessageType::Run,
+                &run_payload(run_id, "export default 7", 10_000),
+            )
+            .unwrap();
+        }
+        // Run 2 waits for the core; run 3 is past the bound.
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (3, false));
+        assert!(text.contains("ERR_CAPACITY_CPU"), "{text}");
+
+        let (run_id, ok, _) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false), "the hog ends at its CPU limit");
+        assert_eq!(read_success_result(&mut host).0, 2);
+        // Run 2 got its first turn, so its place is free again.
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(4, "export default 7", 10_000),
+        )
+        .unwrap();
+        assert_eq!(read_success_result(&mut host).0, 4);
     }
 
     #[test]
