@@ -73,6 +73,8 @@ struct State {
     turns: TurnTimes,
     /// Places held in `line` plus reserved places not yet submitted.
     waiting: usize,
+    /// Loop threads blocked waiting for work.
+    idle: usize,
     parked: HashMap<u64, Parked>,
     /// Idle warm instances' next deadlines by unit id.
     timed: HashMap<u64, (Instant, Weak<WarmUnit>)>,
@@ -246,6 +248,7 @@ impl Loops {
                 seq: 0,
                 turns: TurnTimes::default(),
                 waiting: 0,
+                idle: 0,
                 parked: HashMap::new(),
                 timed: HashMap::new(),
                 deadlines: BinaryHeap::new(),
@@ -328,6 +331,12 @@ impl Loops {
         Ok(Ticket {
             loops: Some(Arc::clone(self)),
         })
+    }
+
+    /// A loop thread waits for work that no line entry will take first.
+    pub fn core_free(&self) -> bool {
+        let st = self.lock();
+        st.idle > st.line.len()
     }
 
     /// Requeue `token` if it is parked; a run that is queued or in a turn
@@ -473,13 +482,18 @@ impl Loops {
                             if wait.is_zero() {
                                 break None;
                             }
+                            st.idle += 1;
                             self.ready
                                 .wait_timeout(st, wait)
                                 .unwrap_or_else(|p| p.into_inner())
                                 .0
                         }
-                        None => self.ready.wait(st).unwrap_or_else(|p| p.into_inner()),
+                        None => {
+                            st.idle += 1;
+                            self.ready.wait(st).unwrap_or_else(|p| p.into_inner())
+                        }
                     };
+                    st.idle -= 1;
                 }
             };
             let start = (PREDICTED_WAIT && ready.is_some()).then(Instant::now);
@@ -814,6 +828,25 @@ impl RunEventSender {
         }
         unit.wake(at);
         Ok(())
+    }
+
+    /// The instance is in a turn or waits in the line for one.
+    pub fn running_js(&self) -> bool {
+        matches!(
+            self.close.0.state.load(Ordering::SeqCst),
+            QUEUED | RUNNING | NEWS
+        )
+    }
+
+    /// Test seam: mark an unstarted instance as waiting for a turn, or not.
+    #[cfg(test)]
+    pub fn set_queued_for_test(&self, on: bool) {
+        let (from, to) = if on { (IDLE, QUEUED) } else { (QUEUED, IDLE) };
+        let _ = self
+            .close
+            .0
+            .state
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// No message waits, in the channel or taken out early.

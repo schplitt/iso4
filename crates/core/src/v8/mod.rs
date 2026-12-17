@@ -49,7 +49,7 @@ pub use runloop::{
     Output, ReleaseHook, RoutedEvent, RunEvent, RunIo,
 };
 pub(crate) use runtable::RunTableSlot;
-pub use runtable::{alloc_run_token, load_now_ms, InstanceLoad, RunTable};
+pub use runtable::{alloc_run_token, InstanceLoad, RunTable};
 #[cfg(test)]
 pub(crate) use streams::OUT_IDLE_OVERRIDE_MS;
 pub use streams::{
