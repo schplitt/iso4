@@ -1607,7 +1607,9 @@ in workerd: any free loop thread takes the next ready one-off or instance,
 locks its isolate (V8's `Locker`) and runs one turn until the run awaits.
 If work is already waiting it goes straight back on the queue; otherwise it
 parks until a host message, a timer, a deadline, an abort or a closed
-connection wakes it. Runs coming back from a wait go before new ones. A long CPU run keeps
+connection wakes it. Every waiting turn stands in one line, served by the
+arrival of what it serves: a new run at submit, a reply or abort when it
+came, a timer at its deadline. A long CPU run keeps
 its thread until it ends or hits its CPU limit; there is no time-slicing.
 The wait before a run's first turn is in none of the three clocks (§4.1).
 Every fresh run holds a place until its first turn begins: a one-off, and a
