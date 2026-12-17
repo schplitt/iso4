@@ -31,7 +31,7 @@ pub fn engine(warm_budget_bytes: u64, admission_line_bytes: u64) -> Engine {
 }
 
 /// [`engine`] whose one-offs take turns on their own `threads` loop
-/// threads, refused once `max_waiting` wait for a first turn.
+/// threads, refused once `max_waiting` wait for a first turn or the line is full.
 pub fn engine_on_cores(
     warm_budget_bytes: u64,
     admission_line_bytes: u64,

@@ -132,32 +132,31 @@ impl Drop for InstanceHandle {
     }
 }
 
-/// Put one instance of `prefix` on `loops`; `None` once every first-turn
-/// place is taken. The isolate is created on the first job's turn, so a
-/// creation failure surfaces as that call's result (warm-up still runs
-/// under its own fixed budget — the failure is reported to, not billed to,
-/// the triggering call).
+/// Put one instance of `prefix` on the loops in `place`. The isolate is
+/// created on the first job's turn, so a creation failure surfaces as that
+/// call's result (warm-up still runs under its own fixed budget — the
+/// failure is reported to, not billed to, the triggering call).
 ///
 /// `brand_key` is the spawning session's descriptor brand key; it is per
 /// sandbox (every connection of one host sends the same token), so installing
 /// the spawner's key covers every later call routed to this instance.
 pub fn spawn_instance(
-    loops: &Arc<sandbox::Loops>,
+    place: sandbox::Ticket,
     prefix: Arc<PrefixData>,
     hard_memory_mb: u32,
     brand_key: String,
-) -> Option<InstanceHandle> {
+) -> InstanceHandle {
     let load = Arc::new(sandbox::InstanceLoad::new());
     let unit_load = Arc::clone(&load);
-    let msgs = loops.reserve()?.warm(move |events| {
+    let msgs = place.warm(move |events| {
         sandbox::WarmBody::new(events, prefix, hard_memory_mb, brand_key, unit_load)
     });
-    Some(InstanceHandle {
+    InstanceHandle {
         msgs,
         last_used: Instant::now(),
         memory_bytes: 0,
         load,
-    })
+    }
 }
 
 /// What `acquire` hands the session thread.
@@ -173,9 +172,8 @@ pub enum Acquired {
     /// nothing is joinable. Fail the run with `ERR_CAPACITY_MEMORY` carrying this
     /// message; no registry state was taken.
     Refused(String),
-    /// A new instance is needed, nothing is joinable, and every first-turn
-    /// place on the core loops is taken. Fail the run with
-    /// `ERR_CAPACITY_CPU`; no registry state was taken.
+    /// A new instance is needed, nothing is joinable, and `spawn` had no
+    /// first-turn place; no registry state was taken.
     RefusedCpu,
 }
 
@@ -651,10 +649,10 @@ impl WarmRegistry {
     /// join-or-spawn from the prefix's demand EWMAs (spawn on CPU demand,
     /// ceiling at cores; routing packs onto the fullest non-saturated
     /// instance, spilling over to a spawn and then to the least-utilized).
-    /// Spawns are gated by the shedding latch, the admission line and a
-    /// first-turn place on the core loops — joins never are. `spawn` runs
-    /// under the registry lock and returns `None` when no place is free; the
-    /// isolate boots on the instance's first turn.
+    /// Spawns are gated by the shedding latch and the admission line — joins
+    /// never are. `spawn` runs under the registry lock and returns `None`
+    /// when it has no first-turn place; the isolate boots on the instance's
+    /// first turn.
     pub fn acquire(
         &self,
         prefix_id: &str,
@@ -780,8 +778,7 @@ impl WarmRegistry {
             cores: sandbox::core_count(),
         });
 
-        // Spawn when demanded, or spill over past saturated targets; with
-        // no first-turn place free, join instead: a join is never refused.
+        // Spawn when demanded, or spill over past saturated targets; else join.
         let spawned = if (wants_spawn || target.is_none()) && can_spawn {
             spawn()
         } else {
@@ -1104,12 +1101,13 @@ mod tests {
 
     /// One instance of `prefix` on the process's loops.
     fn spawn_test(prefix: Arc<PrefixData>, hard_memory_mb: u32) -> Option<InstanceHandle> {
-        spawn_instance(
-            &sandbox::core_loops().expect("core loops"),
+        let place = sandbox::core_loops().expect("core loops").reserve().ok()?;
+        Some(spawn_instance(
+            place,
             prefix,
             hard_memory_mb,
             test_brand_key(),
-        )
+        ))
     }
 
     fn bump_job() -> CallJob {
@@ -1127,6 +1125,7 @@ mod tests {
             epilogue: None,
             release: None,
             ctl_slot: None,
+            place: None,
         }
     }
 
@@ -2318,6 +2317,7 @@ mod tests {
                 otx.send(outcome).ok();
             })),
             ctl_slot,
+            place: None,
         });
         handle
             .sender()

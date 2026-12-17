@@ -16,9 +16,26 @@ use crate::v8::instance::WarmBody;
 use crate::v8::runloop::{end_error, OneoffRun, RoutedEvent, RunEvent, Step};
 use crate::v8::{CallJob, RunError};
 
-/// One-offs and new warm instances that may wait for their first turn
-/// before new ones are refused with `ERR_CAPACITY_CPU`.
+/// New calls (one-offs, new warm instances, joins) that may wait for their
+/// first turn before more are refused with `ERR_CAPACITY_CPU`.
 pub const MAX_WAITING: usize = 1024;
+
+/// New calls are refused once the line's oldest entry arrived this long
+/// ago. Build with `ISO4_FULL_AFTER_MS` set to measure another value.
+pub const FULL_AFTER: Duration = Duration::from_millis(match option_env!("ISO4_FULL_AFTER_MS") {
+    Some(ms) => match u64::from_str_radix(ms, 10) {
+        Ok(ms) => ms,
+        Err(_) => panic!("ISO4_FULL_AFTER_MS takes milliseconds"),
+    },
+    None => 50,
+});
+
+/// Built with `ISO4_FULL_PREDICTED` set: a predicted wait past `FULL_AFTER`
+/// replaces the `MAX_WAITING` count, to measure one against the other.
+const PREDICTED_WAIT: bool = option_env!("ISO4_FULL_PREDICTED").is_some();
+
+/// Turn times are summed per window; the predicted wait uses the last two.
+const TURN_WINDOW: Duration = Duration::from_secs(1);
 
 /// The least time between two returns of freed memory to the OS.
 const TRIM_EVERY: Duration = Duration::from_millis(250);
@@ -32,6 +49,8 @@ pub struct Loops {
     /// The timer thread waits here for an earlier deadline.
     timer: Condvar,
     max_waiting: usize,
+    full_after: Duration,
+    threads: usize,
     /// An isolate was disposed and the memory not yet trimmed.
     trim_pending: AtomicBool,
     /// Set under `state`: the threads return.
@@ -51,6 +70,7 @@ struct State {
     /// sequence; `true` marks an entry that holds a first-turn place.
     line: BTreeMap<(Instant, u64), (Ready, bool)>,
     seq: u64,
+    turns: TurnTimes,
     /// Places held in `line` plus reserved places not yet submitted.
     waiting: usize,
     parked: HashMap<u64, Parked>,
@@ -71,6 +91,39 @@ impl State {
     fn push(&mut self, at: Instant, ready: Ready, held: bool) {
         self.seq += 1;
         self.line.insert((at, self.seq), (ready, held));
+    }
+}
+
+/// Turn times of the current and the previous window.
+#[derive(Default)]
+struct TurnTimes {
+    since: Option<Instant>,
+    now: (Duration, u32),
+    last: (Duration, u32),
+}
+
+impl TurnTimes {
+    fn add(&mut self, turn: Duration, at: Instant) {
+        let since = *self.since.get_or_insert(at);
+        let gone = at.saturating_duration_since(since);
+        if gone >= TURN_WINDOW {
+            self.last = if gone < 2 * TURN_WINDOW {
+                self.now
+            } else {
+                (Duration::ZERO, 0)
+            };
+            self.now = (Duration::ZERO, 0);
+            self.since = Some(at);
+        }
+        self.now = (self.now.0 + turn, self.now.1 + 1);
+    }
+
+    fn mean(&self) -> Duration {
+        let n = self.now.1 + self.last.1;
+        if n == 0 {
+            return Duration::ZERO;
+        }
+        (self.now.0 + self.last.0) / n
     }
 }
 
@@ -162,6 +215,20 @@ impl Loops {
     /// (x86_64 PKU) from its creator. Refused on a thread without them. On a
     /// failed spawn, threads already started return.
     pub fn start(threads: usize, max_waiting: usize) -> Result<Arc<Self>, String> {
+        // Unit tests contend for the machine's cores: only the age test refuses by age.
+        let full_after = if cfg!(test) {
+            Duration::MAX
+        } else {
+            FULL_AFTER
+        };
+        Self::start_with(threads, max_waiting, full_after)
+    }
+
+    fn start_with(
+        threads: usize,
+        max_waiting: usize,
+        full_after: Duration,
+    ) -> Result<Arc<Self>, String> {
         let v8_rights = V8_PKRU.load(Ordering::Relaxed);
         if let Some(here) = pkru().filter(|_| v8_rights != u32::MAX) {
             // An access-disable bit here that V8's thread does not have.
@@ -177,6 +244,7 @@ impl Loops {
             state: Mutex::new(State {
                 line: BTreeMap::new(),
                 seq: 0,
+                turns: TurnTimes::default(),
                 waiting: 0,
                 parked: HashMap::new(),
                 timed: HashMap::new(),
@@ -185,6 +253,8 @@ impl Loops {
             ready: Condvar::new(),
             timer: Condvar::new(),
             max_waiting,
+            full_after,
+            threads: threads.max(1),
             trim_pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             #[cfg(test)]
@@ -224,15 +294,38 @@ impl Loops {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Count one more run waiting for its first turn; `None` once
-    /// `max_waiting` wait.
-    pub fn reserve(self: &Arc<Self>) -> Option<Ticket> {
+    /// Count one more new call waiting for its first turn. `Err` says why
+    /// the cores are full: the line's head waited past `FULL_AFTER`, or
+    /// `max_waiting` new calls wait.
+    pub fn reserve(self: &Arc<Self>) -> Result<Ticket, String> {
         let mut st = self.lock();
-        if st.waiting >= self.max_waiting {
-            return None;
+        let limit = FULL_AFTER.as_millis();
+        if let Some(((oldest, _), _)) = st.line.first_key_value() {
+            if oldest.elapsed() > self.full_after {
+                return Err(format!(
+                    "the oldest waiting turn has waited over {limit}ms for a CPU; nothing \
+                     ran, retry when load falls"
+                ));
+            }
+        }
+        if PREDICTED_WAIT {
+            let waiting = u32::try_from(st.line.len()).unwrap_or(u32::MAX);
+            let wait = st.turns.mean() * waiting / self.threads as u32;
+            if wait > FULL_AFTER {
+                return Err(format!(
+                    "a new run would wait about {}ms for a CPU, over {limit}ms; nothing \
+                     ran, retry when load falls",
+                    wait.as_millis()
+                ));
+            }
+        } else if st.waiting >= self.max_waiting {
+            return Err(format!(
+                "{} new runs already wait for a CPU; nothing ran, retry when load falls",
+                self.max_waiting
+            ));
         }
         st.waiting += 1;
-        Some(Ticket {
+        Ok(Ticket {
             loops: Some(Arc::clone(self)),
         })
     }
@@ -356,9 +449,13 @@ impl Loops {
     }
 
     fn serve(self: Arc<Self>) {
+        let mut turn: Option<(Instant, Instant)> = None;
         loop {
             let ready = {
                 let mut st = self.lock();
+                if let Some((start, end)) = turn.take() {
+                    st.turns.add(end - start, end);
+                }
                 loop {
                     if self.stop.load(Ordering::SeqCst) {
                         return;
@@ -385,6 +482,7 @@ impl Loops {
                     };
                 }
             };
+            let start = (PREDICTED_WAIT && ready.is_some()).then(Instant::now);
             match ready {
                 Some(Ready::Oneoff(mut run)) => match run.turn() {
                     Step::Park(at) => self.park(run, at),
@@ -393,6 +491,7 @@ impl Loops {
                 Some(Ready::Warm(unit)) => self.warm_turn(unit),
                 None => {}
             }
+            turn = start.map(|start| (start, Instant::now()));
             self.trim_if_due();
         }
     }
@@ -741,11 +840,20 @@ impl WarmEvents {
         self.head.borrow().is_empty()
     }
 
+    /// The next message; a job taken frees its first-turn place.
     pub(super) fn try_recv(&self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
-        match self.head.borrow_mut().pop_front() {
+        let mut routed = match self.head.borrow_mut().pop_front() {
             Some(routed) => Ok(routed),
             None => self.rx.try_recv(),
+        };
+        if let Ok(RoutedEvent {
+            event: RunEvent::Job(job),
+            ..
+        }) = &mut routed
+        {
+            job.place = None;
         }
+        routed
     }
 
     /// When the next message arrived; `None` when none waits.
@@ -981,7 +1089,21 @@ mod tests {
         limits: Limits,
         io: RunIo,
     ) -> crossbeam_channel::Receiver<Ended> {
-        let ticket = loops.reserve().expect("room for one more run");
+        submit_in(
+            loops.reserve().expect("room for one more run"),
+            code,
+            limits,
+            io,
+        )
+    }
+
+    /// Queue `code` in a place taken earlier.
+    fn submit_in(
+        ticket: Ticket,
+        code: &str,
+        limits: Limits,
+        io: RunIo,
+    ) -> crossbeam_channel::Receiver<Ended> {
         let globals = match io {
             RunIo::None => Vec::new(),
             _ => vec![HostGlobalDef::bridge("myTool")],
@@ -1316,13 +1438,13 @@ mod tests {
         let loops = loops(1, 1);
         let hog = start_hog(&loops, 400);
         let (queued, host) = submit_io(&loops, "export default 1", limits(5_000));
-        assert!(loops.reserve().is_none(), "the queued run holds the place");
+        assert!(loops.reserve().is_err(), "the queued run holds the place");
         host.send(Inbound::Terminate {
             mode: TerminateMode::Hard,
         });
         let (result, _, at) = queued.recv_timeout(WAIT).unwrap();
         assert!(matches!(result.unwrap_err().error, RunError::Aborted));
-        let freed = loops.reserve().is_some();
+        let freed = loops.reserve().is_ok();
         let hog_end = expect_cpu_kill(&hog);
         assert!(at < hog_end, "the abort waited for a core");
         assert!(freed, "the place was not freed");
@@ -1335,7 +1457,7 @@ mod tests {
         let first = submit(&loops, "export default 1", limits(5_000), RunIo::None);
         let second = submit(&loops, "export default 2", limits(5_000), RunIo::None);
         assert!(
-            loops.reserve().is_none(),
+            loops.reserve().is_err(),
             "a third waiting run must be refused"
         );
         expect_cpu_kill(&hog);
@@ -1343,7 +1465,21 @@ mod tests {
         ok(second.recv_timeout(WAIT).unwrap());
         let ticket = loops.reserve().expect("room again once the runs started");
         drop(ticket);
-        assert!(loops.reserve().is_some());
+        assert!(loops.reserve().is_ok());
+    }
+
+    #[test]
+    fn new_calls_are_refused_once_the_oldest_waiting_turn_waited_past_full_after() {
+        init_platform();
+        let loops = Loops::start_with(1, MAX_WAITING, FULL_AFTER).expect("start core loops");
+        let hog = start_hog(&loops, 400);
+        let queued = submit(&loops, "export default 1", limits(5_000), RunIo::None);
+        std::thread::sleep(FULL_AFTER + Duration::from_millis(20));
+        let refusal = loops.reserve().err().expect("the line is full");
+        assert!(refusal.contains("oldest waiting turn"), "{refusal}");
+        expect_cpu_kill(&hog);
+        ok(queued.recv_timeout(WAIT).unwrap());
+        assert!(loops.reserve().is_ok(), "an empty line takes new calls");
     }
 
     #[test]
@@ -1405,9 +1541,9 @@ mod tests {
     fn a_dropped_ticket_frees_its_place() {
         let loops = loops(1, 1);
         let ticket = loops.reserve().expect("room");
-        assert!(loops.reserve().is_none());
+        assert!(loops.reserve().is_err());
         drop(ticket);
-        assert!(loops.reserve().is_some());
+        assert!(loops.reserve().is_ok());
     }
 
     #[test]
@@ -1567,11 +1703,57 @@ mod tests {
         });
         let key =
             crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
-        spawn_instance(loops, prefix, hard_memory_mb, key).expect("a first-turn place")
+        let place = loops.reserve().expect("a first-turn place");
+        spawn_instance(place, prefix, hard_memory_mb, key)
     }
 
     /// The outcome, the loop thread that concluded the run, and when.
     type WarmEnded = (CallOutcome, String, Instant);
+
+    #[test]
+    fn a_join_holds_a_first_turn_place_until_its_instance_takes_the_job() {
+        let loops = loops(1, 1);
+        let handle = spawn_warm(&loops, "export function one() { return 1 }".to_string(), 0);
+        let job = |place| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let job = CallJob {
+                token: crate::v8::alloc_run_token(),
+                limits: limits(5_000),
+                globals: Vec::new(),
+                io: RunIo::None,
+                observer: Arc::new(NoopObserver),
+                call_id_counter: Arc::new(AtomicU32::new(0)),
+                call: CallSpec {
+                    export_path: "one".to_string(),
+                    args_blob: crate::testval::to_blob(&WireValue::Array(Vec::new())),
+                },
+                epilogue: None,
+                release: Some(Box::new(move |outcome: CallOutcome| {
+                    tx.send(outcome.result.is_ok()).ok();
+                })),
+                ctl_slot: None,
+                place,
+            };
+            let token = job.token;
+            handle
+                .sender()
+                .send(RoutedEvent::new(token, RunEvent::Job(Box::new(job))))
+                .expect("the instance takes the job");
+            rx
+        };
+        assert!(
+            job(None).recv_timeout(WAIT).unwrap(),
+            "the first call boots it"
+        );
+
+        let hog = start_hog(&loops, 300);
+        let joined = job(Some(loops.reserve().expect("a free place")));
+        assert_eq!(loops.lock().waiting, 1, "the waiting join holds the place");
+        assert!(loops.reserve().is_err(), "the join fills the count");
+        expect_cpu_kill(&hog);
+        assert!(joined.recv_timeout(WAIT).unwrap());
+        assert_eq!(loops.lock().waiting, 0, "the started join freed its place");
+    }
 
     /// Send a job calling `export(args)` as `run_id`, its `tool` calls going
     /// out on `link`. Returns the run's token and its end.
@@ -1607,6 +1789,7 @@ mod tests {
                 tx.send((outcome, thread, Instant::now())).ok();
             })),
             ctl_slot: None,
+            place: None,
         };
         handle
             .sender()
@@ -1746,11 +1929,13 @@ mod tests {
         let loops = loops(1, MAX_WAITING);
         let (link, _host) = channel_link();
         let handle = spawn_warm(&loops, "export function one() { return 1; }".to_string(), 0);
+        // Taken before the backlog makes the line full.
+        let place = loops.reserve().expect("a free place");
         // Long enough to cover queueing 300 jobs on a slow runner.
         let hog = start_hog(&loops, 2_000);
         let call = |run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1;
         let mut jobs: Vec<_> = (1..=150u32).map(call).collect();
-        let oneoff = submit(&loops, "export default 7", limits(5_000), RunIo::None);
+        let oneoff = submit_in(place, "export default 7", limits(5_000), RunIo::None);
         jobs.extend((151..=300u32).map(call));
         expect_cpu_kill(&hog);
         let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
@@ -2061,11 +2246,13 @@ mod tests {
         let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
         let (link, host) = channel_link();
         let (token, call_id, waiting) = wait_on_tool(&handle, &link, &host);
+        // Taken before the backlog makes the line full.
+        let place = loops.reserve().expect("a free place");
         // Long enough to cover queueing 300 jobs on a slow runner.
         let hog = start_hog(&loops, 2_000);
         let call = |run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1;
         let mut jobs: Vec<_> = (2..=151u32).map(call).collect();
-        let oneoff = submit(&loops, "export default 7", limits(5_000), RunIo::None);
+        let oneoff = submit_in(place, "export default 7", limits(5_000), RunIo::None);
         jobs.extend((152..=301u32).map(call));
         reply(&handle, token, call_id);
         expect_cpu_kill(&hog);

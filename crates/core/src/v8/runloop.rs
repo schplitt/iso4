@@ -22,7 +22,7 @@ use crate::v8::bridge::{
     serialize_call_result, BridgeCallLog, BridgeStubSpec, PendingResolver, PendingResolvers,
     StubSlots, BRIDGE_DISPATCH_GLOBAL,
 };
-use crate::v8::cores::OneoffReceiver;
+use crate::v8::cores::{OneoffReceiver, Ticket};
 use crate::v8::exceptions::{
     error_message_from_value, error_name_from_value, exception_fields, exception_message,
     exception_name, exception_stack, runtime_error_from_value, syntax_error,
@@ -327,8 +327,9 @@ pub(super) fn run_module(
         Ok(loops) => loops,
         Err(e) => return (Err(queued_failure(RunError::Internal(e))), 0),
     };
-    let Some(ticket) = loops.reserve() else {
-        return (Err(queued_failure(RunError::CapacityCpu)), 0);
+    let ticket = match loops.reserve() {
+        Ok(ticket) => ticket,
+        Err(full) => return (Err(queued_failure(RunError::CapacityCpu(full))), 0),
     };
     ticket.submit(run);
     done_rx.recv().expect("the core loops finish every run")
@@ -2931,6 +2932,8 @@ pub struct CallJob {
     /// Filled with the instance guard's cross-thread face once the isolate
     /// exists, so the run's handle can terminate it mid-turn.
     pub ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
+    /// A join's first-turn place, freed when its instance takes the job.
+    pub place: Option<Ticket>,
 }
 
 /// The release hook a [`CallJob`] can carry: runs on the instance's loop thread

@@ -6,8 +6,7 @@ use std::borrow::Cow;
 use crate::types;
 use crate::types::{BridgeErrorPayload, ResetCause, ResetInfo, RunErrorPayload};
 use crate::v8::{
-    elapsed_ms, LogBuffers, ReasonCell, TerminationReason, MAX_WAITING, WARMUP_CPU_MS,
-    WARMUP_WALL_MS,
+    elapsed_ms, LogBuffers, ReasonCell, TerminationReason, WARMUP_CPU_MS, WARMUP_WALL_MS,
 };
 
 /// Ceiling on each piece of error text (message, stack): `max_export_bytes`
@@ -137,9 +136,10 @@ pub enum RunError {
     /// The message carries the measured numbers. Failed cleanly, never
     /// queued — the caller may retry when load falls.
     Capacity(String),
-    /// The run needed a new isolate and `MAX_WAITING` runs already wait for
-    /// their first turn on a core. Nothing ran; the caller may retry later.
-    CapacityCpu,
+    /// The cores are full: the oldest waiting turn waited past `FULL_AFTER`,
+    /// or `MAX_WAITING` new calls wait for a first turn. The message says
+    /// which. Nothing ran; the caller may retry elsewhere or later.
+    CapacityCpu(String),
     /// A requested host → sandbox call's export path does not resolve against
     /// the module's exports, or resolves to something that is not callable
     ///. The message says which, and names the path.
@@ -201,7 +201,7 @@ impl RunError {
             RunError::InstanceReset { .. } => "ERR_INSTANCE_RESET",
             RunError::WarmupLimit => "ERR_WARMUP_LIMIT",
             RunError::Capacity(_) => "ERR_CAPACITY_MEMORY",
-            RunError::CapacityCpu => "ERR_CAPACITY_CPU",
+            RunError::CapacityCpu(_) => "ERR_CAPACITY_CPU",
             RunError::Internal(_) => "ERR_INTERNAL",
         }
     }
@@ -233,6 +233,7 @@ impl RunError {
             | RunError::PrefixBridgeCall(msg)
             | RunError::CallTargetNotFound(msg)
             | RunError::Capacity(msg)
+            | RunError::CapacityCpu(msg)
             | RunError::Internal(msg) => msg.clone(),
             RunError::RuntimeError(inner) => inner.message.clone(),
             RunError::HostBridge(err) => err.message.clone(),
@@ -263,9 +264,6 @@ impl RunError {
                     ResetCause::Internal => "internal failure",
                     ResetCause::Unsupported => "unsupported operation",
                 },
-            ),
-            RunError::CapacityCpu => format!(
-                "{MAX_WAITING} runs already wait for a CPU; nothing ran, retry when load falls"
             ),
             RunError::WarmupLimit => format!(
                 "prefix evaluation exceeded its fixed warm-up budget ({}ms wall / \

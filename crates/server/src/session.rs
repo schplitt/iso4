@@ -1459,7 +1459,7 @@ mod tests {
     }
 
     /// [`open_session`] on an engine whose one-offs share `threads` core
-    /// loops, refused once `max_waiting` wait for their first turn.
+    /// loops, refused once `max_waiting` wait for their first turn or the line is full.
     fn open_session_on_cores(
         threads: usize,
         max_waiting: usize,
