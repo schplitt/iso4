@@ -464,11 +464,10 @@ await search('dogs')`,
   })
 
   test('runs that join a broken prefix while it cold-starts all settle with the prefix error', async () => {
-    // With more slots than cores, later runs join the cold-starting
-    // instance instead of spawning their own; a failed warm-up has to
-    // answer every one of them, or they hang and leak their slots. A run
+    // Later runs join the cold-starting instance instead of spawning their
+    // own; a failed warm-up has to answer every one of them, or they hang. A run
     // that arrives after the mark is refused instead; none hangs.
-    await using many = await createRuntime({ maxConcurrentRuns: 64 })
+    await using many = await createRuntime()
     await using prefix = await many.prepare({ id: crypto.randomUUID(), code: 'throw new Error("broken prefix")' })
     const results = await Promise.allSettled(
       Array.from({ length: 48 }, () => prefix.call({ export: 'default' })),
@@ -1698,7 +1697,7 @@ describe('resource limits', () => {
   test('memory limit is enforced — TypedArray', async () => {
     // The heap cap is per-Runtime (uniform across isolates, set at
     // createSandbox) — a dedicated small-cap sandbox exercises it.
-    const small = await createRuntime({ maxConcurrentRuns: 1, memoryMb: 32 })
+    const small = await createRuntime({ memoryMb: 32 })
     try {
       const result = await small.run({
         code: `
@@ -1716,14 +1715,14 @@ describe('resource limits', () => {
     }
   }, 15_000)
 
-  test('an error too large to send does not retire the pool slot', async () => {
+  test('an error too large to send does not retire the connection', async () => {
     // maxExportBytes bounds the success path; nothing bounded a thrown error's
     // message and stack, which are copied verbatim out of the isolate. This
     // built a Result frame of ~140 MB, past the 64 MiB frame ceiling, so the
     // runtime could not write it, treated that as fatal, and closed the socket
-    // with no frame at all. The host recycled the dead connection, so at
-    // maxConcurrentRuns: 1 the sandbox was finished — one line of guest code.
-    const small = await createRuntime({ maxConcurrentRuns: 1 })
+    // with no frame at all. The host recycled the dead connection, so the
+    // sandbox was finished — one line of guest code.
+    const small = await createRuntime()
     try {
       const result = await small.run({
         code: `throw new Error('A'.repeat(70e6))`,
@@ -1745,7 +1744,7 @@ describe('resource limits', () => {
   }, 30_000)
 
   test('a 500 MB thrown message or console line is capped and the child survives', async () => {
-    const small = await createRuntime({ maxConcurrentRuns: 1 })
+    const small = await createRuntime()
     try {
       const thrown = await small.run({ code: `throw new Error('a'.repeat(500 * 1024 * 1024))` })
       expect(thrown.ok).toBe(false)
@@ -1767,7 +1766,7 @@ describe('resource limits', () => {
   }, 30_000)
 
   test('memory limit is enforced — logs emitted before OOM are preserved', async () => {
-    const small = await createRuntime({ maxConcurrentRuns: 1, memoryMb: 32 })
+    const small = await createRuntime({ memoryMb: 32 })
     try {
       const result = await small.run({
         code: `
@@ -2160,7 +2159,7 @@ describe('AbortSignal cancellation', () => {
 
   test('in-flight abort leaves the pool healthy for subsequent runs', async () => {
     // Abort a mid-flight run (torn-down connection), then confirm the pool
-    // replaced the slot and later runs still succeed.
+    // replaced the connection and later runs still succeed.
     const controller = new AbortController()
     setTimeout(() => controller.abort(), 50)
     const aborted = await runtime.run({
@@ -2180,8 +2179,8 @@ describe('AbortSignal cancellation', () => {
     })
     expect(aborted.ok).toBe(false)
 
-    // Run enough follow-up work to exercise every pool slot, including the
-    // freshly reconnected one.
+    // Run enough follow-up work to exercise the pool, including the
+    // freshly reconnected connection.
     const results = await Promise.all(
       Array.from({ length: 8 }, (_, i) =>
         runtime.run({ code: `export default ${i}` })),
@@ -2193,13 +2192,13 @@ describe('AbortSignal cancellation', () => {
     }
   }, 15_000)
 
-  test('single-slot pool: a run after an in-flight abort still works (connection is replaced)', async () => {
-    // maxConcurrentRuns: 1 admits one run at a time, so both runs draw on the
-    // same connection registry. If the connection the abort tore down were
+  test('a run after an in-flight abort still works (connection is replaced)', async () => {
+    // Both runs draw on the same connection registry, one after the other.
+    // If the connection the abort tore down were
     // handed back, the second run would fail on a dead socket. Success here
     // proves the broken connection was dropped and a fresh one opened in its
     // place.
-    const solo = await createRuntime({ maxConcurrentRuns: 1 })
+    const solo = await createRuntime()
     try {
       const controller = new AbortController()
       setTimeout(() => controller.abort(), 50)
@@ -2222,7 +2221,7 @@ describe('AbortSignal cancellation', () => {
       if (!aborted.ok)
         expect(aborted.error.code).toBe('ERR_ABORTED')
 
-      // The only slot must have been reconnected — otherwise this hangs until
+      // The connection must have been replaced — otherwise this hangs until
       // the test times out.
       const result = await solo.run({ code: 'export default 42' })
       expect(result.ok).toBe(true)
@@ -3140,8 +3139,8 @@ describe('ERR_UNDECLARED_BINDING', () => {
     await prefix.dispose()
   })
 
-  test('refused rebinds release the slot and keep the warm instance reusable', async () => {
-    const solo = await createRuntime({ maxConcurrentRuns: 1 })
+  test('refused rebinds keep the sandbox and the warm instance reusable', async () => {
+    const solo = await createRuntime()
     try {
       const prefix = await solo.prepare({
         id: crypto.randomUUID(),
@@ -3338,8 +3337,8 @@ describe('native timers', () => {
     })
   })
 
-  test('a rejected setup error releases its run slot', async () => {
-    const solo = await createRuntime({ maxConcurrentRuns: 1 })
+  test('a rejected setup error leaves no run behind', async () => {
+    const solo = await createRuntime()
     try {
       for (let i = 0; i < 3; i++) {
         await expect(solo.run({ code: 'export default 1', globals: { console: async () => 1 } }))
@@ -3498,7 +3497,7 @@ describe('native timers', () => {
       expect(a.value).toBe('early')
 
       // Run B lands while A's grace timer is pending — the instance loop
-      // serves both (slot freed at Result since #127).
+      // serves both.
       const b = await prefix.call({ export: 'b' })
       expect(b.ok).toBe(true)
       if (!b.ok)
@@ -4917,7 +4916,7 @@ describe('waitUntil', () => {
     expect(report.error).toEqual({ name: 'TypeError', message: 'flush failed' })
   })
 
-  test('unresolvable background work truncates at the grace budget; the slot recovers', async () => {
+  test('unresolvable background work truncates at the grace budget; the sandbox recovers', async () => {
     const result = await runtime.run({
       code: `
         waitUntil(new Promise(() => {}))

@@ -80,8 +80,8 @@ is disposed. Other code or other memory limits under a held id throw
 `ERR_PREFIX_ID_TAKEN`.
 
 `prefix.dispose()` ends the calls of that handle only. Calls not sent to
-the runtime yet reject with `ERR_PREFIX_DISPOSED`: one queued for a slot or
-a connection at once, one still serializing its arguments once they have
+the runtime yet reject with `ERR_PREFIX_DISPOSED`: one waiting for a
+connection, one still serializing its arguments once they have
 been read. Calls already running finish, or, with `mode: 'abort'`, are
 hard-aborted as if their `hardAbortSignal` fired and resolve with
 `status: 'aborted'` (`reason` is the `ERR_PREFIX_DISPOSED` error); the
@@ -299,8 +299,8 @@ The runtime watches its own process RSS. At or above `memoryBudgetMb` it
 evicts idle instances (largest heap × longest idle first) and stops adding new
 warm ones until RSS falls back to 80 % of the mark. Meanwhile a prefix run with
 no warm instance executes on a cold one-off isolate, and one that would join a
-warm instance already serving runs fails with `ERR_CAPACITY_MEMORY`. `maxConcurrentRuns` caps concurrent runs; this caps
-memory.
+warm instance already serving runs fails with `ERR_CAPACITY_MEMORY`. The
+runtime's CPU admission bounds concurrent runs; this bounds memory.
 The default is derived from the memory available to the process
 (container-aware), so most hosts never set it: 80 % of the container limit
 minus `hostReserveMb`, the memory this host process uses (Node itself is not
@@ -317,35 +317,25 @@ isolate draws from, so the process's measured RSS the line compares against
 does not move for seconds either way. Instead the budget mark sheds idle warmth
 gradually while the line holds, and V8 returns what it no longer needs to the
 operating system on its own. If refusals are routine rather than occasional,
-the container is genuinely too small for `maxConcurrentRuns × memoryMb` —
-`createSandbox` warns at startup when those two contradict each other.
+the container is genuinely too small for the runs you send it.
 
-`sandbox.stats()` reports the live picture — active runs, queue depth, warm and
+`sandbox.stats()` reports the live picture — active runs, warm and
 idle instance counts, summed idle memory, `budgetBytes` / `rssBytes`, whether the
 runtime is currently `underPressure`, and per-prefix counts. It answers on a
-dedicated connection, so it works even when every run slot is busy.
+dedicated connection, so it works even when every run connection is busy.
 
 ## Concurrency, and why shedding is yours
 
-How many runs execute at once is the runtime's decision, not a constant. It
-derives the number from the shape of the runs it is serving —
-`5 × cores × wall^0.7 ÷ cpu^1.2` over the uncontended minimum wall and CPU
-time of each prefix, recomputed after completions 1, 2, 4, 8 and 16, then
-every 32 — so a prefix that waits 200 ms on an upstream call is granted
-thousands of slots while one that burns a core for 3 ms is granted a
-handful. Callers beyond the current number queue FIFO, `stats()` reports it
-as `slotLimit`, and a run that had to wait carries `queueWaitMs` on its
-result.
+The sandbox does not cap how many runs you start: every call goes straight
+to the runtime. The runtime keeps one line of waiting turns in arrival order
+and refuses a new run it cannot take — `ERR_CAPACITY_CPU` once the oldest
+waiting turn has waited over 50 ms or 1,024 new runs already wait,
+`ERR_CAPACITY_MEMORY` when memory is the limit. Nothing ran on a refused run,
+so retrying later, or on another process, is safe. Runs already admitted keep
+going.
 
-```ts
-const sandbox = await createSandbox({
-  maxConcurrentRuns: 64, // pins the number — derivation is off entirely
-  maxQueuedRuns: 10_000, // waiters behind it; past this, ERR_QUEUE_FULL
-})
-```
-
-That number is about the sandbox, not about your process. For wait-heavy
-work it grows into the thousands, and every one of those runs is also
+Those refusals are about the sandbox, not about your process. For wait-heavy
+work the runtime takes thousands of runs at once, and every one of them is also
 promises, frames and host handlers on **your** Node event loop — the same
 loop serving your own requests. Measured on an 8-core pod against runs that
 wait 250 ms on a host call: ~8k concurrent runs sustain ~28k runs/s at ~43 ms
@@ -353,13 +343,9 @@ event-loop delay, while ~12k push that delay to ~286 ms and throughput _down_
 to ~22k/s. Zero errors at either level — nothing fails, the process just gets
 slow, your own request handling included.
 
-Neither side refuses on that. The runtime grants without enforcing and never
-looks at your event loop, so the ceiling is yours to impose: keep your own
-in-flight bound upstream of `call()` and reject or defer past it —
-`perf_hooks.monitorEventLoopDelay()` is the signal to set it by — or pin
-`maxConcurrentRuns` to a number you have measured this host at. A pin is a
-fixed number, not a cap on the derived one: it opts out of derivation for
-every workload the sandbox serves.
+The runtime never looks at your event loop, so that ceiling is yours to
+impose: keep your own in-flight bound upstream of `call()` and reject or defer
+past it — `perf_hooks.monitorEventLoopDelay()` is the signal to set it by.
 
 ## Async context (`AsyncLocalStorage`)
 
@@ -440,14 +426,14 @@ const result = await prefix.call({
 })
 ```
 
-Measured on a warm prefix over an 8-slot pool with ~750 B analytics events
+Measured on a warm prefix with 8 calls in flight and ~750 B analytics events
 (`bench/warm.bench.ts`, "batched calls"): ~98k events/sec one at a time,
 ~319k at 8 per call, ~365k at 32. That is 3.6× at the peak, and most of it
 is already there at 8.
 
-Two things bound it. One call runs on one slot, so a single batch of 128
-comes out _slower_ than four batches of 32 running in parallel — size
-batches so several are in flight across the pool. And a batch shares one
+Two things bound it. One call is one run on one core, so a single batch of
+128 comes out _slower_ than four batches of 32 running in parallel — size
+batches so several are in flight at once. And a batch shares one
 run's limits: `cpuTimeMs`, `wallTimeMs` and `memoryMb` cover the whole
 array, so an oversized batch turns a per-event cost into a per-run timeout.
 
@@ -565,13 +551,10 @@ Thrown errors keep their identity across the bridge, in both directions:
 ## Architecture
 
 V8 runs in a separate Rust subprocess communicating over a Unix domain socket.
-A slot pool admits as many runs at once as the runtime currently grants (the
-rest queue FIFO — an `AbortSignal`, e.g. `AbortSignal.timeout()`, bounds the
-wait);
-connections to the subprocess open on demand and are reused, and `stats()`
-reports the live count as `openConnections`. Five concurrent
-`prefix.call()` calls each get their own run slot and execute in
-parallel.
+The host holds no gate and no queue: the runtime admits runs itself and
+refuses what it cannot take. Connections to the subprocess open on demand and
+are reused, and `stats()` reports the live count as `openConnections`. Five
+concurrent `prefix.call()` calls execute in parallel.
 
 ## License
 

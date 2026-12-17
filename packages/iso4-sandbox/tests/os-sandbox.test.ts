@@ -52,7 +52,7 @@ async function localTime(env: Record<string, string | undefined>): Promise<unkno
     }
   }
   apply(env)
-  const sandbox = await createSandbox({ maxConcurrentRuns: 1 }).finally(() => apply(previous))
+  const sandbox = await createSandbox().finally(() => apply(previous))
   try {
     const result = await sandbox.run({
       code: `export default [

@@ -28,7 +28,7 @@ describe('stress smoke: execution model under concurrent load', () => {
     // Concurrent precompiles on separate pool connections were exactly what
     // segfaulted the child under V8 14.7. prepare() no longer creates
     // snapshots; this pins that it stays safe to call concurrently.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 4 })
+    await using sandbox = await createSandbox()
     for (let round = 0; round < 3; round++) {
       const prefixes = await Promise.all(
         Array.from({ length: 8 }, (_, i) =>
@@ -46,14 +46,9 @@ describe('stress smoke: execution model under concurrent load', () => {
   })
 
   test('taint/evict under concurrent load: blown calls fail with their code, co-residents reset cleanly', async () => {
-    // Interleave limit-blowing calls with healthy ones on one prefix across
-    // two slots. Every blown call must fail with its limit code. A healthy
-    // call either succeeds or — since #77 lets runs JOIN a busy instance —
-    // was co-resident with a culprit when the guard fired mid-JS and fails
-    // as the #81-ruled innocent victim: ERR_INSTANCE_RESET carrying the
-    // cause and the culprit's run id, never a hang or a wrong value.
-    // Afterwards the prefix must still serve a clean call.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 2 })
+    // Any call co-resident with a culprit when the guard fires may fail as an
+    // innocent victim (ERR_INSTANCE_RESET), a spin waiting behind another spin too.
+    await using sandbox = await createSandbox()
     await using prefix = await sandbox.prepare({
       id: crypto.randomUUID(),
       code: `${COUNTER}\nexport function spin() { for (;;) {} }`,
@@ -69,23 +64,25 @@ describe('stress smoke: execution model under concurrent load', () => {
           : prefix.call({ export: 'bump' })),
     )
 
+    let limitFailures = 0
     for (const [i, result] of mixed.entries()) {
-      if (i % 3 === 0) {
+      if (i % 3 === 0)
         expect(result.ok).toBe(false)
-        if (result.ok)
-          continue
-        expect(['ERR_CPU_TIMEOUT', 'ERR_WALL_TIMEOUT']).toContain(
-          result.error.code,
-        )
-      } else if (!result.ok) {
-        expect(result.status).toBe('failed')
-        if (result.status !== 'failed')
-          continue
-        expect(result.error.code).toBe('ERR_INSTANCE_RESET')
-        expect(result.error.resetCause).toBe('cpu')
-        expect(result.error.culpritRunId).toBeTypeOf('number')
+      if (result.ok)
+        continue
+      expect(result.status).toBe('failed')
+      if (result.status !== 'failed')
+        continue
+      if (i % 3 === 0 && result.error.code !== 'ERR_INSTANCE_RESET') {
+        expect(['ERR_CPU_TIMEOUT', 'ERR_WALL_TIMEOUT']).toContain(result.error.code)
+        limitFailures++
+        continue
       }
+      expect(result.error.code).toBe('ERR_INSTANCE_RESET')
+      expect(result.error.resetCause).toBe('cpu')
+      expect(result.error.culpritRunId).toBeTypeOf('number')
     }
+    expect(limitFailures).toBeGreaterThan(0)
 
     const after = await prefix.call({ export: 'bump' })
     expect(after.ok).toBe(true)
@@ -97,7 +94,7 @@ describe('stress smoke: execution model under concurrent load', () => {
     // and eviction race constantly. Calls must still all succeed, and state
     // must never leak between the cold instances (contract: correctness
     // never depends on warmth).
-    await using pressured = await createSandbox({ maxConcurrentRuns: 2, memoryBudgetMb: 8 })
+    await using pressured = await createSandbox({ memoryBudgetMb: 8 })
     const prefixes = await Promise.all(
       Array.from({ length: 3 }, () => pressured.prepare({ id: crypto.randomUUID(), code: COUNTER })),
     )
@@ -124,26 +121,30 @@ describe('stress smoke: execution model under concurrent load', () => {
     }
   })
 
-  test('queue saturation: 32 concurrent calls on one slot all complete', async () => {
-    // Saturation queues FIFO with no knobs; the guard is that a deep
-    // queue drains completely — no starvation, no dropped calls — and that
-    // stats() keeps answering from its control connection mid-saturation.
-    await using single = await createSandbox({ maxConcurrentRuns: 1 })
-    await using prefix = await single.prepare({ id: crypto.randomUUID(), code: COUNTER })
+  test('saturation: 32 concurrent calls on one prefix all complete', async () => {
+    // The engine's line drains completely — no starvation, no dropped calls —
+    // and stats() keeps answering from its control connection mid-saturation.
+    await using sandbox = await createSandbox()
+    await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
 
     const flood = Promise.all(
       Array.from({ length: 32 }, () => prefix.call({ export: 'bump' })),
     )
-    const stats = await single.stats()
-    expect(stats.queueDepth).toBeGreaterThanOrEqual(0)
+    const stats = await sandbox.stats()
+    expect(stats.activeRuns).toBeGreaterThanOrEqual(0)
 
     const results = await flood
     expect(results.every((result) => result.ok)).toBe(true)
-    // One slot, one warm instance: strictly serial execution, so the
-    // counter must count every call exactly once.
-    const values = results
-      .map((result) => (result.ok ? result.value : -1))
-      .sort((a, b) => a - b)
-    expect(values).toEqual(Array.from({ length: 32 }, (_, i) => i + 1))
+    // Each instance counts its own calls 1, 2, 3, …: every call is counted
+    // exactly once, so value v occurs no more often than value v - 1.
+    const counts = new Map<number, number>()
+    for (const result of results) {
+      if (result.ok)
+        counts.set(result.value as number, (counts.get(result.value as number) ?? 0) + 1)
+    }
+    for (const [value, count] of counts) {
+      if (value > 1)
+        expect(count).toBeLessThanOrEqual(counts.get(value - 1) ?? 0)
+    }
   })
 })

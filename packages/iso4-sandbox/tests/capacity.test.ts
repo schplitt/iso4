@@ -1,16 +1,14 @@
 /**
  * Capacity manager acceptance tests.
  *
- * Two independent resources, two knobs: `maxConcurrentRuns` caps runs
- * executing at once (admission only — connections open on demand and are
- * reused), `memoryBudgetMb` is the ONE memory
- * mark — the runtime watches its own process RSS against it; at/above the
+ * The runtime admits runs itself (`ERR_CAPACITY_CPU`, `ERR_CAPACITY_MEMORY`);
+ * connections open on demand and are reused. `memoryBudgetMb` is the ONE
+ * memory mark — the runtime watches its own process RSS against it; at/above the
  * mark it evicts idle instances by `memoryBytes × idleTime` score AND stops
  * pooling new ones (prefix runs degrade to cold one-off isolates) until
- * RSS falls back to 80 % of the mark. There is no instance-count cap.
- * Saturation always queues FIFO (no policy knobs — the wait is bounded by
- * the running calls' own limits), and `stats()` reports the registry over
- * a dedicated control connection that never queues behind runs.
+ * RSS falls back to 80 % of the mark. There is no instance-count cap, and
+ * `stats()` reports the registry over a dedicated control connection that
+ * never waits behind runs.
  */
 
 import { readFileSync } from 'node:fs'
@@ -31,8 +29,7 @@ async function sleep(ms: number): Promise<void> {
 /**
  * Holds its instance busy for `ms` so concurrent calls must overlap. The
  * hold parks on a host bridge sleep — the sandbox clock is frozen during
- * execution, so an in-sandbox spin-wait would never terminate — and a call
- * awaiting a bridge response holds its slot exactly like a running one.
+ * execution, so an in-sandbox spin-wait would never terminate.
  * Prefixes prepared from this must declare `globals: { hostSleep }`.
  */
 const SLOW = `export async function slow(ms) {
@@ -43,11 +40,10 @@ const SLOW = `export async function slow(ms) {
 const hostSleep = (ms: number): Promise<void> => sleep(ms)
 
 describe('memory budget → live-isolate cap', () => {
-  test('idle instances outlive the run-slot count under the default budget', async () => {
-    // One run slot, but the budget-derived live cap (machine memory minus
-    // the safety net) keeps BOTH prefixes resident — the old slot model would
-    // have evicted A to warm B.
-    await using single = await createSandbox({ maxConcurrentRuns: 1 })
+  test('idle instances stay resident under the default budget', async () => {
+    // The budget-derived live cap (machine memory minus the safety net) keeps
+    // BOTH prefixes resident.
+    await using single = await createSandbox()
     await using prefixA = await single.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixB = await single.prepare({ id: crypto.randomUUID(), code: COUNTER })
 
@@ -69,7 +65,7 @@ describe('memory budget → live-isolate cap', () => {
     // far below the soft mark of a generous budget, warming a third prefix
     // evicts nothing — under the old count model (256 ÷ 128 = 2 slots) prefix
     // C would have displaced A here.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 4096 })
+    await using sandbox = await createSandbox({ memoryBudgetMb: 4096 })
     await using prefixA = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixB = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixC = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
@@ -98,7 +94,7 @@ describe('memory budget → live-isolate cap', () => {
     // between calls, and nothing sits idle. Correctness never depends on
     // warmth. (Do NOT assert RSS drops — freed heap returns to the OS
     // lazily; that is what the futility check is for.)
-    await using pressured = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 8 })
+    await using pressured = await createSandbox({ memoryBudgetMb: 8 })
     await using prefix = await pressured.prepare({ id: crypto.randomUUID(), code: COUNTER })
 
     const first = await prefix.call({ export: 'bump' })
@@ -162,7 +158,7 @@ describe('memory budget → live-isolate cap', () => {
         const constrained = vi.spyOn(process, 'constrainedMemory').mockReturnValue(limitBytes!)
         const stderr = vi.spyOn(process.stderr, 'write')
         try {
-          await using sandbox = await createSandbox({ maxConcurrentRuns: 1, hostReserveMb: reserveMb })
+          await using sandbox = await createSandbox({ hostReserveMb: reserveMb })
           const stats = await sandbox.stats()
           expect(stats.budgetBytes, `${limitBytes} ${reserveMb}`).toBe(budgetMb! * 1024 * 1024)
           const warned = stderr.mock.calls.some(([chunk]) => String(chunk).startsWith('[@iso4/sandbox] host memory'))
@@ -187,7 +183,7 @@ describe('memory budget → live-isolate cap', () => {
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(128 * 1024 * 1024)
     try {
-      await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+      await using sandbox = await createSandbox()
       const stats = await sandbox.stats()
       expect(stats.budgetBytes).toBe(64 * 1024 * 1024)
     } finally {
@@ -200,7 +196,7 @@ describe('memory budget → live-isolate cap', () => {
     // to exponential notation, which would kill the child at arg parsing
     // and surface as a socket timeout. The clamp keeps the spawn alive and
     // the mark at the JS safe-integer ceiling.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 1e15 })
+    await using sandbox = await createSandbox({ memoryBudgetMb: 1e15 })
     const stats = await sandbox.stats()
     expect(stats.budgetBytes).toBe(Number.MAX_SAFE_INTEGER)
   })
@@ -214,7 +210,7 @@ describe('memory budget → live-isolate cap', () => {
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(2 ** 63)
     try {
-      await using sandbox = await createSandbox({ maxConcurrentRuns: 2 })
+      await using sandbox = await createSandbox()
       const stats = await sandbox.stats()
       const totalMb = totalmem() / (1024 * 1024)
       // The default budget must be clamped to the host total, not the
@@ -236,7 +232,7 @@ describe('memory budget → live-isolate cap', () => {
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(2 * 1024 * 1024 * 1024)
     try {
-      await using sandbox = await createSandbox({ maxConcurrentRuns: 2 })
+      await using sandbox = await createSandbox()
       const stats = await sandbox.stats()
       expect(stats.budgetBytes).toBe(Math.floor((2048 - 128) * 0.8) * 1024 * 1024)
     } finally {
@@ -252,7 +248,7 @@ describe('memory budget → live-isolate cap', () => {
     const total = vi.spyOn(os, 'totalmem').mockReturnValue(4 * 1024 * 1024 * 1024)
     syncBuiltinESMExports()
     try {
-      await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+      await using sandbox = await createSandbox()
       const stats = await sandbox.stats()
       expect(stats.budgetBytes).toBe(Math.floor((4096 - 128) * 0.8) * 1024 * 1024)
     } finally {
@@ -272,8 +268,8 @@ describe('memory budget → live-isolate cap', () => {
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(2 * 1024 * 1024 * 1024)
     try {
-      await using lean = await createSandbox({ maxConcurrentRuns: 1, hostReserveMb: 0 })
-      await using fat = await createSandbox({ maxConcurrentRuns: 1, hostReserveMb: 256 })
+      await using lean = await createSandbox({ hostReserveMb: 0 })
+      await using fat = await createSandbox({ hostReserveMb: 256 })
       const leanStats = await lean.stats()
       const fatStats = await fat.stats()
       expect(leanStats.budgetBytes).toBe(Math.floor(2048 * 0.8) * 1024 * 1024)
@@ -295,100 +291,6 @@ describe('memory budget → live-isolate cap', () => {
       ).rejects.toThrow(/hostReserveMb must be an integer/)
     }
   })
-
-  test('explicit knobs that outrun the memory budget warn instead of throwing', async () => {
-    const lines: string[] = []
-    const stderr = vi
-      .spyOn(process.stderr, 'write')
-      .mockImplementation((chunk: string | Uint8Array) => {
-        lines.push(String(chunk))
-        return true
-      })
-    try {
-      // 8 slots × the 576 MB ceiling of memoryMb 512 is 18× the budget.
-      await using loud = await createSandbox({
-        maxConcurrentRuns: 8,
-        memoryMb: 512,
-        memoryBudgetMb: 256,
-      })
-      expect(lines.join('')).toMatch(
-        /maxConcurrentRuns 8 × a 576 MB heap ceiling = 4608 MB, over the 256 MB memory budget/,
-      )
-      expect((await loud.stats()).budgetBytes).toBe(256 * 1024 * 1024)
-
-      // The DEFAULT slot count never warns: it is already the most the
-      // budget allows (1 here), so there is no contradiction to report.
-      lines.length = 0
-      await using quiet = await createSandbox({ memoryMb: 512, memoryBudgetMb: 256 })
-      expect(lines.join('')).not.toMatch(/maxConcurrentRuns/)
-      expect((await quiet.stats()).budgetBytes).toBe(256 * 1024 * 1024)
-    } finally {
-      stderr.mockRestore()
-    }
-  })
-})
-
-describe('saturation queues FIFO', () => {
-  test('a queued call waits for the busy slot and then runs', async () => {
-    // No queue knobs, deliberately: saturation always queues, and the wait
-    // is bounded in practice because every run has wall/CPU limits.
-    await using single = await createSandbox({ maxConcurrentRuns: 1 })
-    await using prefix = await single.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
-
-    const busy = prefix.call({
-      export: 'slow',
-      args: [300],
-      limits: { cpuTimeMs: 5_000 },
-    })
-    // Give the busy call a head start so it owns the only slot.
-    await sleep(50)
-
-    const queued = await prefix.call({ export: 'slow', args: [0] })
-    expect(queued.ok).toBe(true)
-    // The wait for the slot is on the result, outside the runtime's clocks.
-    expect(queued.queueWaitMs).toBeGreaterThan(0)
-
-    const first = await busy
-    expect(first.ok).toBe(true)
-    // It held the slot from the start, so it never waited for one.
-    expect(first.queueWaitMs).toBeUndefined()
-  })
-
-  test('past maxQueuedRuns a run is shed with ERR_QUEUE_FULL, not queued', async () => {
-    // Queue bound 0: the one slot is busy, so the next caller is refused
-    // immediately as a failed result — nothing ran, telemetry is zero.
-    await using single = await createSandbox({ maxConcurrentRuns: 1, maxQueuedRuns: 0 })
-    await using prefix = await single.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
-
-    const busy = prefix.call({
-      export: 'slow',
-      args: [300],
-      limits: { cpuTimeMs: 5_000 },
-    })
-    await sleep(50)
-
-    const shed = await prefix.call({ export: 'slow', args: [0] })
-    expect(shed.ok).toBe(false)
-    if (!shed.ok) {
-      expect(shed.status).toBe('failed')
-      expect(shed.error.code).toBe('ERR_QUEUE_FULL')
-      expect(shed.error.message).toContain('maxQueuedRuns')
-      expect(shed.durationMs).toBe(0)
-      // Refused at the bound, so it never waited either.
-      expect(shed.queueWaitMs).toBeUndefined()
-    }
-
-    // The busy run is untouched, and a freed slot admits again.
-    const first = await busy
-    expect(first.ok).toBe(true)
-    const after = await prefix.call({ export: 'slow', args: [0] })
-    expect(after.ok).toBe(true)
-  })
-
-  test('maxQueuedRuns rejects a fractional or negative bound', async () => {
-    await expect(createSandbox({ maxQueuedRuns: 1.5 })).rejects.toThrow(/maxQueuedRuns/)
-    await expect(createSandbox({ maxQueuedRuns: -1 })).rejects.toThrow(/maxQueuedRuns/)
-  })
 })
 
 describe('per-workload heap caps (#77)', () => {
@@ -399,7 +301,7 @@ describe('per-workload heap caps (#77)', () => {
   }`
 
   test('a per-prefix cap binds that prefix; siblings keep the default', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 2 })
+    await using sandbox = await createSandbox()
     await using tight = await sandbox.prepare({ id: crypto.randomUUID(), code: HOARD, memoryMb: 32 })
     await using roomy = await sandbox.prepare({ id: crypto.randomUUID(), code: HOARD })
 
@@ -414,7 +316,7 @@ describe('per-workload heap caps (#77)', () => {
   })
 
   test('a one-off run may cap its own fresh isolate', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     const blown = await sandbox.run({
       code: `const a = []; for (let i = 0; i < 64; i++) a.push(new Uint8Array(1024 * 1024).fill(1))`,
       limits: { memoryMb: 32, wallTimeMs: 10_000, cpuTimeMs: 10_000 },
@@ -431,7 +333,7 @@ describe('per-workload heap caps (#77)', () => {
   })
 
   test('prefix runs still reject a per-run memoryMb; bad caps throw', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await expect(async () =>
       prefix.call({ export: 'bump', limits: { memoryMb: 64 } as never })).rejects.toThrow(/prepare\(\{ memoryMb \}\)/)
@@ -464,7 +366,7 @@ export function grow(mb) {
 }`
 
   test('a one-off gets no band — its memoryMb is enforced exactly', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // A fresh isolate is never reused, so there is nothing to retire and no
     // reason to loosen the number: 64 means dead at 64, as before #169.
     const blown = await sandbox.run({
@@ -486,7 +388,7 @@ export function grow(mb) {
   })
 
   test('a prefix instance does get the band above its retirement line', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // 64 MB retires at 64 and terminates at 64 + round(sqrt(8 × 64)) = 87,
     // so a run peaking at ~70 MB completes; the instance is retired for it
     // rather than the run being killed.
@@ -510,7 +412,7 @@ export function grow(mb) {
   })
 
   test('an instance over the soft line is retired, and no run fails for it', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // Wide band: the soft line is what fires, the hard line is never near.
     await using leaky = await sandbox.prepare({
       id: crypto.randomUUID(),
@@ -539,7 +441,7 @@ export function grow(mb) {
   })
 
   test('a hard-line-only cap never retires, however much it retains', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     await using leaky = await sandbox.prepare({
       id: crypto.randomUUID(),
       code: LEAK,
@@ -560,7 +462,7 @@ export function grow(mb) {
   })
 
   test('the two-line form is rejected where it could not act', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // A one-off isolate is never reused, so a soft line has nothing to retire.
     await expect(
       sandbox.run({ code: '1', limits: { memoryMb: { hard: 64 } as never } }),
@@ -591,7 +493,7 @@ describe('one limit: objects plus buffers together', () => {
   const LIMITS = { wallTimeMs: 20_000, cpuTimeMs: 20_000 }
 
   test('a one-off fails holding objects plus buffers over memoryMb, each alone passes', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     const run = (code: string) => sandbox.run({ code, limits: { memoryMb: 64, ...LIMITS } })
 
     expect((await run(hold(40, 0))).ok).toBe(true)
@@ -601,7 +503,7 @@ describe('one limit: objects plus buffers together', () => {
   })
 
   test('a prefix between the lines in total succeeds and retires; over the hard line it fails', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // memoryMb 64: soft 64, hard 64 + round(sqrt(8 × 64)) = 87. The first
     // call on an instance allocates ~72 MB and every call ends holding it.
     await using between = await sandbox.prepare({
@@ -632,7 +534,7 @@ export function hold() { if (!globalThis.keep) { ${hold(40, 32)} } return ++n }`
   })
 
   test('a one-off ending over the hard line in dropped buffers passes after the hard-line collection', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // 60 MB of buffers, then 40 MB of objects, each dropped before the next:
     // ~100 MB at the turn's end against 64, nearly all garbage. Live memory
     // stays under the line, so a check mid-step only collects.
@@ -648,7 +550,7 @@ export default 1`,
   })
 
   test('a one-off holding live memory over the hard line mid-step fails', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // 60 MB of buffers and 40 MB of objects alive, then a spin only the
     // memory check can end (the CPU limit would be another code).
     const r = await sandbox.run({
@@ -662,7 +564,7 @@ export default 1`,
   })
 
   test('a warm call that drops a buffer each time is never failed or retired for it', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // memoryMb 32: soft 32, hard 48. Each call drops 10 MB of buffer.
     await using prefix = await sandbox.prepare({
       id: crypto.randomUUID(),
@@ -683,7 +585,7 @@ export function churn() { new Uint8Array(10 << 20).fill(1); return ++n }`,
   })
 
   test('a resized buffer counts at its new size against memoryMb', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     const grown = (mb: number) => sandbox.run({
       code: `${hold(40, 0)}
 globalThis.grown = new ArrayBuffer(1 << 20, { maxByteLength: 64 << 20 })
@@ -697,7 +599,7 @@ export default grown.byteLength`,
   })
 
   test('an uncapped run holding large buffers passes', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     const r = await sandbox.run({
       code: `${hold(40, 128)}\nexport default 1`,
       limits: { memoryMb: 0, ...LIMITS },
@@ -706,7 +608,7 @@ export default grown.byteLength`,
   })
 
   test('a 40 GiB buffer is a catchable RangeError, not a dead child', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // Used to abort the child: V8's CHECK on a 32 GiB external change. Now
     // above the size cap: the hard line, or 32 GiB - 1 uncapped.
     const code = `let r = 'none'
@@ -721,7 +623,7 @@ export default r`
   })
 
   test('a resizable buffer grown in one step is stopped while the step runs', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    await using sandbox = await createSandbox()
     // memoryMb 128: hard 160. Growth bypasses the allocator; it used to pass.
     await using prefix = await sandbox.prepare({
       id: crypto.randomUUID(),
@@ -743,7 +645,7 @@ export default r`
 
 describe('prefix-aware acquire (#77)', () => {
   test('waiting-heavy concurrent runs share one instance', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 4 })
+    await using sandbox = await createSandbox()
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
 
     const seed = await prefix.call({ export: 'slow', args: [20] })
@@ -771,9 +673,8 @@ describe('lazy connections', () => {
   test('connections open on demand and are kept for reuse', async () => {
     // createSandbox no longer opens one socket per capacity unit up front:
     // only the stats control connection exists at creation (not counted in
-    // openConnections), so a fresh sandbox reports zero run connections
-    // however large the admission cap is.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 8 })
+    // openConnections), so a fresh sandbox reports zero run connections.
+    await using sandbox = await createSandbox()
     expect((await sandbox.stats()).openConnections).toBe(0)
 
     const first = await sandbox.run({ code: 'export default 1' })
@@ -791,7 +692,7 @@ describe('lazy connections', () => {
     // The #124 activation shape: frames route by run id, so concurrent runs
     // share a connection instead of opening one each — 4 overlapping calls
     // (the per-connection cap) ride the single connection prepare() opened.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 8 })
+    await using sandbox = await createSandbox()
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
 
     const four = await Promise.all(Array.from({ length: 4 }, () =>
@@ -801,7 +702,7 @@ describe('lazy connections', () => {
     expect((await sandbox.stats()).openConnections).toBe(1)
 
     // One past the cap opens exactly one more connection — demand over the
-    // cap, never one socket per run and never the admission cap of 8.
+    // cap, never one socket per run.
     const five = await Promise.all(Array.from({ length: 5 }, () =>
       prefix.call({ export: 'slow', args: [150], limits: { cpuTimeMs: 5_000 } })))
     for (const r of five)
@@ -809,11 +710,10 @@ describe('lazy connections', () => {
     expect((await sandbox.stats()).openConnections).toBe(2)
   })
 
-  test('a run with pending waitUntil work frees its slot at the Result', async () => {
-    // The #127 acceptance: background grace work must not hold admission
-    // capacity. With ONE slot, run B can only execute while A's waitUntil
-    // work is still parked if A's slot freed at its Result.
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  test('a run with pending waitUntil work does not hold back the next run', async () => {
+    // Background grace work holds no capacity: run B executes while A's
+    // waitUntil work is still parked.
+    await using sandbox = await createSandbox()
 
     let releaseAudit: () => void = () => {}
     const gate = new Promise<void>((resolve) => {
@@ -848,35 +748,22 @@ describe('lazy connections', () => {
     expect(auditDone).toBe(true)
   })
 
-  test('passing the removed maxIsolates knob throws with the replacement named', async () => {
+  test.each(['maxIsolates', 'maxConcurrentRuns', 'maxQueuedRuns'])('passing the removed %s knob throws', async (knob) => {
     await expect(
-
-      createSandbox({ maxIsolates: 2 } as any),
-    ).rejects.toThrow(/maxIsolates was removed.*maxConcurrentRuns/)
-  })
-
-  test('a nonsense maxConcurrentRuns is rejected instead of deadlocking', async () => {
-    // 0 or a negative value would queue every run forever, and a fractional
-    // value admits more runs than documented — all three throw before the
-    // child is even spawned.
-    for (const bad of [0, -1, 1.5]) {
-      await expect(
-        createSandbox({ maxConcurrentRuns: bad }),
-      ).rejects.toThrow(/maxConcurrentRuns must be an integer/)
-    }
+      createSandbox({ [knob]: 2 } as any),
+    ).rejects.toThrow(new RegExp(`${knob} was removed.*ERR_CAPACITY_CPU`))
   })
 })
 
 describe('stats()', () => {
   test('reports idle warm instances and their measured heap', async () => {
-    await using sandbox = await createSandbox({ maxConcurrentRuns: 2 })
+    await using sandbox = await createSandbox()
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
     const warm = await prefix.call({ export: 'bump' })
     expect(warm.ok).toBe(true)
 
     const stats = await sandbox.stats()
     expect(stats.activeRuns).toBe(0)
-    expect(stats.queueDepth).toBe(0)
     expect(stats.warmInstances).toBe(1)
     expect(stats.idleInstances).toBe(1)
     expect(stats.idleMemoryBytes).toBeGreaterThan(0)
@@ -888,10 +775,9 @@ describe('stats()', () => {
     expect(stats.prefixes[prefix.id]).toEqual({ idle: 1, busy: 0 })
   })
 
-  test('answers during saturation and sees the busy instance', async () => {
-    // The control connection is not a pool slot: with the only slot held by
-    // a running call, stats() must still answer — that is its whole point.
-    await using single = await createSandbox({ maxConcurrentRuns: 1 })
+  test('answers while a call runs and sees the busy instance', async () => {
+    // stats() answers on its own control connection, beside a running call.
+    await using single = await createSandbox()
     await using prefix = await single.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
 
     const busy = prefix.call({
@@ -910,7 +796,7 @@ describe('stats()', () => {
   })
 
   test('counts a running one-off in activeRuns', async () => {
-    await using dual = await createSandbox({ maxConcurrentRuns: 2 })
+    await using dual = await createSandbox()
     const busy = dual.run({
       globals: { hostSleep },
       code: 'await hostSleep(500)\nexport default 1',

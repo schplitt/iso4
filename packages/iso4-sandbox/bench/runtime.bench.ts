@@ -37,11 +37,11 @@ function assertOk(result: RunResult | CallResult, what: string): void {
 //    bench iteration fires. vitest executes the module fully during
 //    collection, then runs the bench iterations.
 //
-//    Two separate runtimes so the benches don't queue behind each other
-//    on a shared pool slot when vitest runs them concurrently.
+//    Two separate runtimes so the benches don't share a runtime when vitest
+//    runs them concurrently.
 
-const hotDirectRt: Runtime = await createRuntime({ ...benchBinary(), maxConcurrentRuns: 1 })
-const hotPrefixRt: Runtime = await createRuntime({ ...benchBinary(), maxConcurrentRuns: 1 })
+const hotDirectRt: Runtime = await createRuntime({ ...benchBinary() })
+const hotPrefixRt: Runtime = await createRuntime({ ...benchBinary() })
 const hotPrefix: DynamicPrefix = await hotPrefixRt.prepare({ id: crypto.randomUUID(), code: SAMPLE_PREFIX })
 
 afterAll(async () => {
@@ -68,7 +68,7 @@ describe('cold start', () => {
   bench(
     'direct  (createRuntime → run → dispose)',
     async () => {
-      const rt = await createRuntime({ ...benchBinary(), maxConcurrentRuns: 1 })
+      const rt = await createRuntime({ ...benchBinary() })
       assertOk(await rt.run({ code: SAMPLE_CODE }), 'bench cold direct run')
       await rt.dispose()
     },
@@ -78,7 +78,7 @@ describe('cold start', () => {
   bench(
     'prefix  (createRuntime → prepare → prefix.call → dispose)',
     async () => {
-      const rt = await createRuntime({ ...benchBinary(), maxConcurrentRuns: 1 })
+      const rt = await createRuntime({ ...benchBinary() })
       const prefix = await rt.prepare({ id: crypto.randomUUID(), code: SAMPLE_PREFIX })
       assertOk(await prefix.call({ export: 'default' }), 'bench cold prefix run')
       await rt.dispose()

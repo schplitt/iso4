@@ -1,31 +1,18 @@
 /**
- * Run admission and connection sharing for the sandbox — two separate
- * concerns:
+ * Connection sharing for the sandbox. Admission is the runtime's: it refuses
+ * a run it cannot take (`ERR_CAPACITY_CPU`, `ERR_CAPACITY_MEMORY`), so the
+ * host holds no gate and no queue.
  *
- * - {@link SlotPool} caps how many runs *execute* at once
- *   (`maxConcurrentRuns`); callers beyond it queue FIFO. A slot is a pure
- *   admission ticket, held from admission until the run's Result — a run
- *   whose Result reported pending `waitUntil` work releases its slot there,
- *   and the grace work rides the connection in the background: admission
- *   caps foreground execution, not epilogues.
- * - {@link ConnectionRegistry} shares connections: frames are multiplexed by
- *   run id, so one connection carries up to {@link RUNS_PER_CONNECTION}
- *   concurrent *foreground* runs, and a new one opens only when every open
- *   connection is at the cap. The cap bounds the blast radius of a
- *   connection-level death (protocol desync, outbound stall, socket error) to
- *   that many runs. Grace-phase (`waitUntil`) runs ride along uncounted:
- *   counting them would open a connection per epilogue burst, and each
- *   connection costs two runtime threads. So a connection death truncates
- *   the epilogues riding it too — their callers already hold their values,
- *   and a connection only dies on its own with the child process, which
- *   takes every epilogue anyway. A surplus connection is closed
- *   after {@link IDLE_CONNECTION_TTL_MS} idle; one is always kept, and
- *   `dispose()` closes them all.
- *
- * {@link RunPool} composes the two: a slot plus a shared connection per run.
- * Decoupling capacity from sockets is the point — the admission number is
- * the back-pressure knob, while the connection count follows demand at
- * roughly ceil(concurrent runs / cap).
+ * {@link ConnectionRegistry} shares connections: frames are multiplexed by
+ * run id, so one connection carries up to {@link RUNS_PER_CONNECTION}
+ * concurrent *foreground* runs, and a new one opens only when every open
+ * connection is at the cap. The cap bounds the blast radius of a
+ * connection-level death (protocol desync, outbound stall, socket error) to
+ * that many runs. Grace-phase (`waitUntil`) runs ride along uncounted:
+ * counting them would open a connection per epilogue burst, and each
+ * connection costs two runtime threads. A surplus connection is closed
+ * after {@link IDLE_CONNECTION_TTL_MS} idle; one is always kept, and
+ * `dispose()` closes them all.
  */
 
 import { RunAbortedError } from './client'
@@ -50,184 +37,11 @@ export const IDLE_CONNECTION_TTL_MS = 30_000
  */
 const IDLE_SWEEP_MS = 5_000
 
-interface SlotWaiter {
-  resolve: () => void
-  reject: (error: Error) => void
-}
-
-/**
- * The waiter queue is at `maxQueuedRuns`: the run is shed as a failed
- * result with `error.code: 'ERR_QUEUE_FULL'` instead of growing an
- * unbounded, memory-holding queue.
- */
-export class QueueFullError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'QueueFullError'
-  }
-}
-
 /**
  * Opens a fresh connection. Supplied by `createSandbox`, which holds the socket
  * path.
  */
 export type ConnectFn = () => Promise<RuntimeIpcClient>
-
-/**
- * FIFO admission over a fixed number of run slots. Purely a counter — it
- * never touches connections.
- */
-export class SlotPool {
-  private capacity: number
-  private readonly maxQueued: number
-  private active = 0
-  private readonly waiters: SlotWaiter[] = []
-  private disposed = false
-
-  constructor(capacity: number, maxQueued: number) {
-    this.capacity = capacity
-    this.maxQueued = maxQueued
-  }
-
-  /**
-   * Runs admitted concurrently right now — `stats()` reports this as
-   * `slotLimit`.
-   */
-  get limit(): number {
-    return this.capacity
-  }
-
-  /**
-   * Take the runtime's current allowance. Growing admits queued callers
-   * immediately; shrinking never interrupts a run — `active` walks down to
-   * the new figure as runs finish (see {@link release}).
-   * @param capacity the new admission number
-   */
-  setCapacity(capacity: number): void {
-    if (this.disposed || capacity === this.capacity || capacity < 1)
-      return
-    this.capacity = capacity
-    while (this.active < this.capacity) {
-      const next = this.waiters.shift()
-      if (next === undefined)
-        return
-      this.active++
-      next.resolve()
-    }
-  }
-
-  /**
-   * Callers currently queued for a slot — `stats()` reports this as
-   * `queueDepth`.
-   */
-  get queueDepth(): number {
-    return this.waiters.length
-  }
-
-  /**
-   * Take a slot, or queue FIFO until one frees. Resolves with the wait in
-   * milliseconds, or `undefined` when the slot was free — the immediate
-   * path never reads a clock.
-   * @param signal
-   *   The caller's abort signal, honoured *while queued*. Per-run
-   *   `wallTimeMs` / `cpuTimeMs` cannot bound that wait: the caller is
-   *   upstream of the runtime and its `Run` frame has not been sent yet.
-   *   `AbortSignal.timeout()` composes as a queue-wait bound — there is no
-   *   separate timeout knob.
-   * @param hardAbortSignal
-   *   The caller's hard-abort signal. Soft and hard only differ once a run
-   *   is executing; while queued, either firing dequeues the caller the
-   *   same way.
-   */
-  acquire(signal?: AbortSignal, hardAbortSignal?: AbortSignal): Promise<number | undefined> {
-    if (this.disposed)
-      return Promise.reject(new Error('runtime is disposed'))
-
-    // A signal that fired before admission (during argument serialization,
-    // say) must reject here: `addEventListener` never fires for an
-    // already-aborted signal, so queueing would strand the caller until an
-    // unrelated run frees a slot.
-    if (signal?.aborted)
-      return Promise.reject(new RunAbortedError(signal.reason))
-    if (hardAbortSignal?.aborted)
-      return Promise.reject(new RunAbortedError(hardAbortSignal.reason))
-
-    if (this.active < this.capacity) {
-      this.active++
-      return Promise.resolve(undefined)
-    }
-
-    if (this.waiters.length >= this.maxQueued) {
-      return Promise.reject(new QueueFullError(
-        `run queue is full (${this.waiters.length} queued behind `
-        + `${this.capacity} executing runs, maxQueuedRuns: ${this.maxQueued}); `
-        + 'the sandbox is overloaded — retry later, or raise maxQueuedRuns',
-      ))
-    }
-
-    const queuedAt = performance.now()
-    return new Promise<number | undefined>((resolve, reject) => {
-      const admit = (): void => resolve(performance.now() - queuedAt)
-      const waiter: SlotWaiter = { resolve: admit, reject }
-      if (signal === undefined && hardAbortSignal === undefined) {
-        this.waiters.push(waiter)
-        return
-      }
-
-      const dequeue = (reason: unknown): void => {
-        const at = this.waiters.indexOf(waiter)
-        if (at !== -1)
-          this.waiters.splice(at, 1)
-        reject(new RunAbortedError(reason))
-      }
-      const onAbort = (): void => dequeue(signal?.reason)
-      const onHardAbort = (): void => dequeue(hardAbortSignal?.reason)
-      signal?.addEventListener('abort', onAbort, { once: true })
-      hardAbortSignal?.addEventListener('abort', onHardAbort, { once: true })
-      const settle = (): void => {
-        signal?.removeEventListener('abort', onAbort)
-        hardAbortSignal?.removeEventListener('abort', onHardAbort)
-      }
-
-      waiter.resolve = () => {
-        settle()
-        admit()
-      }
-      waiter.reject = (error) => {
-        settle()
-        reject(error)
-      }
-      this.waiters.push(waiter)
-    })
-  }
-
-  /**
-   * Free a slot. The longest-queued caller takes it directly; only when
-   * nobody waits does the active count drop.
-   *
-   * Above capacity — the allowance shrank under runs already executing —
-   * the slot is never handed on: `active` has to walk down to the new
-   * figure, and passing it to a waiter would hold it there forever.
-   */
-  release(): void {
-    if (this.active <= this.capacity) {
-      const next = this.waiters.shift()
-      if (next !== undefined) {
-        next.resolve()
-        return
-      }
-    }
-    this.active--
-  }
-
-  dispose(): void {
-    if (this.disposed)
-      return
-    this.disposed = true
-    for (const { reject } of this.waiters.splice(0))
-      reject(new Error('runtime disposed'))
-  }
-}
 
 /**
  * One tracked connection plus when the registry last saw traffic on it — the
@@ -412,24 +226,13 @@ export class ConnectionRegistry {
 }
 
 /**
- * What `createSandbox` hands to `SandboxImpl`: slot admission composed with
- * connection sharing, exposed through the same borrow-run shape as before.
+ * What `createSandbox` hands to `SandboxImpl`: a shared connection per run.
  */
 export class RunPool {
-  private readonly slots: SlotPool
   private readonly connections: ConnectionRegistry
 
-  constructor(maxConcurrentRuns: number, maxQueuedRuns: number, connect: ConnectFn) {
-    this.slots = new SlotPool(maxConcurrentRuns, maxQueuedRuns)
+  constructor(connect: ConnectFn) {
     this.connections = new ConnectionRegistry(connect)
-  }
-
-  get queueDepth(): number {
-    return this.slots.queueDepth
-  }
-
-  get slotLimit(): number {
-    return this.slots.limit
   }
 
   get openConnections(): number {
@@ -437,51 +240,27 @@ export class RunPool {
   }
 
   /**
-   * Adopt the runtime's concurrency allowance. Ignored by `createSandbox`
-   * when `maxConcurrentRuns` pinned the number.
-   * @param allowance runs the runtime grants; `0` = no opinion yet
-   */
-  setSlotLimit(allowance: number): void {
-    if (allowance > 0)
-      this.slots.setCapacity(allowance)
-  }
-
-  /**
-   * Take a run slot (queueing FIFO when `maxConcurrentRuns` are executing),
-   * pick a shared connection, run `fn`, then release the slot when `fn`
-   * settles — which is at the run's Result. A run that ended with pending
-   * `waitUntil` work holds no slot during its grace phase: the grace frames
-   * ride the shared connection, routed by run id, until its RunComplete.
-   * @param fn ran with the shared connection and how long the slot was
-   * waited for — `undefined` when one was free
-   * @param signal the caller's abort signal, honoured while queued
-   * @param hardAbortSignal the caller's hard-abort signal — while queued it
-   * dequeues exactly like `signal`
+   * Pick a shared connection and run `fn` on it.
+   * @param fn ran with the shared connection
+   * @param signal the caller's abort signal; already aborted = never sent
+   * @param hardAbortSignal the caller's hard-abort signal, same as `signal` here
    */
   async withClient<T>(
-    fn: (client: RuntimeIpcClient, queueWaitMs: number | undefined) => Promise<T>,
+    fn: (client: RuntimeIpcClient) => Promise<T>,
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
   ): Promise<T> {
-    const queueWaitMs = await this.slots.acquire(signal, hardAbortSignal)
-
-    let client: RuntimeIpcClient
-    try {
-      client = this.connections.tryAcquire() ?? await this.connections.openOrWait()
-    } catch (error) {
-      this.slots.release()
-      throw error
-    }
-
-    try {
-      return await fn(client, queueWaitMs)
-    } finally {
-      this.slots.release()
-    }
+    // A signal that fired before the send (during argument serialization,
+    // say) must not start the run.
+    if (signal?.aborted)
+      throw new RunAbortedError(signal.reason)
+    if (hardAbortSignal?.aborted)
+      throw new RunAbortedError(hardAbortSignal.reason)
+    const client = this.connections.tryAcquire() ?? await this.connections.openOrWait()
+    return fn(client)
   }
 
   async dispose(): Promise<void> {
-    this.slots.dispose()
     await this.connections.dispose()
   }
 }

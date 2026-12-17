@@ -65,9 +65,8 @@ can read; access control is that directory, not a token.
   must be at least 1 (0 is fatal); absent, the engine derives one from the
   container limit (80% of limit minus reserve, at least 64 MB).
 - `--cores <n>` (n >= 1): use n in place of the machine's core count for the
-  V8 worker pool (n - 1 threads, at least 1, at most 16), the per-prefix
-  instance ceiling, and the cold-start slot allowance. Absent: the machine's
-  count.
+  V8 worker pool (n - 1 threads, at least 1, at most 16), the core loops and
+  the per-prefix instance ceiling. Absent: the machine's count.
 - `--node-pid <pid>`: check once a second whether that pid is gone (exited,
   a zombie, or reused by another process) and exit when it is. A pid whose
   details cannot be read counts as alive. On Linux the child opens

@@ -105,10 +105,10 @@ const results = await prefix.call({
 })
 ```
 
-Measured on a warm prefix over an 8-slot pool, ~750 B analytics events:
+Measured on a warm prefix with 8 calls in flight, ~750 B analytics events:
 ~98k events/sec one at a time, ~365k at 32 per call — 3.6×, most of it
-already there at 8. Keep several batches in flight (one call runs on one
-slot) and remember that a batch shares one run's limits — see
+already there at 8. Keep several batches in flight (one call is one run on
+one core) and remember that a batch shares one run's limits — see
 [`@iso4/sandbox`](./packages/iso4-sandbox#batch-event-streams).
 
 For the deploy path, `sandbox.readExports({ code })` loads a module once and
@@ -166,7 +166,7 @@ pnpm changeset          # record a per-package version bump
 - `sandbox.readExports()` — deploy-path declaration reader; non-serializable exports skipped and reported via `skippedExports` ✅
 - Warm instances — prefix runs reuse resident isolates and skip boot + prefix evaluation; a transparent cache, discarded on any fired limit, abort, or dispose ✅
 - Memory-bounded residency — `memoryBudgetMb` is an RSS mark for the runtime process: idle instances are evicted by `memoryBytes × idleTime` and new warmth is refused above it, with no instance-count cap ✅
-- `sandbox.stats()` — active runs, queue depth, warm/idle counts, idle memory, budget/RSS, pressure latch, per-prefix counts, answered on a dedicated connection ✅
+- `sandbox.stats()` — active runs, warm/idle counts, idle memory, budget/RSS, pressure latch, per-prefix counts, answered on a dedicated connection ✅
 - `@iso4/fetch` — rules-based origin + route allowlist, three-level middleware, DNS pinning, SSRF/redirect protection ✅
 
 ## How globals work

@@ -50,7 +50,7 @@ describe('createSandbox startup failures', () => {
     const binaryPath = await fakeRuntime('exits.mjs', 'process.exit(3)')
 
     const started = Date.now()
-    await expect(createSandbox({ binaryPath, maxConcurrentRuns: 2 })).rejects.toThrow(
+    await expect(createSandbox({ binaryPath })).rejects.toThrow(
       /exited before its socket appeared \(exit code 3/,
     )
     // The socket wait is 5 s. Noticing the exit has to beat waiting it out,
@@ -73,7 +73,7 @@ describe('createSandbox startup failures', () => {
       })
     `)
 
-    await expect(createSandbox({ binaryPath, maxConcurrentRuns: 2 })).rejects.toThrow()
+    await expect(createSandbox({ binaryPath })).rejects.toThrow()
 
     const pid = Number(await readFile(pidFile, 'utf8'))
     expect(Number.isInteger(pid)).toBe(true)
@@ -111,7 +111,7 @@ describe('createSandbox startup failures', () => {
       })
     `)
 
-    await expect(createSandbox({ binaryPath, maxConcurrentRuns: 1 })).rejects.toThrow()
+    await expect(createSandbox({ binaryPath })).rejects.toThrow()
 
     const socketPath = await readFile(pathFile, 'utf8')
     expect(socketPath).toMatch(/iso4-v8-.*\.sock$/)
@@ -139,7 +139,7 @@ describe('createSandbox startup wait', () => {
       }, 300)
     `)
 
-    const sandbox = await createSandbox({ binaryPath, maxConcurrentRuns: 1 })
+    const sandbox = await createSandbox({ binaryPath })
     try {
       const result = await sandbox.run({ code: 'export default 1 + 1' })
       expect(result.ok && result.exports.default).toBe(2)
@@ -168,7 +168,7 @@ describe('child environment', () => {
     `)
     Object.assign(process.env, set)
     try {
-      await expect(createSandbox({ binaryPath, maxConcurrentRuns: 1 })).rejects.toThrow()
+      await expect(createSandbox({ binaryPath })).rejects.toThrow()
     } finally {
       for (const [name, value] of Object.entries(previous)) {
         if (value === undefined)
@@ -196,7 +196,7 @@ describe('socket placement', () => {
     const previousTmpdir = process.env.TMPDIR
     process.env.TMPDIR = outer
     try {
-      const sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+      const sandbox = await createSandbox()
       try {
         const entries = await readdir(outer, { withFileTypes: true })
         expect(entries.length).toBe(1)
@@ -229,8 +229,8 @@ describe('child id', () => {
       process.exit(3)
     `)
 
-    await expect(createSandbox({ binaryPath, maxConcurrentRuns: 1 })).rejects.toThrow()
-    await expect(createSandbox({ binaryPath, maxConcurrentRuns: 1 })).rejects.toThrow()
+    await expect(createSandbox({ binaryPath })).rejects.toThrow()
+    await expect(createSandbox({ binaryPath })).rejects.toThrow()
 
     const ids = (await readFile(idFile, 'utf8')).trim().split('\n').map(Number)
     expect(ids).toHaveLength(2)

@@ -6,15 +6,15 @@
  * warm instance skips all three. Run once before and once after on the same
  * idle machine for the A/B.
  *
- * call latency — one `prefix.call()` per iteration, maxConcurrentRuns: 1:
+ * call latency — one `prefix.call()` per iteration:
  *   sync handler / empty prefix    — floor: the pure per-call tax.
  *   async handler / empty prefix   — adds the settle/poll machinery.
  *   sync handler / realistic prefix — adds prefix re-evaluation, the part
  *                                     that scales with prefix size.
  *
- * throughput — one iteration fires CONCURRENCY×BATCH calls across an
- * 8-slot pool; the `[xN]` suffix makes `scripts/bench-transform.ts` report
- * events/sec. Two variants: all calls on one prefix (the warm sweet spot)
+ * throughput — one iteration fires BATCH calls at once (`8 slots` in the
+ * names is history); the `[xN]` suffix makes `scripts/bench-transform.ts`
+ * report events/sec. Two variants: all calls on one prefix (the warm sweet spot)
  * and interleaved across two prefixes (post-warm: catches eviction thrash).
  *
  * batched calls — the same EVENTS_PER_ITER events handed over in batches of
@@ -130,7 +130,7 @@ function assertBatch(result: CallResult, size: number, what: string): void {
   }
 }
 
-// Throughput pool shape: one iteration fires SLOTS×BATCH calls.
+// Kept in the bench names so results line up with earlier runs.
 const SLOTS = 8
 const BATCH = 64
 
@@ -181,8 +181,8 @@ function batched(size: number): Record<string, HostExportData>[][] {
 // reparented to init. The hook still earns its place for the normal path,
 // where the benches run and the file completes.
 
-const latencyRt: Sandbox = await createSandbox({ ...benchBinary(), maxConcurrentRuns: 1 })
-const throughputRt: Sandbox = await createSandbox({ ...benchBinary(), maxConcurrentRuns: SLOTS })
+const latencyRt: Sandbox = await createSandbox({ ...benchBinary() })
+const throughputRt: Sandbox = await createSandbox({ ...benchBinary() })
 
 // `allSettled` in both places: one runtime failing to dispose must not skip
 // the other.
@@ -198,7 +198,7 @@ let tpPrefixB!: Prefix
 let batchPrefix!: Prefix
 
 try {
-  // Call latency — one call per iteration, single slot.
+  // Call latency — one call per iteration.
   syncPrefix = await latencyRt.prepare({ id: crypto.randomUUID(), code: SYNC_HANDLER })
   asyncPrefix = await latencyRt.prepare({ id: crypto.randomUUID(), code: ASYNC_HANDLER })
   realisticPrefix = await latencyRt.prepare({ id: crypto.randomUUID(), code: REALISTIC_PREFIX })
@@ -216,7 +216,7 @@ try {
     'call realistic prefix',
   )
 
-  // Throughput — concurrent calls across an 8-slot pool.
+  // Throughput — concurrent calls.
   tpPrefixA = await throughputRt.prepare({ id: crypto.randomUUID(), code: REALISTIC_PREFIX })
   tpPrefixB = await throughputRt.prepare({ id: crypto.randomUUID(), code: SYNC_HANDLER })
 

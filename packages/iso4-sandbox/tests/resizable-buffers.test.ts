@@ -40,7 +40,7 @@ const KEEP_7 = `
 
 let sandbox: Sandbox
 beforeAll(async () => {
-  sandbox = await createSandbox({ maxConcurrentRuns: 4 })
+  sandbox = await createSandbox()
 })
 afterAll(async () => {
   await sandbox.dispose()
@@ -156,7 +156,7 @@ test('one resized buffer at a time through a 64 MB line: dead ones are collected
 }, 15_000)
 
 test('a warm instance whose runs each drop a 48 MB resized buffer keeps serving', async () => {
-  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  await using sandbox = await createSandbox()
   // The spin keeps each run executing across several 10 ms memory checks.
   await using prefix = await sandbox.prepare({
     id: crypto.randomUUID(),
@@ -179,7 +179,7 @@ test('a warm instance whose runs each drop a 48 MB resized buffer keeps serving'
 
 test('resized memory counts toward the soft line: the instance is retired', async () => {
   // Mirrors the heap soft-line test in capacity.test.ts, with resized buffers.
-  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  await using sandbox = await createSandbox()
   await using leaky = await sandbox.prepare({
     id: crypto.randomUUID(),
     code: `
@@ -235,7 +235,7 @@ describe('a sync prefix.call ending over the hard line', () => {
 })
 
 test('garbage over the soft line does not retire a warm instance; live memory still does', async () => {
-  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  await using sandbox = await createSandbox()
   // 20 MB live raises the GC base, so one dropped 20 MB buffer stays under the
   // step yet puts the figure over the 32 MB soft line.
   await using dropping = await sandbox.prepare({
@@ -348,7 +348,7 @@ test('a warm worker holding 20 MB and dropping 12 MB per call at memoryMb 32 is 
   // The live 20 MB raises the dead-buffer guard's base, so the dropped 12 MB
   // stay under its 24 MB step; without the run-end collection the second call
   // already reports over 32 MB.
-  await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+  await using sandbox = await createSandbox()
   await using prefix = await sandbox.prepare({
     id: crypto.randomUUID(),
     code: `

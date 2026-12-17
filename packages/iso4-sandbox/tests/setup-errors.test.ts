@@ -64,7 +64,7 @@ afterEach(() => {
 
 /**
  * Await `promise`, expect a plain coded `Error`, and expect that nothing took
- * a slot or reached the runtime.
+ * a connection or reached the runtime.
  * @param promise the refused call
  * @param code the expected setup code
  * @param message the expected message, the same one the runtime sends
@@ -177,13 +177,12 @@ describe('ERR_PREFIX_DISPOSED', () => {
 })
 
 describe('dispose modes', () => {
-  // One run slot, so a second call queues deterministically.
   let narrow: Sandbox
   const code = 'export default async () => await gate()'
   const globals = { gate: async () => 'free' }
 
   beforeAll(async () => {
-    narrow = await createSandbox({ maxConcurrentRuns: 1 })
+    narrow = await createSandbox()
   })
 
   afterAll(async () => {
@@ -211,19 +210,46 @@ describe('dispose modes', () => {
 
   const callOn = (p: Prefix<any, any>, options: object = {}): Promise<unknown> =>
     p.call({ export: 'default', ...options } as never)
-  const queued = async (sb: Sandbox, depth: number): Promise<void> =>
-    vi.waitFor(() => expect((sb as unknown as { pool: RunPool }).pool.queueDepth).toBe(depth))
+  /**
+   * Hold the next `count` calls before their send, as if they waited for a
+   * connection. `waiting` resolves once all of them wait.
+   * @param count calls to hold
+   */
+  function holdSends(count: number): { waiting: Promise<void>, release: () => void } {
+    const original = RunPool.prototype.withClient
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let held = 0
+    let reached!: () => void
+    const waiting = new Promise<void>((resolve) => {
+      reached = resolve
+    })
+    const spy = vi.spyOn(RunPool.prototype, 'withClient')
+    for (let i = 0; i < count; i++) {
+      spy.mockImplementationOnce(async function (this: RunPool, ...args: Parameters<RunPool['withClient']>) {
+        if (++held === count)
+          reached()
+        await gate
+        return original.apply(this, args)
+      } as RunPool['withClient'])
+    }
+    return { waiting, release }
+  }
   const disposedRefusal = (p: Prefix<any, any>): object =>
     ({ name: 'Error', code: 'ERR_PREFIX_DISPOSED', message: `prefix '${p.id}' has been disposed or never existed` })
 
-  test('graceful: a running call finishes, a queued call rejects without reaching the runtime', async () => {
+  test('graceful: a running call finishes, an unsent call rejects without reaching the runtime', async () => {
     const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
     const g = gated()
     const running = callOn(p, { globals: g.globals })
     await g.entered
+    const hold = holdSends(1)
     const waiting = callOn(p).then(() => undefined, (e: unknown) => e)
-    await queued(narrow, 1)
+    await hold.waiting
     const disposing = p.dispose()
+    hold.release()
     expect(p.status).toBe('disposed')
     expect(await waiting).toMatchObject(disposedRefusal(p))
     g.open()
@@ -232,15 +258,17 @@ describe('dispose modes', () => {
     expect(RuntimeIpcClient.prototype.prefixRun).toHaveBeenCalledTimes(1)
   })
 
-  test('abort: a running call is hard-aborted, a queued call rejects', async () => {
+  test('abort: a running call is hard-aborted, an unsent call rejects', async () => {
     const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
     const g = gated()
     const running = callOn(p, { globals: g.globals })
     await g.entered
+    const hold = holdSends(1)
     const waiting = callOn(p).then(() => undefined, (e: unknown) => e)
-    await queued(narrow, 1)
+    await hold.waiting
     const terminate = vi.spyOn(RuntimeIpcClient.prototype as unknown as { write: (frame: Uint8Array) => Promise<void> }, 'write')
     await p.dispose({ mode: 'abort' })
+    hold.release()
     expect(await waiting).toMatchObject(disposedRefusal(p))
     expect(await running).toMatchObject({ status: 'aborted', reason: disposedRefusal(p) })
     // The hard Terminate frame: type 0x07, then u32 runId and mode 1.
@@ -249,7 +277,7 @@ describe('dispose modes', () => {
   })
 
   test.each(['graceful', 'abort'] as const)('%s: the other handle of the id keeps its calls', async (mode) => {
-    const wide = await createSandbox({ maxConcurrentRuns: 2 })
+    const wide = await createSandbox()
     const id = crypto.randomUUID()
     const a = await wide.prepare({ id, code, globals })
     const b = await wide.prepare({ id, code, globals })
@@ -258,10 +286,12 @@ describe('dispose modes', () => {
     const a1 = callOn(a, { globals: ga.globals })
     const b1 = callOn(b, { globals: gb.globals })
     await Promise.all([ga.entered, gb.entered])
+    const hold = holdSends(2)
     const a2 = callOn(a).then(() => undefined, (e: unknown) => e)
     const b2 = callOn(b)
-    await queued(wide, 2)
+    await hold.waiting
     await a.dispose({ mode })
+    hold.release()
     expect(await a2).toMatchObject(disposedRefusal(a))
     if (mode === 'abort') {
       expect(await a1).toMatchObject({ status: 'aborted' })
@@ -363,16 +393,18 @@ describe('dispose modes', () => {
     await disposing
   })
 
-  test('the caller\'s own signals still work, queued and running', async () => {
+  test('the caller\'s own signals still work, unsent and running', async () => {
     const p = await narrow.prepare({ id: crypto.randomUUID(), code, globals })
     const g = gated()
     const hard = new AbortController()
     const running = callOn(p, { globals: g.globals, hardAbortSignal: hard.signal })
     await g.entered
     const soft = new AbortController()
+    const hold = holdSends(1)
     const waiting = callOn(p, { signal: soft.signal })
-    await queued(narrow, 1)
+    await hold.waiting
     soft.abort('mine')
+    hold.release()
     expect(await waiting).toMatchObject({ status: 'aborted', reason: 'mine' })
     const disposing = p.dispose()
     hard.abort('also mine')
@@ -385,9 +417,11 @@ describe('dispose modes', () => {
     const g = gated()
     const running = callOn(p, { globals: g.globals })
     await g.entered
+    const hold = holdSends(1)
     const waiting = callOn(p).then(() => undefined, (e: unknown) => e)
-    await queued(narrow, 1)
+    await hold.waiting
     const disposing = p[Symbol.asyncDispose]()
+    hold.release()
     expect(await waiting).toMatchObject(disposedRefusal(p))
     g.open()
     expect(await running).toMatchObject({ ok: true, value: 'gated' })
@@ -730,8 +764,9 @@ describe('prefix ids', () => {
   test('dispose() still rejects when the sandbox was closed before it could send', async () => {
     const sb = await createSandbox()
     const p = await sb.prepare({ id: 'x', code: 'export default () => 1' })
+    const closing = sb.dispose()
     const disposed = p.dispose().then(() => undefined, (e: unknown) => e)
-    await sb.dispose()
+    await closing
     expect(await disposed).toMatchObject({ message: 'runtime is disposed' })
   })
 

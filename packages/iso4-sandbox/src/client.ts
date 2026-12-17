@@ -29,7 +29,6 @@ import {
   peekRequestId,
   peekRunCompletionBackgroundFlags,
   peekRunCompletionRunId,
-  peekRunCompletionSlotAllowance,
   STREAM_CHUNK_MAX_BYTES,
   STREAM_CREDIT_WINDOW_BYTES,
   decodeStreamCancelPayload,
@@ -59,12 +58,6 @@ export interface RuntimeIpcClientOptions {
    */
   descriptorToken: Uint8Array
   /**
-   * Called with the concurrency allowance carried by every `Result`.
-   * `createSandbox` points it at the run pool; `0` means the runtime has no
-   * opinion yet.
-   */
-  onSlotAllowance?: (allowance: number) => void
-  /**
    * Run id counter shared by every connection of one sandbox, so a run id
    * names one run in the child. Without it the connection counts on its own.
    */
@@ -84,7 +77,7 @@ export interface RawRunResult {
    * Present when the Result reported post-Result work (`waitUntil` grace
    * and/or outbound streams): the run continues runtime-side and this
    * settles when its `RunComplete` frame arrives — `undefined` on
-   * connection loss. The run's slot is already free; the post-Result
+   * connection loss. The caller already has its value; the post-Result
    * frames ride the shared connection, routed by run id.
    */
   epilogue?: Promise<DecodedRunComplete | undefined>
@@ -324,10 +317,6 @@ export class RuntimeIpcClient {
    */
   private readonly brandKey: string
   /**
-   * Set by {@link connect} — see `RuntimeIpcClientOptions.onSlotAllowance`.
-   */
-  private onSlotAllowance: ((allowance: number) => void) | undefined
-  /**
    * Set by {@link connect} — see `RuntimeIpcClientOptions.runIds`.
    */
   private runIds: RunIdCounter = { last: 0 }
@@ -393,7 +382,6 @@ export class RuntimeIpcClient {
   static async connect(options: RuntimeIpcClientOptions): Promise<RuntimeIpcClient> {
     const socket = await connectSocket(options.socketPath)
     const client = new RuntimeIpcClient(socket, brandKeyForToken(options.descriptorToken))
-    client.onSlotAllowance = options.onSlotAllowance
     if (options.runIds)
       client.runIds = options.runIds
 
@@ -1121,9 +1109,6 @@ export class RuntimeIpcClient {
    * @param payload
    */
   private routeResult(payload: Uint8Array): void {
-    // Every completion carries the runtime's current allowance; applying it
-    // here keeps the host at most one run behind, with no poll.
-    this.onSlotAllowance?.(peekRunCompletionSlotAllowance(payload))
     const runId = peekRunCompletionRunId(payload)
     const entry = runId === undefined ? undefined : this.runs.get(runId)
     if (runId === undefined || entry === undefined || entry.epilogue !== undefined) {
@@ -1151,7 +1136,7 @@ export class RuntimeIpcClient {
       return
     }
 
-    // waitUntil: the value is delivered now (the caller's slot frees); the
+    // waitUntil: the value is delivered now; the
     // run keeps going runtime-side. The entry stays in the routing table —
     // grace-time bridge and stream frames keep finding it by run id, beside
     // whatever other runs share the connection — until its RunComplete.

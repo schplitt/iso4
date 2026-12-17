@@ -87,7 +87,7 @@ the handshake hard-fails otherwise.
 | `0x04` | `Log`                 | `DiagnosticLogPayload`      | Internal runtime diagnostic; not sandbox stdout/stderr.                                                         |
 | `0x05` | `Hello`               | `HelloPayload`              | Handshake acknowledgement; the first frame the runtime sends, answering `Authenticate`.                         |
 | `0x06` | `StatsResult`         | `StatsPayload`              | Capacity/usage snapshot answering a `Stats` request.                                                            |
-| `0x07` | `RunComplete`         | `RunCompletePayload`        | Final frame of a run whose `Result` reported pending background work; frees the run's slot.                     |
+| `0x07` | `RunComplete`         | `RunCompletePayload`        | Final frame of a run whose `Result` reported pending background work; ends the run.                             |
 | `0x08` | `StreamPull`          | `StreamPullPayload`         | Credit grant: the sandbox consumed streamed-body bytes; the host may send that many more (§5.5).                |
 | `0x09` | `StreamCancel`        | `StreamCancelPayload`       | The sandbox cancelled a streamed body; the host stops pumping and releases the source (§5.5).                   |
 | `0x0A` | `StreamChunk`         | `StreamChunkPayload`        | One chunk of an OUTBOUND (sandbox → host) streamed body, inside the host-granted credit window (§5.5).          |
@@ -1137,13 +1137,12 @@ afterwards, so later calls report only their own lines.
 
 `RunCompletionPayload`:
 
-| Field           | Encoding                      | Notes                                                                                                                                                                                                                                                                                        |
-| --------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runId`         | `u32`                         | Run being completed — the `runId` of the `Run`/`PrefixRun` this answers, echoed on every completion path. **Load-bearing, not advisory:** the host rejects a `Result` whose `runId` is not the one it sent, with `ERR_PROTOCOL_DESYNC`, and destroys the connection.                         |
-| `slotAllowance` | `u32`                         | Runs the runtime is currently granting the host, derived from the shape of the work it is serving. `0` = no opinion yet. The host admits while its in-flight count is below this and queues the rest; an explicit `maxConcurrentRuns` ignores it. Advisory: the runtime does not enforce it. |
-| `ok`            | `bool`                        | Success or failure.                                                                                                                                                                                                                                                                          |
-| `success`       | `Optional<RunSuccessPayload>` | Present when `ok = true`.                                                                                                                                                                                                                                                                    |
-| `failure`       | `Optional<RunFailurePayload>` | Present when `ok = false`.                                                                                                                                                                                                                                                                   |
+| Field     | Encoding                      | Notes                                                                                                                                                                                                                                                                |
+| --------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runId`   | `u32`                         | Run being completed — the `runId` of the `Run`/`PrefixRun` this answers, echoed on every completion path. **Load-bearing, not advisory:** the host rejects a `Result` whose `runId` is not the one it sent, with `ERR_PROTOCOL_DESYNC`, and destroys the connection. |
+| `ok`      | `bool`                        | Success or failure.                                                                                                                                                                                                                                                  |
+| `success` | `Optional<RunSuccessPayload>` | Present when `ok = true`.                                                                                                                                                                                                                                            |
+| `failure` | `Optional<RunFailurePayload>` | Present when `ok = false`.                                                                                                                                                                                                                                           |
 
 `RunSuccessPayload`:
 
@@ -1246,7 +1245,7 @@ included in this frame's `cpuTimeMs` (it is post-Result execution).
 
 Between the `Result` and the `RunComplete` the connection still belongs to
 the run: grace-time `BridgeCall`/`BridgeResponse` traffic flows exactly as
-during the run, and the host must not start a new run on the slot until the
+during the run, and the run stays routed on its connection until the
 `RunComplete` arrives. This post-Result phase is also where outbound stream
 bodies live (§5.5).
 
@@ -1263,7 +1262,7 @@ A `Stats` request has an **empty payload** and is answered with exactly one
 Counts are mutually consistent (taken under one registry lock) but stale the
 moment they are sent: diagnostics, not synchronization. The host sends
 `Stats` on a dedicated control connection outside its run pool, so a
-snapshot answers even while every run slot is busy.
+snapshot answers even while every run connection is busy.
 
 `StatsPayload`:
 
@@ -1341,14 +1340,14 @@ too large") instead.
 Connections are **multiplexed**: any number of runs may be in flight on one
 connection at once, and every run-scoped frame in both directions leads
 with the wire run id it belongs to — the runtime's demux and the host's
-router both route by that id alone. The TypeScript `Runtime` admits runs
-through a slot pool (`maxConcurrentRuns`, an admission number decoupled
-from sockets) and shares connections up to an internal per-run-count cap,
-opening another lazily only when every open connection is at the cap and
-reusing them for the process lifetime — plus one dedicated control
-connection used only for `Stats`, kept outside the pool so a snapshot
-answers even while every run slot is busy. `Stats` is legal on any
-authenticated connection (the runtime serves it in the top-level message
+router both route by that id alone. The TypeScript `Runtime` holds no
+admission gate: the runtime refuses what it cannot take
+(`ERR_CAPACITY_CPU`, `ERR_CAPACITY_MEMORY`). It shares connections up to an
+internal per-run-count cap, opening another lazily only when every open
+connection is at the cap and reusing them for the process lifetime — plus
+one dedicated control connection used only for `Stats`, kept outside the
+pool so a snapshot answers even while every run connection is busy.
+`Stats` is legal on any authenticated connection (the runtime serves it in the top-level message
 loop), but the host never sends it on a run connection.
 
 ```txt
@@ -1373,8 +1372,8 @@ A run whose `Result` reports nonzero `backgroundFlags` is not over: it
 stays routed on its connection while `waitUntil` background work runs
 and/or an outbound body streams — post-Result `BridgeCall`/`BridgeResponse`
 and stream traffic included — until exactly one `RunComplete` frame ends
-it. The host resolves the caller and frees the run's admission slot at the
-`Result` (that is the point of the feature); the post-Result frames ride
+it. The host resolves the caller at the `Result` (that is the point of
+the feature); the post-Result frames ride
 the shared connection beside other runs'.
 
 Sharing widens the failure unit from one run to one connection, by design
@@ -1382,7 +1381,7 @@ and bounded by the per-connection cap: a corrupt or unattributable frame
 (protocol desync), a stalled outbound socket, or a HARD-aborted run whose
 `Terminate` the runtime failed to answer within the host's fallback window
 kills the CONNECTION — every run in flight on it fails with a clean
-connection-level error and its slot frees. Instances are never tainted by
+connection-level error. Instances are never tainted by
 connection death (nothing was interrupted mid-JS), and other connections
 are unaffected. The fallback case is deliberate: the runtime answers a
 hard `Terminate` in well under the window unless the child is wedged, and a
@@ -1488,7 +1487,6 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, or a frame with no place in the run protocol, so the two sides lost frame alignment. The displaced run never reached an isolate: telemetry is zero rather than partial, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                                                                                                               |
 | `ERR_CAPACITY_MEMORY`                 | The memory admission refused the run: it needed a NEW isolate and the runtime process's RSS plus the run's own hard line (band included) would cross the admission line (90% of container limit − host reserve) — or the run is uncapped (`memoryMb: 0`) while usage is at/above the budget. Nothing ran, telemetry is zero; retry when memory frees. Also refused: joining a warm instance that already serves runs while usage is at/above the budget. Reuse of an idle warm instance is never refused for memory.                                                                                                                                                                             |
 | `ERR_CAPACITY_CPU`                    | The cores are full: the oldest waiting turn has waited over 50 ms, or 1,024 new runs (one-offs, new instances and joins) already wait for their first turn. The message says which. Every new run is refused, a prefix run that would join or reuse an instance too; replies, timers and aborts of admitted runs never are. Refused before anything ran; telemetry is zero; retry when load falls.                                                                                                                                                                                                                                                                                               |
-| `ERR_QUEUE_FULL`                      | **Host-detected, never sent by the runtime.** The run was shed at the host's `maxQueuedRuns` bound — that many callers were already waiting for a run slot. Never reached the runtime; telemetry is zero.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `ERR_VERSION_MISMATCH`                | **Host-detected, never a run result.** The runtime answered `Authenticate` with `Hello` status `1`: it carries another package version (§5.1, §8). The host throws an `Error` with this `code` (name `Iso4HandshakeError`) from `createSandbox()`, naming both versions. Install `@iso4/sandbox` and `@iso4/v8-*` at the same version.                                                                                                                                                                                                                                                                                                                                                           |
 | `ERR_INTERNAL`                        | Runtime bug or unexpected host/runtime failure; also answers a call that reached a warm instance that had already ended, and a `Run` or `Precompile` whose key does not match the runtime's `--key` (§5.2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 

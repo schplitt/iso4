@@ -27,7 +27,6 @@ export interface CallSuccess {
   durationMs: number;
   wallTimeMs: number;
   cpuTimeMs: number;
-  queueWaitMs?: number;
   bridgeCalls: BridgeCallEntry[];
   memoryBytes?: number;
   waitUntil?: Promise<WaitUntilResult>;
@@ -122,7 +121,6 @@ export interface RunFailure {
   durationMs: number;
   wallTimeMs: number;
   cpuTimeMs: number;
-  queueWaitMs?: number;
   bridgeCalls: BridgeCallEntry[];
   memoryBytes?: number;
 }
@@ -145,7 +143,6 @@ export interface RunSuccess {
   durationMs: number;
   wallTimeMs: number;
   cpuTimeMs: number;
-  queueWaitMs?: number;
   bridgeCalls: BridgeCallEntry[];
   memoryBytes?: number;
   waitUntil?: Promise<WaitUntilResult>;
@@ -164,8 +161,6 @@ export interface Sandbox {
   readonly alive: boolean;
 }
 export interface SandboxOptions {
-  maxConcurrentRuns?: number;
-  maxQueuedRuns?: number;
   memoryMb?: number | MemoryLimit;
   memoryBudgetMb?: number;
   hostReserveMb?: number;
@@ -173,8 +168,6 @@ export interface SandboxOptions {
 }
 export interface SandboxStats {
   activeRuns: number;
-  queueDepth: number;
-  slotLimit: number;
   openConnections: number;
   warmInstances: number;
   idleInstances: number;
@@ -232,7 +225,7 @@ export type RebindHostModule<T> = T extends HostExportFunction ? T : T extends H
 export type RebindImports<M extends Record<string, ImportValue>> = Record<string, ImportValue> extends M ? Record<string, never> : { [K in keyof M as M[K] extends string ? never : K]?: M[K] extends HostModuleObject ? RebindHostModule<M[K]> : never; };
 export type RebindValue<V extends HostGlobalValue> = V extends BridgeWithShim<infer H> ? H : V extends BridgeGlobal<infer H> ? H : V extends HostExportFunction ? V : never;
 export type ResetCause = "cpu" | "memory" | "wall" | "abort" | "internal" | "unsupported";
-export type RunErrorCode = "ERR_USER_CODE" | "ERR_MEMORY_LIMIT" | "ERR_CPU_TIMEOUT" | "ERR_WALL_TIMEOUT" | "ERR_ABORTED" | "ERR_MODULE_NOT_FOUND" | "ERR_IMPORT" | "ERR_FUNCTION_ARGUMENT_NOT_SUPPORTED" | "ERR_EXPORT_NOT_SERIALIZABLE" | "ERR_TYPE_NOT_SERIALIZABLE" | "ERR_EXPORT_TOO_LARGE" | "ERR_CALL_TARGET_NOT_FOUND" | "ERR_HOST_BRIDGE" | "ERR_BRIDGE_PAYLOAD_TOO_LARGE" | "ERR_BRIDGE_CALL_LIMIT_EXCEEDED" | "ERR_INSTANCE_RESET" | "ERR_CAPACITY_MEMORY" | "ERR_CAPACITY_CPU" | "ERR_QUEUE_FULL" | "ERR_PREFIX_DID_NOT_SETTLE" | "ERR_PREFIX_BRIDGE_CALL" | "ERR_WARMUP_LIMIT" | "ERR_PREFIX_UNKNOWN" | "ERR_PROTOCOL_DESYNC" | "ERR_INTERNAL";
+export type RunErrorCode = "ERR_USER_CODE" | "ERR_MEMORY_LIMIT" | "ERR_CPU_TIMEOUT" | "ERR_WALL_TIMEOUT" | "ERR_ABORTED" | "ERR_MODULE_NOT_FOUND" | "ERR_IMPORT" | "ERR_FUNCTION_ARGUMENT_NOT_SUPPORTED" | "ERR_EXPORT_NOT_SERIALIZABLE" | "ERR_TYPE_NOT_SERIALIZABLE" | "ERR_EXPORT_TOO_LARGE" | "ERR_CALL_TARGET_NOT_FOUND" | "ERR_HOST_BRIDGE" | "ERR_BRIDGE_PAYLOAD_TOO_LARGE" | "ERR_BRIDGE_CALL_LIMIT_EXCEEDED" | "ERR_INSTANCE_RESET" | "ERR_CAPACITY_MEMORY" | "ERR_CAPACITY_CPU" | "ERR_PREFIX_DID_NOT_SETTLE" | "ERR_PREFIX_BRIDGE_CALL" | "ERR_WARMUP_LIMIT" | "ERR_PREFIX_UNKNOWN" | "ERR_PROTOCOL_DESYNC" | "ERR_INTERNAL";
 export type RunResult = RunSuccess | RunFailure | RunAborted;
 export type SandboxExports = {
   default: unknown;
