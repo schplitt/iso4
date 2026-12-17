@@ -21,7 +21,9 @@ use crate::v8::exceptions::{
 };
 use crate::v8::globals::{check_not_reserved, define_global, eval_script, throw_v8_error};
 use crate::v8::isolate::{elapsed_ms, ReasonCell, TerminationReason};
-use crate::v8::runloop::{build_output_and_maybe_grace, RunFacts, RunPhase, RunState, ScanOutcome};
+use crate::v8::runloop::{
+    build_output_and_maybe_grace, RunFacts, RunPhase, RunState, ScanOutcome, TablePtr,
+};
 use crate::v8::runtable::{attributed_state, RunTable};
 use crate::v8::streams::ResultStreamMode;
 use crate::v8::{FailureOutput, RunError, RuntimeErrorData};
@@ -493,15 +495,13 @@ fn resolve_call_target<'s>(
 // ── Async bridge resolver map ────────────────────────────────────────────────
 //
 // Each bridge_global_callback creates a PromiseResolver and stores it here
-// keyed by the callId it sent on the wire.  The run_module poll loop drains
-// BridgeResponse frames and routes each one to the correct resolver.
-//
-// Both the callbacks and the poll loop execute on the same V8 thread so the
-// Mutex is never actually contended — it exists solely to satisfy Rust's
-// Send bound so the map can live in an Arc.
+// keyed by the callId it sent on the wire; the run's turns route each
+// BridgeResponse to its resolver. Callbacks and turns run under the
+// isolate's Locker, so the Mutex is never contended.
 
 pub(super) struct PendingResolver(pub(super) v8::Global<v8::PromiseResolver>);
-// SAFETY: only ever accessed from the V8 isolate thread.
+// SAFETY: touched only under the isolate's Locker, by whichever loop thread
+// holds it for a turn.
 unsafe impl Send for PendingResolver {}
 
 pub(super) type PendingResolvers = Arc<Mutex<HashMap<u32, PendingResolver>>>;
@@ -521,7 +521,7 @@ pub(super) struct StubSlot {
     /// The global-object key this slot serves.
     stub_name: String,
     /// The instance's run table (instance-lifetime Box, like the slot).
-    table: *const RunTable,
+    table: TablePtr<RunTable>,
 }
 
 /// Instance-lifetime slot table, keyed by stub name. Boxed so the addresses
@@ -648,7 +648,7 @@ fn bridge_global_callback(
     // stashed by sandbox code across calls on a warm instance.
     let slot = unsafe { &*slot };
     // SAFETY: the slot's table pointer is instance-lifetime like the slot.
-    let table = unsafe { &*slot.table };
+    let table = unsafe { &*slot.table.0 };
     let state = attributed_state(scope, table);
     let data: Option<std::rc::Rc<GlobalCallbackData>> = if state.is_null() {
         None
@@ -934,7 +934,7 @@ pub(super) fn install_bridge_globals(
         let slot = slots.entry(spec.stub_name.clone()).or_insert_with(|| {
             Box::new(StubSlot {
                 stub_name: spec.stub_name.clone(),
-                table,
+                table: TablePtr(table),
             })
         });
         // This run's binding for the name — the callback resolves it per

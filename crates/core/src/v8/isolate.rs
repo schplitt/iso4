@@ -91,6 +91,10 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
         let platform = crate::native::new_platform().make_shared();
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
+        // An unprotected platform may still take a key it never uses.
+        if !crate::native::unprotected() {
+            super::cores::note_v8_thread();
+        }
     });
     ran
 }
@@ -938,11 +942,6 @@ impl std::ops::Deref for CoreTable {
 
 /// The core's bridge-stub slots, movable with a shared core.
 pub(super) struct CoreStubs(StubSlots);
-
-// SAFETY: covers each `StubSlot`'s raw pointer into the core's `CoreTable`,
-// a Box that moves with it and keeps its heap address. Read and dropped only
-// as `CoreTable` is: by the loop thread holding the unit.
-unsafe impl Send for CoreStubs {}
 
 impl std::ops::Deref for CoreStubs {
     type Target = StubSlots;
@@ -2183,7 +2182,11 @@ mod tests {
         for i in 0..100 {
             let out = call_on(&mut core, "churn");
             assert!(!out.tainted, "call {i} failed: {:?}", out.result.err());
-            assert!(out.memory_bytes <= 64 << 20, "{}", out.memory_bytes);
+            assert!(
+                out.memory_bytes.unwrap() <= 64 << 20,
+                "{}",
+                out.memory_bytes.unwrap()
+            );
         }
         core.isolate.low_memory_notification();
         let state = Arc::clone(&core.alloc_state);
@@ -2210,9 +2213,9 @@ mod tests {
             let out = call_on(&mut core, "drop");
             assert!(!out.tainted, "call {i} failed: {:?}", out.result.err());
             assert!(
-                out.memory_bytes < 128 << 20,
+                out.memory_bytes.unwrap() < 128 << 20,
                 "call {i}: {}",
-                out.memory_bytes
+                out.memory_bytes.unwrap()
             );
         }
     }
@@ -2963,7 +2966,7 @@ mod tests {
         let outcome = bump(&mut core, Limits::default());
         assert!(outcome.result.is_ok());
         assert!(
-            outcome.memory_bytes > 0,
+            outcome.memory_bytes.unwrap() > 0,
             "a live isolate has a non-empty heap"
         );
     }
@@ -3050,7 +3053,11 @@ mod tests {
             &call_spec("hold", &[]),
         );
         assert!(outcome.result.is_ok());
-        assert!(outcome.memory_bytes >= MB16, "{}", outcome.memory_bytes);
+        assert!(
+            outcome.memory_bytes.unwrap() >= MB16,
+            "{}",
+            outcome.memory_bytes.unwrap()
+        );
     }
 
     #[test]

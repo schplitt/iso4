@@ -53,15 +53,18 @@ pub(crate) fn new_platform() -> ::v8::UniqueRef<::v8::Platform> {
         None => 0,
         Some(n) => (n.get() - 1).clamp(1, 16) as std::ffi::c_int,
     };
-    // Unit tests run isolates on threads made before V8 started, which lack
-    // its memory protection key (x86_64 PKU), as in Deno's test builds.
-    #[cfg(any(test, feature = "test-support"))]
-    let unprotected =
-        cfg!(test) || crate::testing::UNPROTECTED.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(any(test, feature = "test-support")))]
-    let unprotected = false;
     // SAFETY: a fresh heap-allocated platform the caller now owns.
-    unsafe { ::v8::UniquePtr::from_raw(iso4_new_frozen_clock_platform(pool, unprotected)) }.unwrap()
+    unsafe { ::v8::UniquePtr::from_raw(iso4_new_frozen_clock_platform(pool, unprotected())) }
+        .unwrap()
+}
+
+/// V8 starts without its memory protection key (x86_64 PKU): in tests, whose
+/// threads are made before V8 starts, as in Deno's test builds.
+pub(crate) fn unprotected() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    return cfg!(test) || crate::testing::UNPROTECTED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(any(test, feature = "test-support")))]
+    false
 }
 
 /// Registers the fatal OOM handler with `record` as its data

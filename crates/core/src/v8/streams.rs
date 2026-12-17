@@ -250,7 +250,7 @@ fn send_stream_cancel(state: &StreamTableState, stream_id: u32, reason: &str) {
 /// Whether the run has outbound streams the host may still read.
 pub(super) fn out_streams_open(rs: &RunState) -> bool {
     // SAFETY: `out_streams` points into the run's live table entry.
-    unsafe { &*rs.out_streams }
+    unsafe { &*rs.out_streams.0 }
         .slot
         .borrow()
         .as_ref()
@@ -262,7 +262,7 @@ pub(super) fn out_streams_open(rs: &RunState) -> bool {
 /// socket to error on abandonment).
 pub(super) fn out_idle_deadline(rs: &RunState) -> Option<std::time::Instant> {
     // SAFETY: `out_streams` points into the run's live table entry.
-    let table = unsafe { &*rs.out_streams };
+    let table = unsafe { &*rs.out_streams.0 };
     let slot = table.slot.borrow();
     let st = slot.as_ref()?;
     if st.streams.values().any(|s| !s.done) {
@@ -276,7 +276,7 @@ pub(super) fn out_idle_deadline(rs: &RunState) -> Option<std::time::Instant> {
 /// ignore it).
 pub(super) fn note_out_credit(rs: &RunState, stream_id: u32, credit: u32) {
     // SAFETY: `out_streams` points into the run's live table entry.
-    let table = unsafe { &*rs.out_streams };
+    let table = unsafe { &*rs.out_streams.0 };
     let mut slot = table.slot.borrow_mut();
     let Some(st) = slot.as_mut() else { return };
     st.last_activity = std::time::Instant::now();
@@ -291,7 +291,7 @@ pub(super) fn note_out_credit(rs: &RunState, stream_id: u32, credit: u32) {
 /// idle deadline measures abandonment, not consumption).
 pub(super) fn note_out_activity(rs: &RunState) {
     // SAFETY: `out_streams` points into the run's live table entry.
-    let table = unsafe { &*rs.out_streams };
+    let table = unsafe { &*rs.out_streams.0 };
     let mut slot = table.slot.borrow_mut();
     let Some(st) = slot.as_mut() else { return };
     st.last_activity = std::time::Instant::now();
@@ -342,7 +342,7 @@ pub(super) fn cancel_out_stream(
 ) {
     let body = {
         // SAFETY: `out_streams` points into the run's live table entry.
-        let table = unsafe { &*rs.out_streams };
+        let table = unsafe { &*rs.out_streams.0 };
         let mut slot = table.slot.borrow_mut();
         let Some(st) = slot.as_mut() else { return };
         let run_id = st.run_id;
@@ -405,7 +405,7 @@ pub(super) fn cancel_all_out_streams(
 ) {
     let ids: Vec<u32> = {
         // SAFETY: `out_streams` points into the run's live table entry.
-        let table = unsafe { &*rs.out_streams };
+        let table = unsafe { &*rs.out_streams.0 };
         let slot = table.slot.borrow();
         match slot.as_ref() {
             Some(st) => st
@@ -501,7 +501,7 @@ pub(super) fn drive_out_streams(
 ) {
     let ids: Vec<u32> = {
         // SAFETY: `out_streams` points into the run's live table entry.
-        let table = unsafe { &*rs.out_streams };
+        let table = unsafe { &*rs.out_streams.0 };
         let slot = table.slot.borrow();
         match slot.as_ref() {
             Some(st) => st.streams.keys().copied().collect(),
@@ -546,7 +546,7 @@ fn drive_out_stream(
     /// Flush backlog under credit (no JS) and classify the next step.
     fn classify(rs: &RunState, id: u32, progressed: &mut bool) -> Step {
         // SAFETY: `out_streams` points into the run's live table entry.
-        let table = unsafe { &*rs.out_streams };
+        let table = unsafe { &*rs.out_streams.0 };
         let mut slot = table.slot.borrow_mut();
         let Some(st) = slot.as_mut() else {
             return Step::Idle;
@@ -602,7 +602,7 @@ fn drive_out_stream(
     /// Conclude a settled pull into the stream (no JS).
     fn settle(rs: &RunState, id: u32, outcome: Result<Option<Vec<u8>>, String>) {
         // SAFETY: `out_streams` points into the run's live table entry.
-        let table = unsafe { &*rs.out_streams };
+        let table = unsafe { &*rs.out_streams.0 };
         let mut slot = table.slot.borrow_mut();
         let Some(st) = slot.as_mut() else { return };
         let run_id = st.run_id;
@@ -675,7 +675,7 @@ fn drive_out_stream(
                         }
                         let global = v8::Global::new(scope, promise);
                         // SAFETY: same table contract as above.
-                        let table = unsafe { &*rs.out_streams };
+                        let table = unsafe { &*rs.out_streams.0 };
                         let mut slot = table.slot.borrow_mut();
                         if let Some(st) = slot.as_mut() {
                             if let Some(stream) = st.streams.get_mut(&id) {

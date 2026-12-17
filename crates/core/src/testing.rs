@@ -42,6 +42,16 @@ pub fn engine_on_cores(
     Engine::with_loops(
         warm_budget_bytes,
         admission_line_bytes,
-        crate::v8::Loops::start(threads, max_waiting),
+        crate::v8::Loops::start(threads, max_waiting).expect("start core loops"),
     )
+}
+
+/// Start a separate set of core loops from this thread; `Err` as `Loops::start` refuses.
+pub fn start_loops(threads: usize, max_waiting: usize) -> Result<(), String> {
+    crate::v8::Loops::start(threads, max_waiting).map(drop)
+}
+
+/// This thread's protection key rights (PKRU); `None` without PKU.
+pub fn thread_pkru() -> Option<u32> {
+    crate::v8::pkru()
 }

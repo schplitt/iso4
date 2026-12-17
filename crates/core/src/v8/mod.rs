@@ -13,6 +13,8 @@
 pub use crate::errors::{FailureOutput, RunError, RuntimeErrorData};
 pub use crate::types::ResetCause;
 pub(crate) use console::{console_stderr_callback, console_stdout_callback, install_console};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use cores::pkru;
 pub use cores::{
     global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, MAX_WAITING,
 };
@@ -43,8 +45,8 @@ pub use runloop::execute_with_io;
 #[cfg(test)]
 pub use runloop::{execute, execute_with_prefix, run_call_on_core};
 pub use runloop::{
-    CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, OnDone, OneoffRun, Output,
-    ReleaseHook, RoutedEvent, RunEvent, RunIo,
+    CallJob, CallOutcome, EpilogueSpec, GraceReport, GraceStatus, OnDone, OnFreed, OneoffRun,
+    Output, ReleaseHook, RoutedEvent, RunEvent, RunIo,
 };
 pub(crate) use runtable::RunTableSlot;
 pub use runtable::{alloc_run_token, load_now_ms, InstanceLoad, RunTable};
