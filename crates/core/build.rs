@@ -1,8 +1,10 @@
 //! Builds the V8 startup snapshot (`src/snapshot.rs`) into `OUT_DIR`, where
 //! `src/native.rs` embeds it, and compiles the frozen-clock platform
-//! (`src/clock_platform.cc`) and the OOM handler bindings
-//! (`src/oom_handler.cc`). The engine modules the snapshot reaches are
-//! compiled into this script so its native callbacks are the crate's own.
+//! (`src/clock_platform.cc`), the OOM handler bindings
+//! (`src/oom_handler.cc`) and the code-install shim (`src/code_install.cc`),
+//! after checking the V8 source that shim relies on. The engine modules the
+//! snapshot reaches are compiled into this script so its native callbacks are
+//! the crate's own.
 #![allow(warnings)]
 
 #[path = "src/blob.rs"]
@@ -15,6 +17,8 @@ mod errors;
 mod link;
 #[path = "src/log.rs"]
 mod log;
+#[path = "src/prefix.rs"]
+mod prefix;
 #[path = "src/snapshot.rs"]
 mod snapshot;
 #[path = "src/types.rs"]
@@ -41,6 +45,7 @@ mod native {
     // No OOM handlers either, for the same two reasons.
     pub(crate) unsafe fn set_oom_error_handler(_: &mut ::v8::Isolate, _: &crate::v8::OomRecord) {}
     pub(crate) fn set_fatal_callbacks() {}
+    pub(crate) fn request_code_install(_: &mut ::v8::Isolate) {}
 
     // The snapshot boots no guest code: rusty_v8's allocator, uncapped.
     pub(crate) unsafe fn new_budget_allocator<T: Send + Sync + 'static>(
@@ -54,9 +59,42 @@ mod native {
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    check_code_install();
     let out = std::path::Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("snapshot.bin");
     std::fs::write(out, snapshot::create()).unwrap();
     compile_cpp();
+}
+
+// `src/code_install.cc` hardcodes these V8 internals; a V8 bump that moves one
+// must re-verify that file against stack-guard.h and isolate.cc.
+fn check_code_install() {
+    let v8 = std::path::Path::new("../vendor/v8/v8");
+    let expect = [
+        ("src/execution/stack-guard.h", "enum InterruptFlag : uint32_t {"),
+        ("src/execution/stack-guard.h", "V(INSTALL_CODE, InstallCode, 2,"),
+        ("src/execution/stack-guard.h", "V(INSTALL_MAGLEV_CODE, InstallMaglevCode, 9,"),
+        ("src/execution/stack-guard.h", "void RequestInterrupt(InterruptFlag flag);"),
+        ("src/execution/isolate-data.h", "StackGuard stack_guard_;"),
+        ("src/execution/isolate.cc", "static_assert(OFFSET_OF(Isolate, isolate_data_) == 0);"),
+        (
+            "src/execution/isolate.cc",
+            "static_cast<int>(OFFSET_OF(Isolate, isolate_data_.stack_guard_)) ==\n      Internals::kIsolateStackGuardOffset);",
+        ),
+        ("include/v8-internal.h", "static const int kIsolateStackGuardOffset ="),
+        ("src/flags/flag-definitions.h", "DEFINE_BOOL(concurrent_recompilation, true,"),
+    ];
+    for (file, text) in expect {
+        let path = v8.join(file);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e} (run `pnpm prepare:v8`)", path.display()));
+        if !source.contains(text) {
+            panic!(
+                "V8 changed: {file} no longer contains `{text}`. Re-verify src/code_install.cc \
+                 against src/execution/stack-guard.h and src/execution/isolate.cc, then update this check."
+            );
+        }
+    }
 }
 
 // Built against the vendored V8 headers and Chromium's libc++ so the object
@@ -73,6 +111,7 @@ fn compile_cpp() {
         .std("c++20")
         .file("src/clock_platform.cc")
         .file("src/oom_handler.cc")
+        .file("src/code_install.cc")
         .file("src/budget_allocator.cc")
         .flag("-nostdinc++")
         .include(vendor.join("buildtools/third_party/libc++"))
