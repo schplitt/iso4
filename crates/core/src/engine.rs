@@ -2,6 +2,7 @@
 //! prefix store and the warm registry. It answers through the caller's
 //! [`HostLink`] and never sees a frame.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -55,9 +56,8 @@ pub struct Caller {
 pub enum Refusal {
     /// The memory admission line.
     Capacity(String),
-    /// `MAX_WAITING` one-offs and new warm instances already wait for their
-    /// first turn on a core.
-    CapacityCpu,
+    /// The cores are full (`Loops::reserve`); the message says which rule.
+    CapacityCpu(String),
     /// No such prefix here: never prepared, disposed, or prepared with another hash.
     PrefixUnknown(String),
     /// The prefix's cold start failed; `cause` is that failure.
@@ -85,7 +85,9 @@ impl Refusal {
         };
         match self {
             Refusal::Capacity(refusal) => sandbox::RunError::Capacity(refusal.clone()).to_payload(),
-            Refusal::CapacityCpu => sandbox::RunError::CapacityCpu.to_payload(),
+            Refusal::CapacityCpu(refusal) => {
+                sandbox::RunError::CapacityCpu(refusal.clone()).to_payload()
+            }
             Refusal::Internal(detail) => sandbox::RunError::Internal(detail.clone()).to_payload(),
             Refusal::Binding(error) => error.to_payload(),
             Refusal::PrefixUnknown(prefix_id) => plain(
@@ -596,7 +598,7 @@ impl Engine {
                 .unwrap_or("-"),
         );
         let run_id = req.run_id;
-        let ticket = self.loops()?.reserve().ok_or(Refusal::CapacityCpu)?;
+        let ticket = self.loops()?.reserve().map_err(Refusal::CapacityCpu)?;
         let run_cap_bytes = u64::from(req.heap.hard_memory_mb) * 1024 * 1024;
         self.warm
             .reserve_oneoff(run_cap_bytes)
@@ -751,16 +753,17 @@ impl Engine {
         let token = sandbox::alloc_run_token();
         let ctl = Arc::new(OnceLock::new());
 
-        // Cold = shedding with nothing to join; Refused = the admission line;
-        // RefusedCpu = no first-turn place for a new instance.
-        let loops = self.loops()?;
+        // Cold = shedding with nothing to join; Refused = the admission line.
+        // A spawn takes the place; else the job holds it until it starts.
+        let place = RefCell::new(Some(self.loops()?.reserve().map_err(Refusal::CapacityCpu)?));
         let spawn = || {
-            warm::spawn_instance(
-                loops,
+            let ticket = place.borrow_mut().take()?;
+            Some(warm::spawn_instance(
+                ticket,
                 Arc::clone(&prefix_data),
                 prefix_data.heap.hard_memory_mb,
                 caller.brand_key.clone(),
-            )
+            ))
         };
         let caps = warm::HeapCaps {
             soft_bytes: u64::from(prefix_data.heap.soft_memory_mb) * 1024 * 1024,
@@ -777,7 +780,12 @@ impl Engine {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),
-            warm::Acquired::RefusedCpu => return Err(Refusal::CapacityCpu),
+            // Unreachable: acquire spawns at most once and the place is this call's.
+            warm::Acquired::RefusedCpu => {
+                return Err(Refusal::Internal(
+                    "no first-turn place for a spawn".to_string(),
+                ))
+            }
         };
         let msgs_tx = match &taken {
             Taken::Pooled(att) => att.sender(),
@@ -906,6 +914,7 @@ impl Engine {
             }),
             release: Some(release),
             ctl_slot: Some(ctl),
+            place: place.into_inner(),
         });
 
         let msg = sandbox::RoutedEvent::new(token, sandbox::RunEvent::Job(job));
@@ -1399,7 +1408,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_first_prefix_instance_is_refused_with_err_capacity_cpu() {
+    fn every_new_prefix_call_is_refused_with_err_capacity_cpu_while_the_core_is_full() {
         crate::v8::init_platform();
         let engine = Arc::new(Engine::with_loops(
             0,
@@ -1419,16 +1428,22 @@ mod tests {
             .expect("stored");
 
         let (hog, queued) = fill_the_core(&engine, 1);
-        assert!(matches!(prefix_call(&engine, 3), Err(Refusal::CapacityCpu)));
+        assert!(matches!(
+            prefix_call(&engine, 3),
+            Err(Refusal::CapacityCpu(_))
+        ));
         drain_the_core(&hog, &queued);
 
         // The first instance, parked on its host call.
         let (first, first_host) = prefix_call(&engine, 4).expect("a place is free");
         let first_call = call_id(&first_host);
 
-        // A join needs no place, even when a spawn would want one.
+        // A join is a new call: refused too.
         let (hog, queued) = fill_the_core(&engine, 5);
-        let (joined, joined_host) = prefix_call(&engine, 7).expect("a join is never refused");
+        assert!(matches!(
+            prefix_call(&engine, 7),
+            Err(Refusal::CapacityCpu(_))
+        ));
         first.deliver(Inbound::BridgeResponse {
             call_id: first_call,
             result: Ok(Some(crate::testval::to_blob(
@@ -1437,14 +1452,19 @@ mod tests {
         });
         drain_the_core(&hog, &queued);
         assert_eq!(result_code(&first_host), None);
-        answer(&joined, &joined_host);
 
-        // Reuse of the idle instance needs no place either.
+        // So is reuse of the idle instance.
         let (hog, queued) = fill_the_core(&engine, 8);
-        let (reused, reused_host) = prefix_call(&engine, 10).expect("reuse is never refused");
+        assert!(matches!(
+            prefix_call(&engine, 10),
+            Err(Refusal::CapacityCpu(_))
+        ));
         drain_the_core(&hog, &queued);
+
+        // Reuse holds a place until it starts, then frees it.
+        let (reused, reused_host) = prefix_call(&engine, 11).expect("a place is free");
         answer(&reused, &reused_host);
-        assert_eq!(engine.stats().warm_idle, 1, "one instance served all three");
+        assert_eq!(engine.stats().warm_idle, 1, "one instance served both");
     }
 
     #[test]

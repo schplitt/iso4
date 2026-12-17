@@ -1906,10 +1906,11 @@ export type RunErrorCode =
      */
   | 'ERR_CAPACITY_MEMORY'
     /**
-     * The runtime refused this run because it needed a new isolate (a
-     * one-off, or a prefix run with no instance to join) and 1,024 were
-     * already waiting for their first turn on a CPU. Nothing ran; retrying
-     * later is safe.
+     * The runtime refused this run because its CPUs are full: the oldest
+     * waiting turn has waited over 50 ms, or 1,024 new runs already wait
+     * for their first turn. The message says which. Any new run is refused,
+     * a prefix run that would join or reuse a warm instance too; runs
+     * already admitted keep going. Nothing ran; retrying later is safe.
      */
   | 'ERR_CAPACITY_CPU'
     /**

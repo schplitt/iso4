@@ -16,7 +16,7 @@ pub(crate) use console::{console_stderr_callback, console_stdout_callback, insta
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use cores::pkru;
 pub use cores::{
-    global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, MAX_WAITING,
+    global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, Ticket,
 };
 pub use globals::PendingWork;
 pub(crate) use globals::{install_wait_until, install_web_runtime, wait_until_callback};
