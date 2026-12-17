@@ -30,8 +30,6 @@
 //!
 //! The asymmetry is safe because the two directions never share a reader.
 
-use std::cell::RefCell;
-
 use v8::{ValueDeserializerHelper, ValueSerializerHelper};
 
 use crate::webtypes;
@@ -479,23 +477,21 @@ pub fn brand_key_for_token(token: &[u8]) -> String {
     key
 }
 
-thread_local! {
-    /// The brand key for descriptors deserialized on this thread. Set from the
-    /// connection's handshake token on each one-off worker thread and on each
-    /// warm instance owner thread at spawn. Unset (e.g. unit tests driving the run
-    /// paths directly) is fail-closed: nothing rehydrates and branded-looking
-    /// objects pass through as the plain data they are.
-    static THREAD_BRAND_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+/// The brand key for descriptors deserialized in an isolate, held in an
+/// isolate slot. Set from the connection's handshake token when a one-off or
+/// warm instance isolate is created. Unset (e.g. unit tests driving the run
+/// paths directly) is fail-closed: nothing rehydrates and branded-looking
+/// objects pass through as the plain data they are.
+struct BrandKey(String);
+
+/// Install the brand key for host-type descriptors handled in `isolate`.
+pub(crate) fn set_brand_key(isolate: &mut v8::Isolate, key: String) {
+    isolate.set_slot(BrandKey(key));
 }
 
-/// Install the brand key for host-type descriptors handled on this thread.
-pub fn set_thread_brand_key(key: String) {
-    THREAD_BRAND_KEY.with(|slot| *slot.borrow_mut() = Some(key));
-}
-
-/// The brand key installed on this thread, if any.
-pub fn thread_brand_key() -> Option<String> {
-    THREAD_BRAND_KEY.with(|slot| slot.borrow().clone())
+/// The brand key installed in `isolate`, if any.
+pub(crate) fn brand_key(isolate: &v8::Isolate) -> Option<String> {
+    isolate.get_slot::<BrandKey>().map(|key| key.0.clone())
 }
 
 /// Cheap pre-check: could this blob contain a stamped descriptor at all?
@@ -731,7 +727,7 @@ fn hydrated_stream_body<'s>(
     let Some(stream_id) = value.uint32_value(scope) else {
         return Ok(None);
     };
-    if !crate::v8::register_hydrated_stream(stream_id) {
+    if !crate::v8::register_hydrated_stream(scope, stream_id) {
         return Err(CodecError::Unsupported(
             "a streamed body can only be delivered to a running sandbox".to_string(),
         ));
@@ -997,6 +993,30 @@ mod tests {
             message.contains("buffer it first"),
             "expected an actionable message, got: {message}"
         );
+    }
+
+    #[test]
+    fn two_isolates_on_one_thread_keep_their_own_brand_key() {
+        crate::v8::init_platform();
+        let key = brand_key_for_token(&[0xab; DESCRIPTOR_TOKEN_LEN]);
+        let rehydrated_is_headers = |isolate: &mut v8::OwnedIsolate| {
+            v8::scope!(let scope, isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            crate::snapshot::boot_context(scope, std::ptr::null()).expect("boot context");
+            let value = eval(scope, &format!("({{ '{key}': 1, headers: ['x-a','1'] }})"));
+            let bytes = blob::serialize_value(scope, value).expect("serialize");
+            let back = blob::deserialize_value(scope, &bytes).expect("deserialize");
+            let back = blob::rehydrate_web_types(scope, &bytes, back).expect("rehydrate");
+            let headers = v8::Local::<v8::Object>::try_from(eval(scope, "Headers")).unwrap();
+            back.instance_of(scope, headers).unwrap()
+        };
+        let mut a = v8::Isolate::new(crate::snapshot::create_params());
+        set_brand_key(&mut a, key.clone());
+        assert!(rehydrated_is_headers(&mut a));
+        // `a` stays alive while `b` is created and used, so both isolates share the thread.
+        let mut b = v8::Isolate::new(crate::snapshot::create_params());
+        assert!(!rehydrated_is_headers(&mut b));
     }
 
     #[test]
