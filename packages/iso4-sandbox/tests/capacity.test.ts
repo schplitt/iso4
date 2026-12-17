@@ -746,18 +746,16 @@ describe('prefix-aware acquire (#77)', () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 4 })
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
 
-    // Seed the prefix's demand averages: one completed run whose CPU share
-    // is tiny (it parks on the host sleep). Until this completes, concurrent
-    // runs would spawn their own isolates (unmeasured = pre-#77 behavior).
     const seed = await prefix.call({ export: 'slow', args: [20] })
     expect(seed.ok).toBe(true)
 
-    // Three concurrent waiting-heavy runs: measured CPU demand is far under
-    // one thread (sub-ms CPU × tens of arrivals/s), so they must all JOIN
-    // the one warm instance instead of opening three isolates.
-    const batch = [1, 2, 3].map(() =>
-      prefix.call({ export: 'slow', args: [400], limits: { cpuTimeMs: 5_000 } }))
-    await sleep(150)
+    // Each run starts once the earlier ones wait on the host: the instance
+    // runs no JS then, so every run joins it instead of opening an isolate.
+    const batch = []
+    for (let i = 0; i < 3; i++) {
+      batch.push(prefix.call({ export: 'slow', args: [400], limits: { cpuTimeMs: 5_000 } }))
+      await sleep(50)
+    }
     const stats = await sandbox.stats()
     expect(stats.activeRuns).toBe(3)
     const perPrefix = Object.values(stats.prefixes)[0]

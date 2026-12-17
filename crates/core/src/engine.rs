@@ -755,7 +755,8 @@ impl Engine {
 
         // Cold = shedding with nothing to join; Refused = the admission line.
         // A spawn takes the place; else the job holds it until it starts.
-        let place = RefCell::new(Some(self.loops()?.reserve().map_err(Refusal::CapacityCpu)?));
+        let loops = self.loops()?;
+        let place = RefCell::new(Some(loops.reserve().map_err(Refusal::CapacityCpu)?));
         let spawn = || {
             let ticket = place.borrow_mut().take()?;
             Some(warm::spawn_instance(
@@ -773,10 +774,13 @@ impl Engine {
             Pooled(warm::AttachedInstance),
             Cold(warm::InstanceHandle),
         }
-        let taken = match self
-            .warm
-            .acquire(&req.prefix_id, prefix_data.id, caps, &spawn)
-        {
+        let taken = match self.warm.acquire(
+            &req.prefix_id,
+            prefix_data.id,
+            caps,
+            loops.core_free(),
+            &spawn,
+        ) {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),

@@ -252,24 +252,16 @@ describe('warm instances: concurrency', () => {
   })
 
   test('concurrent calls on one prefix get separate instances', async () => {
-    // v1 concurrency: one call at a time per instance — parallelism for one
-    // prefix means more instances, which share no state (the workerd
-    // instances-across-machines contract). Each call parks on a host sleep
-    // so the two must overlap (the sandbox clock is frozen during execution,
-    // so a spin-wait would never terminate); each sees its own fresh n.
+    // The first call spins, so it still runs JS when the second arrives; a
+    // parked call would be joined instead. Each instance sees its own fresh n.
     await using prefix = await dual.prepare({
       id: crypto.randomUUID(),
       code: `let n = 0
-export async function slowBump() {
-  await hold()
-  return ++n
+export function slowBump() {
+  let x = 0
+  for (let i = 0; i < 3e8; i++) x += i
+  return x > 0 ? ++n : 0
 }`,
-      globals: {
-        hold: async () =>
-          new Promise((resolve) => {
-            setTimeout(resolve, 200)
-          }),
-      },
     })
     const [first, second] = await Promise.all([
       prefix.call({ export: 'slowBump', limits: { cpuTimeMs: 5_000 } }),

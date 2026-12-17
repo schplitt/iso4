@@ -26,14 +26,14 @@ use crate::v8::runloop::{
     leave_turn, next_deadline, queued_failure, stream_idle_turn, wall_before_event, CallPhaseCtx,
     LoopEvent, RunEntry, RunFacts, RunPhase, RunState, ScanOutcome, Step, TablePtr,
 };
-use crate::v8::runtable::{RunCallState, LOAD_WINDOW_MS};
+use crate::v8::runtable::RunCallState;
 use crate::v8::streams::{close_out_streams, close_run_streams, out_idle_deadline};
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
-    alloc_run_token, create_instance_core, load_now_ms, CallJob, CallOutcome, CpuBudget,
-    FailureOutput, GraceReport, GraceStatus, InstanceLoad, OomRecord, OomRun, OomRunLabel,
-    OutStreamTable, Output, PendingWork, PrefixSpec, ResetCause, RoutedEvent, RunError, RunEvent,
-    RunIo, RunTable, StreamTable,
+    alloc_run_token, create_instance_core, CallJob, CallOutcome, CpuBudget, FailureOutput,
+    GraceReport, GraceStatus, InstanceLoad, OomRecord, OomRun, OomRunLabel, OutStreamTable, Output,
+    PendingWork, PrefixSpec, ResetCause, RoutedEvent, RunError, RunEvent, RunIo, RunTable,
+    StreamTable,
 };
 
 // ── The instance loop ────────────────────────────────────────────────────────
@@ -521,9 +521,6 @@ struct Serving {
     /// Where the idle settle counts from: the last message, or the last
     /// turn that had runs in flight.
     idle_from: std::time::Instant,
-    // Busy time per wall window, published for the registry's join routing.
-    window_start: std::time::Instant,
-    busy_nanos: u64,
     core: SharedCore,
 }
 
@@ -724,15 +721,12 @@ impl WarmBody {
                 return Step::Park(None);
             }
         };
-        let now = std::time::Instant::now();
         let mut serving = Box::new(Serving {
             live: Vec::new(),
             deadlines: DeadlineHeap::new(),
             retired: false,
             settled: false,
-            idle_from: now,
-            window_start: now,
-            busy_nanos: 0,
+            idle_from: std::time::Instant::now(),
             core,
         });
         let routed = RoutedEvent {
@@ -761,8 +755,6 @@ impl Serving {
         if received.is_ok() {
             self.settled = false;
         }
-        let turn_started = std::time::Instant::now();
-        load.open_turn(load_now_ms());
         let Serving {
             live,
             deadlines,
@@ -799,19 +791,8 @@ impl Serving {
             t.oom.set_run(OomRun::None);
             (done, next)
         };
-        load.close_turn();
         if busy {
             self.idle_from = std::time::Instant::now();
-        }
-        self.busy_nanos += turn_started.elapsed().as_nanos() as u64;
-        let window = self.window_start.elapsed();
-        if window.as_millis() as u64 >= LOAD_WINDOW_MS {
-            let permille = (self.busy_nanos.saturating_mul(1000)
-                / (window.as_nanos() as u64).max(1))
-            .min(1000) as u32;
-            load.close_window(permille);
-            self.window_start = std::time::Instant::now();
-            self.busy_nanos = 0;
         }
         if done || (self.live.is_empty() && self.retired) {
             return Step::Done;

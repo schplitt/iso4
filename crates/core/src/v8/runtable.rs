@@ -10,7 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::link::{Addr, Observer};
 use crate::v8::bridge::GlobalCallbackData;
@@ -34,18 +34,8 @@ pub(super) fn slot_table<'s>(scope: &mut v8::PinScope<'s, '_>) -> Option<&'s Run
 }
 
 /// Per-instance signals written by the instance's turns and read by the warm
-/// registry: its busy share for join routing, settled heap for eviction.
+/// registry: its settled heap for eviction and whether it retired itself.
 pub struct InstanceLoad {
-    /// Share of the last closed window spent in this instance's turns,
-    /// per-mille.
-    util_permille: std::sync::atomic::AtomicU32,
-    /// When that window closed (ms since [`load_now_ms`]'s epoch). A stale
-    /// window means the instance is parked — its busy share is genuinely ~0.
-    closed_at_ms: std::sync::atomic::AtomicU64,
-    /// When the turn running right now started, `u64::MAX` between turns.
-    /// Windows close only between turns, so a long turn would otherwise
-    /// read as idle and attract more joins.
-    turn_open_since_ms: std::sync::atomic::AtomicU64,
     /// Objects plus buffers measured after the idle settle GC; 0 = none since the last
     /// release. Fresher than the release-time reading, which still counts
     /// the last run's garbage.
@@ -54,26 +44,9 @@ pub struct InstanceLoad {
     retired: std::sync::atomic::AtomicBool,
 }
 
-/// Utilization windows: closed every 100 ms of wall time; a reading older
-/// than 500 ms reports 0 (parked loop).
-pub(super) const LOAD_WINDOW_MS: u64 = 100;
-const LOAD_STALE_MS: u64 = 500;
-
-/// Milliseconds on the process-wide load epoch (cross-thread comparable).
-pub fn load_now_ms() -> u64 {
-    static ANCHOR: OnceLock<std::time::Instant> = OnceLock::new();
-    ANCHOR
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-}
-
 impl InstanceLoad {
     pub fn new() -> Self {
         Self {
-            util_permille: std::sync::atomic::AtomicU32::new(0),
-            closed_at_ms: std::sync::atomic::AtomicU64::new(0),
-            turn_open_since_ms: std::sync::atomic::AtomicU64::new(u64::MAX),
             settled_memory_bytes: std::sync::atomic::AtomicU64::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }
@@ -103,49 +76,7 @@ impl InstanceLoad {
     pub fn clear_settled_memory(&self) {
         self.publish_settled_memory(0);
     }
-
-    pub(super) fn close_window(&self, permille: u32) {
-        self.util_permille
-            .store(permille, std::sync::atomic::Ordering::Release);
-        self.closed_at_ms
-            .store(load_now_ms(), std::sync::atomic::Ordering::Release);
-    }
-
-    pub(super) fn open_turn(&self, at_ms: u64) {
-        self.turn_open_since_ms
-            .store(at_ms, std::sync::atomic::Ordering::Release);
-    }
-
-    pub(super) fn close_turn(&self) {
-        self.turn_open_since_ms
-            .store(u64::MAX, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Recent utilization for routing; 0 when the last window is stale.
-    pub fn current_util_permille(&self) -> u32 {
-        self.util_permille_at(load_now_ms())
-    }
-
-    fn util_permille_at(&self, now_ms: u64) -> u32 {
-        let open = self
-            .turn_open_since_ms
-            .load(std::sync::atomic::Ordering::Acquire);
-        if now_ms.saturating_sub(open) >= LOAD_WINDOW_MS {
-            // A turn holding the thread for a whole window IS saturation,
-            // whatever the last closed window measured.
-            return UTILIZATION_SATURATED_PERMILLE;
-        }
-        let at = self.closed_at_ms.load(std::sync::atomic::Ordering::Acquire);
-        if now_ms.saturating_sub(at) > LOAD_STALE_MS {
-            return 0;
-        }
-        self.util_permille
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
 }
-
-/// Full utilization: reported for a turn that outlasts a window.
-const UTILIZATION_SATURATED_PERMILLE: u32 = 1000;
 
 impl Default for InstanceLoad {
     fn default() -> Self {
@@ -339,25 +270,4 @@ pub(super) fn install_cped_rider(scope: &mut v8::PinScope, token: u64) {
     let undefined = v8::undefined(scope).into();
     let rider = make_rider(scope, token, undefined);
     scope.set_continuation_preserved_embedder_data(rider.into());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_turn_outlasting_a_window_reads_as_saturated() {
-        let load = InstanceLoad::new();
-        load.close_window(300);
-        assert_eq!(load.util_permille_at(10), 300, "between turns: the window");
-        load.open_turn(10);
-        assert_eq!(load.util_permille_at(10 + LOAD_WINDOW_MS - 1), 300);
-        assert_eq!(
-            load.util_permille_at(10 + LOAD_WINDOW_MS),
-            UTILIZATION_SATURATED_PERMILLE,
-            "one turn has held the thread for a whole window",
-        );
-        load.close_turn();
-        assert_eq!(load.util_permille_at(10 + LOAD_WINDOW_MS), 300);
-    }
 }
