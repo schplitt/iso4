@@ -1,5 +1,9 @@
 //! The limit guard: a turn arms its CPU and wall deadlines on one
 //! process-global watchdog thread, which terminates the isolate on expiry.
+#![expect(
+    clippy::expect_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;

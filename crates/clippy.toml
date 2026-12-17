@@ -1,0 +1,5 @@
+# FailureOutput (136 bytes with a flag) rides the cold failure path; boxing it buys nothing.
+large-error-threshold = 192
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

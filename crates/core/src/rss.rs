@@ -50,6 +50,8 @@ mod imp {
     pub fn read() -> Option<u64> {
         let mut info = MachTaskBasicInfo::default();
         let mut count = MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: `info` is a writable repr(C) mach_task_basic_info (same layout as
+        // the kernel's packed one) and `count` its size in 32-bit words.
         let kr = unsafe {
             task_info(
                 mach_task_self_,
@@ -84,6 +86,7 @@ mod imp {
             return Some(cached);
         }
         let path = c"/proc/self/statm";
+        // SAFETY: `path` is a NUL-terminated C string literal.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
         if fd < 0 {
             return None;
@@ -92,6 +95,7 @@ mod imp {
             Ok(_) => Some(fd),
             // Another sampler won the race — keep its fd, close ours.
             Err(winner) => {
+                // SAFETY: `fd` is ours: opened above and never published, since the swap lost.
                 unsafe { libc::close(fd) };
                 Some(winner)
             }
@@ -107,6 +111,7 @@ mod imp {
         // unusable page size has to be `None` too. On glibc this resolves from
         // auxv and cannot realistically fail; it is a contract hole, not a
         // live failure.
+        // SAFETY: sysconf takes no pointers.
         let page_size = *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) });
         if page_size <= 0 {
             return None;
@@ -116,6 +121,7 @@ mod imp {
         // statm: "size resident shared text lib data dt" in pages; the
         // whole line fits well under 128 bytes.
         let mut buf = [0u8; 128];
+        // SAFETY: `buf` is writable for the `buf.len() - 1` bytes asked for.
         let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len() - 1, 0) };
         if n <= 0 {
             return None;

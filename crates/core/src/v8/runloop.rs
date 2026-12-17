@@ -1,5 +1,9 @@
 //! The run loop: entry points, run I/O, the turn loop that drives one run,
 //! and output assembly.
+#![expect(
+    clippy::expect_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -168,6 +172,7 @@ pub struct EpilogueSpec {
 /// its events; string/data globals are evaluated/materialised in-isolate and
 /// need no host. Pass `RunIo::None` when no global installs a bridge stub.
 #[cfg(test)]
+#[allow(clippy::too_many_arguments, reason = "mirrors execute_with_io")]
 pub fn execute(
     code: &str,
     filename: Option<&str>,
@@ -201,7 +206,10 @@ pub fn execute(
 /// run's handle carries, or mid-turn aborts never land. `epilogue` is `None`
 /// for hold mode. Also returns the run's memory bytes.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one run's parts, as the callers hold them"
+)]
 pub fn execute_with_io(
     code: &str,
     filename: Option<&str>,
@@ -284,7 +292,10 @@ pub fn execute_with_prefix(
 /// namespace object for `default` and named exports (or the `call`'s return
 /// value). Also returns the memory bytes read before the isolate drops.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one run's parts, as the callers hold them"
+)]
 pub(super) fn run_module(
     code: &str,
     filename: &str,
@@ -452,7 +463,10 @@ pub(super) fn queued_failure(error: RunError) -> FailureOutput {
 
 impl OneoffRun {
     /// `token` 0 allocates one. `io` is a private channel or none.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one run's parts, as the callers hold them"
+    )]
     pub fn new(
         code: String,
         filename: String,
@@ -655,6 +669,7 @@ impl OneoffRun {
                 return Turned::Done(
                     Box::new(Err(failure(
                         RunError::Internal(detail),
+                        // SAFETY: the local `run_table` still holds the entry this points into.
                         &unsafe { &*logs_ptr }.borrow(),
                         start,
                     ))),
@@ -689,6 +704,7 @@ impl OneoffRun {
             Err(e) => {
                 let failed = failure(
                     termination_or(&reason, RunError::Internal(e)),
+                    // SAFETY: the local `run_table` still holds the entry this points into.
                     &unsafe { &*logs_ptr }.borrow(),
                     start,
                 );
@@ -953,7 +969,10 @@ fn conclude_run(
 
 /// End a one-off under its isolate's lock: guard down, streams closed, the
 /// memory read, CPU time and bridge records stamped.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's state, borrowed piecewise"
+)]
 fn conclude(
     isolate: &mut v8::Isolate,
     guard: &InstanceGuard,
@@ -1520,7 +1539,10 @@ fn stamp_wall(
 /// checkpoint, scan. Finishes the run outright in the common no-bridge case. The caller
 /// pre-armed the guard target (it must cover the placeholder install);
 /// this releases it — and the budget epoch — however the turn ends.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's state, borrowed piecewise"
+)]
 pub(super) fn begin_call(
     isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
@@ -1847,7 +1869,10 @@ pub(super) fn next_deadline(rs: &RunState) -> Option<std::time::Instant> {
 
 /// The start turn. Returns `Continue` with `rs.phase` armed when the run
 /// suspends, `Finished` when it completed (or failed) inside the turn.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's state, borrowed piecewise"
+)]
 fn start_turn(
     isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
@@ -2481,6 +2506,7 @@ pub(super) fn build_output_and_maybe_grace(
         skipped_exports,
         // SAFETY: `logs` points into the run's live table entry.
         stdout: unsafe { &*rs.logs.0 }.borrow().stdout.clone(),
+        // SAFETY: as for `stdout`.
         stderr: unsafe { &*rs.logs.0 }.borrow().stderr.clone(),
         duration_ms: elapsed_ms(rs.start),
         // Stamped by the callers from the shared run state.
@@ -2694,6 +2720,7 @@ fn grace_scan(
         }
         let empty = still.is_empty();
         // Re-arm the slot with whatever is still pending.
+        // SAFETY: `pending` points at the run entry's PendingWork Box, as at the take above.
         unsafe { *(*rs.pending.0).slot.borrow_mut() = Some(still) };
         // Reading a rejection can run guest getters.
         if facts.reason.get().is_some() {
@@ -2950,7 +2977,10 @@ pub(super) fn instance_tainted(reason: &ReasonCell, isolate: &mut v8::Isolate) -
 /// the same per-request semantics a one-off run has, minus the isolate boot
 /// and prefix evaluation.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)] // mirrors run_module; bundled state is the instance itself
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors run_module; the bundled state is the instance"
+)]
 pub fn run_call_on_core(
     core: &mut InstanceCore,
     prefix_globals: &[HostGlobalDef],
@@ -3031,6 +3061,8 @@ pub fn run_call_on_core(
         Err(error) => (
             Err(failure(
                 termination_or(&core.reason, error),
+                // SAFETY: the entry inserted into `core.run_table` above stays until the
+                // removal below; its `logs` Box keeps this address.
                 &unsafe { &*logs_ptr }.borrow(),
                 start,
             )),
@@ -4510,6 +4542,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires signal/abort support"]
+    #[expect(clippy::todo, reason = "placeholder until the feature lands")]
     fn aborted_signal_before_run_is_err_aborted() {
         // If the caller aborts the signal before the run starts, the result
         // should be ERR_ABORTED immediately without executing any JS.
@@ -4519,6 +4552,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires signal/abort support"]
+    #[expect(clippy::todo, reason = "placeholder until the feature lands")]
     fn aborted_signal_during_async_run_is_err_aborted() {
         // Signal is aborted while the sandbox is mid-execution (e.g., waiting
         // on a host bridge call). Rust calls terminate_execution().
@@ -4574,6 +4608,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires snapshot/precompile (Phase 2)"]
+    #[expect(clippy::todo, reason = "placeholder until the feature lands")]
     fn run_with_undeclared_binding_is_error() {
         // prefix.call() passes a global name that was not declared at
         // prepare() time. Must fail with ERR_UNDECLARED_BINDING instead

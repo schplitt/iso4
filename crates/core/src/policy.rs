@@ -300,7 +300,7 @@ pub fn target_slots(prefixes: &[SlotFacts], cores: usize) -> usize {
             prefixes.iter().map(|p| p.cpu_ms).sum::<f64>() / n,
         )
     };
-    if !(wall_ms > 0.0) || !(cpu_ms > 0.0) {
+    if wall_ms.is_nan() || wall_ms <= 0.0 || cpu_ms.is_nan() || cpu_ms <= 0.0 {
         return cores.max(1);
     }
     let slots = SLOT_COEFFICIENT * cores_f * wall_ms.powf(SLOT_WALL_EXPONENT)

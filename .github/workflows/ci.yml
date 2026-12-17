@@ -38,6 +38,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Rust format
+        run: pnpm fmt:native:check
+
       # Build debug binary + all TS packages. The debug binary is fast to
       # build and sufficient for running the integration and e2e test suites.
       - name: Build
@@ -51,8 +54,44 @@ jobs:
       - name: Lint
         run: pnpm lint
 
+      - name: Rust lint
+        run: pnpm lint:native
+
       - name: Typecheck
         run: pnpm typecheck
+
+  # Advisories, licenses, sources and bans for the Rust workspace (crates/deny.toml).
+  deny:
+    name: Rust dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Unpacks the patched v8 first: cargo metadata needs the path dependency.
+      - name: Check dependencies
+        run: pnpm deny:native
 
   # On arm64 runs the hardening and server tests with the sandbox on (Build & Test
   # covers x64); on both, runs the suite with the release-build V8 child under strace

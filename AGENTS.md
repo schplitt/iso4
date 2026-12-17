@@ -176,6 +176,10 @@ pnpm changeset         # record a per-package version bump (use on every user-fa
 pnpm build:native      # build + copy release binary only (no TS build)
 pnpm build:native:dev  # build + copy debug binary only (no TS build)
 pnpm test:native       # cargo test only (Rust unit tests, no TS)
+pnpm lint:native       # cargo clippy, all targets, warnings are errors
+pnpm fmt:native        # cargo fmt
+pnpm fmt:native:check  # cargo fmt --check
+pnpm deny:native       # cargo deny: advisories, licenses, sources, bans (needs cargo-deny)
 ```
 
 **Important:** The TS integration tests (`integration.test.ts`, `e2e.test.ts`) spawn
@@ -211,6 +215,9 @@ Toolchain:
   compile those headers). V8 calls missing from rusty_v8 go in core's C++
   when the prebuilt `librusty_v8.a` already exports them: rusty_v8's own
   `binding.cc` ships inside that archive, so a patch to it would not link.
+- **clippy** and **rustfmt** for Rust. The lint set lives in
+  `[workspace.lints]` in `crates/Cargo.toml` (every crate inherits it) and in
+  `crates/clippy.toml`; CI fails on any clippy warning and on any rustfmt diff.
 
 ## Code Style
 
@@ -271,9 +278,10 @@ When working on this project:
    files change in the same commit. If you cannot match them, ask before
    committing.
 3. **Run tests** after making changes: `pnpm test:run` (single-shot).
-4. **Run linting**: `pnpm lint` (or `pnpm lint:fix`).
+4. **Run linting**: `pnpm lint` (or `pnpm lint:fix`); when Rust changed,
+   also `pnpm lint:native` and `pnpm fmt:native:check`.
 5. **Run type checking** before committing: `pnpm typecheck`.
-6. **Validation order**: `pnpm lint:fix` → `pnpm typecheck` → `pnpm build:native:dev` → `pnpm test:run`. The native build step is required so the TS integration tests use the current binary. Skip it only when the Rust source has not changed.
+6. **Validation order**: `pnpm lint:fix` → `pnpm fmt:native` → `pnpm lint:native` → `pnpm typecheck` → `pnpm build:native:dev` → `pnpm test:run`. The native build step is required so the TS integration tests use the current binary. Skip the native steps only when the Rust source has not changed.
 7. **Public API stays in `packages/<pkg>/src/index.ts`.** All re-exports
    listed explicitly. No barrel-exports of `*`. A subpath entry
    (`@iso4/sandbox/utils` → `src/utils.ts`) follows the same rule and has
@@ -438,6 +446,23 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
 - Do not use `eprintln!` in `crates/`: it panics when the write fails, and a
   release build aborts on panic. Log with `iso4_core::log!` (`crate::log!`
   inside core), which drops the line instead.
+- Do not write an `unsafe` block or `unsafe impl` without a `// SAFETY:`
+  comment above it that states the invariant making it sound. If you cannot
+  state one, the code needs a fix, not a comment.
+- Do not silence a lint with a bare `#[allow]`. Use
+  `#[expect(lint, reason = "...")]`, which fails once the lint stops firing;
+  keep `allow` (with a reason) only where the lint fires on some targets or
+  cfgs and not others, as in `build.rs`. The older `allow`s that only gained
+  a reason move to `expect` when you touch them.
+- Do not use `unwrap()` or `expect()` in `crates/` outside tests: return
+  the error. Where the value rests on a real invariant, keep
+  `expect("<the invariant>")` under an item-level
+  `#[expect(clippy::expect_used, reason = "...")]`. Outside test and bench
+  code, a module-level `#![expect(...)]` marks a module not yet reworked; do
+  not add new ones. rusty_v8's `UniquePtr::unwrap` is not a lint target but
+  follows the same rule.
+- Do not trust a local clippy pass alone: CI runs the newest stable, which
+  can know lints an older local toolchain (Homebrew's, say) does not.
 - Do not use `pnpm test` in automation.
 - Do not create tiny helper/utility functions or `parse*`/`normalize*`
   wrappers for trivial one-off logic.

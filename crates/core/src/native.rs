@@ -80,6 +80,8 @@ pub(crate) unsafe fn set_oom_error_handler(
     if crate::v8::fatal_hook().is_none() {
         return;
     }
+    // SAFETY: the isolate pointer is live for the call, and `record` outlives
+    // the isolate, as this function's contract requires.
     unsafe {
         iso4_set_oom_error_handler(
             isolate.as_raw_isolate_ptr(),

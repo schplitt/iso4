@@ -25,6 +25,7 @@
 //!
 //! Sources for compile benches MUST vary per iteration: identical source
 //! hits V8's compile cache and reports a ~5x-too-fast number.
+#![expect(clippy::expect_used, clippy::unwrap_used, reason = "bench code")]
 
 use std::hint::black_box;
 use std::time::Duration;
@@ -204,7 +205,7 @@ fn dense2m() -> Shape {
 fn bytes2m() -> Shape {
     let mut rand = prng(0xB2E5);
     let mut buf = vec![0u8; 2 * 1024 * 1024];
-    for chunk in buf.chunks_exact_mut(4) {
+    for chunk in buf.as_chunks_mut::<4>().0 {
         let n = (rand() * 4_294_967_296.0) as u32;
         chunk.copy_from_slice(&n.to_le_bytes());
     }

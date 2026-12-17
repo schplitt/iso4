@@ -17,6 +17,7 @@ use crate::v8::{RunTable, RunTableSlot};
 struct References(Vec<v8::ExternalReference>);
 // SAFETY: the table holds code addresses and is never mutated after init.
 unsafe impl Send for References {}
+// SAFETY: as above; shared access only reads the addresses.
 unsafe impl Sync for References {}
 
 /// Every native callback installed into the snapshot context, plus the
@@ -88,6 +89,10 @@ pub fn boot_context(scope: &mut v8::PinScope, table: *const RunTable) -> Result<
 #[expect(
     dead_code,
     reason = "build.rs only: the library loads the finished snapshot"
+)]
+#[expect(
+    clippy::expect_used,
+    reason = "runs in build.rs, where a failure must fail the build"
 )]
 pub fn create() -> Vec<u8> {
     crate::v8::init_platform();

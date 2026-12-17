@@ -25,7 +25,8 @@ pub fn prefer_this_process_as_victim() {
 
 // ── Tests ────────────────────────────────────────────────────────────────────
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
+#[cfg(target_os = "linux")]
 mod tests {
     #[test]
     fn marks_this_process_as_the_preferred_victim() {

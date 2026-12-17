@@ -1,5 +1,10 @@
 //! Test and bench side door (feature `test-support`): picked internals for
 //! other crates' tests and `benches/`. Never on in a build.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "test and bench side door; never in a build"
+)]
 
 pub use crate::blob::{deserialize_value, serialize_value};
 pub use crate::link::channel_link;

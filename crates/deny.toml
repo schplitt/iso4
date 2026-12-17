@@ -1,0 +1,28 @@
+# cargo-deny: `pnpm deny:native` (CI runs it). The patched v8 is a path
+# dependency, so `pnpm prepare:v8` must have unpacked it first.
+
+[advisories]
+yanked = "warn"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+    "Unlicense",
+    "0BSD",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Our own crates depend on each other by path only.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -36,7 +36,8 @@
     "test:native": "node scripts/prepare-v8.ts && cargo test --manifest-path crates/Cargo.toml",
     "lint:native": "node scripts/prepare-v8.ts && cargo clippy --manifest-path crates/Cargo.toml --all-targets -- -D warnings",
     "fmt:native": "node scripts/prepare-v8.ts && cargo fmt --all --manifest-path crates/Cargo.toml",
-    "fmt:native:check": "node scripts/prepare-v8.ts && cargo fmt --all --check --manifest-path crates/Cargo.toml"
+    "fmt:native:check": "node scripts/prepare-v8.ts && cargo fmt --all --check --manifest-path crates/Cargo.toml",
+    "deny:native": "node scripts/prepare-v8.ts && cargo deny --manifest-path crates/Cargo.toml check"
   },
   "devDependencies": {
     "@changesets/cli": "catalog:",

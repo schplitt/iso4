@@ -197,6 +197,8 @@ pub(crate) unsafe extern "C" fn oom_error_cb(
     data: *mut std::ffi::c_void,
 ) {
     report_oom(
+        // SAFETY: `data` is null or the `OomRecord` that `set_oom_error_handler`
+        // registered, which outlives the isolate.
         unsafe { data.cast::<OomRecord>().as_ref() },
         location,
         details,

@@ -1,6 +1,10 @@
 //! The bridge: host globals and host-module trampolines calling out through
 //! the link, their per-run stubs and resolvers, bridge errors, the call log,
 //! and host → sandbox calls against a module's exports.
+#![expect(
+    clippy::expect_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -526,7 +530,10 @@ pub(super) struct StubSlot {
 
 /// Instance-lifetime slot table, keyed by stub name. Boxed so the addresses
 /// handed to V8 as `External`s never move.
-#[allow(clippy::vec_box)]
+#[allow(
+    clippy::vec_box,
+    reason = "boxed so the addresses handed to V8 never move"
+)]
 pub(super) type StubSlots = HashMap<String, Box<StubSlot>>;
 
 // Deliberately NOT Clone: bindings live behind an Rc in the run's stub map,
@@ -631,9 +638,6 @@ fn bridge_global_callback(
     mut rv: v8::ReturnValue,
 ) {
     // Recover the per-stub data from the External attached at registration time.
-    // SAFETY: valid for the lifetime of run_module; the callback is only invoked
-    // during module.evaluate() or perform_microtask_checkpoint(), both nested
-    // inside run_module.
     let data_ptr = args.data();
     let slot = match v8::Local::<v8::External>::try_from(data_ptr) {
         Ok(ext) => ext.value().cast::<StubSlot>(),
@@ -907,7 +911,7 @@ pub(super) struct BridgeStubSpec {
 /// storage re-pointed at this call's `GlobalCallbackData` here. Installation
 /// uses `define_own_property`, never `set`: sandbox code can plant a hostile
 /// accessor under a stub name, and a plain `set` would invoke it.
-#[allow(clippy::too_many_arguments)] // bridge setup genuinely needs all these params
+#[allow(clippy::too_many_arguments, reason = "bridge setup needs all of them")]
 pub(super) fn install_bridge_globals(
     scope: &mut v8::PinScope,
     stubs: &[BridgeStubSpec],

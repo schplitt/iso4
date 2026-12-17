@@ -5,7 +5,14 @@
 //! after checking the V8 source that shim relies on. The engine modules the
 //! snapshot reaches are compiled into this script so its native callbacks are
 //! the crate's own.
-#![allow(warnings)]
+// The engine modules are compiled in whole but the snapshot reaches only part
+// of them; the library build checks the rest, including its `expect`s.
+#![allow(
+    dead_code,
+    unused_imports,
+    unfulfilled_lint_expectations,
+    reason = "engine modules compiled in whole; the library build checks them"
+)]
 
 #[path = "src/blob.rs"]
 mod blob;
@@ -56,10 +63,15 @@ mod native {
         vtable: &'static ::v8::RustAllocatorVtable<T>,
         _max: *const usize,
     ) -> ::v8::UniqueRef<::v8::Allocator> {
+        // SAFETY: the caller's contract: `handle` is valid and matches `vtable`.
         unsafe { ::v8::new_rust_allocator(handle, vtable) }
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "a build script fails the build by panicking"
+)]
 fn main() {
     println!("cargo:rerun-if-changed=src");
     check_code_install();
