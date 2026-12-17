@@ -297,8 +297,9 @@ process and every run in it.
 
 The runtime watches its own process RSS. At or above `memoryBudgetMb` it
 evicts idle instances (largest heap × longest idle first) and stops adding new
-warm ones — prefix runs then execute on cold one-off isolates — until RSS falls
-back to 80 % of the mark. `maxConcurrentRuns` caps concurrent runs; this caps
+warm ones until RSS falls back to 80 % of the mark. Meanwhile a prefix run with
+no warm instance executes on a cold one-off isolate, and one that would join a
+warm instance already serving runs fails with `ERR_CAPACITY_MEMORY`. `maxConcurrentRuns` caps concurrent runs; this caps
 memory.
 The default is derived from the memory available to the process
 (container-aware), so most hosts never set it: 80 % of the container limit

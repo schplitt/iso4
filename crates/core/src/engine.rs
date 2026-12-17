@@ -753,7 +753,8 @@ impl Engine {
         let token = sandbox::alloc_run_token();
         let ctl = Arc::new(OnceLock::new());
 
-        // Cold = shedding with nothing to join; Refused = the admission line.
+        // Cold = shedding with no instance; Refused = the admission line,
+        // or a join at the budget.
         // A spawn takes the place; else the job holds it until it starts.
         let loops = self.loops()?;
         let place = RefCell::new(Some(loops.reserve().map_err(Refusal::CapacityCpu)?));
