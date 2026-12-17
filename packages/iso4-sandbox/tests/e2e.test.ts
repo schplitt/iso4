@@ -2118,13 +2118,14 @@ describe('AbortSignal cancellation', () => {
       },
     })
 
-    // Seed the prefix's demand averages with cheap calls so the two
-    // concurrent runs below JOIN one instance instead of spawning two.
-    await prefix.call({ export: 'quick' })
     await prefix.call({ export: 'quick' })
 
-    // Co-resident suspended on a slow bridge call across the kill.
+    // Co-resident suspended on a slow bridge call across the kill. Once it
+    // waits, its instance runs no JS, so the next run joins it.
     const coResident = prefix.call({ export: 'idle' })
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100)
+    })
 
     const controller = new AbortController()
     // Fires while the continuation after the tool response spins.

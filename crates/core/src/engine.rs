@@ -812,10 +812,14 @@ impl Engine {
             Pooled(warm::AttachedInstance),
             Cold(warm::InstanceHandle),
         }
-        let taken = match self
-            .warm
-            .acquire(&req.prefix_id, prefix_data.id, caps, &spawn, &join)
-        {
+        let taken = match self.warm.acquire(
+            &req.prefix_id,
+            prefix_data.id,
+            caps,
+            loops.core_free(),
+            &spawn,
+            &join,
+        ) {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),
