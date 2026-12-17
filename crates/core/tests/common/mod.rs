@@ -2,6 +2,7 @@
 
 /// Names of this process's threads.
 #[cfg(target_os = "linux")]
+#[expect(clippy::expect_used, reason = "test helper")]
 pub fn thread_names() -> Vec<String> {
     std::fs::read_dir("/proc/self/task")
         .expect("read /proc/self/task")

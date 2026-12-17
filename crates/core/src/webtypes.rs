@@ -188,6 +188,8 @@ impl Drop for FrozenClock {
     // Slots drop before V8's teardown, which re-enters the isolate: clear
     // the raw slot so the platform never reads the freed cell.
     fn drop(&mut self) {
+        // SAFETY: slots drop before V8 disposes the isolate, so `self.isolate` is live;
+        // the `Isolate` built here is a handle that does not own it.
         let mut isolate = unsafe { v8::Isolate::from_raw_isolate_ptr(self.isolate) };
         isolate.set_data(CLOCK_SLOT, std::ptr::null_mut());
     }
@@ -213,6 +215,8 @@ pub fn install_clock(scope: &mut v8::PinScope) {
     // Drop a previous clock first: its Drop nulls the slot.
     scope.remove_slot::<FrozenClock>();
     let now = Box::new(std::cell::Cell::new(wall_now_ms()));
+    // SAFETY: the pointer is kept only in this isolate's own slot, which drops
+    // before the isolate does.
     let isolate = unsafe { scope.as_raw_isolate_ptr() };
     scope.set_data(CLOCK_SLOT, now.as_ptr().cast());
     scope.set_slot(FrozenClock { now, isolate });

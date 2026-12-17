@@ -2,6 +2,10 @@
 //! and warm instances. A thread takes the next one, locks its isolate, runs
 //! one turn and parks it until an event, a deadline or a closed channel
 //! wakes it.
+#![expect(
+    clippy::expect_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
@@ -580,7 +584,12 @@ pub(crate) fn pkru() -> Option<u32> {
     {
         use std::arch::x86_64::{__cpuid_count, __get_cpuid_max};
         // CPUID leaf 7, ECX bit 4: the OS enabled protection keys.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "the cpuid intrinsics are safe on newer toolchains"
+        )]
+        // SAFETY: every x86_64 CPU has CPUID, which only reads registers; leaf 7
+        // is read only when the highest leaf covers it.
         let ospke = unsafe { __get_cpuid_max(0) }.0 >= 7
             && unsafe { __cpuid_count(7, 0) }.ecx & (1 << 4) != 0;
         if !ospke {

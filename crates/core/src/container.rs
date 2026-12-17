@@ -66,7 +66,10 @@ pub fn limit_bytes() -> Option<u64> {
 }
 
 /// A cgroup limit capped by the host total; an unreadable total keeps the cgroup value.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only the Linux reader calls it")
+)]
 fn min_with_total(cgroup: (u64, &'static str), total: Option<u64>) -> (u64, &'static str) {
     match total {
         Some(t) if t < cgroup.0 => (t, "host total"),
@@ -82,7 +85,10 @@ fn read_limit() -> Option<(u64, &'static str)> {
 }
 
 /// The limit from the cgroup v2 and v1 file texts and the host total.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "only the Linux reader calls it")
+)]
 fn limit_from(
     v2: Option<&str>,
     v1: Option<&str>,
@@ -127,6 +133,8 @@ fn read_host_total() -> Option<u64> {
     let mut size: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let name = c"hw.memsize";
+    // SAFETY: `name` is NUL-terminated, `len` holds the size of the writable
+    // `size`, and no new value is passed.
     let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),

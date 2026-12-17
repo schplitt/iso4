@@ -82,16 +82,14 @@ fn read_u8(data: &[u8], offset: &mut usize) -> io::Result<u8> {
 }
 
 fn read_u32(data: &[u8], offset: &mut usize) -> io::Result<u32> {
-    let end = *offset + 4;
-    if end > data.len() {
+    let Some(bytes) = data.get(*offset..).and_then(<[u8]>::first_chunk) else {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "unexpected end of payload data",
         ));
-    }
-    let n = u32::from_be_bytes(data[*offset..end].try_into().unwrap());
-    *offset = end;
-    Ok(n)
+    };
+    *offset += 4;
+    Ok(u32::from_be_bytes(*bytes))
 }
 
 fn read_string(data: &[u8], offset: &mut usize) -> io::Result<String> {
@@ -563,7 +561,10 @@ pub fn encode_bridge_call_header(
 ///   String code  String name  String message
 ///   Optional<String> stack  Optional<ValueBlob> fields
 /// ```
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "the parsed frame's fields, read once by the caller"
+)]
 pub fn parse_bridge_response_payload(
     payload: &[u8],
 ) -> io::Result<(u32, u32, Result<Option<Vec<u8>>, BridgeErrorPayload>)> {

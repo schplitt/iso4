@@ -1,6 +1,10 @@
 //! The instance loop: a warm instance as one unit on the core loops,
 //! serving its queue of calls, suspended runs, deadlines, completions, and
 //! the taint sweep, one turn at a time.
+#![expect(
+    clippy::expect_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -847,7 +851,10 @@ impl Serving {
 /// its classified error and every other in-flight run fails with
 /// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
 /// id (E1 rulings 3+4). The instance dies with it.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the turn's state, borrowed piecewise"
+)]
 fn serve_message(
     t: &mut Turn<'_>,
     live: &mut Vec<LiveRun>,
@@ -1114,6 +1121,8 @@ fn dispatch_job(
             t.guard.clear();
             let f = failure(
                 termination_or(t.reason, error),
+                // SAFETY: the entry inserted into `t.run_table` above stays until
+                // `conclude_run` removes it; its `logs` Box keeps this address.
                 &unsafe { &*logs_ptr }.borrow(),
                 start,
             );

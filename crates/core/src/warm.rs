@@ -25,6 +25,11 @@
 //! Instances of one prefix share no state with each other; state inside one
 //! instance survives between calls as a cache, never a guarantee — any
 //! instance may be evicted at any moment (taint, scored eviction, dispose).
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -850,7 +855,7 @@ impl WarmRegistry {
 
     /// [`Self::release_with`] with a sample.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)] // the release facts, all scalars
+    #[allow(clippy::too_many_arguments, reason = "the release facts, all scalars")]
     pub fn release(
         &self,
         prefix_id: &str,
@@ -2262,7 +2267,10 @@ mod tests {
 
     /// Submit one channel-mode job calling `export_path(args)` with a live
     /// `tool` bridge stub sending on `link`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper: one job's parts, spelled out"
+    )]
     fn submit_session_job(
         handle: &InstanceHandle,
         run_id: u32,
@@ -2286,7 +2294,10 @@ mod tests {
 
     /// [`submit_session_job`] plus the demux's guard-ctl slot, for tests
     /// that drive the hard abort's mid-turn kill.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper: one job's parts, spelled out"
+    )]
     fn submit_session_job_with_ctl(
         handle: &InstanceHandle,
         run_id: u32,

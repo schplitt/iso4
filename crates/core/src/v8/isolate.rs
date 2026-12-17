@@ -377,7 +377,7 @@ impl BudgetAllocState {
         let heap = self.heap_seen.load(Ordering::Relaxed);
         let counted = self
             .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(n)
                     .filter(|&total| booting || total.saturating_add(heap) <= self.budget)
             });
@@ -539,8 +539,9 @@ unsafe extern "C" fn budget_alloc_free(state: &BudgetAllocState, data: *mut c_vo
 }
 
 unsafe extern "C" fn budget_alloc_drop(state: *const BudgetAllocState) {
-    // Reconstruct + drop the Arc reference that was created via Arc::into_raw.
-    drop(Arc::from_raw(state));
+    // SAFETY: V8 calls this once, with the reference `Arc::into_raw` leaked
+    // for the allocator at isolate creation.
+    drop(unsafe { Arc::from_raw(state) });
 }
 
 /// The allocator V8 uses for ArrayBuffer backing stores, so new buffers are
@@ -569,6 +570,8 @@ pub(super) extern "C" fn near_heap_limit_cb(
     current_heap_limit: usize,
     _initial_heap_limit: usize,
 ) -> usize {
+    // SAFETY: V8 passes back the `NearHeapData` registered at isolate creation,
+    // which drops after the isolate (see `# Safety`).
     let d = unsafe { &*(data as *const NearHeapData) };
     // The reason goes first, as at every kill; at teardown nothing reads it.
     d.reason.set(TerminationReason::Memory);
@@ -898,7 +901,7 @@ pub struct InstanceCore<I = v8::OwnedIsolate> {
     /// `used` counter accumulates across calls: the cap is per instance.
     pub(super) alloc_state: Arc<BudgetAllocState>,
     /// The near-heap callback's data; declared after `isolate` so it drops after it.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "held only so it drops after the isolate")]
     near_heap: Box<NearHeapData>,
     /// Bridge-stub identity slots (see [`super::bridge::StubSlot`]): the pointees of every
     /// stub `Function` ever created in this context. Per-run bindings live
@@ -1065,7 +1068,7 @@ pub(super) fn new_capped_isolate(
     if hard_memory_mb > 0 {
         isolate.set_slot(HeapLine(u64::from(hard_memory_mb) << 20));
         near_heap.handle.set(isolate.thread_safe_handle()).ok();
-        // SAFETY: `near_heap` outlives the isolate, like `oom`.
+        // `near_heap` outlives the isolate, like `oom`: the callback derefs it.
         let raw = near_heap as *const NearHeapData as *mut c_void;
         isolate.add_near_heap_limit_callback(near_heap_limit_cb, raw);
     }

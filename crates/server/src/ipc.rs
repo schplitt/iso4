@@ -114,7 +114,10 @@ pub enum RustToTsMessageType {
     PrecompileResult = 0x03,
     /// Internal runtime diagnostic log (not sandbox stdout/stderr). The
     /// server never emits it; the byte stays reserved.
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "the byte stays reserved; the server never sends it"
+    )]
     Log = 0x04,
     /// Handshake acknowledgement — the first frame sent on a new connection,
     /// answering `Authenticate`.
@@ -1022,15 +1025,14 @@ impl<'a> PayloadReader<'a> {
     }
 
     fn read_u32(&mut self) -> io::Result<u32> {
-        if self.remaining() < 4 {
+        let Some(bytes) = self.data[self.offset..].first_chunk() else {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "payload too short reading u32",
             ));
-        }
-        let n = u32::from_be_bytes(self.data[self.offset..self.offset + 4].try_into().unwrap());
+        };
         self.offset += 4;
-        Ok(n)
+        Ok(u32::from_be_bytes(*bytes))
     }
 
     /// Strict wire bool per §3: `0 = false`, `1 = true`, anything else is
@@ -1123,6 +1125,10 @@ impl<'a> PayloadReader<'a> {
     }
 
     /// A prefix code hash: 16 raw bytes.
+    #[expect(
+        clippy::expect_used,
+        reason = "read_bytes returns exactly the 16 bytes asked for"
+    )]
     fn read_hash(&mut self) -> io::Result<[u8; 16]> {
         let bytes = self.read_bytes(16)?;
         Ok(bytes
@@ -1152,6 +1158,10 @@ impl<'a> PayloadReader<'a> {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "read_bytes returns exactly the 8 bytes asked for"
+    )]
     fn read_optional_u64(&mut self) -> io::Result<Option<u64>> {
         match self.read_u8()? {
             0 => Ok(None),
@@ -1590,31 +1600,29 @@ pub struct StreamChunkPayload<'a> {
 
 /// Parse a `StreamChunk` frame payload (borrowing the chunk bytes).
 pub fn parse_stream_chunk_payload(payload: &[u8]) -> io::Result<StreamChunkPayload<'_>> {
-    if payload.len() < 12 {
+    let Some((head, data)) = payload.split_first_chunk::<12>() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "payload too short for StreamChunk",
         ));
-    }
+    };
     // Bytes 0..4 are the run id, routed from the raw frame.
-    let stream_id = u32::from_be_bytes(payload[4..8].try_into().unwrap());
-    let len = u32::from_be_bytes(payload[8..12].try_into().unwrap());
+    let [_, _, _, _, s0, s1, s2, s3, l0, l1, l2, l3] = *head;
+    let stream_id = u32::from_be_bytes([s0, s1, s2, s3]);
+    let len = u32::from_be_bytes([l0, l1, l2, l3]);
     if len > STREAM_CHUNK_MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("stream chunk of {len} bytes exceeds the {STREAM_CHUNK_MAX_BYTES} cap"),
         ));
     }
-    if payload.len() != 12 + len as usize {
+    if data.len() != len as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "StreamChunk payload length mismatch",
         ));
     }
-    Ok(StreamChunkPayload {
-        stream_id,
-        data: &payload[12..],
-    })
+    Ok(StreamChunkPayload { stream_id, data })
 }
 
 /// Parsed `StreamEnd` payload: `u32 runId, u32 streamId, bool ok,

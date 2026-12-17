@@ -4,6 +4,7 @@
 //!
 //! `gc` — one full collect (`low_memory_notification`) of a fresh isolate
 //! holding 4 MB / 16 MB of old-space garbage, on the calling thread only.
+#![expect(clippy::unwrap_used, reason = "bench code")]
 
 use std::time::Duration;
 

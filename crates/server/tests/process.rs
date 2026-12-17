@@ -1,5 +1,6 @@
 //! The crash file next to the socket, `--node-pid` and `--cores`,
 //! observed on the real binary.
+#![expect(clippy::unwrap_used, reason = "test helpers")]
 
 mod common;
 use common::VERSION;
@@ -315,6 +316,7 @@ fn a_signal_death_writes_one_line_and_keeps_the_signal() {
     ] {
         let (mut spawned, _stream) = spawn(&[]);
         assert_eq!(crash_file(&spawned), "", "{name}: empty while alive");
+        // SAFETY: kill reads no memory; the pid is our own child, not yet reaped.
         assert_eq!(unsafe { libc::kill(spawned.child.id() as i32, sig) }, 0);
         let status = exit_within(&mut spawned.child, TIMEOUT).expect("child exited");
         assert_eq!(status.signal(), Some(sig), "{name}: {status:?}");
@@ -330,6 +332,7 @@ fn a_signal_death_writes_one_line_and_keeps_the_signal() {
 fn a_signal_line_carries_the_key() {
     let (mut spawned, _stream) = spawn(&["--key", "a b\"c\nd"]);
     assert_eq!(
+        // SAFETY: kill reads no memory; the pid is our own child, not yet reaped.
         unsafe { libc::kill(spawned.child.id() as i32, libc::SIGSEGV) },
         0
     );
@@ -372,6 +375,7 @@ fn a_crash_file_that_cannot_open_leaves_stderr() {
     let (mut spawned, mut stream) = spawn_in(dir, &[]);
     authenticate(&mut stream);
     assert_eq!(
+        // SAFETY: kill reads no memory; the pid is our own child, not yet reaped.
         unsafe { libc::kill(spawned.child.id() as i32, libc::SIGSEGV) },
         0
     );

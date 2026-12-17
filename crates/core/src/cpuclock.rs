@@ -41,6 +41,7 @@ pub fn self_ns() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
+    // SAFETY: `ts` is a live, writable timespec for the call's duration.
     if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
         return 0;
     }
@@ -54,6 +55,7 @@ mod imp {
     pub fn current() -> Handle {
         let mut id: libc::clockid_t = 0;
         // Only fails for a thread that has already exited.
+        // SAFETY: `pthread_self()` is the live calling thread; `id` is writable.
         if unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) } != 0 {
             return libc::CLOCK_THREAD_CPUTIME_ID;
         }
@@ -65,6 +67,7 @@ mod imp {
             tv_sec: 0,
             tv_nsec: 0,
         };
+        // SAFETY: `ts` is writable; a clock id of an exited thread fails with an error.
         if unsafe { libc::clock_gettime(h, &mut ts) } != 0 {
             return 0;
         }
@@ -77,12 +80,15 @@ mod imp {
     pub type Handle = libc::mach_port_t;
 
     pub fn current() -> Handle {
+        // SAFETY: `pthread_self()` is the live calling thread.
         unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }
     }
 
     pub fn read_ns(h: Handle) -> u64 {
         let mut info = std::mem::MaybeUninit::<libc::thread_basic_info>::uninit();
         let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` and `count` are writable, and `count` holds `info`'s size in
+        // the units THREAD_BASIC_INFO expects; a dead port fails with an error.
         let kr = unsafe {
             libc::thread_info(
                 h as libc::thread_inspect_t,
@@ -96,6 +102,7 @@ mod imp {
         }
         // `time_value_t` is whole seconds plus microseconds, for user and
         // system separately.
+        // SAFETY: `thread_info` returned KERN_SUCCESS, so it filled `info`.
         let i = unsafe { info.assume_init() };
         (i.user_time.seconds as u64 + i.system_time.seconds as u64) * 1_000_000_000
             + (i.user_time.microseconds as u64 + i.system_time.microseconds as u64) * 1_000

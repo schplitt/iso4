@@ -14,3 +14,6 @@ bench = false
 [features]
 # Test constructors for other crates' tests; never on in a build.
 test-support = []
+
+[lints]
+workspace = true

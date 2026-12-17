@@ -800,9 +800,7 @@ fn route_terminate(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
 
 /// The leading `u32` of a run-tagged payload.
 fn peek_run_id(payload: &[u8]) -> Option<u32> {
-    payload
-        .get(0..4)
-        .map(|b| u32::from_be_bytes(b.try_into().expect("4-byte slice")))
+    payload.first_chunk().map(|b| u32::from_be_bytes(*b))
 }
 
 /// Start a run through the engine, routed under `run_id` once the engine
@@ -1393,9 +1391,7 @@ mod tests {
         }
         p.push(1);
         p.extend_from_slice(&wall_ms.to_be_bytes());
-        for _ in 0..6 {
-            p.push(0);
-        }
+        p.extend_from_slice(&[0; 6]);
         // globals: one bridge def
         p.extend_from_slice(&1u32.to_be_bytes());
         p.push(0); // kind = bridge

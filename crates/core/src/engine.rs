@@ -1,6 +1,10 @@
 //! The engine as a frontend sees it: one [`Engine`] per process owns the
 //! prefix store and the warm registry. It answers through the caller's
 //! [`HostLink`] and never sees a frame.
+#![expect(
+    clippy::expect_used,
+    reason = "not yet reworked; later PRs remove this"
+)]
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -453,7 +457,10 @@ impl Engine {
     /// broken prefix fails its first run instead. `heap` applies to every
     /// run; every run must carry `hash`. A held id with the same hash and
     /// heap is the same prefix; otherwise `PrefixIdTaken`.
-    #[allow(clippy::too_many_arguments)] // the prefix's parts, as the wire carries them
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the prefix's parts, as the wire carries them"
+    )]
     pub fn prepare(
         &self,
         prefix_id: String,
