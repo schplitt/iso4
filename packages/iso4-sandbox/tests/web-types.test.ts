@@ -36,6 +36,29 @@ async function run(code: string, globals?: Record<string, unknown>): Promise<unk
   return result.exports.default
 }
 
+test.each([
+  ['Response', new Response('hello'), 'new Response(\'hello\')'],
+  ['Request', new Request('https://example.com/'), 'new Request(\'https://example.com/\')'],
+  ['Headers', new Headers({ 'x-custom': 'v' }), 'new Headers({ \'x-custom\': \'v\' })'],
+] as const)('a host %s enumerates and stringifies like a guest instance', async (_name, hostValue, expression) => {
+  const value = await run(
+    `
+      const describe = value => ({ keys: Object.keys(value), json: JSON.stringify(value) })
+      const flags = Object.values(Object.getOwnPropertyDescriptors(globalThis.input))
+        .map(({ writable, enumerable, configurable }) => ({ writable, enumerable, configurable }))
+      export default { hydrated: describe(globalThis.input), constructed: describe(${expression}), flags }
+    `,
+    { input: { kind: 'data', value: hostValue } },
+  ) as { flags: unknown[] }
+  const expected = { keys: [], json: '{}' }
+  expect(value.flags.length).toBeGreaterThan(0)
+  expect(value).toEqual({
+    hydrated: expected,
+    constructed: expected,
+    flags: value.flags.map(() => ({ writable: true, enumerable: false, configurable: true })),
+  })
+})
+
 describe('sandbox → host', () => {
   test('a Response arrives as a real Response', async () => {
     const value = await run(`
