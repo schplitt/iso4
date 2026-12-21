@@ -66,11 +66,6 @@
     return out.subarray(0, p)
   }
 
-  // Strict, per the WHATWG encoding spec. The earlier version checked only the
-  // lead-byte pattern, so a malformed lead byte consumed the valid characters
-  // after it (`41 C3 41` decoded as "A\u00C1", losing the trailing "A") and overlong
-  // and surrogate sequences were accepted. On any error we emit one U+FFFD and
-  // advance a single byte, which is what stops the next character being eaten.
   function utf8Decode(bytes) {
     let out = ''
     let buf = []
@@ -99,39 +94,41 @@
       const b0 = bytes[i]
       let cp = -1
       let len = 0
-      let lower = 0
+      let lower = 0x80
+      let upper = 0xBF
 
       if (b0 < 0x80) {
-        cp = b0; len = 1; lower = 0
+        cp = b0; len = 1
       } else if (b0 >= 0xC2 && b0 <= 0xDF) {
-        cp = b0 & 0x1F; len = 2; lower = 0x80
+        cp = b0 & 0x1F; len = 2
       } else if (b0 >= 0xE0 && b0 <= 0xEF) {
-        cp = b0 & 0x0F; len = 3; lower = 0x800
+        cp = b0 & 0x0F; len = 3
+        if (b0 === 0xE0)
+          lower = 0xA0
+        if (b0 === 0xED)
+          upper = 0x9F
       } else if (b0 >= 0xF0 && b0 <= 0xF4) {
-        cp = b0 & 0x07; len = 4; lower = 0x10000
+        cp = b0 & 0x07; len = 4
+        if (b0 === 0xF0)
+          lower = 0x90
+        if (b0 === 0xF4)
+          upper = 0x8F
       } else {
-        // 0x80-0xC1 is a stray continuation or an overlong lead; 0xF5-0xFF is
-        // beyond the Unicode range.
         emit(0xFFFD); i++; continue
       }
 
-      if (i + len > n) {
-        emit(0xFFFD); i++; continue
-      }
-      let ok = true
-      for (let k = 1; k < len; k++) {
-        const b = bytes[i + k]
-        if ((b & 0xC0) !== 0x80) {
-          ok = false; break
-        }
+      let consumed = 1
+      for (; consumed < len && i + consumed < n; consumed++) {
+        const b = bytes[i + consumed]
+        if (b < lower || b > upper)
+          break
         cp = (cp << 6) | (b & 0x3F)
+        lower = 0x80
+        upper = 0xBF
       }
-      // Reject overlongs, the surrogate range, and anything past U+10FFFF.
-      if (!ok || cp < lower || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-        emit(0xFFFD); i++; continue
-      }
-      emit(cp)
-      i += len
+      // Replace the valid prefix and reconsider the first invalid byte.
+      emit(consumed === len ? cp : 0xFFFD)
+      i += consumed
     }
     flush()
     return out

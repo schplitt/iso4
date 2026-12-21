@@ -36,6 +36,44 @@ async function run(code: string, globals?: Record<string, unknown>): Promise<unk
   return result.exports.default
 }
 
+test('TextDecoder replaces a valid UTF-8 prefix before a bad byte or end of input', async () => {
+  const value = await run(`
+    const decoder = new TextDecoder()
+    export default [
+      [0xE2, 0x82, 0x41],
+      [0xF0, 0x9F, 0x41],
+      [0xF0, 0x9F, 0x98, 0x41],
+      [0xE2, 0x82],
+      [0xF0, 0x9F],
+      [0xF0, 0x9F, 0x98],
+      [0xE0, 0x9F, 0x80],
+      [0xED, 0xA0, 0x80],
+      [0xF0, 0x8F, 0x80, 0x80],
+      [0xF4, 0x90, 0x80, 0x80],
+      [0xE0, 0xA0, 0x80],
+      [0xED, 0x9F, 0xBF],
+      [0xF0, 0x90, 0x80, 0x80],
+      [0xF4, 0x8F, 0xBF, 0xBF],
+    ].map(bytes => decoder.decode(new Uint8Array(bytes)))
+  `)
+  expect(value).toEqual([
+    '�A',
+    '�A',
+    '�A',
+    '�',
+    '�',
+    '�',
+    '���',
+    '���',
+    '����',
+    '����',
+    '\u0800',
+    '\uD7FF',
+    '\u{10000}',
+    '\u{10FFFF}',
+  ])
+})
+
 describe('sandbox → host', () => {
   test('a Response arrives as a real Response', async () => {
     const value = await run(`
