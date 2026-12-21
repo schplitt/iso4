@@ -2582,8 +2582,7 @@ mod tests {
         let (a, b) = (call_id(&host), call_id(&host));
         let parked = Instant::now();
         let first = start_hog(&loops, 300);
-        // A before the wall boundary, B well past it, both held behind `first`.
-        sleep_until(parked + Duration::from_millis(70));
+        // A at once, B well past the wall boundary, both held behind `first`.
         host.send(bridge_resp_ok(a, &WireValue::Number(1.0)));
         sleep_until(parked + Duration::from_millis(150));
         host.send(bridge_resp_ok(b, &WireValue::Number(2.0)));
@@ -2632,8 +2631,7 @@ mod tests {
         }
         let parked = Instant::now();
         let first = start_hog(&loops, 300);
-        // A before the wall boundary, B well past it, both held behind `first`.
-        sleep_until(parked + Duration::from_millis(70));
+        // A at once, B well past the wall boundary, both held behind `first`.
         reply(&handle, token, calls[0]);
         sleep_until(parked + Duration::from_millis(150));
         reply(&handle, token, calls[1]);
