@@ -145,7 +145,8 @@ pub struct PrefixData {
     /// Imports declared at precompile time, used as-is by every run; a run's
     /// rebinds may only re-point host function leaves.
     pub declared_imports: Vec<types::ImportBinding>,
-    /// V8 code cache for `code`, set once after an instance's first call.
+    /// V8 code cache for `code`, set once by an untainted instance after a call concludes
+    /// with no run live on it.
     /// Only ever read back for these exact bytes: V8 checks a cache's source
     /// by length alone.
     pub code_cache: OnceLock<Box<[u8]>>,

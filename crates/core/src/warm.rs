@@ -1212,6 +1212,23 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_start_compiles_source_when_v8_rejects_the_code_cache() {
+        sandbox::init_platform();
+        let donor = prefix_of("export function bump() { return 7 }");
+        let prefix = prefix_of("export function bump() { return 123 }");
+        let handle = spawn_test(Arc::clone(&donor), 0).expect("spawn donor instance");
+        assert_eq!(bump_value(&handle.call(bump_job())), 7.0);
+        wait_for_code_cache(&donor);
+
+        // A different source length makes V8 reject an otherwise valid cache;
+        // a_cold_start_compiles_from_the_stored_code_cache proves a cache is passed.
+        let cache = donor.code_cache.get().expect("donor cache").clone();
+        prefix.code_cache.set(cache).expect("empty slot");
+        let handle = spawn_test(prefix, 0).expect("spawn instance with rejected cache");
+        assert_eq!(bump_value(&handle.call(bump_job())), 123.0);
+    }
+
+    #[test]
     fn a_call_that_taints_its_instance_leaves_no_code_cache() {
         sandbox::init_platform();
         let prefix = prefix_of("export function bump() { for (;;) {} }");
