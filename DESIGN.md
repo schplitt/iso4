@@ -248,8 +248,8 @@ host hands it over by name.
   │                    ▼  Inbound (plain Rust, no frames)   │    
   │  iso4-core (the engine; iso4-types for shared types)    │    
   │      ├─ prefix store + warm-instance registry           │    
-  │      ├─ the turn loop: one-offs take turns on `cores`   │    
-  │      │     loop threads; warm instances a thread each   │    
+  │      ├─ the turn loop: one-offs and warm instances take │    
+  │      │     turns on `cores` loop threads                │    
   │      │     v8::Isolate (heap_limits + custom allocator) │    
   │      │     v8::Context with curated globals             │    
   │      │     deadlines on the shared watchdog thread      │    
@@ -402,9 +402,9 @@ The **hard** line is enforced by:
   and V8 lets an allocation in flight finish, so within one turn an isolate
   can go past the line; it is caught at the latest when the turn ends.
 - The same check about every 10 ms while a turn runs: the watchdog thread
-  asks for it through an interrupt, and it runs on the isolate's own thread
-  (V8's statistics can only be read there). It is for buffer memory the
-  allocator does not see (below). It sees all memory, though: live memory
+  asks for it through an interrupt, and it runs on the loop thread running
+  the turn (V8's statistics can only be read there). It is for buffer
+  memory the allocator does not see (below). It sees all memory, though: live memory
   over the hard line in the middle of a step ends the run when a check
   lands, even if the step drops it before it ends. Before, only the end of
   the step counted. So a short overshoot passes or fails depending on
@@ -487,7 +487,7 @@ not reliably collected by V8, so the runtime asks for the collection itself:
   on 0.x). The step is the smaller of 64 MB and half the hard line, at least
   4 MB; 64 MB with `memoryMb: 0`. Freed buffers lower the base. Into V8 the
   allocator only calls the thread-safe `request_interrupt`; the collection
-  runs on the isolate's thread at the next interrupt check. The memory
+  runs on the loop thread holding the isolate, at the next interrupt check. The memory
   check applies the same rule to V8's external memory total (`external_memory`
   in its heap statistics: buffer bytes, `resize()` included, plus external
   strings), with or without a limit, as on 0.x: every 10 ms, at turn ends,
@@ -712,7 +712,8 @@ not counted │ turn │ bridge│ runs'  │ turn │ timer │ turn │  Resul
             ├──────┤                ├──────┤       ├──────┤ cpuTimeMs
 ```
 
-- `cpuTimeMs` — CPU burned on the run's own thread; the bracket pauses at
+- `cpuTimeMs` — CPU burned during the run's own turns, read from the
+  clock of whichever loop thread runs each turn; the bracket pauses at
   every await, and time descheduled under contention never enters it, so the
   figure does not move with how many runs share the host. Bridge round-trips
   are itemized separately in `bridgeCalls[]`.
@@ -1209,7 +1210,7 @@ export const fetchedAt = Date.now()
   stderr: "",
   durationMs: 142,      // complete wall-clock, measured in the runtime
   wallTimeMs: 97.2,     // own logic time: execution + async waits (to arrival)
-  cpuTimeMs: 12.4,      // CPU burned on the run's thread; bridge waits excluded
+  cpuTimeMs: 12.4,      // CPU burned in the run's own turns; bridge waits excluded
   bridgeCalls: [        // recorded in the runtime; metadata only, never payloads
     { name: "fetch", startMs: 0.4, durationMs: 2.3, argBytes: 180, responseBytes: 41208, ok: true },
     { name: "charge", startMs: 2.9, durationMs: 0.1, argBytes: 40, responseBytes: 0, ok: false, reason: "dropped" },
@@ -1586,26 +1587,30 @@ When `prefix.call()` or `sandbox.run()` is called:
    `RunComplete`.
 
 This means five agents calling `prefix.call()` simultaneously each get
-their own run slot and run truly in parallel on separate isolate
-threads inside the Rust process — the fifth call does not wait on the first.
+their own run slot; each run joins a warm instance with room or starts
+another, as the registry decides (§13.2.1). Runs take turns on the core
+loops: up to one turn per core executes at once, and a run that awaits
+frees its core. A long synchronous turn holds its core until it ends, so
+with few cores a later call can wait for its first turn.
 
 `maxConcurrentRuns` in `SandboxOptions` **pins** admission; left unset, the
 number follows the workload (§6.4.1). Additional callers queue behind it
 (backpressure). Enforcement is the host's alone: the Rust process decides
 the number but never rejects on it, and accepts every connection it is
-given. A warm instance runs on its own OS thread; one-off runs take turns on
-the core loops below. The runtime bounds *memory*, not connection count —
+given. One-off runs and warm instances take turns on the core loops
+below. The runtime bounds *memory*, not connection count —
 see §13.2.1. Outside the pool the host
 keeps one dedicated control connection for `Stats`, so a snapshot answers
 while every run slot is busy; `stats()` reports the host-side connection
 count as `openConnections` and the live admission number as `slotLimit`.
 
-**Core loops.** One-off runs share one thread per core (the same
-quota-aware count the allowance seed uses) and one ready queue, as in
-workerd: any free loop thread takes the next ready run, locks its isolate
-(V8's `Locker`), runs one turn until the run awaits, and parks it until a
-host message, a timer, a deadline, an abort or a closed connection wakes
-it. Runs coming back from a wait go before new ones. A long CPU run keeps
+**Core loops.** One-off runs and warm instances share one thread per core
+(the same quota-aware count the allowance seed uses) and one ready queue, as
+in workerd: any free loop thread takes the next ready one-off or instance,
+locks its isolate (V8's `Locker`) and runs one turn until the run awaits.
+If work is already waiting it goes straight back on the queue; otherwise it
+parks until a host message, a timer, a deadline, an abort or a closed
+connection wakes it. Runs coming back from a wait go before new ones. A long CPU run keeps
 its thread until it ends or hits its CPU limit; there is no time-slicing.
 The wait before a run's first turn is in none of the three clocks (§4.1).
 Once 1,024 one-offs wait for a first turn the next is refused with
@@ -1994,7 +1999,7 @@ To be resolved as we build, not blocking the start:
 - **Single-isolate-per-process or multi-isolate?** Resolved: **multi-isolate
   from the start**. The Runtime admits runs through a slot pool over
   lazily opened UDS connections; in the Rust process one-offs take turns on
-  `cores` loop threads and each warm instance still has a thread of its own. Admission = `maxConcurrentRuns` (default: CPU
+  `cores` loop threads, as do warm instances, one turn at a time each. Admission = `maxConcurrentRuns` (default: CPU
   count). This is required for MCP multi-agent parallelism.
 
 - ~~**How aggressive should the export validator be?**~~ **Resolved and
@@ -2691,14 +2696,12 @@ handler** (`conn ??= await setup()` on first call): it runs under that
 call's budget, through that call's bridge, and re-runs correctly after any
 eviction.
 
-**Threading.** rusty_v8 pins isolates to their creating thread
-(`OwnedIsolate` is `!Send`, `Drop` asserts current-thread ownership and
-reverse creation order — re-verified on v8 158.1.0; the crate's opt-in
-cross-thread path, `unsafe try_into_shared()` into a lockable
-`SharedIsolate`, is a separate type this runtime deliberately does not use —
-see the #80 record).
-Each instance is therefore owned cradle-to-grave by a dedicated runtime
-thread running the per-instance turn loop: jobs, demux-routed per-run
+**Threading.** rusty_v8's `OwnedIsolate` is `!Send`, so once set up each
+isolate is turned into a lockable `SharedIsolate` (`unsafe
+try_into_shared()`). An instance has no thread of its own: the shared core
+loops (§6.4) serve it one turn at a time, a loop thread locking its isolate
+(V8's `Locker`) for the turn, and the next turn may run on another thread.
+Its turn loop takes jobs, demux-routed per-run
 frames, and the registry's retire signal all arrive on the instance's ONE
 ordered channel — a run's job always precedes its frames, so an event for
 a run the loop does not know is late, never early (#170) — and any number
@@ -2712,13 +2715,12 @@ server-side impl is one serialized writer per connection, so concurrent
 runs never interleave mid-frame; console lines are also copied to an
 `Observer` as they happen (a no-op in the server today). Session dispatch
 never parks — when a run finishes, its release hook gives the instance
-back to the registry and then its completion goes out on the link. The
-owner thread is the *only*
-thread an instance holds: per-turn CPU/wall deadlines are enforced by one
+back to the registry and then its completion goes out on the link. An
+instance holds no thread: per-turn CPU/wall deadlines are enforced by one
 process-global watchdog thread (lazy-started, a deadline min-heap; turn
 entry registers, turn exit deregisters, and `terminate_execution` is
-thread-safe so the watchdog fires from outside the owner thread —
-isolated-vm's model). Idle instances hold memory, not threads-in-use; they
+thread-safe so the watchdog fires from outside the loop thread —
+isolated-vm's model). Idle instances hold memory, not threads; they
 have no watchdog deadline registered and no clocks are armed.
 
 **Warm-up budget.** Prefix evaluation (plus the per-instance runtime
@@ -2847,8 +2849,8 @@ prefix's CPU demand in thread-seconds per second; a spawn happens when it
 exceeds what the live instances absorb at an 80% utilization target —
 compute-heavy traffic scales out (response time), waiting-heavy traffic
 stacks (memory). An unmeasured prefix spawns (the pre-#77 behavior) until
-its first completion. Routing packs: the fullest instance whose thread is
-not currently saturated (a per-instance utilization window the owner loop
+its first completion. Routing packs: the fullest instance that is
+not currently saturated (a per-instance utilization window its turn loop
 publishes; windows close only between turns, so a turn that outlasts one
 counts as saturated rather than reading idle) takes the join; all saturated
 spills over to a spawn, and if
@@ -2946,8 +2948,8 @@ the per-prefix busy/idle state the registry now tracks.
 instances, because the same trigger fires concurrently: a call takes an
 idle instance or cold-starts another. Instances of one prefix share **no
 state** with each other (same contract as workerd instances across
-machines). **Concurrency: a per-instance turn loop** (#125) — the owner
-thread receives new jobs and the frames routed to its in-flight runs from
+machines). **Concurrency: a per-instance turn loop** (#125), served turn by
+turn on the shared core loops — it receives new jobs and the frames routed to its in-flight runs from
 one ordered channel (#170), bounded by the nearest per-run deadline; any
 number of runs can be suspended on one instance, each with its own budgets,
 console, streams, and bridge bindings (per-run state table + CPED-rider
