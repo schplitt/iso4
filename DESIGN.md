@@ -1614,9 +1614,11 @@ its thread until it ends or hits its CPU limit; there is no time-slicing.
 The wait before a run's first turn is in none of the three clocks (§4.1).
 Every fresh run holds a place until its first turn begins: a one-off, and a
 prefix call that spawns, joins or reuses an instance. Runs coming back
-from a wait hold none. Once the cap of places is taken (1,024 by default;
+from a wait hold none. The next fresh run is refused with `ERR_CAPACITY_CPU`
+once the cap of places is taken (1,024 by default;
 `EngineOptions::max_waiting`, the child flag `--max-waiting`, set once at
-start) the next fresh run is refused with `ERR_CAPACITY_CPU`. A prefix call
+start), or once the line's oldest entry, of any kind, has waited over
+20 ms. The message says which. A prefix call
 that needs a new isolate meets the memory admission first, so it may get
 `ERR_CAPACITY_MEMORY` instead; a one-off meets the cap first. Nothing ran;
 the caller may retry later. A call queued on a busy or parked warm instance

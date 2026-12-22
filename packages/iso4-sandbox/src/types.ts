@@ -1906,9 +1906,11 @@ export type RunErrorCode =
      */
   | 'ERR_CAPACITY_MEMORY'
     /**
-     * The runtime refused this run because the first-turn CPU waiting cap
-     * was full (1,024 fresh runs by default). One-offs and prefix calls
-     * waiting on new or existing instances all count. Nothing ran; retrying later is safe.
+     * The runtime refused this run because its cores are full: the oldest
+     * waiting turn has waited over 20 ms, or the runtime's cap of fresh runs
+     * waiting for a first turn is taken. The message says which. One-offs and
+     * prefix calls on new or existing instances are all refused. Nothing ran;
+     * retrying later is safe.
      */
   | 'ERR_CAPACITY_CPU'
     /**

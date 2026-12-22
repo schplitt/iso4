@@ -59,8 +59,8 @@ pub struct Caller {
 pub enum Refusal {
     /// The memory admission line.
     Capacity(String),
-    /// The waiting cap of fresh runs already wait for their first turn on a core.
-    CapacityCpu,
+    /// The cores are full; the message says why.
+    CapacityCpu(String),
     /// No such prefix here: never prepared, disposed, or prepared with another hash.
     PrefixUnknown(String),
     /// The prefix's cold start failed; `cause` is that failure.
@@ -88,7 +88,9 @@ impl Refusal {
         };
         match self {
             Refusal::Capacity(refusal) => sandbox::RunError::Capacity(refusal.clone()).to_payload(),
-            Refusal::CapacityCpu => sandbox::RunError::CapacityCpu.to_payload(),
+            Refusal::CapacityCpu(refusal) => {
+                sandbox::RunError::CapacityCpu(refusal.clone()).to_payload()
+            }
             Refusal::Internal(detail) => sandbox::RunError::Internal(detail.clone()).to_payload(),
             Refusal::Binding(error) => error.to_payload(),
             Refusal::PrefixUnknown(prefix_id) => plain(
@@ -619,7 +621,7 @@ impl Engine {
                 .unwrap_or("-"),
         );
         let run_id = req.run_id;
-        let ticket = self.loops()?.reserve().ok_or(Refusal::CapacityCpu)?;
+        let ticket = self.loops()?.reserve().map_err(Refusal::CapacityCpu)?;
         let run_cap_bytes = u64::from(req.heap.hard_memory_mb) * 1024 * 1024;
         self.warm
             .reserve_oneoff(run_cap_bytes)
@@ -780,14 +782,21 @@ impl Engine {
         // The job holds its place until its first turn, whether it spawns,
         // joins or reuses.
         let place = std::cell::Cell::new(None);
-        let join = || {
-            let ticket = loops.reserve();
-            let taken = ticket.is_some();
-            place.set(ticket);
-            taken
+        let refused = std::cell::Cell::new(None);
+        let join = || match loops.reserve() {
+            Ok(ticket) => {
+                place.set(Some(ticket));
+                true
+            }
+            Err(why) => {
+                refused.set(Some(why));
+                false
+            }
         };
         let spawn = || {
-            place.set(Some(loops.reserve()?));
+            if !join() {
+                return None;
+            }
             Some(warm::spawn_instance(
                 loops,
                 Arc::clone(&prefix_data),
@@ -810,7 +819,9 @@ impl Engine {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),
-            warm::Acquired::RefusedCpu => return Err(Refusal::CapacityCpu),
+            warm::Acquired::RefusedCpu => {
+                return Err(Refusal::CapacityCpu(refused.take().unwrap_or_default()))
+            }
         };
         let msgs_tx = match &taken {
             Taken::Pooled(att) => att.sender(),
@@ -1453,7 +1464,10 @@ mod tests {
             .expect("stored");
 
         let (hog, queued) = fill_the_core(&engine, 1);
-        assert!(matches!(prefix_call(&engine, 3), Err(Refusal::CapacityCpu)));
+        assert!(matches!(
+            prefix_call(&engine, 3),
+            Err(Refusal::CapacityCpu(_))
+        ));
         drain_the_core(&hog, &queued);
 
         // The first instance, parked on its host call.
@@ -1462,7 +1476,10 @@ mod tests {
 
         // A second call needs a place too, whether it joins or spawns.
         let (hog, queued) = fill_the_core(&engine, 5);
-        assert!(matches!(prefix_call(&engine, 7), Err(Refusal::CapacityCpu)));
+        assert!(matches!(
+            prefix_call(&engine, 7),
+            Err(Refusal::CapacityCpu(_))
+        ));
         drain_the_core(&hog, &queued);
         let (second, second_host) = prefix_call(&engine, 8).expect("a place is free");
         let second_call = call_id(&second_host);
@@ -1489,7 +1506,7 @@ mod tests {
         let (hog, queued) = fill_the_core(&engine, 11);
         assert!(matches!(
             prefix_call(&engine, 13),
-            Err(Refusal::CapacityCpu)
+            Err(Refusal::CapacityCpu(_))
         ));
         drain_the_core(&hog, &queued);
         let (reused, reused_host) = prefix_call(&engine, 14).expect("a place is free");
@@ -1518,7 +1535,10 @@ mod tests {
         let (hog, queued) = fill_the_core(&engine, 1);
         // The last place: the call's job holds it while the core is busy.
         let (waiting, waiting_host) = prefix_call(&engine, 3).expect("one place is free");
-        assert!(matches!(prefix_call(&engine, 4), Err(Refusal::CapacityCpu)));
+        assert!(matches!(
+            prefix_call(&engine, 4),
+            Err(Refusal::CapacityCpu(_))
+        ));
         waiting.deliver(Inbound::Terminate {
             mode: types::TerminateMode::Soft,
         });
@@ -1553,7 +1573,10 @@ mod tests {
         let (hog, queued) = fill_the_core(&engine, 2);
         // The idle instance's reuse takes the last place and waits for the core.
         let (reused, reused_host) = prefix_call(&engine, 4).expect("one place is free");
-        assert!(matches!(prefix_call(&engine, 5), Err(Refusal::CapacityCpu)));
+        assert!(matches!(
+            prefix_call(&engine, 5),
+            Err(Refusal::CapacityCpu(_))
+        ));
         drain_the_core(&hog, &queued);
         answer(&reused, &reused_host);
     }
@@ -1580,7 +1603,10 @@ mod tests {
             .expect("stored");
         let (hog, queued) = fill_the_core(&engine, 1);
         let (cold, cold_host) = prefix_call(&engine, 3).expect("one place is free");
-        assert!(matches!(prefix_call(&engine, 4), Err(Refusal::CapacityCpu)));
+        assert!(matches!(
+            prefix_call(&engine, 4),
+            Err(Refusal::CapacityCpu(_))
+        ));
         drain_the_core(&hog, &queued);
         let cold_call = call_id(&cold_host);
         // Its first turn began, so the place is free again.

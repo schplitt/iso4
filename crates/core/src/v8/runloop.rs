@@ -338,8 +338,9 @@ pub(super) fn run_module(
         Ok(loops) => loops,
         Err(e) => return (Err(queued_failure(RunError::Internal(e))), 0),
     };
-    let Some(ticket) = loops.reserve() else {
-        return (Err(queued_failure(RunError::CapacityCpu)), 0);
+    let ticket = match loops.reserve() {
+        Ok(ticket) => ticket,
+        Err(why) => return (Err(queued_failure(RunError::CapacityCpu(why))), 0),
     };
     ticket.submit(run);
     done_rx.recv().expect("the core loops finish every run")
