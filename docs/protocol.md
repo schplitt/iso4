@@ -1155,7 +1155,7 @@ afterwards, so later calls report only their own lines.
 | `stderr`          | `List<String>`           | Captured stderr log lines.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `durationMs`      | `f64`                    | Complete wall-clock, dispatch → processed conclusion; engine time for co-resident runs counts too. May exceed the `wallTimeMs` limit, which caps `wallTimeMs` below instead (DESIGN.md §4.1).                                                                                                                                                                                                                                                                                                                                                              |
 | `wallTimeMs`      | `f64`                    | The run's own logic time: execution + async waits, each wait counted until its answer arrived; engine time excluded. `cpuTimeMs ≤ wallTimeMs ≤ durationMs`.                                                                                                                                                                                                                                                                                                                                                                                                |
-| `cpuTimeMs`       | `f64`                    | CPU burned on the run's own thread; bridge waits excluded, as is time descheduled while co-resident runs hold the cores.                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `cpuTimeMs`       | `f64`                    | CPU burned during the run's own turns, on whichever loop thread ran each; bridge waits excluded, as is time descheduled while co-resident runs hold the cores.                                                                                                                                                                                                                                                                                                                                                                                             |
 | `bridgeCalls`     | `List<BridgeCallRecord>` | One record per bridge call attempt, in attempt order.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `memoryBytes`     | `Optional<u64>`          | Objects plus buffers the run's isolate holds after the run: `used_heap_size + external_memory`, read without a GC first, so it can include garbage, except in two cases, read after a collection: the run ended over the hard line, or a warm call ended over the soft line because of buffers (its heap alone at or under it); excludes compiled code and V8 bookkeeping. Absent when the run was refused before it reached an isolate or its result was too large to send; `0` when no reading could be taken (the instance died or its warm-up failed). |
 | `backgroundFlags` | `u8`                     | Post-Result flags: bit 0 = `waitUntil` work pending, bit 1 = outbound stream bodies open. Nonzero = the run stays routed and a `RunComplete` (§5.8) follows. Wire-compatible with the former `backgroundPending` bool.                                                                                                                                                                                                                                                                                                                                     |
@@ -1352,8 +1352,8 @@ authenticated connection (the runtime serves it in the top-level message
 loop), but the host never sends it on a run connection.
 
 ```txt
-TS (one shared connection)            Rust (one-offs on `cores` loop threads;
-│                                       warm instances on a thread each)
+TS (one shared connection)            Rust (one-offs and warm instances
+│                                       on `cores` loop threads)
 │                                       │
 │──── Authenticate ────────────────────▶│  version + V8 format check
 │◀─── Hello ────────────────────────────│  handshake accepted (or refused)
@@ -1416,8 +1416,8 @@ cannot create startup snapshots safely in a live multi-isolate process; see
 DESIGN.md on the removal).
 
 `PrefixRun` is served by **warm instances**: the runtime keeps a
-registry of resident isolates per prefix, each owned by a dedicated runtime
-thread. The first run cold-starts an instance (prefix evaluated under the
+registry of resident isolates per prefix, each served turn by turn by the
+shared core loops. The first run cold-starts an instance (prefix evaluated under the
 warm-up budget, never billed to the triggering run); later runs reuse it and
 skip isolate boot and prefix evaluation entirely. This is invisible on the
 wire — the frames are identical warm or cold; only `memoryBytes` on the
