@@ -101,6 +101,9 @@ fn render_console_arg(
     if value.is_native_error() {
         return render_error_arg(scope, value);
     }
+    if let Ok(typed) = v8::Local::<v8::TypedArray>::try_from(value) {
+        return render_typed_array(scope, typed);
+    }
     if is_json_renderable(value) {
         if let Some(text) = render_json_arg(scope, value) {
             if text != "{}" {
@@ -116,8 +119,37 @@ fn render_console_arg(
             };
         }
         scope.reset();
+        // `String(array)` would join every element into one V8 string.
+        if is_json_array(scope, value) {
+            return "[object Array]".to_string();
+        }
     }
     display_string(scope, value)
+}
+
+/// `String(typed)` — the elements joined with commas — cut at `JSON_ARG_BYTES`
+/// instead of built whole inside V8.
+fn render_typed_array(scope: &v8::PinScope, typed: v8::Local<v8::TypedArray>) -> String {
+    let mut out = String::new();
+    for i in 0..typed.length() {
+        let Some(text) = u32::try_from(i)
+            .ok()
+            .and_then(|i| typed.get_index(scope, i))
+            .and_then(|element| element.to_string(scope))
+        else {
+            break;
+        };
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&text.to_rust_string_lossy(scope));
+        if out.len() > JSON_ARG_BYTES {
+            out.truncate(out.floor_char_boundary(JSON_ARG_BYTES));
+            out.push_str("… [truncated by iso4]");
+            break;
+        }
+    }
+    out
 }
 
 /// Plain data only: primitives, arrays, `{}`-shaped objects, and anything that
@@ -132,17 +164,307 @@ fn is_json_renderable(value: v8::Local<v8::Value>) -> bool {
     value.is_object() && !value.is_array_buffer() && !value.is_array_buffer_view()
 }
 
-/// `JSON.stringify(value)`, or `None` when it throws (a cycle) or yields
+/// Rendered JSON per argument; the walk stops there and marks the cut.
+const JSON_ARG_BYTES: usize = 64 * 1024;
+/// Deeper nesting fails the render, as V8's stack limit fails `JSON.stringify`.
+const JSON_MAX_DEPTH: usize = 256;
+
+/// What `JSON.stringify(value)` gives, walked here so no guest string is ever
+/// flattened. `None` where JSON throws (a cycle, a BigInt) or yields
 /// `undefined` (a function, a symbol) — both fall back to `String(v)`.
-fn render_json_arg(
-    scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
-    value: v8::Local<v8::Value>,
-) -> Option<String> {
-    if scope.has_terminated() {
-        return None;
+fn render_json_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<String> {
+    v8::scope!(let scope, scope);
+    let mut walk = JsonWalk {
+        out: String::new(),
+        stack: Vec::new(),
+        to_json: v8::String::new(scope, "toJSON")?,
+    };
+    let key = v8::String::empty(scope).into();
+    let value = walk.resolve(scope, key, value)??;
+    match walk.write(scope, value)? {
+        Flow::Wrote => Some(walk.out),
+        Flow::Full => {
+            walk.out.push_str("… [truncated by iso4]");
+            Some(walk.out)
+        }
     }
-    let text = capped_text_lossy(scope, v8::json::stringify(scope, value)?, usize::MAX);
-    (text != "undefined").then_some(text)
+}
+
+enum Flow {
+    Wrote,
+    /// `JSON_ARG_BYTES` reached; `out` holds the cut text.
+    Full,
+}
+
+struct JsonWalk<'s> {
+    out: String,
+    stack: Vec<v8::Local<'s, v8::Object>>,
+    to_json: v8::Local<'s, v8::String>,
+}
+
+impl<'s> JsonWalk<'s> {
+    /// The value JSON serializes for `value` at `key`, after `toJSON` and
+    /// unwrapping: `Some(None)` when it serializes to `undefined`, `None` when
+    /// JSON would throw.
+    fn resolve(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        key: v8::Local<'s, v8::Value>,
+        mut value: v8::Local<'s, v8::Value>,
+    ) -> Option<Option<v8::Local<'s, v8::Value>>> {
+        if value.is_object() || value.is_big_int() {
+            let to_json = value.to_object(scope)?.get(scope, self.to_json.into())?;
+            if let Ok(to_json) = v8::Local::<v8::Function>::try_from(to_json) {
+                let key = key.to_string(scope)?;
+                value = to_json.call(scope, value, &[key.into()])?;
+            }
+        }
+        if value.is_number_object() {
+            value = value.to_number(scope)?.into();
+        } else if value.is_string_object() {
+            value = value.to_string(scope)?.into();
+        } else if value.is_boolean_object() {
+            // No rusty_v8 call reads [[BooleanData]]; the serializer writes it
+            // as the last byte, `y` or `x`, without running guest code.
+            let bytes = crate::blob::serialize_value(scope, value).ok()?;
+            value = v8::Boolean::new(scope, bytes.last() == Some(&b'y')).into();
+        } else if value.is_big_int() || value.is_big_int_object() {
+            return None;
+        }
+        let skipped = value.is_undefined() || value.is_symbol() || value.is_function();
+        Some((!skipped).then_some(value))
+    }
+
+    /// Write a value `resolve` returned.
+    fn write(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+    ) -> Option<Flow> {
+        if value.is_null() {
+            return Some(self.push("null"));
+        }
+        if value.is_boolean() {
+            return Some(self.push(if value.is_true() { "true" } else { "false" }));
+        }
+        if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+            return Some(self.string(scope, text, true));
+        }
+        if value.is_number() {
+            if !value.number_value(scope)?.is_finite() {
+                return Some(self.push("null"));
+            }
+            let text = value.to_string(scope)?.to_rust_string_lossy(scope);
+            return Some(self.push(&text));
+        }
+        let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+        // `JSON.rawJSON` objects have a null prototype; their text goes out as is.
+        if object
+            .get_prototype(scope)
+            .is_some_and(|proto| proto.is_null())
+        {
+            let global = scope.get_current_context().global(scope);
+            let json_key = v8::String::new(scope, "JSON")?;
+            let is_raw_key = v8::String::new(scope, "isRawJSON")?;
+            let is_raw = global
+                .get(scope, json_key.into())?
+                .to_object(scope)?
+                .get(scope, is_raw_key.into())?;
+            if let Ok(is_raw) = v8::Local::<v8::Function>::try_from(is_raw) {
+                if is_raw.call(scope, global.into(), &[value])?.is_true() {
+                    let raw_key = v8::String::new(scope, "rawJSON")?;
+                    let raw = object.get(scope, raw_key.into())?.to_string(scope)?;
+                    return Some(self.string(scope, raw, false));
+                }
+            }
+        }
+        if self.stack.len() >= JSON_MAX_DEPTH || self.stack.contains(&object) {
+            return None;
+        }
+        self.stack.push(object);
+        let flow = if is_json_array(scope, value) {
+            self.array(scope, object)
+        } else {
+            self.object(scope, object)
+        };
+        self.stack.pop();
+        flow
+    }
+
+    fn array(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        array: v8::Local<'s, v8::Object>,
+    ) -> Option<Flow> {
+        let length_key = v8::String::new(scope, "length")?;
+        let length = array
+            .get(scope, length_key.into())?
+            .to_number(scope)?
+            .value();
+        // V8's JSON throws past the array index range; the walk falls back.
+        if length > f64::from(u32::MAX) {
+            return None;
+        }
+        // ToLength: NaN and negatives are 0; the cast truncates.
+        let length = if length > 0.0 { length as u32 } else { 0 };
+        if let Flow::Full = self.push("[") {
+            return Some(Flow::Full);
+        }
+        for i in 0..length {
+            if i > 0 {
+                if let Flow::Full = self.push(",") {
+                    return Some(Flow::Full);
+                }
+            }
+            let element = array.get_index(scope, i)?;
+            let key = v8::Integer::new_from_unsigned(scope, i).into();
+            let flow = match self.resolve(scope, key, element)? {
+                Some(element) => self.write(scope, element)?,
+                None => self.push("null"),
+            };
+            if let Flow::Full = flow {
+                return Some(Flow::Full);
+            }
+        }
+        Some(self.push("]"))
+    }
+
+    fn object(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        object: v8::Local<'s, v8::Object>,
+    ) -> Option<Flow> {
+        // A typed array's own keys are its indices; listing them all first
+        // would allocate one key per byte.
+        let typed_length = v8::Local::<v8::TypedArray>::try_from(object)
+            .ok()
+            .map(|typed| typed.length());
+        let keys = match typed_length {
+            Some(_) => None,
+            None => Some(object.get_own_property_names(
+                scope,
+                v8::GetPropertyNamesArgs {
+                    mode: v8::KeyCollectionMode::OwnOnly,
+                    property_filter: v8::PropertyFilter::ONLY_ENUMERABLE
+                        | v8::PropertyFilter::SKIP_SYMBOLS,
+                    index_filter: v8::IndexFilter::IncludeIndices,
+                    // Index keys stay numbers: no string per index up front.
+                    key_conversion: v8::KeyConversionMode::KeepNumbers,
+                },
+            )?),
+        };
+        let count = typed_length.unwrap_or_else(|| keys.map_or(0, |keys| keys.length() as usize));
+        if let Flow::Full = self.push("{") {
+            return Some(Flow::Full);
+        }
+        let mut first = true;
+        for i in 0..count {
+            let index = u32::try_from(i).ok()?;
+            let key: v8::Local<v8::Value> = match keys {
+                Some(keys) => keys.get_index(scope, index)?,
+                None => v8::Integer::new_from_unsigned(scope, index).into(),
+            };
+            let member = object.get(scope, key)?;
+            // Resolved before the key is written: a skipped member writes nothing.
+            let Some(member) = self.resolve(scope, key, member)? else {
+                continue;
+            };
+            if !first {
+                if let Flow::Full = self.push(",") {
+                    return Some(Flow::Full);
+                }
+            }
+            first = false;
+            let name = key.to_string(scope)?;
+            if let Flow::Full = self.string(scope, name, true) {
+                return Some(Flow::Full);
+            }
+            if let Flow::Full = self.push(":") {
+                return Some(Flow::Full);
+            }
+            if let Flow::Full = self.write(scope, member)? {
+                return Some(Flow::Full);
+            }
+        }
+        Some(self.push("}"))
+    }
+
+    /// QuoteJSONString (or the text as is, unquoted), reading at most the
+    /// units the budget has room for.
+    fn string(
+        &mut self,
+        scope: &v8::PinScope<'s, '_>,
+        text: v8::Local<'s, v8::String>,
+        quoted: bool,
+    ) -> Flow {
+        let length = text.length();
+        // Every unit takes at least one byte, so this is all that can fit.
+        let room = JSON_ARG_BYTES.saturating_sub(self.out.len());
+        let mut units = vec![0u16; length.min(room)];
+        text.write_v2(scope, 0, &mut units, v8::WriteFlags::empty());
+        let cut = units.len() < length;
+        if cut && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+            units.pop();
+        }
+        if quoted {
+            self.out.push('"');
+        }
+        for decoded in char::decode_utf16(units.iter().copied()) {
+            match decoded {
+                Ok(c) if !quoted => self.out.push(c),
+                Ok('"') => self.out.push_str("\\\""),
+                Ok('\\') => self.out.push_str("\\\\"),
+                Ok('\u{8}') => self.out.push_str("\\b"),
+                Ok('\u{c}') => self.out.push_str("\\f"),
+                Ok('\n') => self.out.push_str("\\n"),
+                Ok('\r') => self.out.push_str("\\r"),
+                Ok('\t') => self.out.push_str("\\t"),
+                Ok(c) if c < ' ' => self.out.push_str(&format!("\\u{:04x}", c as u32)),
+                Ok(c) => self.out.push(c),
+                Err(lone) => self
+                    .out
+                    .push_str(&format!("\\u{:04x}", lone.unpaired_surrogate())),
+            }
+            if self.out.len() > JSON_ARG_BYTES {
+                return self.cut();
+            }
+        }
+        if cut {
+            return self.cut();
+        }
+        if !quoted {
+            return Flow::Wrote;
+        }
+        self.push("\"")
+    }
+
+    fn push(&mut self, text: &str) -> Flow {
+        self.out.push_str(text);
+        if self.out.len() > JSON_ARG_BYTES {
+            return self.cut();
+        }
+        Flow::Wrote
+    }
+
+    fn cut(&mut self) -> Flow {
+        self.out
+            .truncate(self.out.floor_char_boundary(JSON_ARG_BYTES));
+        Flow::Full
+    }
+}
+
+/// IsArray: an array, or a proxy whose target is one, followed without
+/// recursion so a long proxy chain cannot exhaust the native stack.
+fn is_json_array<'s>(scope: &v8::PinScope<'s, '_>, mut value: v8::Local<'s, v8::Value>) -> bool {
+    loop {
+        if value.is_array() {
+            return true;
+        }
+        match v8::Local::<v8::Proxy>::try_from(value) {
+            Ok(proxy) => value = proxy.get_target(scope),
+            Err(_) => return false,
+        }
+    }
 }
 
 /// The stack is the useful part of a logged error; `Name: message` when it is
@@ -631,5 +953,142 @@ mod tests {
         .unwrap();
         assert_eq!(out.stdout.len(), 1);
         assert!(out.stdout[0].ends_with("… [truncated by iso4: 67108864 UTF-16 units total]"));
+    }
+
+    #[test]
+    fn an_object_holding_a_huge_string_logs_without_flattening() {
+        let out = run_code(
+            "console.log({ s: 'a'.repeat(64 * 1024 * 1024) })\nexport default 1",
+            "<iso4>",
+            Limits {
+                max_stdout_bytes: 1024 * 1024,
+                hard_memory_mb: 32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.stdout.len(), 1);
+        assert!(
+            out.stdout[0].starts_with(r#"{"s":"aaaa"#),
+            "got {:.80}",
+            out.stdout[0]
+        );
+        assert!(out.stdout[0].len() < 1024 * 1024);
+    }
+
+    /// A failed walk must not fall back to a built-in join of the whole array.
+    #[test]
+    fn fallbacks_never_join_a_huge_array() {
+        for expr in [
+            "[1n, 'a'.repeat(200 * 1024 * 1024)]",
+            "new Uint8Array(48 * 1024 * 1024)",
+        ] {
+            let out = run_code(
+                &format!("console.log({expr})\nexport default 1"),
+                "<iso4>",
+                Limits {
+                    max_stdout_bytes: 1024 * 1024,
+                    hard_memory_mb: 64,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(out.stdout.len(), 1, "for {expr}");
+            assert!(out.stdout[0].len() < 128 * 1024, "for {expr}");
+        }
+    }
+
+    /// The walker must print exactly what `JSON.stringify` would.
+    #[test]
+    fn object_rendering_matches_json_stringify() {
+        for expr in [
+            r#"{ q: 'say "hi"\\ \n\t\r\b\f \u0001 \u001f é 😀', [Symbol('s')]: 1 }"#,
+            r#"{ lone: '\ud800x\udc00', pair: '\ud83d\ude00' }"#,
+            "{ n: NaN, i: -Infinity, z: -0, f: 1.5e300, small: 1e-7 }",
+            "[undefined, () => 1, Symbol('x'), null, true, false]",
+            "{ u: undefined, f() {}, s: Symbol('x'), kept: 1 }",
+            "{ 2: 'b', 1: 'a', z: 'z', a: 'a' }",
+            "[new Number(3), new String('s'), new Boolean(false), Object(true)]",
+            "{ d: new Date(0), nested: { toJSON(key) { return 'key=' + key } } }",
+            "[{ toJSON(key) { return typeof key + key } }]",
+            "{ m: new Map([[1, 2]]), t: new Uint8Array([1, 2]), b: new ArrayBuffer(2) }",
+            "new Proxy([1, 2], {})",
+            "{ p: new Proxy({ a: 1 }, {}) }",
+            "Object.defineProperty({ a: 1 }, 'hidden', { value: 2 })",
+            "[, 1, , ]",
+            "{ get g() { return 'got' } }",
+            "Object.assign(Object.create({ inherited: 1 }), { own: 2 })",
+            "{ ['x'.repeat(70000)]: undefined, ok: 1 }",
+            "{ b: { toJSON() { return Object.assign(new Boolean(false), { toJSON() { return 'no' } }) } } }",
+            "[Object.assign(new Boolean(true), { toJSON: undefined, extra: 1 })]",
+            "{ n: JSON.rawJSON('12345678901234567890'), s: JSON.rawJSON('\"x\"') }",
+            "{ fake: Object.assign(Object.create(null), { rawJSON: '1' }) }",
+        ] {
+            let out = run_ok(&format!(
+                "const v = {expr}\nconsole.log(v)\nexport default JSON.stringify(v)"
+            ));
+            let expected = get_default(&out).expect("JSON.stringify result");
+            assert_eq!(out.stdout, vec![expected], "for {expr}");
+        }
+    }
+
+    #[test]
+    fn deep_nesting_and_bigints_fall_back_like_json_does() {
+        assert_eq!(
+            logged("(() => { let v = {}; for (let i = 0; i < 10000; i++) v = { v }; return v })()"),
+            "[object Object]"
+        );
+        assert_eq!(logged("{ b: 1n }"), "[object Object]");
+        assert_eq!(logged("[Object(1n)]"), "[object Array]");
+        // V8's JSON throws past the index range rather than wrapping to `[]`.
+        assert_eq!(
+            logged("{ p: new Proxy([], { get: (t, k) => k === 'length' ? 2 ** 32 : t[k] }) }"),
+            "[object Object]"
+        );
+    }
+
+    #[test]
+    fn a_long_proxy_chain_does_not_exhaust_the_native_stack() {
+        let line = logged(
+            "(() => { let p = [1]; for (let i = 0; i < 200000; i++) p = new Proxy(p, {}); return { p } })()",
+        );
+        assert!(
+            line == "[object Object]" || line == r#"{"p":[1]}"#,
+            "got {line}"
+        );
+    }
+
+    #[test]
+    fn a_huge_object_is_cut_at_the_budget() {
+        for expr in ["new Array(1e9)", "{ t: new Uint8Array(256 * 1024 * 1024) }"] {
+            let out = run_code(
+                &format!("console.log({expr})\nexport default 1"),
+                "<iso4>",
+                Limits {
+                    hard_memory_mb: 512,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(out.stdout.len(), 1, "for {expr}");
+            let line = &out.stdout[0];
+            assert!(
+                line.ends_with("… [truncated by iso4]"),
+                "for {expr}: {:.80}",
+                line
+            );
+            assert!(line.len() <= JSON_ARG_BYTES + 64, "for {expr}");
+        }
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character() {
+        let line = logged("['é'.repeat(100000)]");
+        assert!(line.starts_with("[\"éé"));
+        assert!(
+            line.ends_with("é… [truncated by iso4]"),
+            "{}",
+            &line[line.len() - 40..]
+        );
     }
 }
