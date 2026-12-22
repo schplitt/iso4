@@ -57,8 +57,7 @@ export async function transform(row) {
 
 Both shapes are the same `prefix.call()` to the runtime. A persistent-session
 API (`session.call('transform', row)`) with a host-visible isolate lifetime
-is **not** part of `@iso4/sandbox`; it belongs to the future analytics
-product (see §9.1 and §13.1).
+is **not** part of `@iso4/sandbox` (see §9.1).
 
 Both shapes use the same `PrecompiledPrefix`. The prefix author declares
 tools, globals, and libraries once. Dynamic vs static is a decision at
@@ -136,9 +135,8 @@ line, after the capacity line, says which:
 `[iso4-v8] sandbox off (not linux)`. The host is not told which parts are
 on.
 
-An in-process embedding (V8 inside the host process via NAPI / napi-rs)
-for sub-µs call overhead is the analytics product's concern, not this
-product's. See §9.1.
+There is no in-process embedding (V8 inside the host process via NAPI);
+see §9.1.
 
 **Timing posture.** One runtime process deliberately hosts isolates from
 many mutually-distrusting tenants, and same-process isolate separation is
@@ -155,8 +153,7 @@ to every guest-visible clock; §7.11 lists the exact surfaces and the
 remains the escape hatch for a prefix that must not share a process with
 others: give it its own `createSandbox()` runtime.
 
-There is no `SandboxOptions.backend` flag and no plan to add one. The
-analytics use case is served by a separate package, not a backend swap.
+There is no `SandboxOptions.backend` flag (§9.1).
 
 ### 1.3 In-scope goals
 
@@ -1932,71 +1929,24 @@ warm instances, §13.2.1; the phase order is unchanged.)
 Each phase is independently shippable. Phases 11–13 are post-v1; nothing
 in Phases 1–10 needs to know about them.
 
-**End of the two-process sandbox roadmap.** Everything beyond this line
-belongs to separate products with their own design passes (see §9.1).
+### 9.1 One execution model, one backend
 
-### 9.1 Future products (separate roadmaps, design TBD)
+`@iso4/sandbox` has one execution model and one backend:
 
-What used to be Phase 12 (session API on two-process) and Phase 13 (in-process
-NAPI backend behind a `SandboxOptions.backend` flag) have been removed from
-the `@iso4/sandbox` plan. The two-process backend cannot reach the
-call-overhead target that an analytics use case needs, and pretending one
-TypeScript API spans both transports hides real design decisions (shared
-`ArrayBuffer`s, threading model, lifecycle, type surface).
-
-The iso4 ecosystem after Phases 1–13 looks like this:
-
-- **`@iso4/sandbox`** — the two-process AI-agent product. Done at Phase 13.
-- **An analytics runtime** (package name TBD) — a separate product designed
-  after `@iso4/sandbox` is finished.
-- **`@iso4/node-stdlib`** (or similar) — optional add-on packaging curated
-  `fs` / `path` / `process` / etc. as host imports. Sits on top of sync
-  bridge calls (Phase 11) and callable handles (Phase 13).
-
-#### Analytics runtime
-
-Deliberately not specified now. What is known:
-
-- **In-process** (NAPI / napi-rs). No UDS, no auth, no subprocess.
-- **Shared `ArrayBuffer`s / typed-array views** across host ↔ sandbox
-  without copy. Per-row analytics cannot afford copy cost.
-- **Sub-µs amortized call overhead.** Two-process cannot reach this with
-  any amount of tuning; this is the reason analytics is its own product.
-- **Persistent isolate, sequential calls.** Different lifecycle from
-  `@iso4/sandbox`'s pool of one-shot isolates.
-- **Outer isolation boundary is the container** (Docker / K8s). The
-  sandbox provides memory-safety + API curation, not adversarial-code
-  containment.
-
-What is shared with `@iso4/sandbox`:
-
-- The wire-frame types (value blobs, the bridge payload conventions).
-- The "only data crosses" rule and the blob-based value contract.
-- The host-import declaration shape (`Imports<…>` from §4.3) — the
-  developer experience of describing the bridge surface stays uniform.
-- The limits semantics and error vocabulary.
-
-What is **not** shared:
-
-- The runtime API. `Sandbox` / `Prefix` / `prefix.call()` solves a different
-  problem than analytics' eventual `Pipeline` / `Session` / `processBatch`.
-- The transport.
-- The lifecycle and concurrency model.
-
-Open design questions that can only be answered once Phases 1–13 ship:
-
-- How does the host hand row batches to the sandbox without copy? Shared
-  `ArrayBuffer` + a typed schema description? Apache Arrow? A custom
-  zero-copy view layer?
-- What replaces `prefix.call()` for an analytics loop —
-  `pipeline.process(batch)`? `session.call(fn, args)`?
-- Are bridge calls even the right primitive, or does direct V8 function
-  pointer invocation (possible in NAPI) replace them?
-- Where does the type-level surface live — same package as the sandbox,
-  or a sibling `@iso4/analytics`?
-
-These will be resolved in their own design pass, not retrofitted onto
-`@iso4/sandbox`.
+- **One execution model.** Independent runs against a prepared prefix
+  (`prefix.call()`) plus one-off `sandbox.run()`. Warm instances are a
+  transparent cache (§13.2.1), not a second model: there is no session
+  handle and no host-visible isolate lifetime.
+- **Two processes only.** There is no `SandboxOptions.backend` flag. The
+  child process is what isolates a crash: a V8 bug, an out-of-memory abort
+  or a stack overflow ends the child, not Node (§2.1). An in-process
+  backend could not use `rusty_v8`, whose `v8::V8::initialize_platform()`
+  is process-global and already done by Node; it would need a separate
+  C++ embedding against Node's V8.
+- **No per-row session API.** Every call pays at least one socket round trip plus
+  value serialization each way. A workload that needs calls far below that
+  floor, or buffers shared with the host without a copy, needs an
+  in-process design, which this package does not offer.
 
 ---
 
@@ -2055,19 +2005,6 @@ To be resolved as we build, not blocking the start:
   hygiene (header/URL validation) at the bridge; the host author decides
   policy (allow/deny). `@iso4/fetch` ships hardened defaults but is opt-in.
   Documented strongly.
-
-- **`Session.call()` input/output serialization contract.** For the
-  persistent-session API of the analytics product, the host calls a function that was
-  exported by the prefix. What can be passed as `input`? A value blob is the
-  natural choice (same as exports today), but bytes could be transferred
-  zero-copy if needed for bulk data. Decide when designing the analytics product (§9.1).
-
-- **In-process backend: C++ NAPI addon or Rust NAPI with Node's V8
-  headers?** `rusty_v8` cannot be used in-process because it calls
-  `v8::V8::initialize_platform()`, which Node already did. A C++ NAPI
-  addon (like `isolated-vm`) is the proven path. Rust via raw `bindgen`
-  to Node's V8 headers is possible but undocumented territory. Decide
-  when the analytics product is designed (§9.1).
 
 ## 11. Performance and the prefix/call pattern
 
@@ -2511,189 +2448,12 @@ prefix/call pattern described in §11 and the request-handler pattern from
 run on it calls one of its exports. The former `prefix.execute({ code })`,
 which compiled a per-run module against the prefix, was removed in 0.9.
 
-### 13.1 Persistent sessions are a separate product
+### 13.1 No persistent sessions
 
-Earlier revisions of this document specified a second execution model in
-`@iso4/sandbox` — `prefix.openSession()` + `session.call(fn, input)` for
-persistent isolates — plus an in-process NAPI backend behind a
-`SandboxOptions.backend` flag. Both have been **removed from the
-`@iso4/sandbox` plan** (see §9.1).
-
-The short version: the call-overhead target that motivates persistent
-sessions (“per-row analytics”) is unreachable over UDS, and pretending one
-TypeScript API spans both transports hides real design decisions —
-shared `ArrayBuffer`s, threading model, lifecycle, the type surface.
-
-The analytics use case is its own product with its own design pass,
-built after Phases 1–13 ship. It will share wire-frame types,
-`ValueSerializer` contracts, limits vocabulary, and the `Imports<…>`
-declaration shape with `@iso4/sandbox`, but it will not be a backend
-flag on `createSandbox`.
-
-When the analytics product is designed, the comparison below is what it
-needs to beat:
-
-|                        | `@iso4/sandbox` (this product) | Analytics runtime (future)  |
-| ---------------------- | ------------------------------ | --------------------------- |
-| Call shape             | `prefix.call({ export, args })` | TBD (`pipeline.process`?)   |
-| Isolate lifetime       | warm instances, a cache        | persistent                  |
-| Async / fetch          | ✅                             | TBD                         |
-| Imports (host modules) | ✅                             | shared declaration shape    |
-| Transport              | UDS subprocess                 | NAPI / napi-rs in-process   |
-| Memory model           | copy via `ValueSerializer`     | shared ArrayBuffer + schema |
-| Per-row analytics      | impractical                    | the whole point             |
-| Crash isolation        | ✅ always                      | container is the boundary   |
-| Outer security model   | subprocess                     | Docker/K8s                  |
-
-### 13.2 Historical session-API sketch (archived; not implemented)
-
-The paragraphs below are kept as **design notes for the future analytics
-product**. They are not part of `@iso4/sandbox` and the wire-protocol
-opcodes mentioned (`OpenSession`, `Call`, `CloseSession`,…) are not
-allocated in this codebase.
-
-The original session sketch:
-
-```
-const session = await prefix.openSession(options)
-const result  = await session.call('transformRow', input)   // many times
-await session.close()
-```
-
-The isolate is created once (prefix evaluated once) and kept alive for the
-lifetime of the session. The prefix exports a function (`transformRow` above)
-that the host calls repeatedly with different inputs. No new isolate cost
-per call; no prefix re-evaluation per call.
-
-**What the prefix must export for this to work:**
-
-```js
-// prefix code
-export function transformRow(row) {
-  return { revenue: row.price * row.qty, margin: row.margin }
-}
-```
-
-`session.call(name, input)` invokes that exported function by name with a
-single input value. The return value is the call result. Input and output
-both cross via V8 `ValueSerializer` (two-process backend) or structured
-clone (in-process backend).
-
-### 13.3 Session concurrency — same connection-pool model as runs
-
-Sessions use the same connection pool as one-shot runs (§6.4). A session
-borrowing a slot holds it open for its lifetime rather than returning it
-after one message exchange. The **connection is the session** — no
-session-id routing needed on the wire.
-
-```
-Runtime (TypeScript)
-  pool-slot[0] ──UDS──▶ Rust isolate thread 0  ← session A (long-lived)
-  pool-slot[1] ──UDS──▶ Rust isolate thread 1  ← session B (long-lived)
-  pool-slot[2] ──UDS──▶ Rust core loop thread  ← one-shot run (takes turns on `cores` loop threads)
-```
-
-Three concurrent requests (session A, session B, one run) each hold their
-own slot and execute in parallel. The slot is released when the session
-is closed or the run completes.
-
-Lifecycle on a single connection:
-
-```
-TS (one pool slot)                   Rust (one isolate thread)
-│                                       │
-│──── Authenticate ────────────────────▶│
-│──── OpenSession ─────────────────────▶│  boot isolate, evaluate prefix
-│◀─── SessionOpened ───────────────────│
-│                                       │
-│──── Call(fn="transformRow", row_a) ────▶│  invoke exported fn, return result
-│◀─── CallResult(result_a) ─────────────│
-│──── Call(fn="transformRow", row_b) ────▶│
-│◀─── CallResult(result_b) ─────────────│
-│                                       │
-│──── CloseSession ─────────────────────▶│  teardown or return to session pool
-│                                       │
-│  (slot released back to Runtime pool) │
-```
-
-Calls within a session are sequential (one `Call` at a time per connection),
-which is fine because the transform function is synchronous and fast.
-Parallelism across requests comes from multiple sessions holding multiple
-slots simultaneously — the same mechanism that makes parallel `run()` calls
-work for MCP agents.
-
-### 13.4 Session pool — pre-warmed isolates for instant open
-
-Opening a session cold (isolate boot + prefix evaluation + thread spawn)
-costs low single-digit ms.
-For a workload that receives bursts of parallel requests, that latency
-stacks. The session pool solves this: the runtime pre-warms N isolates
-from the prepared prefix and holds them idle. `prefix.openSession()`
-picks one off the pool instantly.
-
-```ts
-const prefix = await runtime.precompile({
-  code: transformCode,
-  sessionPool: { size: 10 }, // pre-warm 10 isolates immediately
-})
-
-// 5 requests arrive simultaneously — all get isolates in ~0 ms
-const sessions = await Promise.all(
-  requests.map(() => prefix.openSession())
-)
-const results = await Promise.all(
-  sessions.map((s, i) => s.call('transformRow', requests[i].input))
-)
-await Promise.all(sessions.map((s) => s.close())) // returns isolates to pool
-```
-
-Pool semantics:
-
-- `openSession()` on a full pool returns immediately (O(1) isolate hand-off).
-- `openSession()` when the pool is empty either cold-starts a new isolate
-  (default) or waits for one to become free if `sessionPool.maxSize` is
-  set.
-- `session.close()` returns the isolate to the pool (reset to a fresh
-  prefix state) rather than destroying it, so it's ready for the next
-  request.
-- Pool size, max size, and idle eviction timeout are all
-  `PrecompileOptions.sessionPool` fields, set when Phase 11 is designed.
-
-This is the session analogue of Phase 9's pre-warmed isolate pool for
-one-shot runs.
-
-**Wire protocol additions (historical sketch — DEAD BYTES, do not size new
-frames from this table):** the numbers below were chosen when `0x05`–`0x07`
-were free. They are **not** allocated to these messages: `0x05`/`0x06`/`0x07`
-TS→Rust are `DisposePrefix`/`BridgeResponse`/`Terminate` and `0x05`/`0x06`
-Rust→TS are `Hello`/`StatsResult` (§6.2 has the live tables and the next free
-byte in each direction). If a session-like API is ever built, it allocates
-fresh bytes from there.
-
-TS→Rust (never implemented):
-
-| Byte           | Name           | Payload                           |
-| -------------- | -------------- | --------------------------------- |
-| ~~`0x05`~~ n/a | `OpenSession`  | `u32` prefix-id                   |
-| ~~`0x06`~~ n/a | `Call`         | UTF-8 fn name + V8-serialized arg |
-| ~~`0x07`~~ n/a | `CloseSession` | _(empty)_                         |
-
-Rust→TS (never implemented):
-
-| Byte           | Name            | Payload                          |
-| -------------- | --------------- | -------------------------------- |
-| ~~`0x05`~~ n/a | `SessionOpened` | _(empty — connection is the id)_ |
-| ~~`0x06`~~ n/a | `CallResult`    | V8-serialized result or error    |
-
-No session-id on the wire: the connection itself identifies the session,
-just as the connection identifies which `Run` is active.
-
-**No async host bridge in session mode.** Session calls are synchronous from
-the isolate's perspective. If the transform function tries to call an
-unconfigured host global/function such as `fetch`, it fails like ordinary
-user code (for example, a missing binding), not with a fetch-specific runtime
-error. The session API is intentionally narrow: pure data in, pure data out,
-no async I/O.
+There is no session API: no `openSession()`, no `session.call()`, and no
+wire frames for one. Warm instances (§13.2.1) skip isolate startup and
+prefix evaluation on reuse without a host-visible lifetime; §9.1 says why
+the package keeps one model.
 
 ### 13.2.1 Warm instances (shipped)
 
@@ -3092,59 +2852,6 @@ usually succeeds, and the budget mark sheds idle warmth gradually while the
 line holds. Routine rather than occasional refusals mean the container is
 genuinely too small for `maxConcurrentRuns × memoryMb`, which `createSandbox`
 warns about at startup.
-
-### 13.5 In-process backend (archived; Phase 12 of the original plan)
-
-Archived with the rest of the session sketch: `@iso4/sandbox` has no
-`SandboxOptions.backend` flag and will not get one (§9.1) — the paragraphs
-below are design notes for the future analytics product.
-
-The in-process backend implements the same `Session` API using a C++ NAPI
-addon rather than the Rust subprocess. `session.call()` becomes a direct
-V8 function invocation with no UDS round trip.
-
-**When to use it:** Analytics pipelines running inside Docker/Kubernetes
-where the container is the hard security boundary, the code is written by
-developers (trusted enough), and per-call throughput above ~10 000
-calls/second is required.
-
-**When not to use it:** Any deployment without OS-level isolation around the
-Node process. An OOM inside the isolate can crash the Node process with the
-in-process backend. The two-process backend's crash isolation does not apply.
-
-**API compatibility:** The `Session` interface is identical regardless of
-backend. The backend is selected at `createSandbox()` time via
-`SandboxOptions.backend`:
-
-```ts
-// Two-process (default, v1)
-const runtime = await createSandbox()
-
-// In-process (Phase 12, opt-in)
-const runtime = await createSandbox({ backend: 'inprocess' })
-```
-
-Both produce the same `Runtime`, `PrecompiledPrefix`, and `Session` objects.
-The one-shot `prefix.call()` also works with the in-process backend (it
-creates a session, invokes the export as the session's body, returns the
-value, closes the session).
-
-### 13.6 Choosing between the models (archived)
-
-No choice to make in this product — `@iso4/sandbox` ships only one
-execution model. The table below is the original comparison, kept for
-the future analytics design pass.
-
-|                        | One-shot `run()`    | Persistent `session.call()` |
-| ---------------------- | ------------------- | --------------------------- |
-| Isolate lifetime       | per-call            | per-session                 |
-| Async / fetch          | ✅                  | ❌ (sync only)              |
-| Imports (host modules) | ✅                  | source-only                 |
-| IPC cost (two-process) | once per run        | once per call               |
-| IPC cost (in-process)  | ~1ms                | ~1–5 µs                     |
-| Per-row analytics      | impractical         | ✅                          |
-| Crash isolation        | ✅ always           | ✅ two-process only         |
-| Prompt-injection risk  | mitigated by limits | same                        |
 
 ---
 
