@@ -124,10 +124,6 @@ describe('outbound streaming bodies', () => {
         }
       `,
     })
-    // Seed the prefix's demand averages so the probe below JOINS the
-    // instance holding the stream instead of spawning a fresh one (whose
-    // module state would read 0).
-    await prefix.call({ export: 'probe' })
     await prefix.call({ export: 'probe' })
 
     const result = await prefix.call({ export: 'hang' })
@@ -139,6 +135,10 @@ describe('outbound streaming bodies', () => {
     const first = await reader.read()
     expect(first.done).toBe(false)
     await reader.cancel('lost interest')
+    // A probe while the cancel still queues a turn would start a fresh instance.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100)
+    })
 
     // web-streams semantics: the generator's finally ran in the sandbox,
     // and the warm instance keeps serving.

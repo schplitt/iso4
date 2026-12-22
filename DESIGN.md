@@ -1984,8 +1984,8 @@ To be resolved as we build, not blocking the start:
   `console.*` written by *prefix* code is covered in §13.2.1.
 
 - **A call joins a warm instance by CPU only, never by memory.** Open, not
-  investigated. A second instance of a prefix opens when CPU demand exceeds
-  what the live ones absorb (`policy::should_spawn`). Memory plays no part,
+  investigated. A second instance of a prefix opens only when every live
+  one runs JS and a core is free. Memory plays no part,
   so calls that wait on I/O and hold data all join one instance: ten calls
   holding 15 MB each are 150 MB against one `memoryMb`, though each alone
   is fine. The only reaction comes afterwards (soft line: retire after two
@@ -2623,28 +2623,18 @@ prefix-aware acquire policy uses):
   mark — their worst case has no arithmetic. Reuse of an existing warm
   instance is never refused for memory; it adds none.
 
-**Prefix-aware acquire (#77): join or spawn.** A run whose prefix has an
-idle instance reuses the warmest one, as always. With no idle instance the
-registry decides between JOINING a busy instance (the turn loop interleaves
-any number of runs) and OPENING another isolate, from two per-prefix fading
-averages fed at release: CPU ms/run and arrivals/s. Their product is the
-prefix's CPU demand in thread-seconds per second; a spawn happens when it
-exceeds what the live instances absorb at an 80% utilization target —
-compute-heavy traffic scales out (response time), waiting-heavy traffic
-stacks (memory). An unmeasured prefix spawns (the pre-#77 behavior) until
-its first completion. Routing packs: the fullest instance that is
-not currently saturated (a per-instance utilization window its turn loop
-publishes; windows close only between turns, so a turn that outlasts one
-counts as saturated rather than reading idle) takes the join; all saturated
-spills over to a spawn, and if
-memory refuses that, the least-utilized instance takes it anyway. Joins are
-never gated by memory or the shedding latch — they add no isolate; spawns
-are gated by both, plus a per-prefix ceiling at the core count (more
-instances can never execute in parallel). Attach refuses only
+**Prefix-aware acquire (#77): join or spawn.** A run goes to the most
+recently used instance of its prefix that is not running JS: idle, or with
+runs that all wait on I/O. Running JS means in a turn or waiting in the
+line for one. When every instance runs JS and a core is free (more loop
+threads wait than the line holds entries), another instance opens, up to
+one per core. Otherwise the run joins the instance with the fewest runs,
+ties to the most recently used. Spawns are gated by the shedding latch and
+the admission line; joins add no isolate. Attach refuses only
 two things: dead (tainted/retiring) instances and a heap-cap mismatch — the
 `(soft, hard)` pair, so instances retiring at different points are not
 interchangeable. Joins and reuses still need a first-turn place on the core
-loops (§6.4), so a full waiting cap refuses them with `ERR_CAPACITY_CPU`.
+loops (§6.4), so full cores refuse them with `ERR_CAPACITY_CPU`.
 Admission for a further instance of a recurring prefix uses its *measured*
 mean heap instead of the theoretical cap (seeded with the cap until data
 exists), so small-footprint prefixes scale further under the same line.

@@ -49,15 +49,14 @@ pub struct InstanceHandle {
     /// a run's job always precedes its frames (FIFO, #170). The demux tags
     /// every routed event with the owning run's table token.
     msgs: sandbox::RunEventSender,
-    /// When this instance last finished a call — the idleTime factor of the
-    /// eviction score.
+    /// When this instance last took or finished a call — placement's
+    /// most-recently-used order and, once idle, the eviction score's idleTime.
     last_used: Instant,
     /// Memory bytes after the last call — the size factor of the eviction
     /// score. 0 until a call finishes, so an instance that never served
     /// scores nothing despite its ~1.7 MB.
     pub memory_bytes: u64,
-    /// The instance's shared signals — join routing's busy input and the
-    /// settled idle memory.
+    /// The instance's shared signals — the settled idle memory and retirement.
     load: Arc<sandbox::InstanceLoad>,
 }
 
@@ -281,15 +280,13 @@ impl DecayingMin {
     }
 }
 
-/// Per-prefix demand statistics feeding the join/spawn decision. Lives on
+/// Per-prefix demand statistics feeding the slot allowance and spawn admission. Lives on
 /// the prefix entry — survives eviction, dies at dispose (#77 ruling).
 #[derive(Default)]
 struct PrefixDemand {
     last_arrival: Option<Instant>,
     /// Mean inter-arrival gap (ms); rate = 1000 / this.
     interval_ms: Ewma,
-    /// Mean CPU per completed run (ms) — the spawn signal.
-    cpu_ms: Ewma,
     /// Uncontended wall and CPU per run (ms) — the slot formula's inputs.
     /// Minima, not averages: see [`DecayingMin`].
     wall_min: DecayingMin,
@@ -650,10 +647,9 @@ impl WarmRegistry {
     }
 
     /// Take an instance for a run of `prefix_id` (the prefix with `prefix_alias`)
-    /// asking for `caps` (`hard_bytes: 0` = uncapped). Order: reuse the warmest idle instance; else decide
-    /// join-or-spawn from the prefix's demand EWMAs (spawn on CPU demand,
-    /// ceiling at cores; routing packs onto the fullest non-saturated
-    /// instance, spilling over to a spawn and then to the least-utilized).
+    /// asking for `caps` (`hard_bytes: 0` = uncapped). Order: the most recently
+    /// used instance not running JS; else, when `core_free`, spawn another (at
+    /// most cores per prefix); else join the instance with the fewest runs.
     /// Spawns are gated by the shedding latch, the admission line and a
     /// first-turn place on the core loops; a reuse or join by a place only.
     /// `spawn` and `join` run under the registry lock and fail when no place
@@ -663,6 +659,7 @@ impl WarmRegistry {
         prefix_id: &str,
         prefix_alias: u64,
         caps: HeapCaps,
+        core_free: bool,
         spawn: &dyn Fn() -> Option<InstanceHandle>,
         join: &dyn Fn() -> bool,
     ) -> Acquired {
@@ -693,27 +690,7 @@ impl WarmRegistry {
             entry.demand.memory_bytes.update(run_cap_bytes as f64);
         }
 
-        // Fast path: the warmest idle instance (cap must match, #81 r6).
-        let idle_pos = entry
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| {
-                !i.dead && i.in_flight == 0 && i.caps == caps && i.prefix_alias == prefix_alias
-            })
-            .max_by_key(|(_, i)| i.handle.last_used)
-            .map(|(pos, _)| pos);
-        if let Some(pos) = idle_pos {
-            if !join() {
-                return Acquired::RefusedCpu;
-            }
-            let inst = &mut entry.instances[pos];
-            inst.in_flight = 1;
-            inner.idle_total = inner.idle_total.saturating_sub(1);
-            return Acquired::Attached(attachment(inst));
-        }
-
-        let joinable: Vec<usize> = entry
+        let usable: Vec<usize> = entry
             .instances
             .iter()
             .enumerate()
@@ -731,7 +708,7 @@ impl WarmRegistry {
             .filter(|i| !i.dead && !i.handle.load.is_retired() && i.prefix_alias == prefix_alias)
             .count();
 
-        if joinable.is_empty() {
+        if usable.is_empty() {
             // First isolate of this prefix (or only dead/mismatched ones):
             // admission line, then latch, then spawn.
             if let Err(refusal) = self.admit(usage, run_cap_bytes) {
@@ -759,66 +736,63 @@ impl WarmRegistry {
             return Acquired::Attached(attachment(entry.instances.last().unwrap()));
         }
 
-        // Join or open another instance? Admission for a further instance
-        // of a recurring prefix uses the measured heap average, not the
-        // theoretical cap (#77 expansion item 4).
-        let spawn_cap = entry
-            .demand
-            .memory_bytes
-            .get()
-            .map_or(run_cap_bytes, |h| h as u64);
-        let can_spawn =
-            admit_warm && live < sandbox::core_count() && self.admit(usage, spawn_cap).is_ok();
-        let facts: Vec<policy::JoinFact> = joinable
+        // In a turn or queued for one = running JS; an idle instance's turn is a settle.
+        let free = usable
             .iter()
-            .map(|&pos| {
+            .copied()
+            .filter(|&pos| {
                 let i = &entry.instances[pos];
-                policy::JoinFact {
-                    in_flight: i.in_flight,
-                    util_permille: i.handle.load.current_util_permille(),
-                }
+                i.in_flight == 0 || !i.handle.msgs.running_js()
             })
-            .collect();
-        let target = policy::pick_join_target(&facts);
-        let wants_spawn = policy::should_spawn(&policy::SpawnFacts {
-            arrivals_per_sec: entry.demand.arrivals_per_sec(),
-            cpu_ms_per_run: entry.demand.cpu_ms.get(),
-            live_instances: live,
-            cores: sandbox::core_count(),
-        });
+            .max_by_key(|&pos| entry.instances[pos].handle.last_used);
 
-        // Spawn when demanded, or spill over past saturated targets; with
-        // no place for a spawn, join, which needs a place of its own.
-        let spawned = if (wants_spawn || target.is_none()) && can_spawn {
-            spawn()
+        // A further instance is admitted on the measured heap average, not the cap.
+        let spawned = if free.is_none() && core_free && admit_warm && live < inner.cores {
+            let spawn_cap = entry
+                .demand
+                .memory_bytes
+                .get()
+                .map_or(run_cap_bytes, |h| h as u64);
+            self.admit(usage, spawn_cap).ok().and_then(|()| spawn())
         } else {
             None
         };
-        match (spawned, target.or_else(|| policy::join_fallback(&facts))) {
-            (None, Some(fact_idx)) => {
-                if !join() {
-                    return Acquired::RefusedCpu;
-                }
-                let inst = &mut entry.instances[joinable[fact_idx]];
-                inst.in_flight += 1;
-                Acquired::Attached(attachment(inst))
-            }
-            (None, None) => unreachable!("join_fallback picks from a non-empty joinable"),
-            (Some(handle), _) => {
-                inner.total += 1;
-                inner.next_instance_id += 1;
-                entry.instances.push(Instance {
-                    id,
-                    handle,
-                    in_flight: 1,
-                    caps,
-                    prefix_alias,
-                    soft_strikes: 0,
-                    dead: false,
-                });
-                Acquired::Attached(attachment(entry.instances.last().unwrap()))
-            }
+        if let Some(handle) = spawned {
+            inner.total += 1;
+            inner.next_instance_id += 1;
+            entry.instances.push(Instance {
+                id,
+                handle,
+                in_flight: 1,
+                caps,
+                prefix_alias,
+                soft_strikes: 0,
+                dead: false,
+            });
+            return Acquired::Attached(attachment(entry.instances.last().unwrap()));
         }
+
+        // Every instance runs JS and none may be added: wait behind the shortest queue.
+        let pos = free.unwrap_or_else(|| {
+            usable
+                .iter()
+                .copied()
+                .min_by_key(|&pos| {
+                    let i = &entry.instances[pos];
+                    (i.in_flight, std::cmp::Reverse(i.handle.last_used))
+                })
+                .expect("usable is not empty")
+        });
+        if !join() {
+            return Acquired::RefusedCpu;
+        }
+        let inst = &mut entry.instances[pos];
+        if inst.in_flight == 0 {
+            inner.idle_total = inner.idle_total.saturating_sub(1);
+        }
+        inst.in_flight += 1;
+        inst.handle.last_used = now;
+        Acquired::Attached(attachment(inst))
     }
 
     /// Same ledger accounting for a one-off run (fresh isolate, never
@@ -912,11 +886,8 @@ impl WarmRegistry {
             inner.count_release(Instant::now());
         }
         if let Some(entry) = inner.prefixes.get_mut(prefix_id) {
-            if counts {
-                entry.demand.cpu_ms.update(cpu_time_ms);
-                if let Some(memory_bytes) = memory.filter(|m| *m > 0) {
-                    entry.demand.memory_bytes.update(memory_bytes as f64);
-                }
+            if let Some(memory_bytes) = memory.filter(|m| counts && *m > 0) {
+                entry.demand.memory_bytes.update(memory_bytes as f64);
             }
             if let Some(pos) = entry.instances.iter().position(|i| i.id == instance_id) {
                 let inst = &mut entry.instances[pos];
@@ -1279,6 +1250,7 @@ mod tests {
             prefix,
             0,
             caps,
+            true,
             &|| spawn_test(counter_prefix(), 0),
             &|| true,
         )
@@ -1469,7 +1441,7 @@ mod tests {
         let spawn = || spawn_test(Arc::clone(&prefix), 128);
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let a = att(registry.acquire("p", 0, lines, &spawn, &|| true));
+            let a = att(registry.acquire("p", 0, lines, true, &spawn, &|| true));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "between the lines nobody fails");
             assert!(
@@ -1514,7 +1486,7 @@ mod tests {
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 48);
         for expected in 1..=12 {
-            let a = att(registry.acquire("p", 0, lines, &spawn, &|| true));
+            let a = att(registry.acquire("p", 0, lines, true, &spawn, &|| true));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "call {expected} failed");
             assert!(
@@ -1557,7 +1529,7 @@ mod tests {
             });
             let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
             for expected in 1..=12 {
-                let a = att(registry.acquire("p", 0, lines, &spawn, &|| true));
+                let a = att(registry.acquire("p", 0, lines, true, &spawn, &|| true));
                 let out = call_via(&a, bump_job());
                 assert!(!out.tainted, "memoryMb {soft_mb}: call {expected} failed");
                 assert_eq!(bump_value(&out), f64::from(expected), "never retired");
@@ -1662,79 +1634,130 @@ mod tests {
     // ── Join vs spawn (#77) ────────────────────────────────────────────────
     //
     // Accounting-only: instances are spawned but never called (an instance
-    // builds its isolate on its first job), and the demand EWMAs are fed with
-    // hand-picked telemetry through `release`.
+    // builds its isolate on its first job); `running` stands in for a queued turn.
+
+    fn running(reg: &WarmRegistry, prefix: &str, id: u64, on: bool) {
+        let inner = reg.inner.lock().unwrap();
+        let inst = inner.prefixes[prefix]
+            .instances
+            .iter()
+            .find(|i| i.id == id)
+            .expect("the instance is pooled");
+        inst.handle.msgs.set_queued_for_test(on);
+    }
+
+    fn acquire_busy_cores(reg: &WarmRegistry, prefix: &str) -> Acquired {
+        reg.acquire(
+            prefix,
+            0,
+            caps(TEST_CAP),
+            false,
+            &|| spawn_test(counter_prefix(), 0),
+            &|| true,
+        )
+    }
 
     #[test]
-    fn a_waiting_heavy_prefix_joins_its_busy_instance() {
+    fn a_call_joins_an_instance_that_is_not_running_js() {
         let registry = WarmRegistry::new(0, 0);
-        // Seed: one completed run with ~zero CPU — demand rate × 0 = 0.
         let a1 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
-
-        // The instance goes busy again, then a third run arrives while it
-        // is held: no idle, demand says waiting → JOIN the same instance.
+        // a1 waits on I/O: its instance runs no JS, so it takes the call.
         let a2 = att(acquire(&registry, "p", TEST_CAP));
-        assert_eq!(a2.id, a1.id);
-        let a3 = att(acquire(&registry, "p", TEST_CAP));
-        assert_eq!(a3.id, a2.id, "waiting-heavy runs join, never spawn");
-
+        assert_eq!(a2.id, a1.id, "a waiting instance takes the next call");
         let stats = registry.stats();
-        assert_eq!(stats.warm_busy, 1, "one instance carries both runs");
+        assert_eq!(stats.warm_busy, 1);
         assert_eq!(stats.warm_runs, 2);
+        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
         registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
-        registry.release("p", a3.id, false, TEST_MB, 0.0, 0.0, true);
         assert_eq!(registry.stats().warm_idle, 1);
     }
 
     #[test]
-    fn a_compute_heavy_prefix_opens_another_instance() {
+    fn another_instance_starts_when_every_instance_runs_js_and_a_core_is_free() {
         let registry = WarmRegistry::new(0, 0);
-        // Seed: a completed run that was pure CPU — any real arrival rate
-        // makes the demand exceed one instance.
+        registry.inner.lock().unwrap().cores = 4;
         let a1 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a1.id, false, TEST_MB, 0.0, 1_000.0, true);
-
+        running(&registry, "p", a1.id, true);
         let a2 = att(acquire(&registry, "p", TEST_CAP));
-        assert_eq!(a2.id, a1.id, "idle reuse still wins");
-        let a3 = att(acquire(&registry, "p", TEST_CAP));
-        assert_ne!(a3.id, a2.id, "CPU demand must open a second isolate");
+        assert_ne!(a2.id, a1.id, "all run JS and a core is free: spawn");
         assert_eq!(registry.stats().warm_busy, 2);
-        registry.release("p", a2.id, false, TEST_MB, 0.0, 1_000.0, true);
-        registry.release("p", a3.id, false, TEST_MB, 0.0, 1_000.0, true);
+        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
     }
 
     #[test]
-    fn an_unmeasured_prefix_spawns_like_today() {
-        // No completed run yet: unknown CPU must not serialize a possibly
-        // compute-heavy prefix — every concurrent run gets its own isolate,
-        // exactly the pre-#77 behavior.
+    fn without_a_free_core_the_call_waits_behind_the_fewest_runs() {
         let registry = WarmRegistry::new(0, 0);
+        registry.inner.lock().unwrap().cores = 4;
         let a1 = att(acquire(&registry, "p", TEST_CAP));
-        let a2 = att(acquire(&registry, "p", TEST_CAP));
-        assert_ne!(a1.id, a2.id);
-        registry.release("p", a1.id, false, 0, 0.0, 0.0, true);
-        registry.release("p", a2.id, false, 0, 0.0, 0.0, true);
+        running(&registry, "p", a1.id, true);
+        let b1 = att(acquire(&registry, "p", TEST_CAP));
+        running(&registry, "p", b1.id, true);
+        let b2 = att(acquire_busy_cores(&registry, "p"));
+        assert_eq!(b2.id, b1.id, "ties go to the most recently used");
+        let a2 = att(acquire_busy_cores(&registry, "p"));
+        assert_eq!(a2.id, a1.id, "the instance with fewer runs takes it");
+        assert_eq!(registry.stats().warm_busy, 2, "no core free: no spawn");
+        for id in [a1.id, a2.id, b1.id, b2.id] {
+            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+        }
+    }
+
+    #[test]
+    fn the_most_recently_used_free_instance_takes_the_call() {
+        let registry = WarmRegistry::new(0, 0);
+        registry.inner.lock().unwrap().cores = 4;
+        let a = att(acquire(&registry, "p", TEST_CAP));
+        running(&registry, "p", a.id, true);
+        let b = att(acquire(&registry, "p", TEST_CAP));
+        running(&registry, "p", b.id, true);
+        let c = att(acquire(&registry, "p", TEST_CAP));
+        assert_ne!(c.id, b.id);
+        running(&registry, "p", a.id, false);
+        registry.release("p", c.id, false, TEST_MB, 0.0, 0.0, true);
+        // a (busy, not in JS) and c (idle) are free; c's release stamped it last.
+        let next = att(acquire(&registry, "p", TEST_CAP));
+        assert_eq!(next.id, c.id, "most recently used, not round robin");
+        running(&registry, "p", b.id, false);
+        for id in [a.id, b.id, next.id] {
+            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+        }
+    }
+
+    #[test]
+    fn a_prefix_runs_at_most_cores_instances() {
+        let registry = WarmRegistry::new(0, 0);
+        let mut ids = Vec::new();
+        registry.inner.lock().unwrap().cores = 3;
+        for _ in 0..3 {
+            let a = att(acquire(&registry, "p", TEST_CAP));
+            running(&registry, "p", a.id, true);
+            ids.push(a.id);
+        }
+        let over = att(acquire(&registry, "p", TEST_CAP));
+        assert!(ids.contains(&over.id), "one instance per core at most");
+        assert_eq!(registry.stats().warm_busy, 3);
+        ids.push(over.id);
+        for id in ids {
+            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+        }
     }
 
     #[test]
     fn the_memory_wall_joins_instead_of_refusing() {
-        // Spawn demanded but the admission line refuses the isolate: the
+        // A spawn is due but the admission line refuses the isolate: the
         // run joins the busy instance — joining is never memory-gated.
         let registry = WarmRegistry::new(0, 900 * TEST_MB);
-        registry.set_usage_for_test(700 * TEST_MB);
+        registry.set_usage_for_test(800 * TEST_MB);
         let cap = 64 * TEST_MB;
         let a1 = att(acquire(&registry, "p", cap));
-        registry.release("p", a1.id, false, cap, 0.0, 1_000.0, true);
-
-        let a2 = att(acquire(&registry, "p", cap));
-        assert_eq!(a2.id, a1.id);
-        // Now a further isolate would cross the line (850 + 64 > 900).
+        running(&registry, "p", a1.id, true);
+        // A further isolate would cross the line (850 + 64 > 900).
         registry.set_usage_for_test(850 * TEST_MB);
-        let a3 = att(acquire(&registry, "p", cap));
-        assert_eq!(a3.id, a2.id, "over the line the run joins, never fails");
-        registry.release("p", a2.id, false, cap, 0.0, 1_000.0, true);
-        registry.release("p", a3.id, false, cap, 0.0, 1_000.0, true);
+        let a2 = att(acquire(&registry, "p", cap));
+        assert_eq!(a2.id, a1.id, "over the line the run joins, never fails");
+        registry.release("p", a1.id, false, cap, 0.0, 0.0, true);
+        registry.release("p", a2.id, false, cap, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2017,10 +2040,12 @@ mod tests {
     #[test]
     fn stats_snapshot_counts_idle_busy_and_oneoff() {
         let registry = WarmRegistry::new(0, 0);
-        // Two instances of "a" (unmeasured prefix → concurrent runs spawn):
+        registry.inner.lock().unwrap().cores = 4;
+        // Two instances of "a" (the first runs JS, so the second spawns):
         // one stays busy, one is released idle with a known heap. Plus one
         // running one-off.
         let a1 = att(acquire(&registry, "a", TEST_CAP));
+        running(&registry, "a", a1.id, true);
         let a2 = att(acquire(&registry, "a", TEST_CAP));
         assert_ne!(a1.id, a2.id);
         registry.release("a", a2.id, false, 1_000, 0.0, 0.0, true);
@@ -2111,6 +2136,7 @@ mod tests {
             "p0",
             0,
             caps(TEST_CAP),
+            true,
             &|| spawn_test(Arc::clone(&garbage), 0),
             &|| true,
         ));
@@ -2138,6 +2164,7 @@ mod tests {
             "p0",
             0,
             caps(TEST_CAP),
+            true,
             &|| panic!("the settled instance must be reused, not respawned"),
             &|| true,
         ));
@@ -2203,22 +2230,17 @@ mod tests {
             "p",
             1,
             caps(TEST_CAP),
+            true,
             &|| spawn_test(counter_prefix(), 0),
             &|| true,
         ));
-        // Light measured demand already under v2's alias, so acquire keeps it:
-        // without the alias filters v2 would join v1's instance.
-        {
-            let mut inner = registry.inner.lock().unwrap();
-            let entry = inner.prefixes.get_mut("p").unwrap();
-            entry.alias = 2;
-            entry.demand.cpu_ms.update(0.001);
-        }
+        // Without the alias filters v2 would join v1's instance, which runs no JS.
         let spawned = std::cell::Cell::new(false);
         let v2 = att(registry.acquire(
             "p",
             2,
             caps(TEST_CAP),
+            true,
             &|| {
                 spawned.set(true);
                 spawn_test(counter_prefix(), 0)
@@ -2233,6 +2255,7 @@ mod tests {
             "p",
             2,
             caps(TEST_CAP),
+            true,
             &|| panic!("v2's idle instance must be reused"),
             &|| true,
         ));
@@ -2244,16 +2267,22 @@ mod tests {
     fn a_join_or_reuse_without_a_place_is_refused_and_leaves_the_instance_counts_alone() {
         let registry = WarmRegistry::new(0, 0);
         let lines = caps(TEST_CAP);
-        let first =
-            att(registry.acquire("p", 0, lines, &|| spawn_test(counter_prefix(), 0), &|| true));
+        let first = att(registry.acquire(
+            "p",
+            0,
+            lines,
+            true,
+            &|| spawn_test(counter_prefix(), 0),
+            &|| true,
+        ));
         let runs = |r: &WarmRegistry| (r.stats().warm_busy, r.stats().warm_runs);
         // Busy, with no place for a spawn: the call joins and needs a place itself.
         assert!(matches!(
-            registry.acquire("p", 0, lines, &|| None, &|| false),
+            registry.acquire("p", 0, lines, true, &|| None, &|| false),
             Acquired::RefusedCpu
         ));
         assert_eq!(runs(&registry), (1, 1));
-        let joined = att(registry.acquire("p", 0, lines, &|| None, &|| true));
+        let joined = att(registry.acquire("p", 0, lines, true, &|| None, &|| true));
         assert_eq!(joined.id, first.id);
         assert_eq!(runs(&registry), (1, 2));
         registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
@@ -2261,11 +2290,11 @@ mod tests {
         // Idle: a reuse needs a place too.
         let no_spawn = || panic!("the idle instance must be reused");
         assert!(matches!(
-            registry.acquire("p", 0, lines, &no_spawn, &|| false),
+            registry.acquire("p", 0, lines, true, &no_spawn, &|| false),
             Acquired::RefusedCpu
         ));
         assert_eq!(registry.stats().warm_idle, 1);
-        let reused = att(registry.acquire("p", 0, lines, &no_spawn, &|| true));
+        let reused = att(registry.acquire("p", 0, lines, true, &no_spawn, &|| true));
         assert_eq!(reused.id, first.id);
         registry.release("p", reused.id, false, 0, 0.0, 0.0, true);
     }
@@ -2278,6 +2307,7 @@ mod tests {
                 "p",
                 alias,
                 caps(TEST_CAP),
+                true,
                 &|| spawn_test(counter_prefix(), 0),
                 &|| true,
             ))
@@ -2290,7 +2320,7 @@ mod tests {
         let demand = |registry: &WarmRegistry| {
             let inner = registry.inner.lock().unwrap();
             let d = &inner.prefixes["p"].demand;
-            (d.cpu_ms.get(), d.memory_bytes.get())
+            (d.cpu_min.get(), d.memory_bytes.get())
         };
         let (cpu, heap) = demand(&registry);
         assert_eq!(cpu, Some(40.0));
@@ -3609,14 +3639,9 @@ mod tests {
             ))
             .unwrap();
 
-        // Discarding closes its turn: an open one reads as 100% busy once
-        // it outlasts the load window.
+        // Discarding closes its turn: an open one reads as running JS.
         std::thread::sleep(Duration::from_millis(250));
-        assert_ne!(
-            handle.load.current_util_permille(),
-            1000,
-            "the discarding turn stayed open"
-        );
+        assert!(!handle.msgs.running_js(), "the discarding turn stayed open");
 
         let outcome = handle.call(bump_job());
         assert!(!outcome.tainted);
