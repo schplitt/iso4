@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::blob;
 use crate::errors::{codec_error_to_run_error, reason_error, termination_or};
-use crate::types::{HostGlobalDef, HostModuleNode, ImportBinding, ImportModule};
+use crate::types::{HostModuleNode, ImportBinding, ImportModule};
 use crate::v8::bridge::{
     host_module_base_id, install_prefix_bridge_placeholders, owned_bridge_error,
     prefix_bridge_call_from_value,
@@ -21,7 +21,7 @@ use crate::v8::globals::{
 };
 use crate::v8::node::async_hooks::{ASYNC_HOOKS_MODULE_SRC, ASYNC_HOOKS_SPECIFIER};
 use crate::v8::runloop::{build_output_and_maybe_grace, finished, RunFacts, RunState, ScanOutcome};
-use crate::v8::{RunError, RuntimeErrorData};
+use crate::v8::{PrefixSpec, RunError, RuntimeErrorData};
 
 /// Extract and serialize a settled module's exports, then finish (or start
 /// grace). The guards stay armed through extraction and serialization: V8's
@@ -202,11 +202,15 @@ const PREFIX_SETTLE_MAX_CHECKPOINTS: usize = 1000;
 /// path against.
 pub(super) fn evaluate_prefix_module(
     scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
-    code: &str,
-    filename: &str,
-    globals: &[HostGlobalDef],
+    prefix: PrefixSpec<'_>,
     imports: &[ImportBinding],
 ) -> Result<v8::Global<v8::Module>, RunError> {
+    let PrefixSpec {
+        code,
+        filename,
+        globals,
+        code_cache,
+    } = prefix;
     // Install the value globals (string exprs, constants, shim wrappers)
     // before evaluating the prefix, so prefix code sees them. Bridge stubs
     // are NOT installed here — they are created against a live socket only
@@ -233,9 +237,26 @@ pub(super) fn evaluate_prefix_module(
         true,
         None,
     );
-    let mut source = v8::script_compiler::Source::new(source_string, Some(&origin));
-
-    let module = match v8::script_compiler::compile_module(scope, &mut source) {
+    let (mut source, options) = match code_cache {
+        Some(cache) => (
+            v8::script_compiler::Source::new_with_cached_data(
+                source_string,
+                Some(&origin),
+                v8::script_compiler::CachedData::new(cache),
+            ),
+            v8::script_compiler::CompileOptions::ConsumeCodeCache,
+        ),
+        None => (
+            v8::script_compiler::Source::new(source_string, Some(&origin)),
+            v8::script_compiler::CompileOptions::NoCompileOptions,
+        ),
+    };
+    let module = match v8::script_compiler::compile_module2(
+        scope,
+        &mut source,
+        options,
+        v8::script_compiler::NoCacheReason::NoReason,
+    ) {
         Some(m) => m,
         None => return Err(syntax_error(scope)),
     };
@@ -1567,6 +1588,7 @@ mod tests {
                 code: prefix_src,
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             Limits::default(),
             &[],
@@ -1607,6 +1629,7 @@ mod tests {
                 code: prefix_src,
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             Limits::default(),
             &[],

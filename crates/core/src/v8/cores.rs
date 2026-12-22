@@ -1584,6 +1584,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let key =
             crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);

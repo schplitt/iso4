@@ -1091,15 +1091,20 @@ mod tests {
     use std::sync::atomic::AtomicU32;
 
     fn counter_prefix() -> Arc<PrefixData> {
+        prefix_of("let n = 0\nexport function bump() { return ++n }")
+    }
+
+    fn prefix_of(code: &str) -> Arc<PrefixData> {
         Arc::new(PrefixData {
             id: 0,
-            code: "let n = 0\nexport function bump() { return ++n }".to_string(),
+            code: code.to_string(),
             filename: None,
             hash: [0; 16],
             heap: Default::default(),
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         })
     }
 
@@ -1152,6 +1157,80 @@ mod tests {
             assert!(!outcome.tainted);
             assert_eq!(bump_value(&outcome), f64::from(expected));
         }
+    }
+
+    /// Wait for the first instance's code cache: it is made after the reply.
+    fn wait_for_code_cache(prefix: &PrefixData) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while prefix.code_cache.get().is_none() {
+            assert!(std::time::Instant::now() < deadline, "no code cache made");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_cold_start_reuses_the_code_cache_of_an_earlier_instance() {
+        sandbox::init_platform();
+        let prefix = prefix_of(
+            "let n = 0\nexport function bump() { return ++n }\n\
+             export function text() { return bump.toString() }",
+        );
+        let first = spawn_test(Arc::clone(&prefix), 0).expect("spawn instance");
+        assert_eq!(bump_value(&first.call(bump_job())), 1.0);
+        wait_for_code_cache(&prefix);
+        drop(first);
+
+        let second = spawn_test(Arc::clone(&prefix), 0).expect("spawn instance");
+        assert_eq!(bump_value(&second.call(bump_job())), 1.0, "fresh state");
+        assert_eq!(bump_value(&second.call(bump_job())), 2.0);
+        let mut job = bump_job();
+        job.call.export_path = "text".to_string();
+        let out = second.call(job);
+        let exports = &out.result.as_ref().expect("text succeeds").exports;
+        assert_eq!(
+            testval::from_blob(exports),
+            TestValue::String("function bump() { return ++n }".to_string()),
+            "the source stays readable"
+        );
+    }
+
+    #[test]
+    fn a_cold_start_compiles_from_the_stored_code_cache() {
+        sandbox::init_platform();
+        // Same length, other body: V8 checks a cache's source by length only, so
+        // returning the donor's value proves the cache was consumed.
+        let donor = prefix_of("export function bump() { return 7 }");
+        let prefix = prefix_of("export function bump() { return 1 }");
+        let handle = spawn_test(Arc::clone(&donor), 0).expect("spawn instance");
+        assert_eq!(bump_value(&handle.call(bump_job())), 7.0);
+        wait_for_code_cache(&donor);
+        drop(handle);
+        let cache = donor.code_cache.get().expect("donor cache").clone();
+        prefix.code_cache.set(cache).expect("empty slot");
+        let handle = spawn_test(Arc::clone(&prefix), 0).expect("spawn instance");
+        assert_eq!(bump_value(&handle.call(bump_job())), 7.0);
+    }
+
+    #[test]
+    fn a_call_that_taints_its_instance_leaves_no_code_cache() {
+        sandbox::init_platform();
+        let prefix = prefix_of("export function bump() { for (;;) {} }");
+        let handle = spawn_test(Arc::clone(&prefix), 0).expect("spawn instance");
+        let mut job = bump_job();
+        job.limits.cpu_time_ms = 20;
+        let out = handle.call(job);
+        assert!(out.tainted, "the CPU limit ends the instance");
+        drop(handle);
+        // The instance holds the other reference until its last turn ends.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while Arc::strong_count(&prefix) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "instance still running"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(prefix.code_cache.get().is_none());
     }
 
     const TEST_MB: u64 = 1024 * 1024;
@@ -1356,6 +1435,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 128);
         let mut seen = Vec::new();
@@ -1401,6 +1481,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 48);
         for expected in 1..=12 {
@@ -1443,6 +1524,7 @@ mod tests {
                 globals: Vec::new(),
                 declared_globals: Vec::new(),
                 declared_imports: Vec::new(),
+                code_cache: Default::default(),
             });
             let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
             for expected in 1..=12 {
@@ -1988,6 +2070,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let churn_job = || {
             let mut job = bump_job();
@@ -2189,6 +2272,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         })
     }
 
@@ -2206,6 +2290,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         })
     }
 
@@ -2237,6 +2322,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         })
     }
 
@@ -3533,6 +3619,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let dead = spawn_test(throwing, 0).expect("spawn instance");
         let first = dead.call(bump_job());
@@ -3564,6 +3651,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let handle = spawn_test(heavy, 32).expect("spawn instance");
         let outcome = handle.call(bump_job());
@@ -3590,6 +3678,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            code_cache: Default::default(),
         });
         let dead = spawn_test(looping, 0).expect("spawn instance");
         let first = dead.call(bump_job());

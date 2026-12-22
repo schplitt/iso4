@@ -232,6 +232,8 @@ pub struct RunTable {
     /// Console output produced outside any run — prefix warm-up — delivered
     /// on the cold-start call (the old `warmup_logs_pending` flow).
     pub(super) setup_logs: RefCell<LogBuffers>,
+    /// A started call has concluded on this instance.
+    pub(super) call_concluded: Cell<bool>,
 }
 
 impl RunTable {
@@ -241,6 +243,7 @@ impl RunTable {
             current_token: Cell::new(0),
             timers_touched: RefCell::new(BTreeSet::new()),
             setup_logs: RefCell::new(LogBuffers::default()),
+            call_concluded: Cell::new(false),
         })
     }
 

@@ -634,6 +634,90 @@ fn bench_engine(c: &mut Criterion) {
         });
     });
 
+    // A fresh instance per call: a 1-byte warm budget sheds every instance,
+    // the cold-per-call path under memory pressure. The prefix is a bundle of
+    // small handlers; the call runs each once.
+    let cold_engine: Arc<Engine> = Arc::new(iso4_core::testing::engine(1, 0));
+    let (cold_link, cold_host) = channel_link();
+    let cold_caller = Caller {
+        link: cold_link,
+        observer: Arc::new(NoopObserver),
+        call_ids: Arc::new(AtomicU32::new(0)),
+        brand_key: String::new(),
+    };
+    for kb in [1usize, 54, 216] {
+        let mut code = String::new();
+        let mut handlers = 0;
+        while code.len() < kb * 1000 {
+            code.push_str(&format!(
+                "export function h{handlers}(req) {{\n\
+                   const url = new URL(req.url, 'https://example.com')\n\
+                   const out = {{ id: {handlers}, parts: url.pathname.split('/').filter(Boolean) }}\n\
+                   for (const [k, v] of Object.entries(req.env)) out[k] = typeof v === 'string' ? v.toUpperCase() : v\n\
+                   class T {{ constructor(a) {{ this.a = a }} m(x) {{ return [this.a, x].join(':') }} }}\n\
+                   return JSON.stringify({{ ...out, t: new T(out.parts.length).m('{handlers}') }})\n\
+                 }}\n"
+            ));
+            handlers += 1;
+        }
+        code.push_str(&format!(
+            "export function f() {{\n\
+               const req = {{ url: '/a/b?x=1', env: {{ a: 'x', b: 2 }} }}\n\
+               let n = 0\n\
+               for (let i = 0; i < {handlers}; i++) n += exports_[i](req).length\n\
+               return n\n\
+             }}\n\
+             const exports_ = [{}]\n",
+            (0..handlers)
+                .map(|i| format!("h{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        let prefix_id = format!("cold{kb}k");
+        cold_engine
+            .prepare(
+                prefix_id.clone(),
+                code,
+                None,
+                HeapLimits::default(),
+                Vec::new(),
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let cold_run = |run_id: u32| {
+            let req = PrefixRunRequest {
+                run_id,
+                prefix_id: prefix_id.clone(),
+                hash: [0; 16],
+                limits: RunLimits::default(),
+                globals: Vec::new(),
+                import_rebinds: Vec::new(),
+                call: CallSpec {
+                    export_path: "f".to_string(),
+                    args_blob: no_args.clone(),
+                },
+            };
+            let mut handle = None;
+            cold_engine
+                .prefix_run(req, &cold_caller, &mut |h: RunHandle| handle = Some(h))
+                .expect("prefix_run refused");
+            expect_success(next(&cold_host));
+            drop(handle);
+        };
+        // The first call makes the code cache, published just after its reply;
+        // criterion's warm-up keeps any call that still misses it out of the samples.
+        run_id += 1;
+        cold_run(run_id);
+        group.bench_function(BenchmarkId::new("prefix_cold", format!("{kb}k")), |b| {
+            b.iter(|| {
+                run_id += 1;
+                cold_run(run_id);
+            });
+        });
+        cold_engine.dispose_prefix(&prefix_id);
+    }
+
     group.finish();
     engine.dispose_prefix(&warm_prefix);
     engine.dispose_prefix(&bridge_prefix);

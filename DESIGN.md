@@ -2113,6 +2113,15 @@ evaluate costs 20 ms on every cold start. Heavy prefixes are the reason for
 the resident-isolate model (§13.2.1), which pays that cost once per
 instance instead of once per run.
 
+**Code cache.** After an instance's first call, V8's code cache for the
+prefix module (the bytecode of everything compiled so far, handlers
+included) is kept on the stored prefix. Later cold starts of that prefix
+compile from it instead of from source. It lives and dies with the stored
+entry, is never shared between prefixes, and never leaves the child: V8
+checks a cache against its source by length only, so a cache is only ever
+fed back with the exact bytes it was made from. A rejected cache falls back
+to a normal compile. Source imports are not cached yet.
+
 ### 11.3 The prefix contract
 
 A cold start evaluates the prefix into a fresh context, so what a call
