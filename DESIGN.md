@@ -954,11 +954,13 @@ be neither forged nor destroyed by a run.
 
 **Deliberate deviations from spec**, in scope terms rather than bugs:
 
-- `.body` is a minimal reader-shaped stream only on instances that arrived
-  with a streamed host body (`docs/protocol.md` §5.5): `getReader()`,
-  `cancel()`, async iteration — not a full WHATWG `ReadableStream`. On
-  buffered bodies it is `null`; use `text()`, `json()`, `arrayBuffer()`,
-  `bytes()`, which also drain streamed bodies transparently.
+- `.body` is a minimal reader-shaped stream (`getReader()`, `cancel()`,
+  async iteration), not a full WHATWG `ReadableStream`. It is `null` only
+  when there is no body. On a buffered body it is made on first access and
+  reading it consumes the body; the body stays buffered on the instance, so
+  an instance whose `.body` was only checked still crosses the boundary.
+  `text()`, `json()`, `arrayBuffer()`, `bytes()` drain streamed bodies
+  transparently.
 - No `Blob` or `FormData`, so no `blob()`/`formData()` and neither works as a
   body initializer.
 - No `crypto`, `AbortController`, `AbortSignal`, `Event`, `structuredClone`,

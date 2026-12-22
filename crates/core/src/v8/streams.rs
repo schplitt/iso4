@@ -1018,3 +1018,110 @@ fn bytes_to_uint8array<'s>(
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
     v8::Uint8Array::new(scope, buffer, 0, len)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::v8::testsupport::{get_default, run_ok};
+
+    #[test]
+    fn a_buffered_body_is_a_readable_stream() {
+        let out = run_ok(
+            "const req = new Request('https://x.test/a', { method: 'PUT', body: '{\"a\":1}' })\n\
+             const res = new Response(new TextEncoder().encode('bytes'))\n\
+             const same = req.body === req.body\n\
+             const untouched = [req.bodyUsed, await req.text()]\n\
+             let read = ''\n\
+             for await (const chunk of res.body) read += new TextDecoder().decode(chunk)\n\
+             export default [req.body !== null, same, ...untouched, read, res.bodyUsed, \
+               new Request('https://x.test/').body, new Response().body].join('|')",
+        );
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("true|true|false|{\"a\":1}|bytes|true||")
+        );
+    }
+
+    #[test]
+    fn a_checked_buffered_body_still_crosses_and_a_locked_one_rejects() {
+        let out = run_ok(
+            "const checked = new Response('kept')\n\
+             const seen = checked.body !== null\n\
+             const locked = new Response('x')\n\
+             locked.body.getReader()\n\
+             const err = await locked.text().catch(e => e.message)\n\
+             export default [seen, err].join('|')\n\
+             export const res = checked",
+        );
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("true|Body is locked to a reader")
+        );
+    }
+
+    #[test]
+    fn a_buffered_body_stream_locks_moves_and_releases_like_fetch() {
+        let out = run_ok(
+            "const err = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }\n\
+             const res = new Response('x'); res.body.getReader()\n\
+             const req = new Request('https://x.test', { method: 'PUT', body: 'x' }); req.body.getReader()\n\
+             const lockedClone = [err(() => res.clone()), err(() => req.clone()), err(() => new Request(req))]\n\
+             const read = new Response('x'); const s = read.body; await read.text()\n\
+             const afterText = err(() => s.getReader())\n\
+             const a = new Request('https://x.test', { method: 'POST', body: new Uint8Array([65]) })\n\
+             const b = new Request(a)\n\
+             const moved = [a.bodyUsed, await a.text().catch(e => e.name), await b.text()]\n\
+             const done = new Response('xy'); for await (const c of done.body) {}\n\
+             const early = new Response('xy'); for await (const c of early.body) break\n\
+             const loops = [done.body.locked, early.body.locked, early.bodyUsed]\n\
+             export default [...lockedClone, afterText, ...moved, ...loops].join('|')",
+        );
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("TypeError|TypeError|TypeError|TypeError|true|TypeError|A|false|false|true")
+        );
+    }
+
+    #[test]
+    fn a_consumed_or_moved_body_reports_a_locked_stream() {
+        let out = run_ok(
+            "const err = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }\n\
+             const read = new Response('x'); await read.text()\n\
+             const afterText = [read.body !== null, read.body.locked, read.body === read.body, \
+               err(() => read.body.getReader())]\n\
+             const locked = new Request('https://x.test', { method: 'PUT', body: 'x' })\n\
+             locked.body.getReader()\n\
+             const replaced = await new Request(locked, { body: 'y' }).text()\n\
+             const src = new Request('https://x.test', { method: 'PUT', body: 'x' })\n\
+             const saved = src.body; const moved = new Request(src)\n\
+             const afterMove = [saved.locked, err(() => saved.getReader()), await moved.text()]\n\
+             const used = new Request('https://x.test', { method: 'PUT', body: 'x' }); await used.text()\n\
+             const reuse = [err(() => new Request(used)), await new Request(used, { body: 'z' }).text()]\n\
+             export default [...afterText, replaced, ...afterMove, ...reuse].join('|')",
+        );
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("true|true|true|TypeError|y|true|TypeError|x|TypeError|z")
+        );
+    }
+
+    #[test]
+    fn body_stream_readers_iterators_and_clones_hold_locks_like_fetch() {
+        let out = run_ok(
+            "const iterated = new Response('x'); for await (const c of iterated.body) {}\n\
+             const afterLoop = [await iterated.text().catch(e => e.name), iterated.body.locked]\n\
+             const r = new Response('x'); const stale = r.body.getReader(); stale.releaseLock()\n\
+             const fresh = r.body.getReader(); stale.releaseLock()\n\
+             const released = [await stale.read().then(() => 'ok', e => e.name), r.bodyUsed, r.body.locked]\n\
+             const it = new Response('x'); const iter = it.body[Symbol.asyncIterator]()\n\
+             const atCreate = [it.body.locked, (() => { try { it.clone(); return 'ok' } catch (e) { return e.name } })()]\n\
+             await iter.return()\n\
+             const c = new Response('x'); const saved = c.body; const copy = c.clone()\n\
+             const cloned = [saved === c.body, saved.locked, await c.text(), await copy.text()]\n\
+             export default [...afterLoop, ...released, ...atCreate, it.body.locked, ...cloned].join('|')",
+        );
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("TypeError|false|TypeError|false|true|true|TypeError|false|false|true|x|x")
+        );
+    }
+}
