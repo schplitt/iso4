@@ -82,11 +82,20 @@ Rendering never fails a run. It reads guest properties — `toJSON`, `stack` —
 so a throwing getter or a self-referencing object degrades to
 `String(value)`, and in the worst case to `[unprintable]`.
 
-Three known limits, all of which print `[object Object]`: an object that
-contains itself, an object whose getter throws, and any object JSON rejects
-for another reason. A `Date` renders as a quoted ISO string. **`%s` and `%d`
-format specifiers are not substituted** — the format string and the arguments
-are both printed.
+The JSON is built by iso4 rather than `JSON.stringify`, so it never holds a
+whole huge string in memory: an object's JSON stops after 64 KiB, and the
+marker `… [truncated by iso4]` is added after it. A typed array's element
+list stops the same way. A typed array nested in an object lists its indices
+only, not extra properties set on it. A typed array, and an array JSON cannot
+render, never call a custom `toString` or `join`: building that string inside
+V8 is what the cap avoids.
+
+Four known limits, all of which print `[object Object]` (`[object Array]` for
+an array): an object that contains itself, an object nested more than 256
+levels deep, an object whose getter throws, and any object JSON rejects for
+another reason, such as one holding a BigInt. A `Date` renders as a quoted
+ISO string. **`%s` and `%d` format specifiers are not substituted** — the
+format string and the arguments are both printed.
 
 **Timing methods are inert, not missing.** `console.time` and friends exist so
 that library code calling them does not crash, but they read no clock and emit
