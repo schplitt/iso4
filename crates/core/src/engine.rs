@@ -59,8 +59,7 @@ pub struct Caller {
 pub enum Refusal {
     /// The memory admission line.
     Capacity(String),
-    /// `MAX_WAITING` one-offs and new warm instances already wait for their
-    /// first turn on a core.
+    /// The waiting cap of fresh runs already wait for their first turn on a core.
     CapacityCpu,
     /// No such prefix here: never prepared, disposed, or prepared with another hash.
     PrefixUnknown(String),
@@ -182,6 +181,10 @@ pub struct EngineOptions {
     /// Hold one idle isolate for the process's life, so V8's shared read-only
     /// heap is not rebuilt when the last run isolate dies.
     pub keep_read_only_heap: bool,
+    /// Fresh runs (one-offs, new instances, calls joining or reusing an
+    /// instance) that may wait for their first turn on a core before new ones
+    /// get `ERR_CAPACITY_CPU`. `None` = [`sandbox::MAX_WAITING`] (1024).
+    pub max_waiting: Option<NonZeroUsize>,
 }
 
 impl Default for EngineOptions {
@@ -194,6 +197,7 @@ impl Default for EngineOptions {
             host_reserve_bytes: container::DEFAULT_HOST_RESERVE_BYTES,
             idle_settle_secs: 0,
             keep_read_only_heap: true,
+            max_waiting: None,
         }
     }
 }
@@ -343,6 +347,9 @@ impl Preloaded {
             }
             if let Some(n) = options.cores {
                 sandbox::set_cores(n);
+            }
+            if let Some(n) = options.max_waiting {
+                sandbox::set_max_waiting(n);
             }
             container::set_host_reserve_bytes(options.host_reserve_bytes);
             sandbox::set_idle_settle_secs(options.idle_settle_secs);
@@ -760,15 +767,25 @@ impl Engine {
         let ctl = Arc::new(OnceLock::new());
 
         // Cold = shedding with nothing to join; Refused = the admission line;
-        // RefusedCpu = no first-turn place for a new instance.
+        // RefusedCpu = no first-turn place for the new instance or the join.
         let loops = self.loops()?;
+        // The job holds its place until its first turn, whether it spawns,
+        // joins or reuses.
+        let place = std::cell::Cell::new(None);
+        let join = || {
+            let ticket = loops.reserve();
+            let taken = ticket.is_some();
+            place.set(ticket);
+            taken
+        };
         let spawn = || {
-            warm::spawn_instance(
+            place.set(Some(loops.reserve()?));
+            Some(warm::spawn_instance(
                 loops,
                 Arc::clone(&prefix_data),
                 prefix_data.heap.hard_memory_mb,
                 caller.brand_key.clone(),
-            )
+            ))
         };
         let caps = warm::HeapCaps {
             soft_bytes: u64::from(prefix_data.heap.soft_memory_mb) * 1024 * 1024,
@@ -780,7 +797,7 @@ impl Engine {
         }
         let taken = match self
             .warm
-            .acquire(&req.prefix_id, prefix_data.id, caps, &spawn)
+            .acquire(&req.prefix_id, prefix_data.id, caps, &spawn, &join)
         {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
@@ -914,6 +931,7 @@ impl Engine {
             }),
             release: Some(release),
             ctl_slot: Some(ctl),
+            place: place.take(),
         });
 
         let msg = sandbox::RoutedEvent::new(token, sandbox::RunEvent::Job(job));
@@ -1407,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_first_prefix_instance_is_refused_with_err_capacity_cpu() {
+    fn every_fresh_prefix_run_waits_under_the_cap_until_its_first_turn() {
         crate::v8::init_platform();
         let engine = Arc::new(Engine::with_loops(
             0,
@@ -1434,9 +1452,15 @@ mod tests {
         let (first, first_host) = prefix_call(&engine, 4).expect("a place is free");
         let first_call = call_id(&first_host);
 
-        // A join needs no place, even when a spawn would want one.
+        // A second call needs a place too, whether it joins or spawns.
         let (hog, queued) = fill_the_core(&engine, 5);
-        let (joined, joined_host) = prefix_call(&engine, 7).expect("a join is never refused");
+        assert!(matches!(prefix_call(&engine, 7), Err(Refusal::CapacityCpu)));
+        drain_the_core(&hog, &queued);
+        let (second, second_host) = prefix_call(&engine, 8).expect("a place is free");
+        let second_call = call_id(&second_host);
+        // Its first turn began (it called the host), so its place is free again;
+        // a returning turn needs none.
+        let (hog, queued) = fill_the_core(&engine, 9);
         first.deliver(Inbound::BridgeResponse {
             call_id: first_call,
             result: Ok(Some(crate::testval::to_blob(
@@ -1445,14 +1469,124 @@ mod tests {
         });
         drain_the_core(&hog, &queued);
         assert_eq!(result_code(&first_host), None);
-        answer(&joined, &joined_host);
+        second.deliver(Inbound::BridgeResponse {
+            call_id: second_call,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        assert_eq!(result_code(&second_host), None);
 
-        // Reuse of the idle instance needs no place either.
-        let (hog, queued) = fill_the_core(&engine, 8);
-        let (reused, reused_host) = prefix_call(&engine, 10).expect("reuse is never refused");
+        // So does a reuse of an idle instance.
+        let (hog, queued) = fill_the_core(&engine, 11);
+        assert!(matches!(
+            prefix_call(&engine, 13),
+            Err(Refusal::CapacityCpu)
+        ));
+        drain_the_core(&hog, &queued);
+        let (reused, reused_host) = prefix_call(&engine, 14).expect("a place is free");
+        answer(&reused, &reused_host);
+    }
+
+    #[test]
+    fn a_waiting_prefix_call_holds_its_place_until_it_is_aborted() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::with_loops(
+            0,
+            0,
+            sandbox::Loops::start(1, 2).expect("start core loops"),
+        ));
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let (hog, queued) = fill_the_core(&engine, 1);
+        // The last place: the call's job holds it while the core is busy.
+        let (waiting, waiting_host) = prefix_call(&engine, 3).expect("one place is free");
+        assert!(matches!(prefix_call(&engine, 4), Err(Refusal::CapacityCpu)));
+        waiting.deliver(Inbound::Terminate {
+            mode: types::TerminateMode::Soft,
+        });
+        assert_eq!(result_code(&waiting_host).as_deref(), Some("ERR_ABORTED"));
+        // Freed with the answer, before the core is.
+        let (next, next_host) = prefix_call(&engine, 5).expect("the abort freed its place");
+        drain_the_core(&hog, &queued);
+        answer(&next, &next_host);
+    }
+
+    #[test]
+    fn a_reuse_waiting_for_the_core_holds_its_place() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::with_loops(
+            0,
+            0,
+            sandbox::Loops::start(1, 2).expect("start core loops"),
+        ));
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let (first, first_host) = prefix_call(&engine, 1).expect("a place is free");
+        answer(&first, &first_host);
+        let (hog, queued) = fill_the_core(&engine, 2);
+        // The idle instance's reuse takes the last place and waits for the core.
+        let (reused, reused_host) = prefix_call(&engine, 4).expect("one place is free");
+        assert!(matches!(prefix_call(&engine, 5), Err(Refusal::CapacityCpu)));
         drain_the_core(&hog, &queued);
         answer(&reused, &reused_host);
-        assert_eq!(engine.stats().warm_idle, 1, "one instance served all three");
+    }
+
+    #[test]
+    fn a_shed_prefix_call_holds_its_place_until_its_first_turn() {
+        crate::v8::init_platform();
+        // A 1-byte warm budget: the registry sheds, so calls run unpooled.
+        let engine = Arc::new(Engine::with_loops(
+            1,
+            0,
+            sandbox::Loops::start(1, 2).expect("start core loops"),
+        ));
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let (hog, queued) = fill_the_core(&engine, 1);
+        let (cold, cold_host) = prefix_call(&engine, 3).expect("one place is free");
+        assert!(matches!(prefix_call(&engine, 4), Err(Refusal::CapacityCpu)));
+        drain_the_core(&hog, &queued);
+        let cold_call = call_id(&cold_host);
+        // Its first turn began, so the place is free again.
+        let (hog, queued) = fill_the_core(&engine, 5);
+        let (next, next_host) = prefix_call(&engine, 7).expect("the first turn freed its place");
+        drain_the_core(&hog, &queued);
+        cold.deliver(Inbound::BridgeResponse {
+            call_id: cold_call,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        assert_eq!(result_code(&cold_host), None);
+        answer(&next, &next_host);
     }
 
     #[test]

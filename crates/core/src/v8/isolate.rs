@@ -30,6 +30,20 @@ pub(crate) fn cores_option() -> Option<std::num::NonZeroUsize> {
     CORES.get().copied()
 }
 
+/// `EngineOptions::max_waiting`, set once by `Engine::start`; unset = `MAX_WAITING`.
+static MAX_WAITING_OPT: OnceLock<std::num::NonZeroUsize> = OnceLock::new();
+
+pub(crate) fn set_max_waiting(n: std::num::NonZeroUsize) {
+    let _ = MAX_WAITING_OPT.set(n);
+}
+
+/// `EngineOptions::max_waiting`, else `MAX_WAITING`.
+pub(crate) fn max_waiting() -> usize {
+    MAX_WAITING_OPT
+        .get()
+        .map_or(crate::v8::MAX_WAITING, |n| n.get())
+}
+
 /// `EngineOptions::cores`, else the machine's count. More warm instances
 /// per prefix than this can never execute in parallel.
 pub(crate) fn core_count() -> usize {

@@ -117,6 +117,7 @@ fn conclude_run(
 /// Conclude a job through [`finish_run`], its release hook as the
 /// bookkeeping.
 pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: CallOutcome) {
+    drop(job.place.take());
     let run_id = job.epilogue.map(|e| e.run_id).unwrap_or(0);
     let msg = link
         .as_ref()
@@ -131,6 +132,7 @@ pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: C
 
 /// Answer a job that never started with `failure`.
 fn refuse_job(job: &mut CallJob, failure: FailureOutput, prefix_failed: bool) {
+    drop(job.place.take());
     let link = job.io.link();
     let outcome = CallOutcome {
         result: Err(failure),
@@ -676,6 +678,7 @@ impl WarmBody {
             Err(crossbeam_channel::TryRecvError::Empty) => return Step::Park(None),
             Err(crossbeam_channel::TryRecvError::Disconnected) => return Step::Done,
         };
+        drop(first_job.place.take());
         let mut disposed = false;
         let prefix = &self.prefix;
         let spec = PrefixSpec {
@@ -1073,6 +1076,8 @@ fn dispatch_job(
     deadlines: &mut DeadlineHeap,
     mut job: Box<CallJob>,
 ) -> bool {
+    // Its wait for a first turn ends here.
+    drop(job.place.take());
     if let Some(slot) = &job.ctl_slot {
         slot.set(t.guard.ctl()).ok();
     }
@@ -1382,6 +1387,7 @@ mod tests {
                         tx.send(outcome).ok();
                     })),
                     ctl_slot: None,
+                    place: None,
                 })),
             )
         };

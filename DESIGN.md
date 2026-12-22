@@ -1614,12 +1614,20 @@ parks until a host message, a timer, a deadline, an abort or a closed
 connection wakes it. Runs coming back from a wait go before new ones. A long CPU run keeps
 its thread until it ends or hits its CPU limit; there is no time-slicing.
 The wait before a run's first turn is in none of the three clocks (§4.1).
-Once 1,024 one-offs wait for a first turn the next is refused with
-`ERR_CAPACITY_CPU`. Nothing ran; the caller may retry later. An abort or a
-lost connection does not wait for a core: a queued or parked run leaves the
-queue at once, frees its place and answers `ERR_ABORTED`, as does a warm
-call queued or parked on its instance (0.x waited for a permit; a run in
-grace still takes a turn). A one-off that already had an isolate keeps its
+Every fresh run holds a place until its first turn begins: a one-off, and a
+prefix call that spawns, joins or reuses an instance. Runs coming back
+from a wait hold none. Once the cap of places is taken (1,024 by default;
+`EngineOptions::max_waiting`, the child flag `--max-waiting`, set once at
+start) the next fresh run is refused with `ERR_CAPACITY_CPU`. A prefix call
+that needs a new isolate meets the memory admission first, so it may get
+`ERR_CAPACITY_MEMORY` instead; a one-off meets the cap first. Nothing ran;
+the caller may retry later. A call queued on a busy or parked warm instance
+keeps its place until its turn, so a stalled instance's queue counts against
+the cap for every prefix. An abort or a lost connection does not wait for
+a core: a queued or parked run leaves the queue at once, frees its place and
+answers `ERR_ABORTED`, as does a warm call queued or parked on its instance,
+once that instance's current turn, if any, ends (0.x waited for a permit; a
+run in grace still takes a turn). A one-off that already had an isolate keeps its
 memory reservation until a core tears that isolate down. A parked run whose
 wall limit passed during the wait answers `ERR_WALL_TIMEOUT` instead, unless
 a timer or message came due first: then it answers the abort's own error,
@@ -2850,7 +2858,7 @@ prefix-aware acquire policy uses):
   deliberately unqueued: a queue is more memory exactly when there is
   none. Uncapped runs (`memoryMb: 0`) are refused already from the budget
   mark — their worst case has no arithmetic. Reuse of an existing warm
-  instance is never refused; it adds no memory.
+  instance is never refused for memory; it adds none.
 
 **Prefix-aware acquire (#77): join or spawn.** A run whose prefix has an
 idle instance reuses the warmest one, as always. With no idle instance the
@@ -2872,7 +2880,8 @@ are gated by both, plus a per-prefix ceiling at the core count (more
 instances can never execute in parallel). Attach refuses only what #81
 ruled: dead (tainted/retiring) instances and a heap-cap mismatch — the
 `(soft, hard)` pair, so instances retiring at different points are not
-interchangeable.
+interchangeable. Joins and reuses still need a first-turn place on the core
+loops (§6.4), so a full waiting cap refuses them with `ERR_CAPACITY_CPU`.
 Admission for a further instance of a recurring prefix uses its *measured*
 mean heap instead of the theoretical cap (seeded with the cap until data
 exists), so small-footprint prefixes scale further under the same line.
