@@ -110,11 +110,15 @@ iso4/                              ← workspace root
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
         ipc.rs, wire.rs            ← frames, payload parsers and encoders
+    pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
+      src/
+        lib.rs                     ← the export list
+        layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
 ```
 
 ### `crates/`
 
-Three crates, one dependency direction: `server` → `core` → `types`.
+Four crates. `server` → `core` → `types`; `pool` stands apart (no V8).
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,
@@ -127,6 +131,9 @@ Three crates, one dependency direction: `server` → `core` → `types`.
 - **`iso4-server`** owns the Unix socket, the frame protocol in
   `docs/protocol.md`, the handshake, the per-connection demux and writer. It
   is the only crate that knows the Node wire. It has no lib target.
+- **`iso4-pool`** owns the pool supervisor's logic (DESIGN §17): its
+  children and their records on disk. It never links V8, so it never
+  depends on `core`.
 
 ### `packages/iso4-sandbox`
 
