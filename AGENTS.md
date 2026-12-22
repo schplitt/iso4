@@ -113,6 +113,7 @@ iso4/                              ← workspace root
     pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
       src/
         lib.rs                     ← the export list
+        decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
 ```
 
