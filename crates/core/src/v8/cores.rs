@@ -25,6 +25,9 @@ use crate::v8::{CallJob, RunError};
 /// with `ERR_CAPACITY_CPU`, unless `EngineOptions::max_waiting` sets another.
 pub const MAX_WAITING: usize = 1024;
 
+/// Fresh runs are refused once the line's oldest entry arrived this long ago.
+pub const FULL_AFTER: Duration = Duration::from_millis(20);
+
 /// A loop thread's turn in progress: when it began, and the bound of the
 /// guard armed in it (`None` before the first arm).
 type Stamp = Mutex<Option<(Instant, Option<Instant>)>>;
@@ -60,6 +63,7 @@ pub struct Loops {
     /// The timer thread waits here for an earlier deadline.
     timer: Condvar,
     max_waiting: usize,
+    full_after: Duration,
     /// One per loop thread.
     stamps: Vec<Arc<Stamp>>,
     /// An isolate was disposed and the memory not yet trimmed.
@@ -185,6 +189,20 @@ impl Loops {
     /// (x86_64 PKU) from its creator. Refused on a thread without them. On a
     /// failed spawn, threads already started return.
     pub fn start(threads: usize, max_waiting: usize) -> Result<Arc<Self>, String> {
+        // Unit tests contend for the machine's cores: only the age test refuses by age.
+        let full_after = if cfg!(test) {
+            Duration::MAX
+        } else {
+            FULL_AFTER
+        };
+        Self::start_with(threads, max_waiting, full_after)
+    }
+
+    fn start_with(
+        threads: usize,
+        max_waiting: usize,
+        full_after: Duration,
+    ) -> Result<Arc<Self>, String> {
         let v8_rights = V8_PKRU.load(Ordering::Relaxed);
         if let Some(here) = pkru().filter(|_| v8_rights != u32::MAX) {
             // An access-disable bit here that V8's thread does not have.
@@ -208,6 +226,7 @@ impl Loops {
             ready: Condvar::new(),
             timer: Condvar::new(),
             max_waiting,
+            full_after,
             stamps: (0..threads.max(1))
                 .map(|_| Arc::new(Mutex::new(None)))
                 .collect(),
@@ -251,15 +270,28 @@ impl Loops {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Count one more run waiting for its first turn; `None` once
-    /// `max_waiting` wait.
-    pub fn reserve(self: &Arc<Self>) -> Option<Ticket> {
+    /// Count one more fresh run waiting for its first turn. `Err` says why
+    /// the cores are full: the line's oldest entry, of any kind, arrived over
+    /// `full_after` ago, or `max_waiting` fresh runs wait.
+    pub fn reserve(self: &Arc<Self>) -> Result<Ticket, String> {
         let mut st = self.lock();
+        if let Some(((oldest, _), _)) = st.line.first_key_value() {
+            if oldest.elapsed() > self.full_after {
+                return Err(format!(
+                    "the oldest waiting turn has waited over {}ms for a CPU; nothing \
+                     ran, retry when load falls",
+                    self.full_after.as_millis()
+                ));
+            }
+        }
         if st.waiting >= self.max_waiting {
-            return None;
+            return Err(format!(
+                "{} runs already wait for a CPU; nothing ran, retry when load falls",
+                self.max_waiting
+            ));
         }
         st.waiting += 1;
-        Some(Ticket {
+        Ok(Ticket {
             loops: Some(Arc::clone(self)),
         })
     }
@@ -1396,13 +1428,13 @@ mod tests {
         let loops = loops(1, 1);
         let hog = start_hog(&loops, 400);
         let (queued, host) = submit_io(&loops, "export default 1", limits(5_000));
-        assert!(loops.reserve().is_none(), "the queued run holds the place");
+        assert!(loops.reserve().is_err(), "the queued run holds the place");
         host.send(Inbound::Terminate {
             mode: TerminateMode::Hard,
         });
         let (result, _, at) = queued.recv_timeout(WAIT).unwrap();
         assert!(matches!(result.unwrap_err().error, RunError::Aborted));
-        let freed = loops.reserve().is_some();
+        let freed = loops.reserve().is_ok();
         let hog_end = expect_cpu_kill(&hog);
         assert!(at < hog_end, "the abort waited for a core");
         assert!(freed, "the place was not freed");
@@ -1414,16 +1446,33 @@ mod tests {
         let hog = start_hog(&loops, 300);
         let first = submit(&loops, "export default 1", limits(5_000), RunIo::None);
         let second = submit(&loops, "export default 2", limits(5_000), RunIo::None);
-        assert!(
-            loops.reserve().is_none(),
-            "a third waiting run must be refused"
-        );
+        let refusal = loops
+            .reserve()
+            .err()
+            .expect("a third waiting run is refused");
+        assert!(refusal.contains("2 runs already wait"), "{refusal}");
         expect_cpu_kill(&hog);
         ok(first.recv_timeout(WAIT).unwrap());
         ok(second.recv_timeout(WAIT).unwrap());
         let ticket = loops.reserve().expect("room again once the runs started");
         drop(ticket);
-        assert!(loops.reserve().is_some());
+        assert!(loops.reserve().is_ok());
+    }
+
+    #[test]
+    fn fresh_runs_are_refused_once_the_oldest_waiting_turn_waited_past_full_after() {
+        init_platform();
+        let loops = Loops::start_with(1, MAX_WAITING, FULL_AFTER).expect("start core loops");
+        // Long enough that the check below runs while the queued run still waits.
+        let hog = start_hog(&loops, 2_000);
+        let queued = submit(&loops, "export default 1", limits(5_000), RunIo::None);
+        std::thread::sleep(FULL_AFTER + Duration::from_millis(20));
+        let refusal = loops.reserve().err().expect("the line is full");
+        assert!(refusal.contains("oldest waiting turn"), "{refusal}");
+        assert!(refusal.contains("20ms"), "{refusal}");
+        expect_cpu_kill(&hog);
+        ok(queued.recv_timeout(WAIT).unwrap());
+        assert!(loops.reserve().is_ok(), "an empty line takes fresh runs");
     }
 
     #[test]
@@ -1485,16 +1534,16 @@ mod tests {
     fn a_new_warm_instance_holds_no_place() {
         let loops = Loops::start(1, 1).expect("start core loops");
         let _instance = spawn_warm(&loops, "export default 1".to_string(), 0);
-        assert!(loops.reserve().is_some(), "its jobs carry the places");
+        assert!(loops.reserve().is_ok(), "its jobs carry the places");
     }
 
     #[test]
     fn a_dropped_ticket_frees_its_place() {
         let loops = loops(1, 1);
         let ticket = loops.reserve().expect("room");
-        assert!(loops.reserve().is_none());
+        assert!(loops.reserve().is_err());
         drop(ticket);
-        assert!(loops.reserve().is_some());
+        assert!(loops.reserve().is_ok());
     }
 
     #[test]
