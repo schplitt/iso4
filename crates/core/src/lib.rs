@@ -36,7 +36,9 @@ pub use errors::{RunError, RuntimeErrorData};
 pub use link::{
     Addr, ConsoleStream, HostLink, Inbound, LinkError, NoopObserver, Observer, Outbound,
 };
-pub use v8::{FatalCause, FatalHook, FatalInfo, FatalPhase, GraceReport, GraceStatus, ResetCause};
+pub use v8::{
+    FatalCause, FatalHook, FatalInfo, FatalPhase, GraceReport, GraceStatus, ResetCause, TurnStamp,
+};
 pub use warm::RegistryStats;
 
 /// Reached by [`trace!`]; not API.

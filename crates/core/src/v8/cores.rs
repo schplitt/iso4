@@ -7,7 +7,7 @@
     reason = "not yet reworked; later PRs remove this"
 )]
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
@@ -25,6 +25,29 @@ use crate::v8::{CallJob, RunError};
 /// with `ERR_CAPACITY_CPU`, unless `EngineOptions::max_waiting` sets another.
 pub const MAX_WAITING: usize = 1024;
 
+/// A loop thread's turn in progress: when it began, and the bound of the
+/// guard armed in it (`None` before the first arm).
+type Stamp = Mutex<Option<(Instant, Option<Instant>)>>;
+
+thread_local! {
+    /// This loop thread's stamp; unset on other threads.
+    static STAMP: OnceCell<Arc<Stamp>> = const { OnceCell::new() };
+}
+
+/// A loop thread in a turn. Idle threads have none.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnStamp {
+    pub started: Instant,
+    /// The armed guard's wall deadline minus `started`. A CPU-only turn takes
+    /// its CPU cap, at least `HANG_FLOOR`; a cleared guard adds `HANG_FLOOR`
+    /// from the clear; a turn not yet armed takes `HANG_FLOOR`.
+    pub wall_cap: Duration,
+}
+
+/// The least cap of a turn without a wall deadline.
+const HANG_FLOOR: Duration = Duration::from_secs(10);
+
 /// The least time between two returns of freed memory to the OS.
 const TRIM_EVERY: Duration = Duration::from_millis(250);
 
@@ -37,6 +60,8 @@ pub struct Loops {
     /// The timer thread waits here for an earlier deadline.
     timer: Condvar,
     max_waiting: usize,
+    /// One per loop thread.
+    stamps: Vec<Arc<Stamp>>,
     /// An isolate was disposed and the memory not yet trimmed.
     trim_pending: AtomicBool,
     /// Set under `state`: the threads return.
@@ -178,16 +203,20 @@ impl Loops {
             ready: Condvar::new(),
             timer: Condvar::new(),
             max_waiting,
+            stamps: (0..threads.max(1))
+                .map(|_| Arc::new(Mutex::new(None)))
+                .collect(),
             trim_pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             #[cfg(test)]
             trims: AtomicUsize::new(0),
         });
-        for i in 0..threads.max(1) {
+        for (i, stamp) in loops.stamps.iter().enumerate() {
             let me = Arc::clone(&loops);
+            let stamp = Arc::clone(stamp);
             if let Err(e) = std::thread::Builder::new()
                 .name(format!("iso4-core-{i}"))
-                .spawn(move || me.serve())
+                .spawn(move || me.serve(stamp))
             {
                 loops.stop();
                 return Err(format!("could not spawn a core loop thread: {e}"));
@@ -355,7 +384,20 @@ impl Loops {
         self.enqueue(st, unit, returning);
     }
 
-    fn serve(self: Arc<Self>) {
+    /// The loop threads in a turn now.
+    pub fn turn_stamps(&self) -> Vec<TurnStamp> {
+        self.stamps
+            .iter()
+            .filter_map(|s| *s.lock().unwrap_or_else(|p| p.into_inner()))
+            .map(|(started, deadline)| TurnStamp {
+                started,
+                wall_cap: deadline.map_or(HANG_FLOOR, |d| d.saturating_duration_since(started)),
+            })
+            .collect()
+    }
+
+    fn serve(self: Arc<Self>, stamp: Arc<Stamp>) {
+        STAMP.with(|s| s.set(Arc::clone(&stamp)).ok());
         loop {
             let ready = {
                 let mut st = self.lock();
@@ -388,14 +430,19 @@ impl Loops {
                     };
                 }
             };
+            let Some(ready) = ready else {
+                self.trim_if_due();
+                continue;
+            };
+            *stamp.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), None));
             match ready {
-                Some(Ready::Oneoff(mut run)) => match run.turn() {
+                Ready::Oneoff(mut run) => match run.turn() {
                     Step::Park(at) => self.park(run, at),
                     Step::Done => drop(run),
                 },
-                Some(Ready::Warm(unit)) => self.warm_turn(unit),
-                None => {}
+                Ready::Warm(unit) => self.warm_turn(unit),
             }
+            *stamp.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.trim_if_due();
         }
     }
@@ -550,6 +597,32 @@ impl Loops {
             };
         }
     }
+}
+
+/// Record the bound of a guard armed on this thread into its turn stamp: the
+/// wall deadline, else the CPU cap, never under `HANG_FLOOR`.
+/// A no-op off the loop threads.
+pub(super) fn stamp_arm(wall_deadline: Option<Instant>, cpu_cap_ms: u32, now: Instant) {
+    let cpu_only = || now + Duration::from_millis(u64::from(cpu_cap_ms)).max(HANG_FLOOR);
+    let deadline = wall_deadline.unwrap_or_else(cpu_only);
+    with_stamp(|d| *d = Some(deadline));
+}
+
+/// The guard on this thread was cleared: the rest of the turn (teardown,
+/// output) gets at least `HANG_FLOOR` from now.
+pub(super) fn stamp_cleared() {
+    let later = Instant::now() + HANG_FLOOR;
+    with_stamp(|d| *d = Some(d.map_or(later, |old| old.max(later))));
+}
+
+fn with_stamp(f: impl FnOnce(&mut Option<Instant>)) {
+    STAMP.with(|s| {
+        if let Some(stamp) = s.get() {
+            if let Some((_, d)) = stamp.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                f(d);
+            }
+        }
+    });
 }
 
 /// The PKRU of the thread that started V8; `u32::MAX` before that or without PKU.
@@ -2378,6 +2451,95 @@ mod tests {
         let out = ok(done.recv_timeout(WAIT).unwrap());
         let bg = out.background.expect("a grace phase");
         assert_eq!(bg.status, GraceStatus::Truncated);
+    }
+
+    fn wait_for_stamps(loops: &Loops, busy: usize) -> Vec<TurnStamp> {
+        let gone = Instant::now() + WAIT;
+        loop {
+            let stamps = loops.turn_stamps();
+            if stamps.len() == busy {
+                return stamps;
+            }
+            assert!(Instant::now() < gone, "{} turns, not {busy}", stamps.len());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_thread_in_a_turn_is_stamped_and_an_idle_one_is_not() {
+        let loops = loops(2, MAX_WAITING);
+        assert!(loops.turn_stamps().is_empty(), "idle threads have no stamp");
+        let t0 = Instant::now();
+        // 2 s of CPU keeps the turn open while the test samples it.
+        let hog = start_hog(&loops, 2_000);
+        let stamp = wait_for_stamps(&loops, 1)[0];
+        assert!(stamp.started >= t0);
+        // The run's 20 s wall less what it counted, plus the turn's time before the arm.
+        assert!(
+            stamp.wall_cap < Duration::from_secs(21) && stamp.wall_cap > Duration::from_secs(15),
+            "{:?}",
+            stamp.wall_cap
+        );
+        expect_cpu_kill(&hog);
+        wait_for_stamps(&loops, 0);
+    }
+
+    #[test]
+    fn a_turn_not_yet_armed_takes_the_floor() {
+        let loops = loops(2, MAX_WAITING);
+        let now = Instant::now();
+        let set = |i: usize, stamp| *loops.stamps[i].lock().unwrap() = stamp;
+        set(0, Some((now, None)));
+        set(1, Some((now, Some(now + Duration::from_secs(50)))));
+        let caps: Vec<_> = loops.turn_stamps().iter().map(|s| s.wall_cap).collect();
+        assert_eq!(
+            caps,
+            [HANG_FLOOR, Duration::from_secs(50)],
+            "fixed, not the largest in flight"
+        );
+        for i in 0..2 {
+            set(i, None);
+        }
+    }
+
+    #[test]
+    fn an_arm_stamps_its_bound_and_a_clear_extends_it() {
+        let loops = loops(1, MAX_WAITING);
+        let stamp = Arc::clone(&loops.stamps[0]);
+        STAMP.with(|s| s.set(Arc::clone(&stamp)).ok());
+        let now = Instant::now();
+        *stamp.lock().unwrap() = Some((now, None));
+        let cap = || loops.turn_stamps()[0].wall_cap;
+        stamp_arm(Some(now + Duration::from_secs(2)), 60_000, now);
+        assert_eq!(cap(), Duration::from_secs(2), "the wall deadline");
+        stamp_arm(None, 60_000, now);
+        assert_eq!(
+            cap(),
+            Duration::from_secs(60),
+            "a CPU-only turn: its CPU cap"
+        );
+        stamp_arm(None, 400, now);
+        assert_eq!(cap(), HANG_FLOOR, "never under the floor");
+        stamp_arm(Some(now + Duration::from_secs(2)), 0, now);
+        stamp_cleared();
+        assert!(cap() >= HANG_FLOOR, "cleared: the floor from now");
+        // A long turn cleared at 60 s keeps the floor from the clear.
+        let long_ago = now.checked_sub(Duration::from_secs(60)).unwrap();
+        *stamp.lock().unwrap() = Some((long_ago, Some(now)));
+        stamp_cleared();
+        assert!(cap() >= Duration::from_secs(70), "{:?}", cap());
+        *stamp.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_parked_run_leaves_no_stamp() {
+        let loops = loops(1, MAX_WAITING);
+        let (done, host) = submit_io(&loops, "export default await myTool()", limits(5_000));
+        let id = call_id(&host);
+        wait_for_stamps(&loops, 0);
+        host.send(bridge_resp_ok(id, &WireValue::Number(1.0)));
+        ok(done.recv_timeout(WAIT).unwrap());
+        wait_for_stamps(&loops, 0);
     }
 
     #[test]
