@@ -763,18 +763,21 @@ describe('prefix-aware acquire (#77)', () => {
     // Each run starts once the earlier ones wait on the host: the instance
     // runs no JS then, so every run joins it instead of opening an isolate.
     const batch = []
-    for (let i = 0; i < 3; i++) {
-      batch.push(prefix.call({ export: 'slow', args: [0], limits: { cpuTimeMs: 5_000 } }))
-      await waitHeld(i + 1)
+    try {
+      for (let i = 0; i < 3; i++) {
+        batch.push(prefix.call({ export: 'slow', args: [0], limits: { cpuTimeMs: 5_000 } }))
+        await waitHeld(i + 1)
+      }
+      const stats = await sandbox.stats()
+      expect(stats.activeRuns).toBe(3)
+      const perPrefix = Object.values(stats.prefixes)[0]
+      expect(perPrefix?.busy).toBe(1)
+      expect(stats.warmInstances).toBe(1)
+    } finally {
+      // A failed expect must not leave calls held, or disposal hangs.
+      for (const release of held)
+        release()
     }
-    const stats = await sandbox.stats()
-    expect(stats.activeRuns).toBe(3)
-    const perPrefix = Object.values(stats.prefixes)[0]
-    expect(perPrefix?.busy).toBe(1)
-    expect(stats.warmInstances).toBe(1)
-
-    for (const release of held)
-      release()
     for (const result of await Promise.all(batch))
       expect(result.ok).toBe(true)
   })
