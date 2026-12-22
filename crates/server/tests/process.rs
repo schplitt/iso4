@@ -129,7 +129,11 @@ fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
 /// A `Run` frame (run id 1) with no key or filename, default limits but
 /// `memory_mb`, no globals, imports or call.
 fn send_run(stream: &mut UnixStream, code: &str, memory_mb: Option<u32>) {
-    let mut p = 1u32.to_be_bytes().to_vec();
+    send_run_id(stream, 1, code, memory_mb);
+}
+
+fn send_run_id(stream: &mut UnixStream, run_id: u32, code: &str, memory_mb: Option<u32>) {
+    let mut p = run_id.to_be_bytes().to_vec();
     p.push(0);
     p.extend_from_slice(&(code.len() as u32).to_be_bytes());
     p.extend_from_slice(code.as_bytes());
@@ -184,6 +188,8 @@ fn bad_flag_values_are_fatal() {
     for (flag, value) in [
         ("--cores", "0"),
         ("--cores", "x"),
+        ("--max-waiting", "0"),
+        ("--max-waiting", "x"),
         ("--node-pid", "x"),
         ("--key", ""),
         ("--key", long_key.as_str()),
@@ -239,6 +245,30 @@ fn cores_floors_and_caps_the_first_allowance() {
     // cores is the floor, and early growth is capped at 50x cores.
     let slots = u32::from_be_bytes(body[5..9].try_into().unwrap());
     assert!((37..=37 * 50).contains(&slots), "{slots}");
+}
+
+#[test]
+fn max_waiting_caps_the_runs_waiting_for_a_core() {
+    let (_spawned, mut stream) = spawn(&["--cores", "1", "--max-waiting", "1"]);
+    authenticate(&mut stream);
+    // The spinner holds the only core for its 5 s CPU limit; the others wait.
+    send_run_id(&mut stream, 1, "for (;;) {}", None);
+    send_run_id(&mut stream, 2, "export default 1", None);
+    send_run_id(&mut stream, 3, "export default 1", None);
+    for _ in 0..3 {
+        let body = loop {
+            let body = read_frame(&mut stream);
+            if body[0] == 0x02 {
+                break body;
+            }
+        };
+        let text = String::from_utf8_lossy(&body);
+        if text.contains("ERR_CAPACITY_CPU") {
+            assert!(text.contains("1 runs already wait for a CPU"), "{text}");
+            return;
+        }
+    }
+    panic!("expected a run to be refused at the configured cap");
 }
 
 /// A throwaway process standing in for Node; killed and reaped on drop.

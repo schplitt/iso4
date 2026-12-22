@@ -2938,6 +2938,9 @@ pub struct CallJob {
     /// Filled with the instance guard's cross-thread face once the isolate
     /// exists, so the run's handle can terminate it mid-turn.
     pub ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
+    /// The first-turn place the call holds, whether it spawned, joined or
+    /// reused its instance. Released at its first turn or unstarted completion.
+    pub place: Option<crate::v8::Ticket>,
 }
 
 /// The release hook a [`CallJob`] can carry: runs on the instance's loop thread

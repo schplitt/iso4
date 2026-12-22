@@ -29,6 +29,7 @@ fn main() {
         host_reserve_bytes,
         idle_settle_secs,
         cores,
+        max_waiting,
         node_pid,
         child,
     } = parse_args();
@@ -44,6 +45,7 @@ fn main() {
     // directory the host created the socket path in.
     let preloaded = match Engine::preload(EngineOptions {
         cores,
+        max_waiting,
         on_fatal: Some(crash::on_fatal),
         warm_budget_bytes,
         host_reserve_bytes,
@@ -140,6 +142,7 @@ struct Args {
     host_reserve_bytes: u64,
     idle_settle_secs: u64,
     cores: Option<NonZeroUsize>,
+    max_waiting: Option<NonZeroUsize>,
     node_pid: Option<i32>,
     child: ipc::ChildFacts,
 }
@@ -151,6 +154,7 @@ fn parse_args() -> Args {
     let mut host_reserve_bytes: u64 = EngineOptions::default().host_reserve_bytes;
     let mut idle_settle_secs: u64 = 0;
     let mut cores: Option<NonZeroUsize> = None;
+    let mut max_waiting: Option<NonZeroUsize> = None;
     let mut node_pid: Option<i32> = None;
     let mut key: Option<String> = None;
     let mut id: Option<u64> = None;
@@ -217,6 +221,20 @@ fn parse_args() -> Args {
                     _ => {
                         iso4_core::log!(
                             "[iso4-v8] --cores must be an integer of at least 1, got {:?}",
+                            args[i + 1]
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                i += 2;
+            }
+            "--max-waiting" if i + 1 < args.len() => {
+                // Replaces the default cap of 1024 fresh runs waiting for a core.
+                match args[i + 1].parse::<NonZeroUsize>() {
+                    Ok(n) => max_waiting = Some(n),
+                    _ => {
+                        iso4_core::log!(
+                            "[iso4-v8] --max-waiting must be an integer of at least 1, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -305,6 +323,7 @@ fn parse_args() -> Args {
         host_reserve_bytes,
         idle_settle_secs,
         cores,
+        max_waiting,
         node_pid,
         child: ipc::ChildFacts { id, kind, key },
     }

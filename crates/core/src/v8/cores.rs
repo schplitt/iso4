@@ -20,8 +20,9 @@ use crate::v8::instance::WarmBody;
 use crate::v8::runloop::{end_error, OneoffRun, RoutedEvent, RunEvent, Step};
 use crate::v8::{CallJob, RunError};
 
-/// One-offs and new warm instances that may wait for their first turn
-/// before new ones are refused with `ERR_CAPACITY_CPU`.
+/// Fresh runs (one-offs, new warm instances, calls joining or reusing an
+/// instance) that may wait for their first turn before new ones are refused
+/// with `ERR_CAPACITY_CPU`, unless `EngineOptions::max_waiting` sets another.
 pub const MAX_WAITING: usize = 1024;
 
 /// The least time between two returns of freed memory to the OS.
@@ -55,9 +56,9 @@ struct State {
     /// run's deadline: served before `fresh`.
     returning: VecDeque<Ready>,
     /// First turns, warm instances with a new job or idle work; `true`
-    /// marks an entry that holds a first-turn place.
+    /// marks a one-off that holds a first-turn place (warm jobs hold theirs).
     fresh: VecDeque<(Ready, bool)>,
-    /// Places held in `fresh` plus reserved places not yet submitted.
+    /// Places held in `fresh` plus outstanding tickets.
     waiting: usize,
     parked: HashMap<u64, Parked>,
     /// Idle warm instances' next deadlines by unit id, and whether the
@@ -97,11 +98,21 @@ impl Ticket {
         st.fresh.push_back((Ready::Oneoff(Box::new(run)), true));
         loops.ready.notify_one();
     }
+}
 
-    /// Put a warm instance on the loops. Its first message queues it for a
-    /// first turn in this ticket's place.
-    pub fn warm(self, body: impl FnOnce(WarmEvents) -> WarmBody) -> RunEventSender {
-        let loops = Arc::clone(self.loops.as_ref().expect("an unsubmitted ticket"));
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Some(loops) = &self.loops {
+            loops.lock().waiting -= 1;
+        }
+    }
+}
+
+impl Loops {
+    /// Put a warm instance on the loops. It holds no first-turn place: each
+    /// job it is sent carries its own.
+    pub fn warm(self: &Arc<Self>, body: impl FnOnce(WarmEvents) -> WarmBody) -> RunEventSender {
+        let loops = Arc::clone(self);
         let (tx, rx) = crossbeam_channel::unbounded();
         let events = WarmEvents::new(rx);
         let unit = Arc::new(WarmUnit {
@@ -109,8 +120,6 @@ impl Ticket {
             state: AtomicU8::new(IDLE),
             loops,
             live: AtomicBool::new(false),
-            has_place: AtomicBool::new(true),
-            place: Mutex::new(Some(self)),
             body: Mutex::new(Some(body(events))),
             closed: OnceLock::new(),
             sweep: AtomicBool::new(false),
@@ -118,19 +127,6 @@ impl Ticket {
         RunEventSender {
             tx,
             close: Arc::new(WarmClose(unit)),
-        }
-    }
-
-    /// The queued entry holds the place now.
-    fn keep(mut self) {
-        self.loops = None;
-    }
-}
-
-impl Drop for Ticket {
-    fn drop(&mut self) {
-        if let Some(loops) = &self.loops {
-            loops.lock().waiting -= 1;
         }
     }
 }
@@ -148,7 +144,7 @@ pub fn global() -> Result<Arc<Loops>, String> {
         return Ok(Arc::clone(loops));
     }
     crate::v8::init_platform();
-    let loops = Loops::start(crate::v8::core_count(), MAX_WAITING)?;
+    let loops = Loops::start(crate::v8::core_count(), crate::v8::max_waiting())?;
     Ok(Arc::clone(LOOPS.get_or_init(|| loops)))
 }
 
@@ -340,24 +336,15 @@ impl Loops {
         }
     }
 
-    /// Queue a warm instance that went Queued: its first turn in its place;
-    /// later among the returning when `returning` (its next turn serves a
-    /// run in flight), else on `fresh` without a place.
+    /// Queue a warm instance that went Queued: among the returning when
+    /// `returning` (its next turn serves a run in flight), else on `fresh`.
+    /// Its jobs hold their own places.
     fn enqueue(&self, st: &mut State, unit: Arc<WarmUnit>, returning: bool) {
         st.timed.remove(&unit.id);
-        // Swapped under `st`: only the first queueing locks `place`.
-        let place = if unit.has_place.swap(false, Ordering::SeqCst) {
-            unit.place.lock().unwrap_or_else(|p| p.into_inner()).take()
+        if returning {
+            st.returning.push_back(Ready::Warm(unit));
         } else {
-            None
-        };
-        match place {
-            Some(ticket) => {
-                ticket.keep();
-                st.fresh.push_back((Ready::Warm(unit), true));
-            }
-            None if returning => st.returning.push_back(Ready::Warm(unit)),
-            None => st.fresh.push_back((Ready::Warm(unit), false)),
+            st.fresh.push_back((Ready::Warm(unit), false));
         }
         self.ready.notify_one();
     }
@@ -649,10 +636,6 @@ struct WarmUnit {
     loops: Arc<Loops>,
     /// Runs were in flight when it last parked: a close then serves them.
     live: AtomicBool,
-    /// `place` still holds the ticket.
-    has_place: AtomicBool,
-    /// The first-turn place, until the first wake queues the unit.
-    place: Mutex<Option<Ticket>>,
     /// `None` once disposed.
     body: Mutex<Option<WarmBody>>,
     /// Set when the last sender went.
@@ -1429,6 +1412,13 @@ mod tests {
     }
 
     #[test]
+    fn a_new_warm_instance_holds_no_place() {
+        let loops = Loops::start(1, 1).expect("start core loops");
+        let _instance = spawn_warm(&loops, "export default 1".to_string(), 0);
+        assert!(loops.reserve().is_some(), "its jobs carry the places");
+    }
+
+    #[test]
     fn a_dropped_ticket_frees_its_place() {
         let loops = loops(1, 1);
         let ticket = loops.reserve().expect("room");
@@ -1592,7 +1582,7 @@ mod tests {
         });
         let key =
             crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
-        spawn_instance(loops, prefix, hard_memory_mb, key).expect("a first-turn place")
+        spawn_instance(loops, prefix, hard_memory_mb, key)
     }
 
     /// The outcome, the loop thread that concluded the run, and when.
@@ -1632,6 +1622,7 @@ mod tests {
                 tx.send((outcome, thread, Instant::now())).ok();
             })),
             ctl_slot: None,
+            place: None,
         };
         handle
             .sender()

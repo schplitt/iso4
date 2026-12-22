@@ -16,7 +16,7 @@ pub(crate) use console::{console_stderr_callback, console_stdout_callback, insta
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use cores::pkru;
 pub use cores::{
-    global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, MAX_WAITING,
+    global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, Ticket, MAX_WAITING,
 };
 pub use globals::PendingWork;
 pub(crate) use globals::{install_wait_until, install_web_runtime, wait_until_callback};
@@ -28,9 +28,9 @@ pub(crate) use isolate::idle_settle_after;
 #[cfg(test)]
 pub use isolate::InstanceCore;
 pub(crate) use isolate::{
-    core_count, cores_option, elapsed_ms, init_platform_with, install_resize_check,
-    resize_callback, set_cores, set_idle_settle_secs, LogBuffers, ReasonCell, TerminationReason,
-    WARMUP_CPU_MS, WARMUP_WALL_MS,
+    core_count, cores_option, elapsed_ms, init_platform_with, install_resize_check, max_waiting,
+    resize_callback, set_cores, set_idle_settle_secs, set_max_waiting, LogBuffers, ReasonCell,
+    TerminationReason, WARMUP_CPU_MS, WARMUP_WALL_MS,
 };
 pub use isolate::{create_instance_core, init_platform, CpuBudget, Limits, PrefixSpec};
 pub(crate) use node::async_hooks::{

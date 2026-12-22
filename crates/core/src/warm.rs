@@ -137,11 +137,9 @@ impl Drop for InstanceHandle {
     }
 }
 
-/// Put one instance of `prefix` on `loops`; `None` once every first-turn
-/// place is taken. The isolate is created on the first job's turn, so a
-/// creation failure surfaces as that call's result (warm-up still runs
-/// under its own fixed budget — the failure is reported to, not billed to,
-/// the triggering call).
+/// Put one instance of `prefix` on `loops`. It holds no first-turn place;
+/// the spawning call carries one. Isolate creation starts on the first
+/// job's turn, under its own budget. That job receives any creation failure.
 ///
 /// `brand_key` is the spawning session's descriptor brand key; it is per
 /// sandbox (every connection of one host sends the same token), so installing
@@ -151,18 +149,18 @@ pub fn spawn_instance(
     prefix: Arc<PrefixData>,
     hard_memory_mb: u32,
     brand_key: String,
-) -> Option<InstanceHandle> {
+) -> InstanceHandle {
     let load = Arc::new(sandbox::InstanceLoad::new());
     let unit_load = Arc::clone(&load);
-    let msgs = loops.reserve()?.warm(move |events| {
+    let msgs = loops.warm(move |events| {
         sandbox::WarmBody::new(events, prefix, hard_memory_mb, brand_key, unit_load)
     });
-    Some(InstanceHandle {
+    InstanceHandle {
         msgs,
         last_used: Instant::now(),
         memory_bytes: 0,
         load,
-    })
+    }
 }
 
 /// What `acquire` hands the session thread.
@@ -178,9 +176,9 @@ pub enum Acquired {
     /// nothing is joinable. Fail the run with `ERR_CAPACITY_MEMORY` carrying this
     /// message; no registry state was taken.
     Refused(String),
-    /// A new instance is needed, nothing is joinable, and every first-turn
-    /// place on the core loops is taken. Fail the run with
-    /// `ERR_CAPACITY_CPU`; no registry state was taken.
+    /// Every first-turn place on the core loops is taken, for a new instance
+    /// or a reuse or join. Fail the run with `ERR_CAPACITY_CPU`; no instance
+    /// or run state was taken (the arrival still counts toward demand).
     RefusedCpu,
 }
 
@@ -657,15 +655,16 @@ impl WarmRegistry {
     /// ceiling at cores; routing packs onto the fullest non-saturated
     /// instance, spilling over to a spawn and then to the least-utilized).
     /// Spawns are gated by the shedding latch, the admission line and a
-    /// first-turn place on the core loops — joins never are. `spawn` runs
-    /// under the registry lock and returns `None` when no place is free; the
-    /// isolate boots on the instance's first turn.
+    /// first-turn place on the core loops; a reuse or join by a place only.
+    /// `spawn` and `join` run under the registry lock and fail when no place
+    /// is free; the isolate boots on the instance's first turn.
     pub fn acquire(
         &self,
         prefix_id: &str,
         prefix_alias: u64,
         caps: HeapCaps,
         spawn: &dyn Fn() -> Option<InstanceHandle>,
+        join: &dyn Fn() -> bool,
     ) -> Acquired {
         let run_cap_bytes = caps.hard_bytes;
         let usage = self.sample_usage();
@@ -705,6 +704,9 @@ impl WarmRegistry {
             .max_by_key(|(_, i)| i.handle.last_used)
             .map(|(pos, _)| pos);
         if let Some(pos) = idle_pos {
+            if !join() {
+                return Acquired::RefusedCpu;
+            }
             let inst = &mut entry.instances[pos];
             inst.in_flight = 1;
             inner.idle_total = inner.idle_total.saturating_sub(1);
@@ -786,7 +788,7 @@ impl WarmRegistry {
         });
 
         // Spawn when demanded, or spill over past saturated targets; with
-        // no first-turn place free, join instead: a join is never refused.
+        // no place for a spawn, join, which needs a place of its own.
         let spawned = if (wants_spawn || target.is_none()) && can_spawn {
             spawn()
         } else {
@@ -794,6 +796,9 @@ impl WarmRegistry {
         };
         match (spawned, target.or_else(|| policy::join_fallback(&facts))) {
             (None, Some(fact_idx)) => {
+                if !join() {
+                    return Acquired::RefusedCpu;
+                }
                 let inst = &mut entry.instances[joinable[fact_idx]];
                 inst.in_flight += 1;
                 Acquired::Attached(attachment(inst))
@@ -1114,12 +1119,12 @@ mod tests {
 
     /// One instance of `prefix` on the process's loops.
     fn spawn_test(prefix: Arc<PrefixData>, hard_memory_mb: u32) -> Option<InstanceHandle> {
-        spawn_instance(
+        Some(spawn_instance(
             &sandbox::core_loops().expect("core loops"),
             prefix,
             hard_memory_mb,
             test_brand_key(),
-        )
+        ))
     }
 
     fn bump_job() -> CallJob {
@@ -1137,6 +1142,7 @@ mod tests {
             epilogue: None,
             release: None,
             ctl_slot: None,
+            place: None,
         }
     }
 
@@ -1269,7 +1275,13 @@ mod tests {
     }
 
     fn acquire_caps(reg: &WarmRegistry, prefix: &str, caps: HeapCaps) -> Acquired {
-        reg.acquire(prefix, 0, caps, &|| spawn_test(counter_prefix(), 0))
+        reg.acquire(
+            prefix,
+            0,
+            caps,
+            &|| spawn_test(counter_prefix(), 0),
+            &|| true,
+        )
     }
 
     fn att(acquired: Acquired) -> AttachedInstance {
@@ -1457,7 +1469,7 @@ mod tests {
         let spawn = || spawn_test(Arc::clone(&prefix), 128);
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let a = att(registry.acquire("p", 0, lines, &spawn));
+            let a = att(registry.acquire("p", 0, lines, &spawn, &|| true));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "between the lines nobody fails");
             assert!(
@@ -1502,7 +1514,7 @@ mod tests {
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 48);
         for expected in 1..=12 {
-            let a = att(registry.acquire("p", 0, lines, &spawn));
+            let a = att(registry.acquire("p", 0, lines, &spawn, &|| true));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "call {expected} failed");
             assert!(
@@ -1545,7 +1557,7 @@ mod tests {
             });
             let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
             for expected in 1..=12 {
-                let a = att(registry.acquire("p", 0, lines, &spawn));
+                let a = att(registry.acquire("p", 0, lines, &spawn, &|| true));
                 let out = call_via(&a, bump_job());
                 assert!(!out.tainted, "memoryMb {soft_mb}: call {expected} failed");
                 assert_eq!(bump_value(&out), f64::from(expected), "never retired");
@@ -2095,9 +2107,13 @@ mod tests {
             job
         };
         let registry = WarmRegistry::new(0, 0);
-        let a = att(registry.acquire("p0", 0, caps(TEST_CAP), &|| {
-            spawn_test(Arc::clone(&garbage), 0)
-        }));
+        let a = att(registry.acquire(
+            "p0",
+            0,
+            caps(TEST_CAP),
+            &|| spawn_test(Arc::clone(&garbage), 0),
+            &|| true,
+        ));
         let outcome = call_via(&a, churn_job());
         assert!(!outcome.tainted);
         assert_eq!(bump_value(&outcome), 1.0);
@@ -2118,9 +2134,13 @@ mod tests {
         );
 
         // The instance is still the same warm one, with its state intact.
-        let a2 = att(registry.acquire("p0", 0, caps(TEST_CAP), &|| {
-            panic!("the settled instance must be reused, not respawned")
-        }));
+        let a2 = att(registry.acquire(
+            "p0",
+            0,
+            caps(TEST_CAP),
+            &|| panic!("the settled instance must be reused, not respawned"),
+            &|| true,
+        ));
         assert_eq!(a2.id, a.id);
         let outcome = call_via(&a2, churn_job());
         assert_eq!(
@@ -2179,7 +2199,13 @@ mod tests {
         // v1 passed the store lookup; then dispose and a v2 prepare of the same id
         // happened before v1's acquire spawned its instance.
         registry.dispose_prefix("p");
-        let v1 = att(registry.acquire("p", 1, caps(TEST_CAP), &|| spawn_test(counter_prefix(), 0)));
+        let v1 = att(registry.acquire(
+            "p",
+            1,
+            caps(TEST_CAP),
+            &|| spawn_test(counter_prefix(), 0),
+            &|| true,
+        ));
         // Light measured demand already under v2's alias, so acquire keeps it:
         // without the alias filters v2 would join v1's instance.
         {
@@ -2189,28 +2215,72 @@ mod tests {
             entry.demand.cpu_ms.update(0.001);
         }
         let spawned = std::cell::Cell::new(false);
-        let v2 = att(registry.acquire("p", 2, caps(TEST_CAP), &|| {
-            spawned.set(true);
-            spawn_test(counter_prefix(), 0)
-        }));
+        let v2 = att(registry.acquire(
+            "p",
+            2,
+            caps(TEST_CAP),
+            &|| {
+                spawned.set(true);
+                spawn_test(counter_prefix(), 0)
+            },
+            &|| true,
+        ));
         assert!(spawned.get(), "v2 must spawn its own instance");
         assert_ne!(v2.id, v1.id, "v2 joined v1's instance");
         registry.release("p", v1.id, false, 0, 0.0, 0.0, false);
         registry.release("p", v2.id, false, 0, 0.0, 0.0, true);
-        let v2_again = att(registry.acquire("p", 2, caps(TEST_CAP), &|| {
-            panic!("v2's idle instance must be reused")
-        }));
+        let v2_again = att(registry.acquire(
+            "p",
+            2,
+            caps(TEST_CAP),
+            &|| panic!("v2's idle instance must be reused"),
+            &|| true,
+        ));
         assert_eq!(v2_again.id, v2.id);
         registry.release("p", v2_again.id, false, 0, 0.0, 0.0, true);
+    }
+
+    #[test]
+    fn a_join_or_reuse_without_a_place_is_refused_and_leaves_the_instance_counts_alone() {
+        let registry = WarmRegistry::new(0, 0);
+        let lines = caps(TEST_CAP);
+        let first =
+            att(registry.acquire("p", 0, lines, &|| spawn_test(counter_prefix(), 0), &|| true));
+        let runs = |r: &WarmRegistry| (r.stats().warm_busy, r.stats().warm_runs);
+        // Busy, with no place for a spawn: the call joins and needs a place itself.
+        assert!(matches!(
+            registry.acquire("p", 0, lines, &|| None, &|| false),
+            Acquired::RefusedCpu
+        ));
+        assert_eq!(runs(&registry), (1, 1));
+        let joined = att(registry.acquire("p", 0, lines, &|| None, &|| true));
+        assert_eq!(joined.id, first.id);
+        assert_eq!(runs(&registry), (1, 2));
+        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        // Idle: a reuse needs a place too.
+        let no_spawn = || panic!("the idle instance must be reused");
+        assert!(matches!(
+            registry.acquire("p", 0, lines, &no_spawn, &|| false),
+            Acquired::RefusedCpu
+        ));
+        assert_eq!(registry.stats().warm_idle, 1);
+        let reused = att(registry.acquire("p", 0, lines, &no_spawn, &|| true));
+        assert_eq!(reused.id, first.id);
+        registry.release("p", reused.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
     fn a_reused_id_starts_with_fresh_demand() {
         let registry = WarmRegistry::new(0, 0);
         let acquire_v = |alias| {
-            att(registry.acquire("p", alias, caps(TEST_CAP), &|| {
-                spawn_test(counter_prefix(), 0)
-            }))
+            att(registry.acquire(
+                "p",
+                alias,
+                caps(TEST_CAP),
+                &|| spawn_test(counter_prefix(), 0),
+                &|| true,
+            ))
         };
         let first = acquire_v(1);
         registry.release("p", first.id, false, 5_000_000, 1.0, 40.0, true);
@@ -2432,6 +2502,7 @@ mod tests {
                 otx.send(outcome).ok();
             })),
             ctl_slot,
+            place: None,
         });
         handle
             .sender()

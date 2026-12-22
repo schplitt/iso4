@@ -6,8 +6,8 @@ This is the only crate that knows the wire.
 ## What it does
 
 1. `main.rs` parses the flags (`--socket`, `--id`, `--warm-budget-bytes`,
-   `--host-reserve-bytes`, `--idle-settle-secs`, `--cores`, `--node-pid`,
-   `--key`, `--kind`), opens the crash file and the `--node-pid` record, reads
+   `--host-reserve-bytes`, `--idle-settle-secs`, `--cores`, `--max-waiting`,
+   `--node-pid`, `--key`, `--kind`), opens the crash file and the `--node-pid` record, reads
    through `Engine::preload`, locks the files, starts the `Engine`, binds,
    prints one capacity line, locks the syscalls and accepts connections.
 2. `session.rs` runs each connection: the `Authenticate` handshake, then the
@@ -68,6 +68,9 @@ can read; access control is that directory, not a token.
   V8 worker pool (n - 1 threads, at least 1, at most 16), the per-prefix
   instance ceiling, and the cold-start slot allowance. Absent: the machine's
   count.
+- `--max-waiting <n>` (n >= 1): at most n fresh runs (one-offs, new instances,
+  calls joining or reusing one) wait for their first turn on a core; the next
+  is refused with `ERR_CAPACITY_CPU`. Absent: 1024.
 - `--node-pid <pid>`: check once a second whether that pid is gone (exited,
   a zombie, or reused by another process) and exit when it is. A pid whose
   details cannot be read counts as alive. On Linux the child opens
