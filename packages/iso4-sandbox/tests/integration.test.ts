@@ -2,18 +2,7 @@
  * Comprehensive integration tests for \@iso4/sandbox.
  *
  * Uses a single runtime instance for ALL tests to avoid the overhead of
- * spawning multiple binaries. Tests that need future phases are included
- * and will fail with their
- * real error — that's intentional so we can see exactly what's missing.
- *
- * Phase notes:
- * Phase 1 ← basic run (current)
- * Phase 2 ← prepare / prefix.call (current)
- * Phase 3 ← cpu budget bracketing
- * Phase 4 ← fetch global bridge
- * Phase 6 ← source imports
- * Phase 7 ← host import bridge
- * Phase 8 ← heap limits enforcement
+ * spawning multiple binaries.
  */
 
 import * as http from 'node:http'
@@ -46,7 +35,7 @@ describe('SANDBOX_GLOBALS', () => {
   })
 })
 
-// ── Phase 1: direct runtime.run() ─────────────────────────────────────────
+// ── Direct runtime.run() ───────────────────────────────────────────────────
 
 describe('runtime.run() — basic exports', () => {
   test('export default number', async () => {
@@ -176,7 +165,7 @@ describe('runtime.run() — basic exports', () => {
   })
 })
 
-// ── Phase 1: console capture ───────────────────────────────────────────────
+// ── Console capture ────────────────────────────────────────────────────────
 
 describe('console capture', () => {
   test('console.log captured in stdout', async () => {
@@ -251,7 +240,7 @@ describe('console capture', () => {
   })
 })
 
-// ── Phase 1: error handling ────────────────────────────────────────────────
+// ── Error handling ─────────────────────────────────────────────────────────
 
 describe('error handling', () => {
   test('syntax error → ERR_USER_CODE', async () => {
@@ -322,7 +311,7 @@ describe('error handling', () => {
   })
 })
 
-// ── Phase 2: prepare + prefix.call() ──────────────────────────────────────
+// ── Prepare + prefix.call() ────────────────────────────────────────────────
 
 describe('prepare + prefix.call()', () => {
   test('prefix evaluates and a call reads its state', async () => {
@@ -493,13 +482,11 @@ describe('prepare + prefix.call()', () => {
   })
 })
 
-// ── Phase 4: fetch bridge with real HTTP server ──────────────────────────
+// ── Fetch bridge with real HTTP server ─────────────────────────────────────
 //
-// These tests document the full intended behaviour of the fetch bridge.
-// They FAIL until Phase 4 (globals bridge) is implemented — that's by design.
-// The failure message shows exactly what's missing.
+// These tests pin the fetch bridge's behaviour.
 
-describe('fetch bridge — real HTTP server (Phase 4)', () => {
+describe('fetch bridge — real HTTP server', () => {
   let server: http.Server
   let serverUrl: string
   const serverValues = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
@@ -588,11 +575,10 @@ describe('fetch bridge — real HTTP server (Phase 4)', () => {
   })
 })
 
-// ── Phase 4: globals bridge ────────────────────────────────────────────────
+// ── Globals bridge ─────────────────────────────────────────────────────────
 // Tests the globals: { fetch, myTool } bridge API.
-// All FAIL until Phase 4 wires globals through to the V8 context.
 
-describe('globals bridge (Phase 4)', () => {
+describe('globals bridge', () => {
   test('fetch without config → clean ERR_USER_CODE, not a crash', async () => {
     const result = await runtime.run({
       code: 'export default await fetch("https://example.com")',
@@ -719,7 +705,7 @@ describe('globals bridge (Phase 4)', () => {
   })
 })
 
-// ── Concurrent host callbacks (D11) ─────────────────────────────────────────
+// ── Concurrent host callbacks ───────────────────────────────────────────────
 //
 // Concurrency is proven by overlap: every handler starts before any handler
 // ends, which is impossible if the bridge runs them one after another.
@@ -960,7 +946,7 @@ describe('globals bridge — arrays with holes are refused', () => {
   })
 })
 
-describe('concurrent host bridge callbacks (D11)', () => {
+describe('concurrent host bridge callbacks', () => {
   test('Promise.all with two slow handlers runs them concurrently', async () => {
     const sleep = (ms: number) => new Promise<void>((r) => {
       setTimeout(r, ms)
@@ -1048,11 +1034,10 @@ describe('concurrent host bridge callbacks (D11)', () => {
   })
 })
 
-// ── Phase 6: source imports ────────────────────────────────────────────────
+// ── Source imports ─────────────────────────────────────────────────────────
 // Tests host-provided JS source modules.
-// All FAIL until Phase 6 implements the module resolver.
 
-describe('source imports (Phase 6)', () => {
+describe('source imports', () => {
   const mathSource = `
     export const add = (a, b) => a + b
     export const multiply = (a, b) => a * b
@@ -1087,7 +1072,6 @@ describe('source imports (Phase 6)', () => {
       `,
       imports: { 'lib:math': mathSource },
     })
-    // Phase 6: fails with ERR_MODULE_NOT_FOUND until resolver is implemented
     expect(result.ok).toBe(true)
     if (!result.ok)
       return
@@ -1165,11 +1149,10 @@ describe('source imports (Phase 6)', () => {
   })
 })
 
-// ── Phase 7: host import bridge ────────────────────────────────────────────
+// ── Host import bridge ─────────────────────────────────────────────────────
 // Tests host-provided function modules bridged into the sandbox.
-// All FAIL until Phase 7 implements synthetic host modules.
 
-describe('host imports (Phase 7)', () => {
+describe('host imports', () => {
   test('host function callable from sandbox', async () => {
     const calls: unknown[] = []
     const result = await runtime.run({
@@ -1187,7 +1170,6 @@ describe('host imports (Phase 7)', () => {
         },
       },
     })
-    // Phase 7: fails with ERR_MODULE_NOT_FOUND until host modules are wired
     expect(calls).toEqual(['ping'])
     expect(result.ok).toBe(true)
     if (!result.ok)
@@ -1583,11 +1565,9 @@ describe('imports failure paths', () => {
   })
 })
 
-// ── Phase 3/8: resource limits enforcement ─────────────────────────────────
-// API surface tests pass now. Enforcement tests are skipped because an
-// un-enforced infinite loop would hang the whole test suite.
+// ── Resource limits enforcement ────────────────────────────────────────────
 
-describe('resource limits (Phase 3/8)', () => {
+describe('resource limits', () => {
   test('a zero CPU or wall limit is refused', async () => {
     await expect(runtime.run({ code: 'export default 42', limits: { cpuTimeMs: 0 } }))
       .rejects
@@ -1639,7 +1619,7 @@ describe('resource limits (Phase 3/8)', () => {
   test('cpu budget excludes globals bridge wait time', async () => {
     // cpuTimeMs is tight (50ms) but the global bridge call takes 300ms.
     // The run must succeed because bridge-wait time (leave/enter bracketing)
-    // is excluded from the CPU budget — this is the Phase 3+4 contract.
+    // is excluded from the CPU budget.
     const result = await runtime.run({
       code: `
         await sleep(300)
@@ -1708,9 +1688,8 @@ describe('resource limits (Phase 3/8)', () => {
     }
   }, 15_000)
 
-  test('cpu budget excludes bridge wait time (Phase 3)', async () => {
+  test('cpu budget excludes bridge wait time', async () => {
     // cpuTimeMs is tight but the bridge call takes much longer.
-    // Once Phase 3 brackets cpu time, this should succeed.
     const result = await runtime.run({
       code: `
         import { sleep } from 'host:time'
@@ -1729,8 +1708,9 @@ describe('resource limits (Phase 3/8)', () => {
         },
       },
     })
-    // Phase 6+7 not implemented: ERR_MODULE_NOT_FOUND first.
-    // When Phase 6+7 lands, Phase 3 determines if this passes or fails.
+    // host:time is supplied above, so the ERR_MODULE_NOT_FOUND early return
+    // below should not be taken; the run must succeed because bridge wait is
+    // outside the CPU budget.
     if (!result.ok && result.error.code === 'ERR_MODULE_NOT_FOUND')
       return
     expect(result.ok).toBe(true)
@@ -2481,7 +2461,7 @@ describe('precompile stress', () => {
 // Tests that the three HostGlobalValue shapes all work end-to-end with the
 // real V8 binary.
 
-describe('globals bridge — BridgeWithShim (Phase 4)', () => {
+describe('globals bridge — BridgeWithShim', () => {
   test('string global is available as a constant in the sandbox', async () => {
     const result = await runtime.run({
       code: 'export default API_URL',
@@ -2664,7 +2644,7 @@ describe('globals bridge — BridgeWithShim (Phase 4)', () => {
   })
 
   test('BridgeWithShim: shim uses JSON.parse on string body (fetch-style)', async () => {
-    // Uses a pre-serialised string body — Uint8Array cross-bridge support is a later phase.
+    // Uses a pre-serialised string body.
     const result = await runtime.run({
       code: `
         const res = await fetch('https://api.example.com/data')

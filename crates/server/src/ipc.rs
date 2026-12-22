@@ -501,12 +501,12 @@ impl OutboxShared {
 /// peer parks the WRITER, producers fill the queue (bounded by
 /// [`OUTBOX_CAP_BYTES`]), and whoever cannot make progress within
 /// [`OUTBOX_STALL_TIMEOUT`] declares the connection dead — every run on it
-/// then fails cleanly (no instance taint), the connection-death blast
-/// radius the epic fixed (#124).
+/// then fails cleanly (no instance taint), so the connection-death blast
+/// radius stays one connection.
 ///
 /// The fast path exists because the queue is empty and the socket free in
 /// nearly every send: waking the writer thread costs ~4 µs per frame, a
-/// measurable flat tax on short-call workloads (#127 bench). A producer
+/// measurable flat tax on short-call workloads. A producer
 /// that finds the queue empty and nobody writing takes the socket token and
 /// writes INLINE — no thread interaction at all. On first contact with a
 /// jammed socket the inline attempt stops after at most
@@ -611,7 +611,7 @@ impl Outbox {
             // Queue empty, nobody writing: take the socket token and write
             // from this thread — the near-universal case, and it skips the
             // writer-thread wakeup entirely (a flat ~4 µs per frame that
-            // dominates short calls; see the #127 bench).
+            // dominates short calls).
             if state.queue.is_empty() && !state.writing {
                 state.writing = true;
                 drop(state);
@@ -622,7 +622,6 @@ impl Outbox {
                 // Bounded exposure: one attempt window in total. Worst case
                 // mid-turn on a jammed or dripping socket is ~2× the attempt
                 // timeout, once — later sends see the queue and skip inline.
-                // (Revisit if even that pause matters: Jakob, 2026-09-02.)
                 let deadline = std::time::Instant::now() + OUTBOX_WRITE_ATTEMPT;
                 let outcome = progress.write_some(&mut &self.inner.stream, Some(deadline));
                 let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());

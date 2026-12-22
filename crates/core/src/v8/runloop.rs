@@ -1122,8 +1122,7 @@ pub(super) enum RunSource {
 // scan the run's root promise, and leave. Nobody holds the isolate between
 // turns — a run's continuation state lives in [`RunState`], not on the
 // stack — so any number of runs can be suspended on one instance while it
-// waits for the next event. (The #81 design; this replaces the
-// per-call blocking poll loop and the separate grace phase.)
+// waits for the next event.
 
 /// Per-call parameters for [`begin_call`] — bundled so one-off runs
 /// (`OneoffRun`) and warm instances (`dispatch_job`) drive
@@ -1225,10 +1224,10 @@ pub(super) struct RunState {
     pub(super) finish_memory: Option<MemoryReading>,
 }
 
-/// Post-Result bookkeeping: the `waitUntil` grace part (the dissolved
-/// `run_grace_phase`) and, since #128, the outbound-streaming part — the
-/// phase ends when BOTH are done. Stream state itself lives in the run's
-/// [`OutStreamTable`] entry; this holds the waitUntil side.
+/// Post-Result bookkeeping: the `waitUntil` grace part and the
+/// outbound-streaming part — the phase ends when BOTH are done. Stream state
+/// itself lives in the run's [`OutStreamTable`] entry; this holds the
+/// waitUntil side.
 pub(super) struct GraceState {
     /// The settled run value; `background` is stamped at grace end.
     output: Output,
@@ -1816,9 +1815,8 @@ fn conn_lost_stream_turn(
 }
 
 /// A boundary deadline: wall expiry while suspended is a clean per-run
-/// failure — nothing was interrupted mid-JS, the instance keeps serving
-/// (E1 ruling 3; this deliberately no longer taints). Grace deadline =
-/// truncation.
+/// failure — nothing was interrupted mid-JS, so the instance keeps serving
+/// (it does not taint). A grace deadline instead ends the run as truncation.
 pub(super) fn boundary_deadline(rs: &mut RunState) -> Result<Output, FailureOutput> {
     match rs.phase {
         RunPhase::Starting | RunPhase::Settling { .. } => Err(rs.fail(RunError::WallTimeout)),
@@ -1827,7 +1825,7 @@ pub(super) fn boundary_deadline(rs: &mut RunState) -> Result<Output, FailureOutp
 }
 
 /// The run's event source died while it was suspended: fail this run alone,
-/// cleanly (E1 ruling 3 narrows the old taint).
+/// cleanly, without tainting the instance.
 pub(super) fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, FailureOutput> {
     match rs.phase {
         RunPhase::Starting | RunPhase::Settling { .. } => {
@@ -1920,7 +1918,7 @@ fn start_turn(
     let scope = &mut v8::ContextScope::new(scope, context_local);
 
     // Each turn starts on freshly advanced frozen time — the clock moves
-    // only when the runtime regains control at an event (E1 ruling 7).
+    // only when the runtime regains control at an event.
     crate::webtypes::advance_frozen_clock(scope);
 
     // This turn executes on the run's behalf: native callbacks attribute to
@@ -2199,7 +2197,7 @@ fn frame_turn(
 
     // A message arrived — the runtime holds control, so this is an
     // observable I/O boundary: the frozen clock advances before anything of
-    // it is delivered into JS (E1 ruling 7: once per turn entry).
+    // it is delivered into JS, once per turn entry.
     crate::webtypes::advance_frozen_clock(scope);
     rs.table().current_token.set(rs.token);
     install_cped_rider(scope, rs.token);
@@ -2287,7 +2285,7 @@ fn frame_turn(
                 crate::log!("[iso4-v8] Terminate received for run {run_id} — truncating grace");
                 return finished(Ok(finish_post_phase(rs)));
             }
-            // Graceful abort = direct abandon (E2 amendment to E1 ruling 5):
+            // Graceful abort = direct abandon:
             // the run simply stops existing. Its continuations are never
             // driven again, no cleanup slice runs, and nothing is
             // interrupted mid-JS — so the instance is NOT tainted and
@@ -2541,7 +2539,7 @@ pub(super) fn build_output_and_maybe_grace(
     // The value is settled and serialized. Two things can keep the run
     // alive past its Result: registered `waitUntil` work (driven under
     // grace budgets), and outbound stream bodies the serialization just
-    // registered (#128 — the host reads them chunk by chunk). Either one
+    // registered (the host reads them chunk by chunk). Either one
     // starts the post-Result phase: the Result ships early with the
     // matching flags, and a final RunComplete frame ends the run once both
     // parts are done. A run with neither takes none of these branches.
@@ -2917,7 +2915,7 @@ impl Drop for BudgetEpoch {
     }
 }
 
-/// Cap the error strings carried on a `RunComplete` frame (review): the
+/// Cap the error strings carried on a `RunComplete` frame: the
 /// rejection message is guest-authored and otherwise unbounded, and the frame
 /// has no per-field limits of its own.
 pub(super) fn capped_grace_error(name: String, message: String) -> (String, String) {
@@ -2990,8 +2988,8 @@ pub struct CallOutcome {
     pub swept: bool,
 }
 
-/// Whether a turn was interrupted mid-JS — the instance-wide taint test
-/// (E1 ruling 3): a fired guard, or a termination flag still pending.
+/// Whether a turn was interrupted mid-JS — the instance-wide taint test:
+/// a fired guard, or a termination flag still pending.
 pub(super) fn instance_tainted(reason: &ReasonCell, isolate: &mut v8::Isolate) -> bool {
     reason.get().is_some() || reason.bare_terminate() || isolate.is_execution_terminating()
 }
@@ -3158,8 +3156,7 @@ pub fn run_call_on_core(
         }
     }
 
-    // Taint verdict: a turn was interrupted mid-JS — and nothing else
-    // (E1 ruling 3, deliberately narrower than the old error-shape list).
+    // Taint verdict: a turn was interrupted mid-JS — and nothing else.
     // A fired guard means terminate_execution ripped arbitrary
     // mid-execution state; a still-pending termination flag means something
     // terminated without the clean paths' cancel (fatal bridge violations
@@ -4564,7 +4561,7 @@ mod tests {
     }
 
     // ── AbortSignal / cancellation ────────────────────────────────────────
-    // Requires AbortSignal threading through run_code (Phase 1+).
+    // Requires AbortSignal threading through run_code.
 
     #[test]
     #[ignore = "requires signal/abort support"]
@@ -4586,7 +4583,6 @@ mod tests {
     }
 
     // ── Export size limit ─────────────────────────────────────────────────
-    // Requires maxExportBytes enforcement (Phase 1+).
 
     #[test]
     fn export_exceeding_size_limit_is_err_export_too_large() {
@@ -4630,11 +4626,10 @@ mod tests {
     }
 
     // ── ERR_UNDECLARED_BINDING ────────────────────────────────────────────
-    // Phase 2+ (requires precompile / snapshots).
 
     #[test]
-    #[ignore = "requires snapshot/precompile (Phase 2)"]
-    #[expect(clippy::todo, reason = "placeholder until the feature lands")]
+    #[ignore = "covered by prefix.rs prefix_run_globals_may_only_rebind_declared_bridge_stubs and e2e.test.ts"]
+    #[expect(clippy::todo, reason = "stub; the check is tested elsewhere")]
     fn run_with_undeclared_binding_is_error() {
         // prefix.call() passes a global name that was not declared at
         // prepare() time. Must fail with ERR_UNDECLARED_BINDING instead
@@ -4643,13 +4638,14 @@ mod tests {
         todo!()
     }
 
-    // ── Review fixes from the warm-instances review ──────────────────────────
+    // ── Warm instances: call-to-call isolation and warm-up ───────────────
 
-    /// Finding 1 (critical): a bridge stub stashed by sandbox code on one call must
+    /// A bridge stub stashed by sandbox code on one call must
     /// NOT dereference freed per-call state when invoked on a later call —
     /// the slot is disarmed between calls, so the stashed function throws a
-    /// catchable error instead of a use-after-free. Pre-fix this dereferenced
-    /// a freed `GlobalCallbackData` (and wrote to a stale socket fd).
+    /// catchable error instead of a use-after-free. Without the disarm, the
+    /// stub would dereference a freed `GlobalCallbackData` (and write to a
+    /// stale socket fd).
     #[test]
     fn stashed_bridge_stub_is_disarmed_on_the_next_call() {
         init_platform();
@@ -4704,11 +4700,10 @@ mod tests {
         assert_eq!(value_of(&out), WireValue::String("threw".to_string()));
     }
 
-    /// Finding 2: run code can plant a hostile accessor under a bridge-global name;
+    /// Run code can plant a hostile accessor under a bridge-global name;
     /// the next call's placeholder re-arm must overwrite it WITHOUT invoking
-    /// the setter. Pre-fix the re-arm went through `[[Set]]`, so a
-    /// looping setter hung the instance's thread (only bounded, post-guards-move,
-    /// by the CPU guard).
+    /// the setter. A re-arm through `[[Set]]` would run the setter; a looping
+    /// setter would hang the instance thread until the CPU guard fired.
     #[test]
     fn hostile_setter_under_a_bridge_name_does_not_hijack_rearm() {
         init_platform();
@@ -4765,7 +4760,7 @@ mod tests {
         assert_eq!(value_of(&out2.result.unwrap()), WireValue::Number(7.0));
     }
 
-    /// Finding 7: blowing the heap cap during warm-up reports `ERR_MEMORY_LIMIT`,
+    /// Blowing the heap cap during warm-up reports `ERR_MEMORY_LIMIT`,
     /// not the time-shaped `ERR_WARMUP_LIMIT`.
     #[test]
     fn warmup_memory_blowout_reports_memory_limit() {
@@ -4824,7 +4819,7 @@ mod tests {
         assert!(warm(caught).is_ok(), "a caught refusal warms up");
     }
 
-    /// Finding 6: prefix `console.log` output is delivered on the cold-start call's
+    /// Prefix `console.log` output is delivered on the cold-start call's
     /// result (the run that paid for warm-up), then cleared — not dropped.
     #[test]
     fn warmup_console_output_appears_on_the_first_call_only() {

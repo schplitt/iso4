@@ -334,7 +334,7 @@ pub(super) fn evaluate_prefix_module(
     Ok(v8::Global::new(scope, module))
 }
 
-// ── Module resolver (Phases 6 + 7) ──────────────────────────────────────────
+// ── Module resolver ─────────────────────────────────────────────────────────
 //
 // Two flavours per DESIGN.md §4.3:
 //   - Source modules:  host supplies ESM source. We compile it with
@@ -1052,7 +1052,7 @@ mod tests {
 
     // ── Source modules (host-provided JS) ───────────────────────────────
     // The host supplies raw JS source for an import specifier. V8 compiles
-    // it once per isolate and caches it. Phase 6+.
+    // it once per isolate and caches it.
 
     const ZOD_SOURCE: &str = r#"
         export const z = {

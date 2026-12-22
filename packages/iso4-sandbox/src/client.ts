@@ -214,7 +214,7 @@ interface RunEntry {
   dispatcher: BridgeCallDispatcher | undefined
   streams: StreamSourceRegistry | undefined
   /**
-   * Outbound (sandbox → host) streamed result bodies (#128).
+   * Outbound (sandbox → host) streamed result bodies.
    */
   outStreams: OutboundStreamRegistry
   signal: AbortSignal | undefined

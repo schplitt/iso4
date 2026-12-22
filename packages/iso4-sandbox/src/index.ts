@@ -374,7 +374,7 @@ function runCeilingMb(memoryMb: number | MemoryLimit | undefined): number {
 
 /**
  * Explicit knobs that promise more concurrent heap than this container can
- * hold (#144). Warns, never throws: the ceiling is a worst case, and a
+ * hold. Warns, never throws: the ceiling is a worst case, and a
  * workload whose runs stay well under it may never feel this.
  * @param maxConcurrentRuns the explicit slot count
  * @param memoryMb
@@ -836,8 +836,8 @@ class SandboxImpl implements Sandbox {
       return abortedResult(options.hardAbortSignal.reason)
     }
     validateLimits(options.limits)
-    // A one-off run always gets a fresh isolate, so its own cap is legal
-    // (#77): per-run, per-prefix and the sandbox default are the three
+    // A one-off run always gets a fresh isolate, so its own cap is legal:
+    // per-run, per-prefix and the sandbox default are the three
     // granularities; only per-run-on-a-warm-instance stays impossible.
     if (typeof options.limits?.memoryMb === 'object') {
       // The soft line retires a warm instance; a one-off's isolate is
@@ -889,7 +889,7 @@ class SandboxImpl implements Sandbox {
         })
         // `call` present ⇒ the value blob is the function's return value;
         // absent ⇒ the exports object. Never both. A result body that
-        // streamed (#128) hydrates through the run's outbound registry into
+        // streamed hydrates through the run's outbound registry into
         // a real ReadableStream.
         const decoded = withBodyStreamBinder(
           (id) => raw.outStreams.attach(id),
@@ -1014,7 +1014,7 @@ class SandboxImpl implements Sandbox {
       throw new TypeError(`prepare({ id }) must be at most ${MAX_PREFIX_ID_BYTES} UTF-8 bytes, got ${idBytes}`)
     validateMemoryMb(options.memoryMb, 'memoryMb')
     validateLimits(options.limits)
-    // Per-prefix heap cap (#77): sent once on Precompile; the runtime stores
+    // Per-prefix heap cap: sent once on Precompile; the runtime stores
     // it with the prefix and creates every instance serving it with it.
     const prefixMemoryMb = options.memoryMb ?? this.memoryMb
     // Throws for a malformed or reserved global name before a client is taken.

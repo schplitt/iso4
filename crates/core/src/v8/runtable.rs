@@ -106,7 +106,7 @@ pub(super) struct RunCallState {
     /// Streamed-body registry (armed per run).
     pub(super) streams: Box<StreamTable>,
     /// Outbound streamed-body registry (armed per run) — result bodies the
-    /// host reads chunk by chunk (#128).
+    /// host reads chunk by chunk.
     pub(super) out_streams: Box<OutStreamTable>,
     /// Pending `setTimeout` registrations; dropped with the entry, so a
     /// settled run's timer can never fire into a later run.
@@ -193,7 +193,7 @@ impl RunTable {
 /// when the running continuation carries one AND that run is still live,
 /// else the current turn owner. (A stale continuation of a finished run —
 /// driven during a later run's checkpoint on a warm instance — attributes
-/// to the turn owner, exactly the pre-table behavior of the shared buffers.)
+/// to the turn owner.)
 ///
 /// Returns the run's state pointer (null when the attributed run has no
 /// live entry — setup code, or a stale continuation whose turn owner

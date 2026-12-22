@@ -1,7 +1,6 @@
 //! iso4-v8 — V8 host binary for the iso4 sandbox.
 //!
-//! See DESIGN.md §8 for the planned module layout and §9 for the phased
-//! build plan.
+//! See DESIGN.md §8 for the crate layout.
 
 mod crash;
 mod hardening;

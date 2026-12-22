@@ -279,7 +279,7 @@ fn small_event() -> Shape {
 const TRANSFORM_SRC: &str =
     "(e) => ({ id: e.id, tenant: e.tenant, revenue: e.value * 1.15, tag: e.name })";
 
-/// Per-run execution costs: the fixed tax decomposition from the backlog
+/// Per-run execution costs: the fixed tax decomposition
 /// (context create dominates; isolate boot, compile, call are the rest).
 fn bench_exec(c: &mut Criterion) {
     init_platform();
@@ -329,8 +329,8 @@ fn bench_exec(c: &mut Criterion) {
         });
     });
 
-    // Direct call of a pre-compiled function — the RunCall target pattern
-    // (backlog item 2): no per-event compile, argument already materialised.
+    // Direct call of a pre-compiled function — the RunCall target pattern:
+    // no per-event compile, argument already materialised.
     group.bench_function("function_call", |b| {
         let isolate = &mut v8::Isolate::new(create_params());
         v8::scope!(let scope, isolate);
@@ -344,9 +344,9 @@ fn bench_exec(c: &mut Criterion) {
         });
     });
 
-    // The full RunCall per-event pattern with the v8-blob value plane
-    // (item 1 + item 2): argsBlob in → ValueDeserializer → call() →
-    // ValueSerializer → result blob out.
+    // The full RunCall per-event pattern with the v8-blob value plane:
+    // argsBlob in → ValueDeserializer → call() → ValueSerializer → result
+    // blob out.
     group.bench_function("call_per_event", |b| {
         let isolate = &mut v8::Isolate::new(create_params());
         v8::scope!(let scope, isolate);
@@ -444,7 +444,7 @@ fn compile_fn<'s>(
     (func, recv)
 }
 
-// ── policy: eviction scoring + watermark verdict (#66) ─────────────────────
+// ── policy: eviction scoring + watermark verdict ───────────────────────────
 //
 // These run inside the registry lock on acquire/release, so their cost is
 // hot-path cost. `watermark_action` is the per-event constant price (target

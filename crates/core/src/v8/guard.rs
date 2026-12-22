@@ -61,11 +61,10 @@ struct GuardShared {
     memory: Arc<BudgetAllocState>,
 }
 
-/// The per-instance face of the process-global [`Watchdog`] (amending
-/// E1 ruling 2's "one guard thread per instance"): arming a turn registers
-/// its earliest deadline on the watchdog heap; clearing bumps the arm
-/// generation so the registered entry goes stale. An idle instance holds no
-/// live entry and costs no wakeups, and no thread.
+/// The per-instance face of the process-global [`Watchdog`]: arming a turn
+/// registers its earliest deadline on the watchdog heap; clearing bumps the
+/// arm generation so the registered entry goes stale. An idle instance holds
+/// no live entry and costs no wakeups, and no thread.
 pub struct InstanceGuard {
     shared: Arc<GuardShared>,
 }
@@ -591,7 +590,7 @@ mod tests {
         // synchronously from module.evaluate() with a pending Promise - V8 has
         // already returned control to us, so there is nothing to interrupt.
         // That case is ERR_EXPORT_NOT_SERIALIZABLE. Interrupting a bridge call
-        // that never returns is the real async-hang scenario (Phase 4).
+        // that never returns is the real async-hang scenario.
         let err = run_code(
             "let i = 0; while (true) { i++; }",
             "<test>",

@@ -161,7 +161,7 @@ export class StreamSourceRegistry {
   }
 }
 
-// ── Outbound streams (sandbox → host, #128) ──────────────────────────────────
+// ── Outbound streams (sandbox → host) ────────────────────────────────────────
 
 /**
  * How the registry talks back to the runtime: credit grants as the consumer
@@ -653,7 +653,7 @@ export function withBodyStreamBinder<T>(
 
 /**
  * Read the extras blob and resolve an outbound body-stream handle when one
- * rides in it (#128). Extras is a self-contained V8 blob holding a plain
+ * rides in it. Extras is a self-contained V8 blob holding a plain
  * object — the forward-compatible field slot (§4.4.4).
  * @param des
  */

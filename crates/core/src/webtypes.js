@@ -690,7 +690,7 @@
       return new Uint8Array(body.slice(0))
     // A hydrated body stream passes through as-is - the proxy pattern
     // (`new Response(request.body)`); serialization turns it into an
-    // outbound stream handle (#128).
+    // outbound stream handle.
     if (body instanceof Iso4BodyStream)
       return body
     // An async iterable of Uint8Array/string chunks (Node accepts these as

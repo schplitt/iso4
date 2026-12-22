@@ -391,7 +391,7 @@ describe('saturation queues FIFO', () => {
   })
 })
 
-describe('per-workload heap caps (#77)', () => {
+describe('per-workload heap caps', () => {
   const HOARD = `export function hoard(mb) {
     const arrays = []
     for (let i = 0; i < mb; i++) arrays.push(new Uint8Array(1024 * 1024).fill(1))
@@ -440,7 +440,7 @@ describe('per-workload heap caps (#77)', () => {
   })
 })
 
-describe('two heap lines (#169)', () => {
+describe('two heap lines', () => {
   /// Allocates `mb` MB of external `ArrayBuffer` bytes and drops them — the
   /// budget allocator charges those against the hard line, so this probes
   /// where the terminating cap sits without retaining anything.
@@ -466,7 +466,7 @@ export function grow(mb) {
   test('a one-off gets no band — its memoryMb is enforced exactly', async () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
     // A fresh isolate is never reused, so there is nothing to retire and no
-    // reason to loosen the number: 64 means dead at 64, as before #169.
+    // reason to loosen the number: 64 means dead at 64.
     const blown = await sandbox.run({
       code: 'const a = []\n'
         + 'for (let i = 0; i < 70; i++) a.push(new Uint8Array(1024 * 1024).fill(1))',
@@ -741,7 +741,7 @@ export default r`
   })
 })
 
-describe('prefix-aware acquire (#77)', () => {
+describe('prefix-aware acquire', () => {
   test('waiting-heavy concurrent runs share one instance', async () => {
     // Each call waits on the host until released.
     const held: Array<() => void> = []
@@ -804,9 +804,9 @@ describe('lazy connections', () => {
   })
 
   test('concurrent runs multiplex on one connection until its run cap', async () => {
-    // The #124 activation shape: frames route by run id, so concurrent runs
-    // share a connection instead of opening one each — 4 overlapping calls
-    // (the per-connection cap) ride the single connection prepare() opened.
+    // Frames route by run id, so concurrent runs share a connection instead
+    // of opening one each — 4 overlapping calls (the per-connection cap)
+    // ride the single connection prepare() opened.
     await using sandbox = await createSandbox({ maxConcurrentRuns: 8 })
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
 
@@ -826,9 +826,9 @@ describe('lazy connections', () => {
   })
 
   test('a run with pending waitUntil work frees its slot at the Result', async () => {
-    // The #127 acceptance: background grace work must not hold admission
-    // capacity. With ONE slot, run B can only execute while A's waitUntil
-    // work is still parked if A's slot freed at its Result.
+    // Background grace work must not hold admission capacity. With ONE
+    // slot, run B can only execute while A's waitUntil work is still parked
+    // if A's slot freed at its Result.
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
 
     let releaseAudit: () => void = () => {}

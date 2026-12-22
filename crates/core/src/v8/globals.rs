@@ -477,19 +477,16 @@ mod tests {
     }
 
     // ── Custom globals ────────────────────────────────────────────────────
-    // The host installs named values onto globalThis before running user
-    // code. Phase 3+ (currently only `fetch` is allowlisted; this tests
-    // the general mechanism).
+    // The host installs named values onto globalThis. The engine-level run()
+    // installs none, so tests that need one are ignored, unasserted or assert
+    // the absence here; integration.test.ts covers them end to end.
 
     #[test]
-    #[ignore = "v1 only allowlists fetch as a host-provided global; arbitrary globals need a design change"]
+    #[ignore = "engine-level run() installs no host globals; covered end to end in integration.test.ts"]
     fn custom_global_string_is_accessible() {
         // Host provides: globals.appVersion = "1.2.3"
         // User code reads it from globalThis.
-        //
-        // This is intentionally ignored because DESIGN.md currently allows
-        // only `fetch` as a host-provided global. Everything else should go
-        // through imports unless the design changes.
+        // Ignored: the engine-level run() installs no host globals.
         let out = run_ok(r#"export default globalThis.appVersion"#);
         assert_eq!(get_default(&out).as_deref(), Some("1.2.3"));
     }
@@ -498,9 +495,8 @@ mod tests {
     fn custom_global_object_is_accessible_and_callable() {
         // Host provides a plain object as a global:
         //   globals.config = { model: "gpt-4", maxTokens: 1000 }
-        // User code reads its properties.
-        //
-        // When Phase 3+ lands: assert config.model === "gpt-4".
+        // User code reads its properties. Not asserted: the engine-level
+        // run() installs no host globals.
         let _ = run(r#"
             export default globalThis.config?.model ?? "not set"
             "#);
@@ -519,10 +515,9 @@ mod tests {
         // Host wires a function onto globalThis:
         //   globals.searchTool = async (query) => { /* real impl */ }
         // This is the canonical AI-agent tool-binding pattern.
-        //
-        // When globals injection is implemented: assert the call resolves.
         let err = run_err(r#"export default await globalThis.searchTool("cats")"#);
-        // Pre-implementation: TypeError (searchTool is not a function).
+        // The engine-level run() installs no host globals, so searchTool is
+        // not a function: TypeError.
         assert!(matches!(err, RunError::RuntimeError(_)));
     }
 
@@ -530,8 +525,8 @@ mod tests {
     fn multiple_host_tools_available_as_globals() {
         // Several tools mounted as globals - search, fetch, summarize.
         // Each is called in sequence and results combined.
-        //
-        // When globals injection lands: assert all three are callable.
+        // The engine-level run() installs no host globals, so the user code
+        // throws (searchTool is not a function).
         let err = run_err(
             r#"
             const a = await globalThis.searchTool("query");
@@ -558,8 +553,7 @@ mod tests {
         // The host mounts a large read-only data object as a global:
         //   globals.dataset = [{ id: 1, value: 10 }, { id: 2, value: 20 }]
         // User code does analytics on it.
-        //
-        // When globals injection lands: assert reduce result is 30.
+        // Not asserted: the engine-level run() installs no host globals.
         let _ = run(r#"
             const total = (globalThis.dataset ?? []).reduce(
               (acc, row) => acc + row.value, 0

@@ -939,7 +939,7 @@ describe('RuntimeIpcClient', () => {
 })
 
 describe('RuntimeIpcClient run router (multiplexed)', () => {
-  // The shipped model since #127: N concurrent runs over ONE connection,
+  // The shipped model: N concurrent runs over ONE connection,
   // with bridge traffic, aborts, and waitUntil epilogues interleaved —
   // every frame routed by the run id it leads with.
 

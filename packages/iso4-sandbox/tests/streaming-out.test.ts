@@ -1,5 +1,5 @@
 /**
- * Outbound response-body streaming (#128), end to end: a sandbox call
+ * Outbound response-body streaming, end to end: a sandbox call
  * returns a Response whose body is produced lazily (async generator) or
  * passed through from an inbound stream, and the host consumes it as a
  * real `ReadableStream` under credit-based flow control.
