@@ -141,8 +141,7 @@ for sub-µs call overhead is the analytics product's concern, not this
 product's. See §9.1.
 
 **Timing posture.** One runtime process deliberately hosts isolates from
-many mutually-distrusting tenants (that co-residency is the memory
-economics of the product), and same-process isolate separation is
+many mutually-distrusting tenants, and same-process isolate separation is
 sufficient for that only when combined with timing mitigations —
 Spectre-class attacks read memory across a boundary by measuring
 nanosecond cache-timing differences, and a precise clock is the
@@ -427,7 +426,7 @@ creation, as workerd sends. With incremental marking off
 level does not persist. So the soft line reads
 memory as V8 last left it (raw `used_heap_size + external_memory`), which can
 include garbage.
-The soft line itself never collects, by ruling: V8 schedules its own
+The soft line itself never collects: V8 schedules its own
 collections (`v8-isolate.h` says of its explicit GC request that it is "not
 to enforce a garbage collection schedule" and "has strong negative impact on
 the garbage collection performance"), and Cloudflare's model is to evict
@@ -439,8 +438,7 @@ buffer memory (measured: 160 MB of dropped buffers stayed counted). So when buff
 the soft line (its objects alone are under it), the runtime collects once at
 the end of the call and counts again, with V8's lighter
 `MemoryPressureNotification(kCritical)` (one full collection, sometimes two;
-about half the time of the low-memory collection, measured in
-`internal/data/buffer-holes-2026-11-29/`). Measured before this: `memoryMb: 32`
+about half the time of the low-memory collection, measured). Measured before this: `memoryMb: 32`
 with a 10 MB buffer dropped per call failed every fifth call (every 17th at
 128).
 
@@ -660,8 +658,7 @@ twice the hard line or more; past the raise the child aborts. A large object
 allocated in the young generation can pass the cap with no callback, at any
 cap, up to V8's largest single object (about 1 GB, not measured), and is held
 until its turn ends and the check fails the run; that was true before the
-check as well. Today's admission counts neither. The pool's planned margin
-(§17.3, not built) would cover the raise, not the young large object.
+check as well. Admission counts neither.
 `maxConcurrentRuns`'s default divides the budget by the banded number, the
 wider of the two. Nothing else changes — the watermarks read the child's
 measured RSS, never a configured cap.
@@ -676,7 +673,7 @@ bracketed CPU exceeds `cpuTimeMs`.
 
 A thread clock rather than wall (#196) because a turn's thread shares the
 container's cores with other threads, and a wall bracket charges a run for the
-time it sat descheduled waiting for one. Measured on a 2-core pod when every
+time it sat descheduled waiting for one. Measured on a 2-core container when every
 instance still ran on its own thread, one compute run read 2.1 ms at 6 slots
 and 86.1 ms at 256 — the same guest code, the same ~5 ms of real work. So the same run
 now reports the same figure whatever else is co-resident, and a starved run
@@ -843,7 +840,7 @@ names is rejected with `ERR_RESERVED_NAME`. Allowing a host to shadow
 > of them — they are embedder-supplied in Node, Deno and browsers, and a bare
 > iso4 sandbox had **no** web globals at all beyond `console`. `Headers`,
 > `Request`, `Response`, `TextEncoder`, `TextDecoder`, `URL` and
-> `URLSearchParams` are now installed by the runtime (see §4.4 below);
+> `URLSearchParams` are now installed by the runtime (see §4.2.1 below);
 > `crypto`, `Event`, `AbortController` and `AbortSignal` still do not exist
 > and are **not** reserved. `waitUntil` joined the reserved list with the
 > grace-phase feature.
@@ -1420,7 +1417,7 @@ await prefix.call({ export: 'default.fetch', args: [request],
                     globals: { fetch: perRequestFetch } })
 ```
 
-The decided semantics:
+The semantics:
 
 - **Addressing is always relative to the module's exports**, never
   `globalThis`: a top-level exported function (`"handler"`) or a method on an
@@ -1644,7 +1641,7 @@ the number that separates "the code got slower" from "admission is full".
 One number cannot suit every workload. A run that waits 200 ms on an
 upstream call and burns 0.05 ms of CPU wants thousands in flight; a run
 that holds a core for 3 ms wants a handful. Measured across 47 throughput
-curves, one slot per core delivers ~3 % of the throughput the same pod can
+curves, one slot per core delivers ~3 % of the throughput the same container can
 reach, and a hand-set number is only right for the workload it was set for.
 
 So the runtime derives it from the work it is actually serving:
@@ -1739,16 +1736,13 @@ Documented up front so we don't drift into rebuilding secure-exec:
    error. Cancellation is web-streams-faithful (guest `cancel`/generator
    `finally` runs, one budgeted turn, never taints); an outbound stream
    with no host read or cancel for 10 s is dropped (the consumer is
-   in-process JS — no socket errors on abandonment; Jakob's ruling,
-   #128 design record). `clone()` tees a streamed body per the fetch spec
+   in-process JS — no socket errors on abandonment). `clone()` tees a streamed body per the fetch spec
    (the slower branch's backlog lives in the guest heap, which the isolate
    memory cap bounds), and reading through `.body` marks `bodyUsed`,
    matching Node. Total body size on streaming legs is bounded by flow
    control plus the guest heap cap rather than the 16 MiB buffered-path
    cap; outbound bodies have no total-size cap at all (the consumer holds
-   the tap). Pass-through relays naively in v1 (host→child→host); the
-   workerd-style splice is a recorded later optimization
-   (`internal/OPTIMIZATIONS.md`).
+   the tap). Pass-through relays host→child→host.
 
 4. **No `eval` / `new Function` in run code.** Code generation from strings
    is a `prepare()`-time capability: it is allowed while prepared setup code
@@ -1903,7 +1897,7 @@ depends on `core`. What each crate owns:
   `docs/protocol.md`, the handshake, the per-connection demux and writer. It
   is the only crate that knows the Node wire.
 - `iso4-pool` owns the pool supervisor's logic: its children and their
-  records on disk (§17.3). It never links V8.
+  records on disk (§17). It never links V8.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
 
@@ -2223,7 +2217,7 @@ A held broken prefix prepared again with the same code and heap lines is
 rebuilt instead: the runtime stores it afresh under a new alias, so a
 failure that does not repeat clears (workerd likewise drops an aborted
 worker and loads it afresh). A handle that saw the failure keeps its own
-`'broken'` status. One version per id until the pool's two live versions (§17.2).
+`'broken'` status. One version per id.
 
 ### 11.4 Rebinding rules
 
@@ -2278,7 +2272,7 @@ warmup-on-prepare. The only capacity knob is the memory budget, and
 residency follows memory pressure rather than a configured count. The full
 contract, threading, taint rules, and pressure model are §13.2.1.
 
-### 11.6 Decision record: why there is no runtime snapshotting
+### 11.6 Why there is no runtime snapshotting
 
 Until 2026-08 the prefix mechanism was a **V8 startup snapshot** created at
 `prepare()` time (`SnapshotCreator` + `create_blob`) and restored per run.
@@ -2317,7 +2311,7 @@ pages (about 1.8 MB, macOS footprint) count in measured memory like any
 other. On by default; `EngineOptions::keep_read_only_heap: false` turns it
 off. Runtime snapshots stay removed.
 
-**Upstream position.** V8's snapshot owner describes the supported workflow
+**Upstream position.** V8's snapshot maintainers describe the supported workflow
 as mksnapshot's: "a single snapshot of a well-known, simple heap state,
 then throw the Isolate away" — anything beyond it will "soon run into
 trouble", and multiple custom snapshots "have divergent read-only heaps,
@@ -2661,7 +2655,7 @@ Pool semantics:
   prefix state) rather than destroying it, so it's ready for the next
   request.
 - Pool size, max size, and idle eviction timeout are all
-  `PrecompileOptions.sessionPool` fields. Decided at Phase 11.
+  `PrecompileOptions.sessionPool` fields, set when Phase 11 is designed.
 
 This is the session analogue of Phase 9's pre-warmed isolate pool for
 one-shot runs.
@@ -2803,7 +2797,7 @@ default; `prepare({ memoryMb })` overrides it per prefix (256 MB edge
 functions beside 32 MB codemode functions in one sandbox — `Precompile`
 carries the cap and the runtime stores it with the prefix, `PrefixRun`
 carries none, instances of a prefix are created with its cap, and attach
-refuses a mismatch per the #81 ruling), and one-off `run()`
+refuses a mismatch), and one-off `run()`
 takes `limits.memoryMb` since its isolate is fresh anyway — a plain number
 only there, because the soft line retires a warm instance and a one-off's
 isolate is never reused. What stays
@@ -2880,8 +2874,8 @@ spills over to a spawn, and if
 memory refuses that, the least-utilized instance takes it anyway. Joins are
 never gated by memory or the shedding latch — they add no isolate; spawns
 are gated by both, plus a per-prefix ceiling at the core count (more
-instances can never execute in parallel). Attach refuses only what #81
-ruled: dead (tainted/retiring) instances and a heap-cap mismatch — the
+instances can never execute in parallel). Attach refuses only
+two things: dead (tainted/retiring) instances and a heap-cap mismatch — the
 `(soft, hard)` pair, so instances retiring at different points are not
 interchangeable. Joins and reuses still need a first-turn place on the core
 loops (§6.4), so a full waiting cap refuses them with `ERR_CAPACITY_CPU`.
@@ -3077,11 +3071,11 @@ never before disposal; workerd never calls it at all, sets
 and has no memory admission in its open-source tree — a full machine there
 routes to another machine, which is not an option for a single container.
 
-### 13.4.2 Capacity refusals are honest (#179, won't-fix)
+### 13.4.2 Capacity refusals are honest
 
 A run needing a new isolate whose ceiling crosses the admission line fails
-with `ERR_CAPACITY_MEMORY`. #179 asked the refusal path to shed idle warmth first so
-the run gets in, and that shipped briefly before being removed.
+with `ERR_CAPACITY_MEMORY`. Shedding idle warmth first so the run gets in
+shipped briefly and was removed.
 
 It cannot work as it reads. The eviction's freed bytes do not appear in the
 meter — they are in the pool — so the refusal path cannot verify that what it
@@ -3283,8 +3277,7 @@ and co-resident runs are untouched. The `Result` is a real `ERR_ABORTED`
 carrying `durationMs`, `cpuTimeMs`, and the bridge records collected so
 far. The one thing a soft abort cannot reach is a synchronous stretch that
 never yields: such a turn runs until its CPU or wall limit ends it, or a
-hard abort or dispose (documented in `internal/LIMITATIONS.md` and on the
-option's JSDoc). No fallback timer is armed — an unanswered soft abort is a
+hard abort or dispose (documented on the option's JSDoc). No fallback timer is armed — an unanswered soft abort is a
 legitimate state, not a wedged runtime.
 
 **Hard abort (`hardAbortSignal` — the opt-in escalation).** Mode `1`. The
@@ -3570,7 +3563,7 @@ already discourages nondeterministic prefixes. workerd keeps the same
 `permanentException` on a Worker whose startup failed; Node's
 `vm.SourceTextModule` keeps `status: 'errored'` plus `module.error`.
 
-Decision record (2026-10-16). Until then `prepare()` evaluated the prefix
+Before 2026-10-16, `prepare()` evaluated the prefix
 once in a throwaway isolate and rejected a bad one up front. That bought a
 clean error at deploy time for the price of a full isolate boot per
 `prepare()` whose result nothing reused — the first run booted again and
@@ -3586,288 +3579,37 @@ const prefix = await sandbox.prepare({ id: 'checkout', code })
 const check = await prefix.call({ export: 'ready' })
 if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix: ${check.error.message}`)
 ```
+## 17. Pool supervisor (`iso4-pool`)
 
-## 17. Pool of children (step 2, decided 2026-11-13, not yet built)
+`iso4-pool` is a library without V8 for a future supervisor of several
+`iso4-v8` children; no supervisor process ships yet. What it holds today
+are the pool directory helpers and the memory decider.
 
-The next architecture step puts several Rust children behind the Node host,
-with a supervisor beside them. This section is the decision record; the
-mechanics ship PR by PR (§17.6) and each PR moves its part of this text
-into the sections above. Until then nothing here describes shipped
-behavior.
-
-### 17.1 Shape
-
-- **Three processes.** The Node host (any number of worker threads, each a
-  peer with its own control connection to the supervisor and its own
-  connections to children), one supervisor (no V8, ever: a guest OOM must
-  never take the pool manager), and children on demand (today's `iso4-v8`
-  binary with new flags), one per placement key, spawned when a key needs
-  one, drained and reaped when idle, none spawned once the pod is full.
-- **The supervisor sits beside the children, never between.** Calls,
-  bridge frames, streams and console bytes go from a Node thread to a
-  child directly. The supervisor owns the placement map, the decider
-  (memory ceiling per child, shedding, reaping, spawn permission), crash
-  records and quarantine. It is never on the call path: a thread contacts
-  it at `prepare` and `dispose`, for `stats` and the crash log, and once
-  on a miss (a cached child answered that it will not serve). Everything
-  that scales up (a second child of a key, an eviction) is invisible to
-  the thread's cache; everything that scales down is reported by the
-  child itself on the next call, and again by a pushed event that only
-  makes the miss rarer.
-- **Stale, never wrong.** A child runs a prefix only if it holds that id
-  with the same bundle hash, and a one-off only for its own key. Child ids
-  are never reused. So a stale cache entry fails with a miss code or a
-  dead socket; it cannot run the wrong code.
-- **Same pool crate in the later all-Rust service**, in-process, talking
-  Cap'n Proto to children; in the Node deployment the supervisor speaks
-  today's frames through a shared Rust codec crate. The pool is the same
-  code in both; only the host differs.
-
-### 17.2 Prefixes, versions, code custody
-
-- **Identity is (id, hash).** The id is host-chosen and required; the hash is SHA-256/128 over the whole bundle. The
-  hash is the version.
-- **Prepare is lazy and goes through the supervisor**, which keeps no copy
-  of the bundle: `prepare` registers id, key, hash and the holder; the
-  first call places, spawning a child if the key has none with room.
-- **The pool never owns code.** When it needs a bundle (after a reap, a
-  restart, or later to start a target for another child) it asks its host
-  with `Resupply { id, hash }`: in Node any thread holding the prefix
-  answers from the references it kept to the app's own strings and byte
-  views (no copy); in the service its bundle store answers. A bundle is a
-  map of module name to string or bytes (wasm as bytes; a
-  `SharedArrayBuffer` shares it across threads). A prefix is lost only
-  when no holder is attached. (Cloudflare's Worker Loader and Rivet keep
-  code with the caller too.)
-- **Holders per version.** Every thread that prepared a version holds it;
-  its `dispose()` or control EOF releases the hold; at zero holders the
-  version is revoked (no new calls) and torn down once idle. At most two
-  live versions per id. Holders pin the bundle, never warm instances.
-- **Redeploy = a new version beside the old**, per-holder switch: a thread
-  moves when it re-prepares; the old version drains and goes when
-  unheld. `ERR_PREFIX_ID_TAKEN` only for the same thread re-preparing new
-  code while still holding the old one. Routing between versions is the
-  layer above the pool: the app in Node, a deploy API (versions,
-  percentages, rollback) in the service. The pool offers register,
-  list, place (id, hash), `revoke(id, hash)`, events, and per-version
-  rows in `stats()`.
-- **One field, `key`.** The placement key is the isolation boundary (same
-  key may share a child, different keys never do). No separate
-  attribution label: keys and ids appear verbatim in events and stats,
-  the app groups by its own convention, and a host-callable
-  `quarantine(ids)` applies the app's own rule. The runtime acts only on
-  the unit it isolates.
-- **The heap cap is set at `prepare`**, not per call. Calls carry cpu,
-  wall and bridge limits; one-off runs keep their own cap.
-
-### 17.3 Memory, threads, failure
-
-- **Grant is a ceiling.** Every tick the supervisor tells each child
-  "hold at most this many bytes and instances"; the child checks its own
-  committed total on every isolate creation. Never a refilled allowance,
-  never lowered below the committed total; a refused run waits one tick
-  for the next ceiling before it fails. No call waits on the supervisor.
-- **A pinned prefix is bounded by memory only** (as today); the
-  instance ceiling applies to new placements and one-offs, and reaches
-  pinned prefixes only when the decider sees the thread quota near. The
-  quota is a pool option set by the deployment, because the number a
-  container reports may not be the one enforced; `pids.max` is the
-  fallback when nothing is configured, and stats show both. On common pod
-  sizes memory binds long before threads.
-- **Committed is an estimate.** The sum of heap caps is the admission
-  number; byte buffers, code and process bookkeeping sit outside it. The
-  container-wide usage against the container limit is the truth the
-  decider acts on: it keeps reading each child's real memory, judges freed
-  room from real numbers (never heap-in-use), and re-reads the container
-  limit every tick, since a pod can be resized in place. All of it is
-  best effort below that one hard line.
-- **Crashes.** Every run on a dead child fails with
-  `ERR_CHILD_CRASHED { culprit: true | false | 'unknown' }`; nothing is
-  replayed (a connection cut before the handshake answer is not a crash
-  and is re-asked once). Only the culprit's record moves; victims are
-  untouched. First attributed crash quarantines the prefix in the key's
-  quarantine child; release after k clean runs, k doubling; refused after
-  m. Most heap blow-ups never get here. Built today, in core (§4.1): the
-  near-heap-limit callback ends the one run with a memory error and raises
-  the limit once, to at least twice the hard line, so the allocation in
-  flight completes (a large string flatten needs a block the size of the
-  heap; with less room V8 aborts the child and every run in it), and an
-  end-of-turn check fails a run that leaves objects plus buffers over its line.
-  The overshoot is not small: up to the raise (one more hard line or so;
-  past it the child aborts), or a young large object of up to about 1 GB
-  (not measured) at any cap, held until its turn ends. Not built yet, part
-  of this pool: the admission margin reserves the largest cap in flight,
-  which covers the raise but not the young large object.
-- **In a pod, a kernel OOM kill takes everything.** Kubernetes on cgroup
-  v2 kills the whole container when its limit is hit, and only a node-wide
-  kubelet setting changes that. The children's "kill me first" marking
-  protects nothing there. "A guest OOM never takes the pool manager" holds
-  for V8 heap limits; what keeps the kernel out of it is the decider's
-  margin below the container limit.
-- **Records are files, the containerd way.** One directory per child
-  (socket, the crash line written to a file opened at
-  start with one bounded write); one supervisor-owned file (kill notices,
-  incarnation, quarantine counters). Every state file is written to a
-  temporary name and renamed into place, so a crash mid-write never leaves
-  a torn file. One writer per fact; a restarted supervisor treats each
-  file as a hint, checks the child's socket, kills what it cannot reach
-  (only while pid and start time still match) and then deletes;
-  everything goes with the pool's directory. The crash line is never
-  written onto client sockets. How a child the supervisor spawned died is
-  known from collecting it and pushed in the event; it is not written to
-  disk, so a child death in the same instant as a supervisor restart is
-  booked `'unknown'`.
-- **Backoff never gives up.** A key whose child cannot start waits 250 ms
-  doubling to 30 s, forever if needed, visible per key in logs and stats.
-  Past a configured number of failures in a window the key is marked
-  `failing` in stats and an event fires, cleared by the next success; the
-  slow retry continues underneath.
-- **Errors carry `retryable` and `overloaded`** on the host side, and
-  `retryable`, `overloaded`, `remote` on every error the guest catches
-  from a host call, like a Cloudflare stub error.
-
-### 17.4 Lifecycle
-
-- **Liveness** of the supervisor and children is a once-a-second poll of
-  the Node pid (with process start times); not an inherited pipe, which a
-  worker thread would close on exit. A liveness check also reads the
-  process state, and a zombie counts as dead: the detached supervisor is
-  reparented to process 1, and a container without an init never clears
-  its entry, so "respawn once it is gone" would otherwise never fire.
-- **Supervisor health.** The control connection carries a heartbeat. A
-  thread that sees its own connection die and the supervisor miss the
-  heartbeat sends SIGABRT first (a core from a process without V8 is
-  small and shows where it hung), then SIGKILL a moment later. Children
-  push a short status string with their stats, diagnostics only. There is
-  no "replace me" message: a child that judges itself broken exits, and
-  the supervisor's exit handling takes over, as in workerd.
-- **Supervisor restart** rebuilds from live peers: children report what
-  they hold, threads report the versions they hold on reconnect; the
-  incarnation (allocated in the spawn marker, carried in the child
-  handshake) fences old supervisors out; sequence numbers are
-  (incarnation, n) and never go backwards.
-- **The pool ends when the last thread disposes**, immediately; the Node
-  process ending and SIGTERM also end it. The drain grace is capped by
-  the pod's termination grace, so the kubelet never kills mid-drain; the
-  deployment sets that grace at least as long as the longest call it
-  allows. On an error exit the host writes the last error line to the
-  termination log where one exists. For pod probes: readiness is "the
-  control socket accepts"; liveness must never depend on child health,
-  or a restart empties a warm pool. A host that restarts all its workers
-  at once gets a cold pool afterwards.
-- **Values stay opaque bytes.** The service's Rust wire carries HTTP as
-  typed structs (method, URL, header list, body bytes or a stream id with
-  credit) plus a side table for streams; a pure-Rust reader of V8's
-  format only where the service must look inside a value. Routing never
-  needs V8 (celld, workerd, Node and Rivet all build Request and Response
-  inside the isolate from plain fields).
-
-### 17.5 Later, nothing above closes the door
-
-Child-to-child and container-to-container links at the runtime level (a
-binding declared at prepare, routed by the pool; the guest sees a stub);
-Durable-Object-style objects (one named copy, pinned, own storage);
-and, judged not worth their complexity for now and to be re-evaluated
-with measurements, per-child cgroups, pidfd in place of the pid poll,
-and recycling children after many runs;
-SQLite in the D1 shape (database outside the guest) first; a deployment
-layer in the service; an instant process-exit watch.
-
-### 17.6 Order of work
-
-1a child wire, additive (ids, key, hash, cap; handshake role; flags; no-
-panic log writer; crash file; near-heap-limit path; `ListPrefixes`);
-1b child frames (acked `Drain`, `GoAway`, `DisposeResult`, `Revoke`,
-incarnation fence, per-thread allowance share, `ConsoleChunk`,
-`StatsPush`, error flags); 2a the pool crate and the supervisor with one
-child; 2b the Node client (control connection per thread, lazy prepare,
-cache and re-ask, respawn); then placement by key, the decider, several
-children per key and quarantine, one-off children, second placement
-behind a flag. Each step leaves today's Node package working. The
-detailed record, is in the maintainer's local notes.
-
-### 17.7 Mechanics settled in the design pass
-
-One line each; the reasons and the alternatives that lost are in the
-maintainer's local notes. Each lands with the PR that implements it and
-then moves into the section it belongs to.
-
-
-**Shape.**
-
-- Three processes. Node (N peer threads), one supervisor without V8, children on demand.
-- The supervisor sits beside the children, never between. Calls, bridge frames, streams and console bytes go Node to child directly.
-- Node asks, children answer, the supervisor hints. The child's own answer is the truth about a placement; a pushed event only makes a miss rarer.
-
-**Identity.**
-
-- Child id is the epoch. An id is `<incarnation>.<n>`: each supervisor start takes the next persisted `incarnation`, and `n` counts up within it, so ids are never reused inside one pool directory; the child's directory and socket path are derived from the id.
-- A child verifies what it is asked. `PrefixRun` carries the source hash; `Run` carries the key; the child refuses a mismatch with a miss code. The hash is computed by the Node thread over the whole `Precompile` body (code, filename, binding shape, data blobs), SHA-256 truncated to 128 bits; the child recomputes it over the body it receives, refuses a mismatch, and reports its own value in `ListPrefixes`.
-- Connection ids are `t<threadId>.<n>`. Node-chosen, n never resets in a thread.
-- Prefix ids are always host-chosen (`prepare({ id })` requires one). The supervisor never invents ids.
-
-**Placement.**
-
-- Prepare goes through the supervisor, which keeps no copy. It forwards the bundle to the child when placing and forgets it; when it needs the bundle again it sends `Resupply` to a holder.
-- A pinned prefix never moves because its key scaled. Full only redirects new placements to another child of the key.
-- Second placement only behind the flag, triggered by a refusal. The flag decides what a refusal becomes: a second copy elsewhere, or `ERR_POOL_FULL`.
-- Dispose on a child is acknowledged. `DisposePrefix` answers `disposed` or `busy`; the child disposes only with no instance and no run of that id.
-
-**Cache and misses.**
-
-- One `Place` per call, at most two child attempts. One in flight per id regardless of reason; other calls that miss meanwhile await its answer.
-- A negative answer is remembered for a backoff window, for the re-ask only. 250 ms doubling to 5 s, reset on success, keyed by thread, id, child and reason; a draining, gone, unknown or revoked miss always re-asks. Calls still go to the child and succeed on a warm instance.
-- Admission is per (thread, child). One slot pool per child entry, fed by the per-thread share the child stamps on `Result`; `maxQueuedRuns` bounds the run queue per thread, a separate `maxPendingPlaces` bounds waiting misses; a run keeps its slot through its re-ask.
-- On a `gap` event the thread forgets statuses, not paths. Every `status` and negative window is cleared; the next miss of each prefix may re-ask again.
-
-**Supervisor lifecycle.**
-
-- The supervisor is spawned detached and double-forks. Its stderr is Node's stderr. Ready is `ctl.sock` accepting.
-- A thread respawns only after `sup.pid` is gone. A version mismatch on `Hello` is an error (`ERR_VERSION_MISMATCH`), never a silent close.
-- `seq` is (incarnation, n). A first attach sends no `since` and gets no gap; a respawned supervisor numbers its rebuild events before it sends the first `HelloOk`.
-- Control requests are idempotent and re-sent after a restart; `Resupply` is answered by any holder. `Place` and `PlaceOneOff` wait, bounded by `maxPendingPlaces`; the excess fails with `ERR_POOL_FULL{supervisor}`. `Prepare` and `DisposePrefix` are rare and wait without a bound (abortable by the caller's signal).
-- `dispose()` is a detach; the pool ends when the last thread detaches. Immediately, no timer.
-
-**Children, memory, failure.**
-
-- Drain: close the listener, answer what still arrives, exit at zero runs and zero Node connections. Grace = largest wall cap in flight + margin; a grace kill is booked as `killed`.
-- Crash record first, quarantine move second. `childGone{crashed, record}` is pushed the moment the record exists.
-- No replay after a crash. Every run on the dead child fails with `ERR_CHILD_CRASHED{ culprit: true | false | 'unknown' }`; only a connection cut before the handshake answer is re-asked once.
-- `ListPrefixes` returns id, the child-computed hash, state and cap, never the body (the pool never owns code) and no key (every `Hello` carries it). Broken entries are reported as broken and are never re-registered.
-
-**Decided by the maintainer, 2026-11-13.**
-
-- Every Node thread is a peer. Own control connection, own child connections, own cache. No main-thread role, no `MessagePort`.
-- `Prepare` always answers `Prepared`. Placements may be empty; only `ERR_PREFIX_ID_TAKEN` is thrown; pool refusals land on the first call as results.
-- Holders per (id, hash). Every thread that prepared a version holds it; dispose or a thread's control EOF releases the hold (never a missed heartbeat); the version is revoked and disposed at zero holders; at most two live versions per id.
-- Liveness by pid poll, not an inherited pipe. Supervisor and children run `kill(nodePid, 0)` once a second.
-- Files the containerd way. One directory per child (socket, crash line written to a file opened at start; no pid file, a supervisor gets the pid from the socket's kernel peer credentials); one supervisor-owned file (kill notices, incarnation, quarantine counters); `token`, `incarnation` (taken under `incarnation.lock`), `sup.pid`, `sup.error` at the top. One writer per fact; a restarted supervisor checks each child's socket and deletes what it cannot reach; all gone with the pool's directory.
-- Grant is a ceiling, not an allowance. `Grant{ maxBytes, maxInstances }`; the child checks its committed total on every isolate creation. A ceiling is never lowered below the child's last reported committed total; room freed by a shed moves to another child only after a `StatsPush` shows the drop.
-- The instance ceiling binds new placements and one-offs; pinned prefixes only under thread pressure. Memory binds first on every pod under about 9 GB.
-- Errors carry `retryable` and `overloaded` on the host side and `retryable`, `overloaded`, `remote` on the guest side; stats carry per-key outcome counters.
-- Victim crashes never touch a prefix's clean-run count. Only attributed crashes move k.
-- Rationale fixes. The 120 s idle time is justified by the thread rule, not by Cloudflare's Durable Object eviction, which is per object. Client-side caching follows gRPC and Envoy. The restart backoff is our own: 250 ms doubling to 30 s, a reset after a quiet period, no permanent give-up; a key in backoff shows in logs and stats.
-
-**From comparing with Cloudflare, celld and Rivet.**
-
-- Old supervisor incarnations are fenced. The supervisor's handshake to a child carries the incarnation, allocated under the `.spawn` marker; a child refuses a lower one (`Hello` status 3 `StaleIncarnation`) and closes every older supervisor connection it still has. State files are fsynced before the exec.
-- EOF before the child answered `Authenticate` means "never started". Node re-asks once instead of booking a crash. No run is pipelined before that answer.
-- `Drain` and `Revoke` are acknowledged and immediate. `Drain` answers `drained` or `busy` (the listener closes only if the child is idle at that instant). A new `Revoke id` frame makes a child refuse new runs of a prefix before the map changes, letting in-flight runs finish. A new `GoAway` frame on every open connection at drain makes Node close idle pooled connections.
-- A refused run waits one tick for a new grant before it is refused. The child parks the run under a deadline of one tick (`--tick-ms` in argv); the next `Grant` admits it or the refusal stands. A parked run counts as a run for `Drain` (answer busy) and as not started for `Revoke` (refused at once).
-- The slot allowance is per connection, not per child. The child stamps on each `Result` the share for that connection, so T threads cannot keep T times the allowance in flight.
-- Heartbeats and deadlines. The control connection carries a heartbeat; Node SIGKILLs and respawns a supervisor that misses N. Supervisor respawn has exponential backoff, and a state file that fails to parse is moved aside. Every run has a host-side backstop deadline of wall cap plus margin. Adoption after a restart has a per-child deadline; the supervisor listens on `ctl.sock` first and answers misses for not-yet-adopted children as pending.
-- The decider is sans-IO; sampling runs off the actor thread. Decisions are pure functions over posted samples, replayable in tests; `smaps_rollup` and cgroup reads post results as messages. The decider carries the futility state and in-flight shed accounting that `policy.rs` has today.
-- The negative window backs off per id, doubling, reset on success. Not a fixed tick.
-- A child with another version is killed, not adopted (only while pid and start time still match). Its wire may differ, and a shifted field would certify the wrong code under a prefix's hash. Its prefixes are placed again from their holders via `Resupply`; runs in flight on it fail as `killed`.
-
-**Implementation rules.**
-
-- The child never panics on a log write: every log line goes through `iso4_core::log!`, which drops or cuts short a line stderr cannot take (the fatal line is written without allocating by the server's `crash.rs`). The readiness line goes to a separate pipe.
-- The handshake carries a role. `Authenticate{ version, role: node | supervisor, incarnation? }`; the supervisor role skips the V8 serialization probe and unlocks the supervisor-only frames.
-- Committed total, full, and the park, defined. Committed = the sum of heap caps of live isolates, an uncapped run at the default cap. Full = a new isolate is needed and `instances >= maxInstances`; join semantics (sharing a busy instance) stay. Park = one `--tick-ms`. Before the first `Grant` a child uses `--grant-bytes` and `--grant-instances` from argv; `--admission-line-bytes` goes.
-- The heap cap is set at prepare and not per call. `Precompile` carries it; `PrefixRun` carries the other limits (cpu, wall, bridge) only; one-off `Run` keeps its cap.
-- The version check is the npm package version, baked into the binary by the native build script. It replaces `PROTOCOL_VERSION`: `Authenticate` starts with the version string, `Hello` with the status byte and then the version, and these two fronts never change layout. The child compares and answers `VersionMismatch` with its own version. The binary packages are pinned to the exact version.
-- Frame payloads for the new frames. `Revoke{ id }`: no answer. `GoAway`: empty. `DisposeResult{ disposed | busy{ instances, running } }`. `ConsoleChunk{ runId, lines[{ seq, at, level, stream, text, phase }], dropped }`, keyed by the per-connection run id; `Result` still carries all lines under the same byte cap. `StatsPush{ instances, running, committedBytes, perPrefix[{ id, instances, idleMemory, idleMs, outcomes{} }] }`, at most once per `--tick-ms`. `Hello` (child to any): status, version, child id, kind, key. `ListPrefixesResult`: per prefix id, hash (child-computed), state, cap; no key (on `Hello`), no body.
-- Socket directory files: one line of text each, written before anything that depends on them. `sup.pid` carries pid and start time; a child writes no pid file, a supervisor reads its pid from the socket's kernel peer credentials; `incarnation` and the `.spawn` marker are fsynced before the exec; `sup.pid` is written before `ctl.sock` listens; `token` is written by the mkdir winner. The directory is `<tmp>/iso4-<pid>`, falling back to `/tmp` when it would exceed 56 bytes: the longest child socket path, `<dir>/<incarnation>.<n>/sock` with 20-digit numbers, adds 47 bytes and must fit macOS `sun_path` (104 bytes with the NUL). `<incarnation>.<n>/crash` is written from the fatal path through a preopened fd into a preformatted buffer; the first child PR adds the V8 fatal callback and SIGABRT/SIGTRAP handlers that today only the OOM path has.
-- Error bookkeeping. `ERR_CHILD_DRAINING`, `ERR_PREFIX_UNKNOWN`, `ERR_CHILD_FULL`, `ERR_CHILD_UNREACHABLE` each enter `errors.rs`, `types.ts`, protocol section 7 and DESIGN.md in the PR that adds them. `retryable` and `overloaded` are new fields on the run error payload, set by the child for its codes and by Node for host-detected ones. `ERR_CAPACITY_MEMORY` stays on the wire; Node folds it into `ERR_POOL_FULL{memory}` after the re-ask.
-- PR order: 1a, 1b, 2a, 2b, then placement by key, the decider, quarantine, one-off children, second placement (§17.6). 1a: child, additive, today's Node unchanged (host id, key, hash, cap on `Precompile`; hash on `PrefixRun`; key on `Run`; role on the handshake; child facts on `Hello`; new flags; `ListPrefixes`; `ERR_PREFIX_UNKNOWN`; the non-panicking writer). 1b: child, still additive (`Drain` with answer, `GoAway`, `DisposeResult`, `Revoke`, incarnation fence, crash and kill files with the fatal handlers, per-thread allowance share, `ConsoleChunk`, `StatsPush`). 2a: `iso4-pool` and the supervisor with one child, no Node change (directory files, pid poll, spawn, drain, adoption, incarnation, seq). 2b: Node (control client per thread, attach race, prepare via the supervisor, per-child slot pool, cache and re-ask, `stats()` over control, respawn). Only in 2b does `Precompile` leave the Node leg.
+- **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
+  the top; one directory per child, named by its id, holding the child's
+  `sock` and its `crash` file (the fatal line, `crates/server/src/crash.rs`).
+  A child directory is created owner-only; creating one that already
+  exists fails.
+- **Child ids never repeat within a pool directory.** An id is
+  `<incarnation>.<n>`: `Layout::next_incarnation` takes the next number
+  recorded in the directory, and `Incarnation::next_child` counts `n` up
+  from 1 within it.
+- **No torn files.** The `incarnation` file is written to a temporary
+  file, synced, renamed into place, and the directory synced, so a crash
+  leaves the old contents or the new.
+- **Memory decider, without I/O.** Input: each child's stats (RSS, idle
+  bytes it could evict, its largest per-isolate cap) and one reading of the
+  container's working set against the admission line. The room it hands
+  out is the line minus the working set, minus the largest cap of any
+  child as a margin, minus the full target of every pending shed (held
+  until a stats push shows the whole drop), floored at zero. Output, per tick:
+  - a grant ceiling per child: its RSS plus an equal share of that room;
+  - shed requests, only while the working set is over the line: a child
+    without one in flight is asked to free excess × its RSS ÷ the working
+    set, capped at its idle bytes; a request still unmet after four pushes
+    may be issued again on a later tick that is still over the line,
+    keeping its unfreed part even above current idle bytes;
+  - a spawn freeze when that room is zero.
+- **On the wire,** separately, the child already accepts a `supervisor`
+  handshake role with an `incarnation` fence and answers `ListPrefixes`
+  (`docs/protocol.md` §5.1 and §5.10).
