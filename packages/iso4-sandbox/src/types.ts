@@ -689,11 +689,12 @@ export interface SandboxOptions {
    * runtime watches its own process's resident memory (RSS) against it;
    * the Node host is not measured. At/above the mark it evicts idle warm
    * instances by `memoryBytes × idleTime^1.2` score (highest first) AND stops
-   * pooling new instances — prefix runs without an idle instance execute
+   * pooling new instances — prefix runs without a warm instance execute
    * on cold one-off isolates — until the child's RSS falls back to 80 %
-   * of the mark (hysteresis, so eviction doesn't flap). Reusing an already-warm
-   * instance stays allowed under pressure; it adds no memory. Correctness
-   * never depends on warmth; the only observable cost of eviction is
+   * of the mark (hysteresis, so eviction doesn't flap). Reusing an idle warm
+   * instance is never refused for memory; it adds no memory. A run that
+   * would join a warm instance already serving runs fails with
+   * `ERR_CAPACITY_MEMORY` at/above the mark. Correctness never depends on warmth; the only observable cost of eviction is
    * cold-start latency. There is no instance-count cap — concurrency is
    * bounded by `maxConcurrentRuns`, memory by this mark.
    *
@@ -1895,10 +1896,12 @@ export type RunErrorCode =
      */
   | 'ERR_INSTANCE_RESET'
     /**
-     * The runtime's memory admission refused this run: it needed a NEW
-     * isolate, and the runtime's own memory plus its `memoryMb` would
+     * The runtime's memory admission refused this run. Either it needed a
+     * NEW isolate, and the runtime's own memory plus its `memoryMb` would
      * cross 90% of the container limit minus `hostReserveMb` — or the run is uncapped
-     * (`memoryMb: 0`) while memory is already at the budget. The message
+     * (`memoryMb: 0`) while memory is already at the budget. Or it would
+     * join a warm instance already serving runs while memory is at or
+     * above the budget (`memoryBudgetMb`). The message
      * carries the measured numbers. Nothing ran; retrying after memory
      * frees is safe. Concurrency overload is `ERR_QUEUE_FULL` or
      * `ERR_CAPACITY_CPU`, not this: the capacity limits are separate, and
