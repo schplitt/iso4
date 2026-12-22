@@ -3187,7 +3187,11 @@ mod tests {
             vec![TestValue::Number(2.0)],
             Arc::clone(&link),
             &counter,
-            sandbox::Limits::default(),
+            // B's turns drain the whole flood; its CPU is not under test.
+            sandbox::Limits {
+                cpu_time_ms: 30_000,
+                ..Default::default()
+            },
         );
         let (b_run, b_call) = read_bridge_call(&server);
         assert_eq!(b_run, 22);

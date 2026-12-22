@@ -435,6 +435,14 @@ impl Engine {
         }
     }
 
+    /// The loop threads in a turn now, for a hang check: a turn older than its
+    /// `wall_cap` plus a margin is stuck. Idle threads are not listed.
+    /// For the server crate; not a stable API.
+    #[doc(hidden)]
+    pub fn turn_stamps(&self) -> Vec<sandbox::TurnStamp> {
+        self.loops.get().map_or_else(Vec::new, |l| l.turn_stamps())
+    }
+
     /// The container limit, host reserve and admission line in force.
     pub fn capacity(&self) -> Capacity {
         let limit = container::limit_info();

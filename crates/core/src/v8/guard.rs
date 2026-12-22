@@ -143,6 +143,7 @@ impl InstanceGuard {
         let cpu_ms = (t.cpu_cap_ms > 0).then(|| t.budget.elapsed_ms());
         let now = std::time::Instant::now();
         let next_check = with_poll(next_check_for(&t, now, cpu_ms), now);
+        super::cores::stamp_arm(t.wall_deadline, t.cpu_cap_ms, now);
         let generation;
         {
             let mut guard = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
@@ -158,6 +159,7 @@ impl InstanceGuard {
     }
 
     pub(super) fn clear(&self) {
+        super::cores::stamp_cleared();
         let mut guard = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
         self.shared.executing.store(0, Ordering::Relaxed);
         self.shared.generation.fetch_add(1, Ordering::Relaxed);
