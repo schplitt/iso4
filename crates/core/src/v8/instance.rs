@@ -99,6 +99,7 @@ fn conclude_run(
     close_run_streams(live.rs.0.streams.0);
     close_out_streams(live.rs.0.out_streams.0, "run ended");
     run_table.runs.borrow_mut().remove(&live.rs.token);
+    run_table.call_concluded.set(true);
     // Between turns: nothing may carry an unconsumed terminate into later work.
     isolate.cancel_terminate_execution();
     let (finish, tainted) = finish_reading(isolate, live.rs.finish_memory, tainted);
@@ -681,6 +682,7 @@ impl WarmBody {
             code: &prefix.code,
             filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
             globals: &prefix.globals,
+            code_cache: prefix.code_cache.get().map(|c| &c[..]),
         };
         let created = create_instance_core(
             spec,
@@ -802,6 +804,23 @@ impl Serving {
                 &mut t, live, deadlines, events, prefix, load, received, retired, settled,
                 *idle_from,
             );
+            // After the replies: the cache then holds the code the calls compiled.
+            // Reading the memory can set the reason after `done` was decided.
+            if busy
+                && !done
+                && live.is_empty()
+                && t.run_table.call_concluded.get()
+                && !instance_tainted(t.reason, t.isolate)
+                && prefix.code_cache.get().is_none()
+            {
+                v8::scope!(let scope, &mut *t.isolate);
+                let context = v8::Local::new(scope, t.context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let module = v8::Local::new(scope, t.prefix_module);
+                if let Some(cache) = module.get_unbound_module_script(scope).create_code_cache() {
+                    prefix.code_cache.set(Box::from(&cache[..])).ok();
+                }
+            }
             let next = peek_valid_deadline(live, deadlines).map(|(at, _)| at);
             // Nothing carries into the next turn, which may run elsewhere.
             t.run_table.current_token.set(0);

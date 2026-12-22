@@ -1109,6 +1109,8 @@ pub struct PrefixSpec<'a> {
     /// The full `prepare()`-time global defs — value globals installed before
     /// the prefix evaluates, bridge callables as throwing placeholders.
     pub globals: &'a [HostGlobalDef],
+    /// A V8 code cache made from exactly `code`, consumed at compile.
+    pub code_cache: Option<&'a [u8]>,
 }
 
 /// Build a fresh isolate + context, run the boot fixups, and
@@ -1161,7 +1163,7 @@ pub fn create_instance_core(
         warmup_budget.enter();
         let prefix_module = {
             v8::tc_scope!(let tc, scope);
-            evaluate_prefix_module(tc, prefix.code, prefix.filename, prefix.globals, imports)?
+            evaluate_prefix_module(tc, prefix, imports)?
         };
         warmup_budget.leave();
         Ok((v8::Global::new(scope, context), prefix_module))
@@ -1448,6 +1450,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let err = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .map(|_| ())
@@ -1468,6 +1471,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1494,6 +1498,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1518,6 +1523,7 @@ mod tests {
                    }",
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1540,6 +1546,7 @@ mod tests {
             code: "export const ready = true",
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 128, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1627,6 +1634,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 87, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1645,6 +1653,7 @@ mod tests {
             code: "export const ready = true",
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 64, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1705,6 +1714,7 @@ mod tests {
             code,
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         create_instance_core(
             prefix,
@@ -2036,6 +2046,7 @@ mod tests {
             code,
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let err = create_instance_core(prefix, &imports, 32, crate::v8::OomRunLabel::NONE, None)
             .map(|_| ())
@@ -2889,6 +2900,7 @@ mod tests {
                 code: COUNTER_PREFIX,
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             &[],
             0,
@@ -2939,6 +2951,7 @@ mod tests {
                          return [mk(), denied].join('|') }",
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             &[],
             0,
@@ -3038,6 +3051,7 @@ mod tests {
                        export function hold() { kept.push(new Uint8Array(16 << 20)); return 1 }",
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             &[],
             0,
@@ -3095,6 +3109,7 @@ mod tests {
                        export function boom() { throw new Error('x') }",
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             &[],
             0,
@@ -3137,6 +3152,7 @@ mod tests {
                 code: "for (;;) {}",
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             &[],
             0,

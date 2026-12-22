@@ -537,6 +537,7 @@ impl Engine {
                 globals,
                 declared_globals,
                 declared_imports: imports,
+                code_cache: OnceLock::new(),
             })),
         );
         Ok(())

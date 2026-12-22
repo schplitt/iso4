@@ -379,6 +379,7 @@ mod tests {
             code: "export const ready = true",
             filename: "<prefix>",
             globals: &[],
+            code_cache: None,
         };
         let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -746,6 +747,7 @@ mod tests {
                 code: "export function spin() { for (;;) {} }",
                 filename: "<prefix>",
                 globals: &[],
+                code_cache: None,
             },
             &[],
             0,

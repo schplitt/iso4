@@ -1,7 +1,7 @@
 //! A prepared prefix as the engine stores it, and the checks a prefix run's
 //! rebinds must pass against the shape declared at prepare time.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::types;
 use crate::v8 as sandbox;
@@ -145,6 +145,10 @@ pub struct PrefixData {
     /// Imports declared at precompile time, used as-is by every run; a run's
     /// rebinds may only re-point host function leaves.
     pub declared_imports: Vec<types::ImportBinding>,
+    /// V8 code cache for `code`, set once after an instance's first call.
+    /// Only ever read back for these exact bytes: V8 checks a cache's source
+    /// by length alone.
+    pub code_cache: OnceLock<Box<[u8]>>,
 }
 
 /// One stored prefix: runnable, or broken by a deterministic cold-start
