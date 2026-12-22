@@ -171,7 +171,7 @@ analytics use case is served by a separate package, not a backend swap.
    a separate package (`@iso4/fetch`) so the core stays minimal.
 6. **Host-supplied module resolver** with two flavors:
    - **Source modules**: the host provides JS source for a specifier; V8
-     compiles it once, runs it in-isolate. Cached via V8 code cache.
+     compiles it for each fresh context that imports it and runs it in-isolate.
    - **Host-implemented modules**: the host provides an object of functions;
      calls from the sandbox cross a bridge to the host and return data.
 7. **Result extraction via ESM `export`**. User code is always wrapped so
@@ -180,9 +180,9 @@ analytics use case is served by a separate package, not a backend swap.
    (no functions, no methods — see §5.1).
 8. **Captured stdout/stderr** via a runtime-owned `console`.
 9. **Stored prefix code**: `prepare()` stores the prefix once, without
-   evaluating it (§16.4);
-   each run re-evaluates the cached source (sub-ms for typical prefixes;
-   grows with prefix size). Per-prefix runtime snapshots were removed — see
+   evaluating it (§16.4); a cold start evaluates it (sub-ms for typical
+   prefixes; grows with prefix size) and a warm instance reuses that
+   evaluation (§13.2.1). Per-prefix runtime snapshots were removed — see
    §11.6; isolates boot from one build-time snapshot instead (§11.7).
 10. **Composable monorepo structure**: the runtime is one package (`iso4`);
     fetch hardening (`@iso4/fetch`), stdlib stubs (`@iso4/fs`,
@@ -308,7 +308,8 @@ Every call to `runtime.run(opts)`:
 4. Rust compiles `opts.code` as a `v8::Module` (always ESM) using a module
    resolver that:
    - Looks up each `import` specifier in the host's `imports` map.
-   - For source modules: compiles and caches the `v8::Module`.
+   - For source modules: compiles a `v8::Module` and reuses it for repeated
+     imports within that module graph.
    - For host-implemented modules: builds a synthetic module whose
      exports are stubs that bridge to the host.
 5. Rust evaluates the module. Top-level `await` works. (In a prefix it works
@@ -1912,7 +1913,7 @@ warm instances, §13.2.1; the phase order is unchanged.)
 | 3 ✅   | CPU budget enter/leave bracketing (async time exclusion)                                                                                  | Tight loops killed quickly; `await fetch` doesn't burn budget              |
 | 4 ✅   | Generic host-bridge dispatch for globals (string / function / shimmed); `fetch` is just one allowed name on this path                     | Hosts can expose any allowlisted global; `fetch` works as a regular global |
 | 5 ✅   | `@iso4/fetch` package: `createSafeFetch` with allowlist, DNS pin, private-IP blocking, no-auto-redirect                                   | Hardened default users can opt into in two lines                           |
-| 6 ✅   | Imports: source modules (Flavor B); host-supplied ESM strings compiled per-isolate. No separate code-cache LRU — the stored prefix is the cache.   | `import { add } from "lib:math"` works when the host declares the source     |
+| 6 ✅   | Imports: source modules (Flavor B); host-supplied ESM strings compiled per fresh context; only the prefix module has a code cache (§11.2).   | `import { add } from "lib:math"` works when the host declares the source     |
 | 7 ✅   | Imports: host modules — host provides a JS object; the shape crosses the wire as plain data and the Rust runtime builds the module natively (data leaves via the value codec, function leaves as trampolines dispatching `BridgeCall { targetKind: 1 }` with runtime-resolved names). Nested mixed objects supported via recursive walker. See §4.3. | `import { search } from "host:tools"` works for nested mixed data/function shapes (up to 64 levels); bridge records report `host:tools.search` with no client-side name resolution |
 | 8 ✅   | Custom `ArrayBuffer` allocator, near-heap-limit graceful kill, hard wall-clock guard separate from CPU budget                             | Memory and time limits are tight under adversarial input                   |
 | 9 ✅   | Resident warm instances per prefix — registry, taint-and-evict, memory budget, eviction scoring (shipped as always-on, not behind an option — §13.2.1) | Sub-ms warm calls for high-throughput workloads                            |
@@ -2033,13 +2034,14 @@ To be resolved as we build, not blocking the start:
   do not join an instance already over its soft line when another may open.
 
 - **Prefix store LRU cap.** Still open, still unimplemented: prepared
-  prefixes (source + declared shape) live in the Rust process's memory,
-  typically a few KB each, in an unbounded map that only `prefix.dispose()`
-  removes from. A cap (sketched as 100 prefixes, LRU evicted, configurable
-  via `SandboxOptions.maxPrecompiledPrefixes`) would make evicted handles
+  prefixes (source, declared shape, and optional V8 code cache) live in
+  the Rust process's memory. The code cache counts toward child RSS and
+  stays with the stored prefix until disposal. A cap (sketched as 100
+  prefixes, LRU evicted, configurable via
+  `SandboxOptions.maxPrecompiledPrefixes`) would make evicted handles
   throw `ERR_PREFIX_DISPOSED` and force the host to re-prepare. Note that
   the *instances* of a prefix are already bounded by the memory mark
-  (§13.2.1) — this question is only about the stored source.
+  (§13.2.1) — this question is about bounding the stored entries.
 
 - **Mandate `createSafeFetch` or recommend it?** The core `iso4` package's
   `fetch` field accepts any `FetchHandler`. The library does mechanical
@@ -2113,10 +2115,11 @@ evaluate costs 20 ms on every cold start. Heavy prefixes are the reason for
 the resident-isolate model (§13.2.1), which pays that cost once per
 instance instead of once per run.
 
-**Code cache.** After an instance's first call, V8's code cache for the
-prefix module (the bytecode of everything compiled so far, handlers
-included) is kept on the stored prefix. Later cold starts of that prefix
-compile from it instead of from source. It lives and dies with the stored
+**Code cache.** An untainted instance can write the cache after a call has
+concluded and no run is live on that instance. The stored prefix keeps the
+first cache written for its prefix module, which includes the handlers
+V8 has compiled so far. Later cold starts of that prefix pass it back to
+V8 for compilation. It lives and dies with the stored
 entry, is never shared between prefixes, and never leaves the child: V8
 checks a cache against its source by length only, so a cache is only ever
 fed back with the exact bytes it was made from. A rejected cache falls back
@@ -3751,11 +3754,10 @@ behavior.
 
 Child-to-child and container-to-container links at the runtime level (a
 binding declared at prepare, routed by the pool; the guest sees a stub);
-Durable-Object-style objects (one named copy, pinned, own storage); a V8
-code cache per bundle hash inside a child (small gain today, look at
-workerd first); and, judged not worth their complexity for now and to be
-re-evaluated with measurements, per-child cgroups, pidfd in place of the
-pid poll, and recycling children after many runs;
+Durable-Object-style objects (one named copy, pinned, own storage);
+and, judged not worth their complexity for now and to be re-evaluated
+with measurements, per-child cgroups, pidfd in place of the pid poll,
+and recycling children after many runs;
 SQLite in the D1 shape (database outside the guest) first; a deployment
 layer in the service; an instant process-exit watch.
 

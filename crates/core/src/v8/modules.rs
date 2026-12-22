@@ -357,7 +357,7 @@ pub(super) struct ResolverContext {
     /// module shape as data, from which `build_host_module` constructs the
     /// module natively.
     pub(super) bindings: Vec<ImportBinding>,
-    /// Per-isolate module cache so transitive imports resolve to the same
+    /// Per-graph module cache so transitive imports resolve to the same
     /// `v8::Module` instance and import diamonds collapse correctly.
     pub(super) module_cache: HashMap<String, v8::Global<v8::Module>>,
     /// Values arrays staged for host modules, keyed by module identity. The

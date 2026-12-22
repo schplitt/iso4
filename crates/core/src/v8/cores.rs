@@ -103,10 +103,7 @@ impl Ticket {
     pub fn warm(self, body: impl FnOnce(WarmEvents) -> WarmBody) -> RunEventSender {
         let loops = Arc::clone(self.loops.as_ref().expect("an unsubmitted ticket"));
         let (tx, rx) = crossbeam_channel::unbounded();
-        let events = WarmEvents {
-            rx,
-            head: RefCell::new(VecDeque::new()),
-        };
+        let events = WarmEvents::new(rx);
         let unit = Arc::new(WarmUnit {
             id: crate::v8::alloc_run_token(),
             state: AtomicU8::new(IDLE),
@@ -758,6 +755,13 @@ pub struct WarmEvents {
 }
 
 impl WarmEvents {
+    pub(super) fn new(rx: crossbeam_channel::Receiver<RoutedEvent>) -> Self {
+        Self {
+            rx,
+            head: RefCell::new(VecDeque::new()),
+        }
+    }
+
     /// No message was taken out early.
     #[cfg(test)]
     pub(super) fn head_is_empty(&self) -> bool {

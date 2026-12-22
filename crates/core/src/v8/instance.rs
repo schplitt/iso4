@@ -1292,3 +1292,120 @@ fn note_turn_owner(t: &mut Turn<'_>, job: &CallJob) {
     *t.last_culprit_run_id = run_id;
     t.oom.set_run(OomRun::Run(run_id));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::NoopObserver;
+    use crate::testval::{self, TestValue};
+    use crate::v8::Limits;
+
+    #[test]
+    fn code_cache_waits_for_a_concluded_call_and_no_live_runs() {
+        crate::v8::init_platform();
+        let prefix = PrefixData {
+            id: 0,
+            code: "export async function slow() {
+                       await new Promise(resolve => setTimeout(resolve, 60000));
+                   }
+                   export function fast() { return 1 }"
+                .to_string(),
+            filename: None,
+            hash: [0; 16],
+            heap: Default::default(),
+            globals: Vec::new(),
+            declared_globals: Vec::new(),
+            declared_imports: Vec::new(),
+            code_cache: OnceLock::new(),
+        };
+        let core = create_instance_core(
+            PrefixSpec {
+                code: &prefix.code,
+                filename: "<prefix>",
+                globals: &[],
+                code_cache: None,
+            },
+            &[],
+            0,
+            OomRunLabel {
+                prefix_id: Some(prefix.id),
+                run: OomRun::None,
+            },
+            None,
+        )
+        .expect("evaluate prefix")
+        .into_shared()
+        .expect("share the isolate");
+        let now = std::time::Instant::now();
+        let mut serving = Serving {
+            live: Vec::new(),
+            deadlines: DeadlineHeap::new(),
+            retired: false,
+            settled: false,
+            idle_from: now,
+            window_start: now,
+            busy_nanos: 0,
+            core,
+        };
+        let (_sender, receiver) = crossbeam_channel::unbounded();
+        let events = WarmEvents::new(receiver);
+        let load = InstanceLoad::new();
+        let mut turn = |event| serving.turn(Ok(event), &events, &prefix, &load);
+        let late = || RunEvent::Host(Inbound::ConnectionLost { detail: None });
+
+        // A busy turn with no live or concluded call exercises call_concluded.
+        let _ = turn(RoutedEvent::new(0, late()));
+        assert!(prefix.code_cache.get().is_none());
+
+        let (done_tx, done_rx) = crossbeam_channel::unbounded();
+        let job = |export_path: &str| {
+            let tx = done_tx.clone();
+            let token = alloc_run_token();
+            RoutedEvent::new(
+                token,
+                RunEvent::Job(Box::new(CallJob {
+                    token,
+                    limits: Limits {
+                        wall_time_ms: 120_000,
+                        ..Limits::default()
+                    },
+                    globals: Vec::new(),
+                    io: RunIo::None,
+                    observer: Arc::new(NoopObserver),
+                    call_id_counter: Arc::default(),
+                    call: types::CallSpec {
+                        export_path: export_path.to_string(),
+                        args_blob: testval::to_blob(&TestValue::Array(Vec::new())),
+                    },
+                    epilogue: None,
+                    release: Some(Box::new(move |outcome| {
+                        tx.send(outcome).ok();
+                    })),
+                    ctl_slot: None,
+                })),
+            )
+        };
+
+        let _ = turn(job("slow"));
+        let Step::Park(Some(due)) = turn(job("fast")) else {
+            panic!("the slow call should still be waiting for its timer");
+        };
+        let fast = done_rx.try_recv().expect("fast call concluded");
+        let fast = fast.result.expect("fast call succeeded");
+        assert_eq!(testval::from_blob(&fast.exports), TestValue::Number(1.0));
+        assert!(prefix.code_cache.get().is_none());
+
+        // The arrival stamp makes the timer due without a real-time wait.
+        let _ = turn(RoutedEvent {
+            token: 0,
+            event: late(),
+            at: due,
+        });
+        assert!(done_rx
+            .try_recv()
+            .expect("slow call concluded")
+            .result
+            .is_ok());
+        assert!(prefix.code_cache.get().is_some());
+    }
+}
