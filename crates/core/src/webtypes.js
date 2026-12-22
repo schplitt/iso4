@@ -9,7 +9,7 @@
 // keep them in sync with `webcodec.rs`.
 //
 // Deliberate deviations from spec, all documented in DESIGN.md:
-//   - no `.body` getter (that is a ReadableStream; streams cannot cross)
+//   - `.body` is a minimal reader-shaped stream, not a WHATWG ReadableStream
 //   - no Blob / FormData body variants
 //
 // URL parsing is native: `urlParse`/`urlSet` are callbacks backed by the ada
@@ -720,7 +720,7 @@
   // -- Streamed bodies --------------------------------------------------------
   //
   // A host body too large for the buffered path arrives as a stream handle;
-  // this minimal reader surface is what `.body` exposes on such instances.
+  // this minimal reader surface is what `.body` exposes, for buffered bodies too.
   // Chunks are pulled from the runtime on demand (`streamRead` resolves with
   // a Uint8Array, null at EOF, and rejects on a source failure); consuming a
   // chunk replenishes the host's flow-control credit. Not a full WHATWG
@@ -765,8 +765,12 @@
         throw new TypeError('This stream is already locked to a reader')
       def(this, '_locked', true)
       const self = this
-      return {
+      // A released reader no longer owns the stream: it can neither read nor
+      // unlock a later reader.
+      const reader = {
         read: async () => {
+          if (self._reader !== reader)
+            throw new TypeError('This reader has been released')
           if (self._done)
             return { done: true, value: undefined }
           const chunk = await self._pull()
@@ -777,13 +781,20 @@
           return { done: false, value: chunk }
         },
         cancel: async (reason) => {
+          if (self._reader !== reader)
+            throw new TypeError('This reader has been released')
           def(self, '_done', true)
           self._cancelSource(reason === undefined ? '' : String(reason))
         },
         releaseLock: () => {
+          if (self._reader !== reader)
+            return
+          def(self, '_reader', null)
           def(self, '_locked', false)
         },
       }
+      def(this, '_reader', reader)
+      return reader
     }
 
     cancel(reason) {
@@ -794,13 +805,46 @@
       return Promise.resolve()
     }
 
-    async * [Symbol.asyncIterator]() {
+    // Locks at creation, like a WHATWG stream's iterator; leaving early
+    // (break, return) cancels the source. Calls run one at a time, in order.
+    [Symbol.asyncIterator]() {
       const reader = this.getReader()
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done)
-          return
-        yield value
+      let finished = false
+      let queue = Promise.resolve()
+      const inOrder = (op) => {
+        const result = queue.then(op)
+        queue = result.catch(() => {})
+        return result
+      }
+      return {
+        next: () => inOrder(async () => {
+          if (finished)
+            return { done: true, value: undefined }
+          let step
+          try {
+            step = await reader.read()
+          } catch (e) {
+            finished = true
+            reader.releaseLock()
+            throw e
+          }
+          if (step.done) {
+            finished = true
+            reader.releaseLock()
+          }
+          return step
+        }),
+        return: (value) => inOrder(async () => {
+          if (!finished) {
+            finished = true
+            await reader.cancel()
+            reader.releaseLock()
+          }
+          return { done: true, value }
+        }),
+        [Symbol.asyncIterator]() {
+          return this
+        },
       }
     }
   }
@@ -864,13 +908,18 @@
   }
 
   // Drain a streamed body completely into one Uint8Array (the body helpers'
-  // path for streamed instances).
+  // path for streamed instances). The stream stays locked, as after a fetch
+  // body helper.
   async function drainStream(stream) {
+    const reader = stream.getReader()
     const chunks = []
     let total = 0
-    for await (const chunk of stream) {
-      chunks.push(chunk)
-      total += chunk.byteLength
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done)
+        break
+      chunks.push(value)
+      total += value.byteLength
     }
     const out = new Uint8Array(total)
     let offset = 0
@@ -881,14 +930,36 @@
     return out
   }
 
+  // The stream `.body` exposes, if it exists yet.
+  function exposedStream(self) {
+    return self._b instanceof Iso4BodyStream ? self._b : self._bs
+  }
+
+  function bodyLocked(self) {
+    const stream = exposedStream(self)
+    return stream !== undefined && stream._locked
+  }
+
+  function lockStream(stream) {
+    if (stream === undefined)
+      return
+    def(stream, '_locked', true)
+    def(stream, '_disturbed', true)
+  }
+
   function installBody(proto) {
     // A streamed body is drained on first consumption; buffered bodies are
     // returned as-is. Either way the body domain after this is
     // null | string | Uint8Array.
     async function settleBody(self) {
+      if (bodyLocked(self))
+        throw new TypeError('Body is locked to a reader')
       const b = consume(self)
-      if (b instanceof Iso4BodyStream)
+      if (b instanceof Iso4BodyStream) {
+        def(self, '_bs', b)
         return drainStream(b)
+      }
+      lockStream(self._bs)
       return b
     }
     def(proto, 'arrayBuffer', async function arrayBuffer() {
@@ -926,13 +997,41 @@
       enumerable: false,
       configurable: true,
     })
-    // `.body` is a stream only for instances that arrived with a streamed
-    // host body; buffered bodies keep the historical shape (absent-as-null
-    // would claim emptiness, so it stays null only when there is nothing to
-    // stream - use text()/bytes()/arrayBuffer() for those).
+    // A buffered body stays buffered (so it can still cross the boundary)
+    // and is served through a stream made on first access; reading the
+    // stream consumes the body.
     Object.defineProperty(proto, 'body', {
       get() {
-        return this._b instanceof Iso4BodyStream ? this._b : null
+        if (this._b instanceof Iso4BodyStream)
+          return this._b
+        if (this._bs !== undefined)
+          return this._bs
+        if (this._b === null && this._hb !== true)
+          return null
+        const self = this
+        let sent = false
+        def(this, '_bs', new Iso4BodyStream({
+          pull: async () => {
+            if (sent)
+              return null
+            sent = true
+            const b = consume(self)
+            const bytes = typeof b === 'string' ? utf8Encode(b) : b
+            return bytes.byteLength === 0 ? null : bytes
+          },
+          cancel: () => {
+            sent = true
+            if (!self._used)
+              consume(self)
+          },
+        }))
+        // A body already consumed reports a locked, finished stream.
+        if (this._hb === true) {
+          def(this._bs, '_locked', true)
+          def(this._bs, '_disturbed', true)
+          def(this._bs, '_done', true)
+        }
+        return this._bs
       },
       enumerable: false,
       configurable: true,
@@ -955,6 +1054,9 @@
     // resurrected by serializing the instance out (the codec reads `_b`).
     const body = self._b
     def(self, '_b', null)
+    // Remembers that a body existed, for `.body` and `new Request(self)`.
+    if (body !== null)
+      def(self, '_hb', true)
     return body
   }
 
@@ -971,7 +1073,11 @@
       let headersInit
       let body = null
 
+      const replaced = init.body !== undefined && init.body !== null
       if (input instanceof Request) {
+        const unusable = input._hb === true || bodyLocked(input)
+        if (!replaced && unusable)
+          throw new TypeError('Cannot construct a Request with a Request object that has already been used')
         url = input._u
         method = input._m
         headersInit = input._h
@@ -1000,12 +1106,26 @@
 
       const headers = new Headers(init.headers !== undefined ? init.headers : headersInit)
 
-      if (init.body !== undefined && init.body !== null) {
+      if (replaced) {
         if (FORBIDDEN_BODY_METHODS.has(method))
           throw new TypeError(`Request with ${method} method cannot have a body`)
         body = bodyInit(init.body, headers)
       } else if (body !== null && FORBIDDEN_BODY_METHODS.has(method)) {
         body = null
+      } else if (body !== null) {
+        // The body moves to the new Request, as in the fetch spec.
+        consume(input)
+        if (body instanceof Iso4BodyStream) {
+          // The new Request reads through a proxy; the source keeps its
+          // stream, locked.
+          const source = body
+          body = new Iso4BodyStream({
+            pull: () => source._pull(),
+            cancel: (reason) => source._cancelSource(reason),
+          })
+          def(input, '_bs', source)
+        }
+        lockStream(input._bs)
       }
 
       def(this, '_u', url)
@@ -1035,12 +1155,20 @@
     clone() {
       if (this._used)
         throw new TypeError('Body has already been consumed')
+      if (bodyLocked(this))
+        throw new TypeError('Body is locked to a reader')
       const copy = new Request(this._u, { method: this._m, headers: this._h })
       if (this._b instanceof Iso4BodyStream) {
+        // A saved `.body` is the pre-tee stream; it stays locked.
         const [mine, theirs] = teeBodyStream(this._b)
+        lockStream(this._b)
         def(this, '_b', mine)
         def(copy, '_b', theirs)
       } else {
+        if (this._bs !== undefined) {
+          lockStream(this._bs)
+          def(this, '_bs', undefined)
+        }
         def(copy, '_b', cloneBody(this._b))
       }
       def(copy, '_x', this._x)
@@ -1113,6 +1241,8 @@
     clone() {
       if (this._used)
         throw new TypeError('Body has already been consumed')
+      if (bodyLocked(this))
+        throw new TypeError('Body is locked to a reader')
       const copy = new Response(null, {
         status: this._s === 0 ? 200 : this._s,
         statusText: this._t,
@@ -1120,10 +1250,16 @@
       })
       def(copy, '_s', this._s)
       if (this._b instanceof Iso4BodyStream) {
+        // A saved `.body` is the pre-tee stream; it stays locked.
         const [mine, theirs] = teeBodyStream(this._b)
+        lockStream(this._b)
         def(this, '_b', mine)
         def(copy, '_b', theirs)
       } else {
+        if (this._bs !== undefined) {
+          lockStream(this._bs)
+          def(this, '_bs', undefined)
+        }
         def(copy, '_b', cloneBody(this._b))
       }
       return copy

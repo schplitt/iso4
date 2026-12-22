@@ -5178,7 +5178,7 @@ describe('streaming bodies', () => {
     expect(out.chunks).toBeGreaterThan(1)
   })
 
-  test('a small body keeps the buffered path (no stream, body getter is null)', async () => {
+  test('a small body keeps the buffered path and still exposes a body stream', async () => {
     const result = await runtime.run({
       code: `
         const res = await give()
@@ -5190,7 +5190,76 @@ describe('streaming bodies', () => {
     expect(result.ok).toBe(true)
     if (!result.ok)
       return
-    expect(result.exports.default).toEqual({ hasStream: false, text: 'small enough' })
+    expect(result.exports.default).toEqual({ hasStream: true, text: 'small enough' })
+  })
+
+  test('moving a streamed Request locks the source stream and rejects a locked one', async () => {
+    const size = 512 * 1024
+    const result = await runtime.run({
+      code: `
+        const err = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }
+        const a = await give()
+        const saved = a.body
+        const b = new Request(a)
+        const moved = [a.body === saved, saved.locked, a.bodyUsed, b.body === saved, (await b.text()).length]
+        const locked = await give()
+        locked.body.getReader()
+        const rejected = [err(() => locked.clone()), err(() => new Request(locked)),
+          await locked.text().then(() => 'ok', e => e.name), locked.bodyUsed]
+        export default [...moved, ...rejected].join('|')
+      `,
+      globals: { give: async () => new Request('https://x.test/', { method: 'POST', body: 'x'.repeat(size) }) },
+      limits: { maxBridgeCalls: 3 },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok)
+      return
+    expect(result.exports.default).toBe(`true|true|true|false|${size}|TypeError|TypeError|TypeError|false`)
+  })
+
+  test('body iterator calls on a streamed body run in order', async () => {
+    const size = 512 * 1024
+    const result = await runtime.run({
+      code: `
+        const first = await give()
+        const it = first.body[Symbol.asyncIterator]()
+        const read = it.next()
+        const exit = it.return()
+        const got = await read
+        await exit
+        const second = await give()
+        const it2 = second.body[Symbol.asyncIterator]()
+        const [a, b] = await Promise.all([it2.next(), it2.next()])
+        await it2.return()
+        export default [got.done, got.value.byteLength > 0, first.body.locked,
+          a.done, b.done, a.value.byteLength > 0, b.value.byteLength > 0].join('|')
+      `,
+      globals: { give: async () => new Request('https://x.test/', { method: 'POST', body: 'x'.repeat(size) }) },
+      limits: { maxBridgeCalls: 3 },
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok)
+      return
+    expect(result.exports.default).toBe('false|true|false|false|false|true|true')
+  })
+
+  test('a Request built in the sandbox with a body has a non-null body', async () => {
+    const result = await runtime.run({
+      code: `
+        const request = new Request('https://x.test/a', { method: 'PUT', body: '{"a":1}' })
+        const bytesRequest = new Request('https://x.test/a', { method: 'POST', body: new TextEncoder().encode('bytes') })
+        export default {
+          bodyIsNull: request.body === null,
+          text: await request.text(),
+          bytesBodyIsNull: bytesRequest.body === null,
+          bytes: new TextDecoder().decode(new Uint8Array(await bytesRequest.arrayBuffer())),
+        }
+      `,
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok)
+      return
+    expect(result.exports.default).toEqual({ bodyIsNull: false, text: '{"a":1}', bytesBodyIsNull: false, bytes: 'bytes' })
   })
 
   test('cancelling releases the host source', async () => {
