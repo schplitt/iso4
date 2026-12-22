@@ -414,18 +414,11 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
   shape: independent runs against a prepared prefix (`prefix.call()`,
   plus one-off `sandbox.run()`). Warm instances make those
   runs cheap but are a transparent cache, not a second model — no session
-  handle, no host-visible lifecycle. The persistent-session
-  / per-row-analytics use case is its own product (`@iso4/analytics` or
-  similar, name TBD), not a `SandboxOptions.backend` flag. They will
-  share wire-frame types, the `Imports<…>` declaration shape, and the
-  `ValueSerializer`-based "only data crosses" rule, but the runtime API,
-  transport, lifecycle, and memory model differ. Do not retrofit a
-  session API or an in-process backend onto `@iso4/sandbox`. See
-  DESIGN.md §9.1 and §13.
+  handle, no host-visible lifecycle. Do not add a session API or an
+  in-process backend to `@iso4/sandbox`. See DESIGN.md §9.1 and §13.1.
 - **Two-process is the only backend.** The Rust subprocess provides
   crash isolation critical for untrusted code. There is no
   `SandboxOptions.backend` flag and no plan to add one in this package.
-  In-process embedding is the analytics product's concern.
 - **V8 `ValueSerializer` is irreplaceable for JS values.** Cap'n Proto,
   MessagePack, and similar cannot replace it for bridge/export payloads
   because they don't know V8's type system. They can only wrap V8 bytes as
@@ -525,9 +518,7 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
 - Do not use `num-bigint` (or any other arbitrary-precision crate) for BigInt
   handling. V8's serialization format carries BigInts natively in both
   directions, so no base conversion — and no crate — is needed anywhere.
-- Do not add an in-process (NAPI) backend to `@iso4/sandbox`. It belongs
-  to the future analytics product (DESIGN.md §9.1), not as a
-  `SandboxOptions.backend` flag. rusty_v8 cannot be used in-process with
-  Node and would need a separate C++ embedding. That conversation
-  happens in the analytics product's design pass, after Phases 1–13 of
-  this product ship.
+- Do not add an in-process (NAPI) backend to `@iso4/sandbox`, as a
+  `SandboxOptions.backend` flag or otherwise (DESIGN.md §9.1). rusty_v8
+  cannot be used in-process with Node and would need a separate C++
+  embedding.
