@@ -153,15 +153,15 @@ With the OS sandbox on (Linux), time zone data is read only from
 
 ## Encoding and URLs
 
-| API                                       |     | Notes                                                                        |
-| ----------------------------------------- | --- | ---------------------------------------------------------------------------- |
-| `TextEncoder`                             | ✅  | `encode`, `encodeInto`, `encoding`                                           |
-| `TextDecoder`                             | 🟡  | `decode`, `encoding`. No `fatal`, `ignoreBOM`, or `stream` options           |
-| `URL`                                     | ✅  | backed by [ada](https://github.com/ada-url/ada), the parser Node itself uses |
-| `URLSearchParams`                         | ✅  |                                                                              |
-| `TextEncoderStream` / `TextDecoderStream` | ❌  | no stream globals to build on                                                |
-| `atob` / `btoa`                           | ❌  | gap                                                                          |
-| `URLPattern`                              | ❌  |                                                                              |
+| API                                       |     | Notes                                                                                                          |
+| ----------------------------------------- | --- | -------------------------------------------------------------------------------------------------------------- |
+| `TextEncoder`                             | ✅  | `encode`, `encodeInto`, `encoding`                                                                             |
+| `TextDecoder`                             | 🟡  | `decode`, `encoding`. Malformed sequences use WHATWG replacement. No `fatal`, `ignoreBOM`, or `stream` options |
+| `URL`                                     | ✅  | backed by [ada](https://github.com/ada-url/ada), the parser Node itself uses                                   |
+| `URLSearchParams`                         | ✅  |                                                                                                                |
+| `TextEncoderStream` / `TextDecoderStream` | ❌  | no stream globals to build on                                                                                  |
+| `atob` / `btoa`                           | ❌  | gap                                                                                                            |
+| `URLPattern`                              | ❌  |                                                                                                                |
 
 `URL.prototype`, `URLSearchParams.prototype` and `Headers.prototype` carry a
 few underscore-prefixed internal helpers (`_apply`, `_parse`, `_sorted`, …).
