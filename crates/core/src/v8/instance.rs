@@ -553,9 +553,9 @@ impl WarmBody {
         }
     }
 
-    /// Whether the next message is a job; `None` when none waits.
-    pub(super) fn next_is_job(&self) -> Option<bool> {
-        self.events.next_is_job()
+    /// When the next message arrived; `None` when none waits.
+    pub(super) fn next_at(&self) -> Option<std::time::Instant> {
+        self.events.next_at()
     }
 
     /// No message was taken out of the channel early.
@@ -612,11 +612,6 @@ impl WarmBody {
     /// Whether a turn since the last call disposed of an isolate.
     pub(super) fn take_disposal(&mut self) -> bool {
         std::mem::take(&mut self.disposed)
-    }
-
-    /// Runs are in flight: a deadline now is one of theirs.
-    pub(super) fn has_live_runs(&self) -> bool {
-        matches!(&self.stage, Stage::Serving(s) if !s.live.is_empty())
     }
 
     /// The isolate was created and kept: dropping the body disposes it.

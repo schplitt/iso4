@@ -526,6 +526,26 @@ impl OneoffRun {
         !self.held.is_empty() || self.events.as_ref().is_some_and(OneoffReceiver::has_news)
     }
 
+    /// When what its next turn serves arrived: the first waiting event, the
+    /// close, or `deadline` once due; else now.
+    pub(super) fn arrival(&mut self, deadline: Option<std::time::Instant>) -> std::time::Instant {
+        if let Some(events) = &self.events {
+            if self.held.is_empty() {
+                self.held.extend(events.rx.try_recv().ok());
+            }
+        }
+        let now = std::time::Instant::now();
+        [
+            self.held.front().map(|routed| routed.at),
+            self.events.as_ref().and_then(OneoffReceiver::closed_at),
+            deadline.filter(|&d| d <= now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(now)
+    }
+
     /// One turn: the first creates the isolate and starts the run, later
     /// ones deliver one event or deadline.
     pub(super) fn turn(&mut self) -> Step {
