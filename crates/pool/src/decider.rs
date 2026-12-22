@@ -1,5 +1,5 @@
 //! The pod memory decider, sans IO: child stats and a pod reading in, grant
-//! ceilings, shed targets and the spawn freeze out (DESIGN §17.3).
+//! ceilings, shed targets and the spawn freeze out (DESIGN §17).
 
 use std::collections::{BTreeMap, BTreeSet};
 
