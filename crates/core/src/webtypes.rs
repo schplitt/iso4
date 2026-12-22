@@ -465,13 +465,10 @@ fn get<'s>(
     obj.get(scope, key.into())
 }
 
-/// Define an own data property.
+/// Define a non-enumerable own data property, like `def()` in `webtypes.js`.
 ///
-/// **Never `Set`.** Instance construction runs inside V8's
-/// `DisallowJavascriptExecutionScope` (see `make_instance`), and an ordinary
-/// `Set` that reaches a prototype-chain setter would execute JS and abort the
-/// process. `CreateDataProperty` defines the property directly. workerd hit the
-/// same wall and left the same note in `jsg/ser.c++`.
+/// Never `Set`: this runs under `DisallowJavascriptExecutionScope`, and a
+/// prototype setter would run JS and abort the process.
 fn define(
     scope: &mut v8::PinScope,
     obj: v8::Local<v8::Object>,
@@ -479,7 +476,7 @@ fn define(
     value: v8::Local<v8::Value>,
 ) -> Option<()> {
     let key = v8::String::new(scope, name)?;
-    obj.create_data_property(scope, key.into(), value)
+    obj.define_own_property(scope, key.into(), value, v8::PropertyAttribute::DONT_ENUM)
         .map(|_| ())
 }
 

@@ -183,6 +183,7 @@ request and response values cross the bridge.
 
 Host-supplied `Request`/`Response`/`Headers` arrive as real instances at any
 position in a value — nested, in `Map`/`Set` entries, shared or cyclic.
+Their backing properties are non-enumerable, matching guest-created instances.
 
 `Response.body` is `null` for a buffered body. Streamed bodies exist on the
 wire in both directions, but the guest reads them through the runtime's own
