@@ -4,11 +4,11 @@
 //! no clock reads, no RSS reads, no registry access. `warm.rs` gathers the
 //! facts under its lock, calls in, and performs what comes back. That split
 //! keeps the acceptance tests plain unit tests (a hand-written fact slice in,
-//! an assertion on the verdict out) and makes the rules replaceable, which
-//! a future prefix-aware acquire policy will rely on. Pattern reference: denoland/celld
-//! `crates/logic` (`pressure.rs` for the watermark mechanics).
+//! an assertion on the verdict out) and keeps the rules replaceable.
+//! Pattern reference: denoland/celld `crates/logic` (`pressure.rs` for the
+//! watermark mechanics).
 //!
-//! The pressure model is celld's, whole (decided 2026-08-14): ONE mark.
+//! The pressure model is celld's, whole: ONE mark.
 //! The warm budget (`memoryBudgetMb` → `--warm-budget-bytes`, celld's
 //! `CELLD_MAX_RSS_MB` shape, 0 disables) is the ceiling: the child's RSS
 //! at/above it latches shedding — evict idle instances by score AND stop
@@ -21,7 +21,7 @@
 //! score already sends a just-used instance to the back of every pass
 //! (celld sheds in plain LRU order for the same reason).
 //!
-//! Above the budget sits ONE more line (#77): the hard admission line at
+//! Above the budget sits ONE more line: the hard admission line at
 //! 90% of (container limit − host reserve). [`admit_isolate`] refuses to
 //! CREATE an isolate that could cross it; it never gates reuse. Both rules
 //! read this child's own RSS (`rss.rs`).
@@ -229,7 +229,7 @@ const SLOT_CPU_EXPONENT: f64 = 1.2;
 ///
 /// Prefixes fold into one shape by arrival-weighted mean — one number over
 /// a shared machine, so the busiest prefix decides most of it. A mix
-/// therefore lands between what its halves would each ask for (#142).
+/// therefore lands between what its halves would each ask for.
 /// Floored at `cores`.
 /// @param prefixes every prefix with a usable, non-stale sample
 /// @param cores the CPU count
@@ -273,14 +273,14 @@ pub fn target_slots(prefixes: &[SlotFacts], cores: usize) -> usize {
     (slots.round() as u64).clamp(cores.max(1) as u64, u64::from(u32::MAX)) as usize
 }
 
-/// May a NEW isolate be created for this run? (#77 ruling: never create an
-/// isolate whose own cap could carry child RSS over the hard line.)
+/// May a NEW isolate be created for this run? Never one whose own cap could
+/// carry child RSS over the hard line.
 ///
 /// - Capped run: admit iff `usage + cap` stays at or below the hard line.
 /// - Uncapped run (`memoryMb: 0`): the sum is meaningless, so the budget
 ///   mark is the refusal line instead — the riskiest heap is not admitted
-///   once memory is already tight (ruled 2026-09-03). Budget disabled ⇒
-///   the caller opted out of protection ⇒ admit.
+///   once memory is already tight. Budget disabled ⇒ the caller opted out
+///   of protection ⇒ admit.
 ///
 /// Reuse/join is deliberately NOT gated here: an existing isolate adds no
 /// memory.
@@ -653,7 +653,7 @@ mod tests {
     #[test]
     fn a_capped_run_that_could_tip_the_container_is_refused() {
         assert!(!admit(773, 128, 900, 800));
-        // Small runs stay admissible when big ones are not (#77 comment).
+        // Small runs stay admissible when big ones are not.
         assert!(admit(773, 64, 900, 800));
         assert!(!admit(2000, 1, 900, 800), "already over the line");
     }

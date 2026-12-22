@@ -43,9 +43,8 @@
  */
 export interface MemoryLimit {
   /**
-   * The retirement line, in megabytes. Omit for no soft line (a `hard`-only
-   * cap behaves exactly like the pre-#169 `memoryMb`). Must be an integer
-   * ≥ 1 and below `hard`.
+   * The retirement line, in megabytes. Omit for no soft line: only `hard`
+   * applies. Must be an integer ≥ 1 and below `hard`.
    */
   soft?: number
   /**
@@ -757,7 +756,7 @@ export interface SandboxOptions {
 export interface SandboxStats {
   /**
    * Runs executing right now: one-off `run()`s plus prefix runs on warm
-   * instances. Since #77 several prefix runs may share one instance, so
+   * instances. Several prefix runs may share one instance, so
    * this can exceed the busy-instance count.
    */
   activeRuns: number

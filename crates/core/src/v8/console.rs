@@ -573,7 +573,6 @@ mod tests {
     use crate::v8::{execute_with_io, init_platform, Limits, RunError, RunIo};
 
     // ── Console capture ───────────────────────────────────────────────────
-    // Requires the console shim (Phase 3+).
 
     #[test]
     fn console_log_captured_in_stdout() {
@@ -844,7 +843,6 @@ mod tests {
     }
 
     // ── stdout / stderr size limits ───────────────────────────────────────
-    // Requires maxStdoutBytes / maxStderrBytes enforcement (Phase 3+).
 
     #[test]
     fn stdout_exceeding_limit_is_silently_truncated() {

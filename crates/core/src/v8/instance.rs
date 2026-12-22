@@ -848,7 +848,7 @@ impl Serving {
 /// On the taint path — a turn interrupted mid-JS — the turn owner fails with
 /// its classified error and every other in-flight run fails with
 /// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id (E1 rulings 3+4). The instance dies with it.
+/// id. The instance dies with it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the turn's state, borrowed piecewise"
@@ -1230,7 +1230,7 @@ fn dispatch_job(
 
 /// The taint path: every other in-flight run on the instance fails with
 /// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id (E1 ruling 4), and queued jobs that never started are failed loudly.
+/// id, and queued jobs that never started are failed loudly.
 /// The caller returns afterwards; the instance dies with it.
 fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
     let cause = match t.reason.get() {

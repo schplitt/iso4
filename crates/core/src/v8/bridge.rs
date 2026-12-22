@@ -371,7 +371,7 @@ pub(super) fn serialize_call_result(
         .map(|c| c.export_path.as_str())
         .unwrap_or("<call>");
     // The RESULT of a session run is the one leg that may carry stream
-    // bodies (#128): the codec registers them in the run's outbound table.
+    // bodies: the codec registers them in the run's outbound table.
     // Exports and every host→sandbox leg stay stream-free.
     let _mode = ResultStreamMode::enter(rs.epilogue.is_some() && rs.link.is_some());
     blob::serialize_value(scope, value).map_err(|message| {
@@ -2334,7 +2334,7 @@ mod tests {
         );
     }
 
-    // ── Concurrent bridge calls (D11) ───────────────────────────────────────────────────
+    // ── Concurrent bridge calls ─────────────────────────────────────────────
 
     #[test]
     fn promise_all_concurrent_bridge_calls_route_by_call_id() {

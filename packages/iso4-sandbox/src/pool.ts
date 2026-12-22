@@ -33,8 +33,8 @@ import type { RuntimeIpcClient } from './client'
 
 /**
  * How many concurrent runs one connection carries before another is opened.
- * Internal for now — the #127 bench matrix picks the shipped default; 1
- * reproduces the pre-multiplexing one-run-per-connection topology exactly.
+ * Internal for now — the default was picked by benchmark; 1 gives one run
+ * per connection.
  */
 export const RUNS_PER_CONNECTION = 4
 

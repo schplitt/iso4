@@ -3,12 +3,7 @@
  *
  * These tests exercise the full stack: TypeScript host → Rust IPC → V8 →
  * Rust IPC → TypeScript host. They are the source of truth for what the
- * runtime must do when Phase 1+ lands.
- *
- * All tests currently fail with "not yet implemented" because createSandbox()
- * is a stub. That is intentional — this is the TDD contract. Un-stub
- * createRuntime() and each group of tests becomes the acceptance criterion
- * for that phase.
+ * runtime must do.
  *
  * Test organisation:
  * 1. Direct run (no precompile)
@@ -1787,7 +1782,7 @@ describe('resource limits', () => {
     }
   }, 15_000)
 
-  test('a one-off run honors its own memoryMb (#77)', async () => {
+  test('a one-off run honors its own memoryMb', async () => {
     // One-off isolates are fresh, so run() takes a per-run cap again; the
     // prefix-run rejection is pinned in capacity.test.ts.
     const result = await runtime.run({
@@ -2885,7 +2880,7 @@ describe('custom error classes end-to-end', () => {
           attempts += 1
           if (attempts < 3)
             throw new HttpError(503, 'E_UPSTREAM', 'upstream unavailable', true)
-          return { id: 42, name: 'jakob' }
+          return { id: 42, name: 'ada' }
         },
       },
     })
@@ -2893,7 +2888,7 @@ describe('custom error classes end-to-end', () => {
     if (!result.ok)
       return
     expect(attempts).toBe(3)
-    expect(result.exports.default).toEqual({ id: 42, name: 'jakob' })
+    expect(result.exports.default).toEqual({ id: 42, name: 'ada' })
   })
 
   test('host-thrown HttpError uncaught: RunResult error carries name and fields, no stack', async () => {
@@ -3211,7 +3206,7 @@ describe('CPU budget vs wall time', () => {
   test('time waiting on a native sleep does not consume CPU budget', async () => {
     // cpuTimeMs is tight (100ms) but the sleep takes 300ms. The run must
     // succeed because a sleep parks the loop outside the CPU budget —
-    // waiting is not computing. (#79: no bridge involved at all.)
+    // waiting is not computing. (No bridge involved at all.)
     const result = await runtime.run({
       code: `
         await new Promise(r => setTimeout(r, 300))
@@ -3255,7 +3250,7 @@ describe('CPU budget vs wall time', () => {
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 15b. Native timers (#79): setTimeout/clearTimeout as loop deadlines
+// 15b. Native timers: setTimeout/clearTimeout as loop deadlines
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('native timers', () => {
@@ -3498,7 +3493,7 @@ describe('native timers', () => {
       expect(a.value).toBe('early')
 
       // Run B lands while A's grace timer is pending — the instance loop
-      // serves both (slot freed at Result since #127).
+      // serves both (the slot frees at Result).
       const b = await prefix.call({ export: 'b' })
       expect(b.ok).toBe(true)
       if (!b.ok)
@@ -3513,7 +3508,7 @@ describe('native timers', () => {
     }
   })
 
-  // ── Decided CPU/real-time semantics (ruled 2026-09-03, workerd parity) ──
+  // ── CPU/real-time semantics (workerd parity) ────────────────────────────
   //
   // The delay is anchored to the FROZEN clock, which syncs at turn entry
   // (run start, each bridge response) and never during CPU work. Three
@@ -5112,7 +5107,7 @@ describe('streaming bodies', () => {
     await prefix.dispose()
   })
 
-  test('concurrent streamed bodies joined on one warm instance arrive byte-exact (#170)', async () => {
+  test('concurrent streamed bodies joined on one warm instance arrive byte-exact', async () => {
     const size = 2 * 1024 * 1024
     const prefix = await runtime.prepare({
       id: crypto.randomUUID(),
@@ -5441,7 +5436,7 @@ describe('streaming bodies', () => {
   })
 
   test('a Response with a stream body on the EXPORTS leg fails with a clear error', async () => {
-    // Stream bodies are legal only as a session call's result (#128); the
+    // Stream bodies are legal only as a session call's result; the
     // export path keeps the loud codec diagnostic naming the remedy.
     const result = await runtime.run({
       code: `

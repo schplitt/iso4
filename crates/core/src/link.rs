@@ -7,8 +7,7 @@ use std::fmt;
 use crate::types::{BridgeErrorPayload, BridgeTarget, RunCompletion, TerminateMode};
 use crate::v8::GraceReport;
 
-/// Who a message belongs to. Step 1 addresses runs only; long-lived
-/// objects join later without changing the trait.
+/// Who a message belongs to. Only runs are addressable today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Addr {
     /// A run, by the wire id the frontend gave it (0 = no wire identity).

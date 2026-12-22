@@ -5,13 +5,13 @@
 //! (`v8::core_loops`): any loop thread locks it for one turn. Jobs,
 //! token-tagged inbound frames (demux-routed) and the registry's Retire all
 //! arrive on the handle's ONE ordered channel — a run's job always precedes
-//! its frames (#170) — and any number of session runs can be suspended on
+//! its frames — and any number of session runs can be suspended on
 //! one instance at once. Session dispatch never blocks — a job's release
 //! hook gives the instance back and its completion goes out on the run's
 //! link; only the direct API (`InstanceHandle::call`, tests) waits for the
 //! outcome.
 //!
-//! Capacity model (v4, full rationale: DESIGN.md §13.2.1): metered
+//! Capacity model (full rationale: DESIGN.md §13.2.1): metered
 //! by this child's own RSS (`rss.rs`) against lines drawn from the
 //! container limit minus the host reserve. Two lines: the warm budget
 //! latches shedding (evict idle by `memory × idleTime^1.2`, stop pooling
@@ -47,7 +47,7 @@ use crate::v8 as sandbox;
 /// instance is disposed once its in-flight runs drain.
 pub struct InstanceHandle {
     /// The instance's ONE channel: jobs and run-tagged events share it, so
-    /// a run's job always precedes its frames (FIFO, #170). The demux tags
+    /// a run's job always precedes its frames (FIFO). The demux tags
     /// every routed event with the owning run's table token.
     msgs: sandbox::RunEventSender,
     /// When this instance last took or finished a call — placement's
@@ -62,7 +62,7 @@ pub struct InstanceHandle {
 }
 
 /// The two heap lines a run asks for, in bytes. An instance serves only runs
-/// asking for the same pair (#81 r6).
+/// asking for the same pair.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct HeapCaps {
     /// The retirement line — see `policy::soft_strike`. `0` = none.
@@ -282,7 +282,7 @@ impl DecayingMin {
 }
 
 /// Per-prefix demand statistics feeding the slot allowance and spawn admission. Lives on
-/// the prefix entry — survives eviction, dies at dispose (#77 ruling).
+/// the prefix entry — survives eviction, dies at dispose.
 #[derive(Default)]
 struct PrefixDemand {
     last_arrival: Option<Instant>,
@@ -297,7 +297,7 @@ struct PrefixDemand {
     last_sample: Option<Instant>,
     /// Mean measured memory (objects plus buffers) at release — the admission
     /// input for further instances of a recurring prefix (seeded with the run
-    /// cap until real samples exist, #77 expansion item 4).
+    /// cap until real samples exist).
     memory_bytes: Ewma,
 }
 
@@ -389,7 +389,7 @@ struct Instance {
     /// Runs currently attached (parked ones included).
     in_flight: usize,
     /// The heap caps this instance's isolate was created with — attach
-    /// refuses a mismatching run (#81 r6).
+    /// refuses a mismatching run.
     caps: HeapCaps,
     /// The engine alias of the prefix it evaluated; a reused id's new prefix never joins it.
     prefix_alias: u64,
@@ -1390,7 +1390,7 @@ mod tests {
         release_outcome(&registry, "p0", &a2, &outcome);
     }
 
-    // ── The soft line (#169) ───────────────────────────────────────────────
+    // ── The soft line ──────────────────────────────────────────────────────
 
     #[test]
     fn one_finish_over_the_soft_line_keeps_the_instance() {
@@ -1644,7 +1644,7 @@ mod tests {
         );
     }
 
-    // ── Join vs spawn (#77) ────────────────────────────────────────────────
+    // ── Join vs spawn ──────────────────────────────────────────────────────
     //
     // Accounting-only: instances are spawned but never called (an instance
     // builds its isolate on its first job); `running` stands in for a queued turn.
@@ -1836,9 +1836,9 @@ mod tests {
 
     #[test]
     fn a_cap_mismatch_never_joins() {
-        // #81 r6: attach refuses a memoryMb mismatch — the mismatched run
-        // gets its own isolate instead (unreachable today with the uniform
-        // sandbox cap; the invariant is pinned for the per-prefix caps).
+        // Attach refuses a memoryMb mismatch; the mismatched run gets its
+        // own isolate. Defensive: a prefix has one cap, so the public API
+        // never produces a mismatch.
         let registry = WarmRegistry::new(0, 0);
         let a1 = att(acquire(&registry, "p", 64 * TEST_MB));
         let a2 = att(acquire(&registry, "p", 128 * TEST_MB));
@@ -1847,7 +1847,7 @@ mod tests {
         registry.release("p", a2.id, false, 0, 0.0, 0.0, true);
     }
 
-    // ── Admission line (#77 commit 2) ──────────────────────────────────────
+    // ── Admission line ─────────────────────────────────────────────────────
 
     #[test]
     fn the_admission_line_refuses_new_isolates_but_never_reuse() {
@@ -1956,7 +1956,7 @@ mod tests {
     #[test]
     fn an_uncapped_run_is_refused_from_the_budget_mark() {
         // memoryMb: 0 has no arithmetic against the line — the budget is
-        // its refusal mark (ruled 2026-09-03). Below it: admitted.
+        // its refusal mark. Below it: admitted.
         let registry = WarmRegistry::new(100 * TEST_MB, 900 * TEST_MB);
         registry.set_usage_for_test(50 * TEST_MB);
         let a = att(acquire(&registry, "p", 0));
@@ -3088,7 +3088,7 @@ mod tests {
     fn a_hard_abort_mid_turn_taints_and_resets_co_residents() {
         // The hard abort's kill lands inside a microtask-checkpoint
         // continuation — the spot where V8's terminate flag used to be
-        // consumed silently, leaving the run parked forever (#75 re-check).
+        // consumed silently, leaving the run parked forever.
         // The reason cell written by `abort_executing` makes the outcome
         // deterministic: culprit ERR_ABORTED + taint, innocents reset with
         // cause `abort` and the culprit's wire id.
@@ -3201,8 +3201,7 @@ mod tests {
     fn a_boundary_wall_expiry_does_not_taint_the_instance() {
         // The run is suspended awaiting a bridge response when its wall
         // budget runs out: a loop-deadline failure, not a mid-JS kill — the
-        // instance stays trustworthy and keeps its state (E1 ruling 3
-        // deliberately narrows the old taint-on-WallTimeout).
+        // instance stays trustworthy and keeps its state.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
         let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
@@ -3267,12 +3266,11 @@ mod tests {
 
     #[test]
     fn continuous_frame_traffic_does_not_starve_a_co_resident_deadline() {
-        // The E2 review's starvation hazard (carried item 8): the loop used
-        // to observe deadlines only when its select TIMED OUT, and a select
-        // with a non-empty event queue never times out — so traffic to one
-        // run could carry an expired co-resident arbitrarily far past its
-        // wall. Under the arrival-order rule the wall must fire as soon as
-        // the loop reaches the first event that arrived after it.
+        // Starvation hazard: deadlines must be checked on every event, not
+        // only on select timeout — a select with a non-empty queue never
+        // times out, so traffic to one run could carry an expired co-resident
+        // past its wall. The wall must fire as soon as the loop reaches the
+        // first event that arrived after it.
         //
         // Shape: suspend A (short wall) and B (no wall), then pump benign
         // frames at B from a producer thread that far outruns the loop's
@@ -3728,7 +3726,7 @@ mod tests {
 
     #[test]
     fn early_frames_of_a_joining_run_are_delivered_not_dropped() {
-        // The #170 regression pin at the loop level: a joining run's job and
+        // Regression pin at the loop level: a joining run's job and
         // its eagerly-pumped frames are queued together while the loop is
         // busy inside another run's turn. On the merged channel the job is
         // dequeued first by FIFO, so the pre-queued BridgeResponse below

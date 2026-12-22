@@ -48,9 +48,9 @@ describe('stress smoke: execution model under concurrent load', () => {
   test('taint/evict under concurrent load: blown calls fail with their code, co-residents reset cleanly', async () => {
     // Interleave limit-blowing calls with healthy ones on one prefix across
     // two slots. Every blown call must fail with its limit code. A healthy
-    // call either succeeds or — since #77 lets runs JOIN a busy instance —
+    // call either succeeds or — since runs may JOIN a busy instance —
     // was co-resident with a culprit when the guard fired mid-JS and fails
-    // as the #81-ruled innocent victim: ERR_INSTANCE_RESET carrying the
+    // as an innocent victim: ERR_INSTANCE_RESET carrying the
     // cause and the culprit's run id, never a hang or a wrong value.
     // Afterwards the prefix must still serve a clean call.
     await using sandbox = await createSandbox({ maxConcurrentRuns: 2 })

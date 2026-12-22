@@ -69,8 +69,9 @@ impl StreamTable {
 // ── Outbound (sandbox → host) streamed bodies ────────────────────────────────
 
 /// How long an outbound stream may sit with no host activity (no credit
-/// grant, no cancel) before the runtime drops it (Jakob's ruling: 10 s —
-/// our consumer is in-process JS with no socket to error on abandonment).
+/// grant, no cancel) before the runtime drops it: the fallback for a consumer
+/// that goes silent without cancelling, since in-process JS has no socket to
+/// error on abandonment.
 const OUT_STREAM_IDLE_MS: u64 = 10_000;
 
 /// Test hook: a nonzero override shrinks the idle allowance so the
@@ -258,8 +259,8 @@ pub(super) fn out_streams_open(rs: &RunState) -> bool {
 }
 
 /// The idle deadline while outbound streams are open: last host activity
-/// plus the 10 s allowance (Jakob's ruling — an in-process consumer has no
-/// socket to error on abandonment).
+/// plus the 10 s allowance (an in-process consumer has no socket to error
+/// on abandonment).
 pub(super) fn out_idle_deadline(rs: &RunState) -> Option<std::time::Instant> {
     // SAFETY: `out_streams` points into the run's live table entry.
     let table = unsafe { &*rs.out_streams.0 };

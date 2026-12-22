@@ -532,7 +532,7 @@ describe('RunPool composition', () => {
     // A run whose Result reported pending waitUntil work settles its caller
     // (fn returns) while the run keeps going runtime-side. The slot must
     // free right there — admission caps foreground execution, and the grace
-    // frames ride the shared connection without holding capacity (#127).
+    // frames ride the shared connection without holding capacity.
     const client = fakeClient()
     const pool = new RunPool(1, 1000, vi.fn().mockResolvedValue(client))
 

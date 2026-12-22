@@ -158,9 +158,8 @@ pub struct Limits {
     /// Default on the TS side is 10 when the host does not set an explicit
     /// value, so the door is never accidentally left open.
     pub max_bridge_calls: u32,
-    /// Wall budget for the `waitUntil` epilogue after the run's value settles
-    ///. Zero disables the epilogue: registered background work dies at
-    /// settle, exactly the pre-waitUntil behavior.
+    /// Wall budget for the `waitUntil` epilogue after the run's value settles.
+    /// Zero disables the epilogue: registered background work dies at settle.
     pub grace_ms: u32,
 }
 
@@ -1610,7 +1609,7 @@ mod tests {
         assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
     }
 
-    // ── One limit: objects plus buffers (plan 18.14 item 2) ───────────────
+    // ── One limit: objects plus buffers ───────────────────────────────────
 
     /// 40 MB of flat string, held.
     const OBJECTS_40: &str = "let s = 'x'.repeat(5 * 1024 * 1024)\n\
@@ -1720,7 +1719,7 @@ mod tests {
         assert!(one_off(code, capped(0)).is_ok());
     }
 
-    // ── Buffer holes (plan 18.15) ─────────────────────────────────────────
+    // ── Buffer holes ──────────────────────────────────────────────────────
 
     fn buffer_core(code: &str, hard_memory_mb: u32) -> InstanceCore {
         init_platform();
@@ -2326,7 +2325,7 @@ mod tests {
         }
     }
 
-    // ── Alignment with 0.x (plan 18.15, ruled 2026-11-30) ─────────────────
+    // ── Memory hard line: resizable growth and collections ────────────────
 
     /// Accepted gap: V8's 32 GiB check is on, so a host-sent resizable buffer
     /// grown by 40 GiB in one step aborts the process (here a child process).
@@ -2762,7 +2761,6 @@ mod tests {
     }
 
     // ── CPU budget excludes async wait time ───────────────────────────────
-    // Phase 3 (cpu budget bracketing).
 
     #[test]
     fn cpu_budget_does_not_count_time_waiting_on_bridge() {
