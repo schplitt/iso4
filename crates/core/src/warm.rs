@@ -1087,11 +1087,12 @@ impl WarmRegistry {
     /// Mark every instance of a disposed prefix dead: idle ones drop now,
     /// busy ones once their runs release; the entry (stats included) goes
     /// with the last of them.
-    pub fn dispose_prefix(&self, prefix_id: &str) {
+    /// Returns the instances left finishing runs, and those runs.
+    pub fn dispose_prefix(&self, prefix_id: &str) -> (usize, usize) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
         let Some(entry) = inner.prefixes.get_mut(prefix_id) else {
-            return;
+            return (0, 0);
         };
         let mut dropped = 0;
         entry.instances.retain_mut(|inst| {
@@ -1105,9 +1106,14 @@ impl WarmRegistry {
         });
         inner.total = inner.total.saturating_sub(dropped);
         inner.idle_total = inner.idle_total.saturating_sub(dropped);
+        let busy = (
+            entry.instances.len(),
+            entry.instances.iter().map(|i| i.in_flight).sum(),
+        );
         if entry.instances.is_empty() {
             inner.prefixes.remove(prefix_id);
         }
+        busy
     }
 
     /// The registry's part of a `StatsPush`. No holder keeps the lock across

@@ -19,7 +19,7 @@ pub const OUTBOX_CAP_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
 const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(test)]
-const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Per-attempt socket write timeout (`SO_SNDTIMEO`, set once — it is a
 /// socket option, shared by every clone of the fd). Bounds how long the
@@ -73,6 +73,10 @@ struct OutboxState {
     /// framing integrity; queue order still decides frame order (inline is
     /// only taken when the queue is empty, so nothing is bypassed).
     writing: bool,
+    /// Frames taken for writing so far, and those fully written. Frames go
+    /// out in the order they were taken.
+    accepted: u64,
+    written: u64,
 }
 
 struct OutboxShared {
@@ -169,6 +173,8 @@ impl Outbox {
                 dead: None,
                 producers: 1,
                 writing: false,
+                accepted: 0,
+                written: 0,
             }),
             not_full: std::sync::Condvar::new(),
             not_empty: std::sync::Condvar::new(),
@@ -179,6 +185,26 @@ impl Outbox {
             .name("iso4-conn-writer".to_string())
             .spawn(move || writer_loop(writer_stream, &writer_inner))?;
         Ok(Outbox { inner })
+    }
+
+    /// Wait until the frames accepted before this call are written or the
+    /// connection is dead; the writer's stall bound ends a peer that stops reading.
+    pub(crate) fn flush(&self) {
+        let accepted = self.accepted();
+        while !self.written(accepted) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn accepted(&self) -> u64 {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.accepted
+    }
+
+    /// The first `accepted` frames are out, or never will be.
+    fn written(&self, accepted: u64) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.dead.is_some() || state.written >= accepted
     }
 
     /// Enqueue one frame. Fails synchronously with `InvalidInput` when the
@@ -224,6 +250,7 @@ impl Outbox {
             // dominates short calls).
             if state.queue.is_empty() && !state.writing {
                 state.writing = true;
+                state.accepted += 1;
                 drop(state);
                 let mut envelope = [0u8; 5];
                 envelope[..4].copy_from_slice(&payload_len.to_be_bytes());
@@ -238,6 +265,7 @@ impl Outbox {
                 state.writing = false;
                 match outcome {
                     Ok(true) => {
+                        state.written += 1;
                         // Done. Anything enqueued while we held the token
                         // is the writer thread's to drain.
                         if !state.queue.is_empty() {
@@ -275,6 +303,7 @@ impl Outbox {
                     tail,
                 });
                 state.bytes += len;
+                state.accepted += 1;
                 self.inner.not_empty.notify_one();
                 return Ok(());
             }
@@ -462,6 +491,7 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
         state.writing = false;
         match result {
             Ok(()) => {
+                state.written += 1;
                 // Wake an inline producer? None ever waits on the token —
                 // they enqueue instead. Nothing to notify beyond capacity.
                 drop(state);
@@ -497,6 +527,31 @@ mod tests {
         // Last producer gone and queue drained: the writer exits and the
         // runtime side of the socket closes.
         assert!(read_rust_to_ts_frame(&mut host).is_err());
+    }
+
+    #[test]
+    fn a_flush_waits_for_the_frames_before_it_only() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        // Each frame overfills the socket buffer, so neither goes out unread.
+        let big = vec![7u8; 4 * 1024 * 1024];
+        sink.send_frame(RustToTsMessageType::Log, big.clone(), Vec::new())
+            .unwrap();
+        let before = sink.accepted();
+        sink.send_frame(RustToTsMessageType::Log, big, Vec::new())
+            .unwrap();
+        let both = sink.accepted();
+        assert!(!sink.written(before));
+        read_rust_to_ts_frame(&mut host).expect("the first frame");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sink.written(before) {
+            assert!(std::time::Instant::now() < deadline, "the first is out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!sink.written(both), "the second still waits for the host");
+        read_rust_to_ts_frame(&mut host).expect("the second frame");
+        sink.flush();
+        assert!(sink.written(both));
     }
 
     #[test]

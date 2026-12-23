@@ -154,6 +154,78 @@ fn a_real_child_keeps_pushing_its_stats() {
     }
 }
 
+#[test]
+fn a_drained_child_serves_no_new_connection_and_exits_with_the_last_node_one() {
+    let (mut spawned, mut node) = spawn(&[]);
+    authenticate(&mut node);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+
+    sup.write_all(&frame(0x0F, &7u32.to_be_bytes())).unwrap();
+    let answer = loop {
+        let body = read_frame(&mut sup);
+        if body[0] != 0x0E {
+            break body;
+        }
+    };
+    assert_eq!(answer, [0x0F, 0, 0, 0, 7, 0], "DrainResult, drained");
+
+    let mut late = UnixStream::connect(&spawned.socket).unwrap();
+    late.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut byte = [0u8; 1];
+    assert_eq!(late.read(&mut byte).unwrap(), 0, "closed before any Hello");
+
+    assert!(
+        exit_within(&mut spawned.child, Duration::from_millis(300)).is_none(),
+        "a Node connection is still open"
+    );
+    drop(node);
+    let status = exit_within(&mut spawned.child, TIMEOUT).expect("the child exits");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn a_drained_child_with_only_a_supervisor_answers_then_exits() {
+    let (mut spawned, first) = spawn(&[]);
+    drop(first);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    sup.write_all(&frame(0x0F, &7u32.to_be_bytes())).unwrap();
+    let answer = loop {
+        let body = read_frame(&mut sup);
+        if body[0] != 0x0E {
+            break body;
+        }
+    };
+    assert_eq!(answer, [0x0F, 0, 0, 0, 7, 0], "DrainResult, drained");
+    let status = exit_within(&mut spawned.child, TIMEOUT).expect("the child exits");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn a_drained_child_answers_a_half_closed_node_peer_before_it_exits() {
+    const RUNS: u32 = 5_000;
+    let (mut spawned, mut node) = spawn(&[]);
+    authenticate(&mut node);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    sup.write_all(&frame(0x0F, &7u32.to_be_bytes())).unwrap();
+    while read_frame(&mut sup)[0] != 0x0F {}
+
+    // More refusals than the socket buffer holds, so some are still queued at the EOF.
+    for run_id in 0..RUNS {
+        send_run_id(&mut node, run_id, "export default 1", None);
+    }
+    node.shutdown(std::net::Shutdown::Write).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    for run_id in 0..RUNS {
+        let body = read_frame(&mut node);
+        assert_eq!(body[1..5], run_id.to_be_bytes(), "every run is answered");
+    }
+    let status = exit_within(&mut spawned.child, TIMEOUT).expect("the child exits");
+    assert_eq!(status.code(), Some(0));
+}
+
 /// A `Run` frame (run id 1) with no key or filename, default limits but
 /// `memory_mb`, no globals, imports or call.
 fn send_run(stream: &mut UnixStream, code: &str, memory_mb: Option<u32>) {
