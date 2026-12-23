@@ -1,7 +1,7 @@
 # iso4-server
 
 The `iso4-v8` binary: the engine served over a Unix socket to the Node host.
-This is the only crate that knows the wire.
+It speaks the frame protocol through `iso4-wire`.
 
 ## What it does
 
@@ -15,8 +15,11 @@ This is the only crate that knows the wire.
    engine requests and run messages, and the connection's `HostLink`
    implementation is the one serialized writer, so frames from concurrent
    runs never interleave.
-3. `ipc.rs` owns the frame envelope, the outbox, and the payload parsers;
-   `wire.rs` owns the encoders for everything the engine sends back.
+3. `outbox.rs` is the connection's outbound frame queue and writer thread;
+   `wire.rs` encodes what the engine sends back (results, stats, prefix
+   lists), the bridge call header and the `BridgeResponse` parser. The
+   envelope, the message types and the other payload parsers are in
+   `iso4-wire`.
 4. `process.rs` runs the `--node-pid` watch: it opens the record before the
    file lock and starts its thread after it.
 5. `crash.rs` opens the crash file, sets core's fatal hook and installs the

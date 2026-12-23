@@ -4,14 +4,15 @@
 
 mod crash;
 mod hardening;
-mod ipc;
 mod oom;
+mod outbox;
 mod process;
 mod session;
 mod wire;
 
 use iso4_core::{Engine, EngineOptions};
 use iso4_types as types;
+use iso4_wire::frame as ipc;
 
 use std::num::NonZeroUsize;
 use std::os::unix::net::UnixListener;

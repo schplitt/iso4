@@ -647,7 +647,7 @@ export function decodeHelloPayload(payload: Uint8Array): HelloPayload {
 
 // ── Payload encoder helpers ───────────────────────────────────────────────
 //
-// Mirror of the Rust `PayloadReader` primitive encoders in `ipc.rs`.
+// Mirror of the Rust `PayloadReader` primitive encoders in `crates/wire/src/frame.rs`.
 // All integers are big-endian per docs/protocol.md §3.
 
 // ── GlobalDef (wire form) ─────────────────────────────────────────────────────
@@ -785,7 +785,7 @@ class PayloadWriter {
   }
 
   writeImports(imports: readonly ImportBindingPayload[]): this {
-    // Wire layout per docs/protocol.md §5.2 and the Rust parser in `ipc.rs`:
+    // Wire layout per docs/protocol.md §5.2 and the Rust parser in `crates/wire/src/frame.rs`:
     //   u32   count
     //   for each: String specifier, u8 kind,
     //     kind 0 (source): String source
@@ -904,7 +904,7 @@ export class PayloadDecodeError extends Error {
 
 /**
  * Stateful cursor over a frame payload — the mirror of `PayloadReader` in
- * `ipc.rs`. Every read advances the offset; out-of-bounds reads throw
+ * `crates/wire/src/frame.rs`. Every read advances the offset; out-of-bounds reads throw
  * immediately so callers never see partial state.
  */
 class PayloadReader {
@@ -1075,7 +1075,7 @@ class PayloadReader {
 
 /**
  * One node of a host-module shape tree, mirrored by `HostModuleNode` in the
- * Rust parser (`ipc.rs`). The tree is plain data — function leaves are bare
+ * Rust parser (`crates/wire/src/frame.rs`). The tree is plain data — function leaves are bare
  * markers (the runtime assigns handle IDs in tree-walk order), data leaves
  * cross as value blobs, and no JS source is ever generated from the tree.
  */

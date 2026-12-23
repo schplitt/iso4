@@ -21,14 +21,14 @@ The plain Rust types that the engine and every frontend agree on. One file,
 ## What is not in it
 
 No V8, no sockets, no encoding. How these types are laid out on the wire is
-the server's business (`crates/server/src/ipc.rs` and `wire.rs`, documented
+the wire's business (`crates/wire` and `crates/server/src/wire.rs`, documented
 in `docs/protocol.md`). How they are enforced is the engine's
 (`crates/core`).
 
 ## Who uses it
 
-`iso4-core` re-exports it as `crate::types`. `iso4-server` parses frames
-into these types and encodes them back out. A future frontend or pool
+`iso4-core` re-exports it as `crate::types`. `iso4-wire` parses frames
+into these types, and `iso4-server` encodes them back out. A future frontend or pool
 supervisor depends on this crate alone when it only needs to talk about
 limits and prefixes without linking V8.
 

@@ -460,11 +460,7 @@ pub fn decode<'s>(
 /// with `BRAND_PREFIX` in `packages/iso4-sandbox/src/web-codec.ts`.
 pub const BRAND_PREFIX: &str = "__iso4_ht_";
 
-/// Exact byte length of the descriptor token carried in the `Authenticate`
-/// frame (`docs/protocol.md` §5.1). 128 random bits: unguessable, and never
-/// surfaced to guest JS (descriptors are replaced wholesale before a value
-/// reaches the isolate's code).
-pub const DESCRIPTOR_TOKEN_LEN: usize = 16;
+pub use crate::types::DESCRIPTOR_TOKEN_LEN;
 
 /// Build the session brand key from a descriptor token.
 pub fn brand_key_for_token(token: &[u8]) -> String {

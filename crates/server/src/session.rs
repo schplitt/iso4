@@ -20,8 +20,9 @@ use iso4_core::{
 };
 use iso4_types as types;
 
-use crate::ipc;
+use crate::outbox::Outbox;
 use crate::wire;
+use iso4_wire::frame as ipc;
 
 /// How long a freshly accepted connection has to deliver its whole
 /// `Authenticate` frame, measured from the first byte of the length prefix.
@@ -88,7 +89,7 @@ fn send_hello(
 /// the run's wire id from the address. A frame over the protocol ceiling is
 /// refused synchronously as `TooLarge`, so the sender can substitute.
 struct ConnLink {
-    outbox: ipc::Outbox,
+    outbox: Outbox,
     runs: ConnRuns,
     /// Read per completion for the slot allowance it carries.
     engine: Arc<Engine>,
@@ -507,7 +508,7 @@ pub fn handle_client(
     // outbound frames through ONE serialized writer, so frames from
     // concurrent runs never interleave mid-frame. Control frames
     // (Precompile, DisposePrefix, Stats, ListPrefixes) are handled inline here.
-    let outbox = match ipc::Outbox::spawn(&stream) {
+    let outbox = match Outbox::spawn(&stream) {
         Ok(o) => o,
         Err(e) => {
             iso4_core::log!("[iso4-v8] failed to start the connection writer: {e} — closing");
