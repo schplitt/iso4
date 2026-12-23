@@ -486,6 +486,13 @@ impl Engine {
         self.loops.get().map_or_else(Vec::new, |l| l.turn_stamps())
     }
 
+    /// Memory, isolates and runs now. It waits on no loop thread's turn.
+    /// For the server crate; not a stable API.
+    #[doc(hidden)]
+    pub fn load(&self) -> warm::ChildLoad {
+        self.warm.load()
+    }
+
     /// The container limit, host reserve and admission line in force.
     pub fn capacity(&self) -> Capacity {
         let limit = container::limit_info();
@@ -698,7 +705,7 @@ impl Engine {
             let release = move || {
                 engine
                     .warm
-                    .release_oneoff(failed, wall_time_ms, cpu_time_ms)
+                    .release_oneoff(run_cap_bytes, failed, wall_time_ms, cpu_time_ms)
             };
             let msg = Some(sandbox::completion_message(&result, memory_bytes, false));
             if torn_down {
@@ -957,6 +964,7 @@ impl Engine {
                         // instance; give back the one-off slot.
                         drop(handle);
                         engine.warm.release_oneoff(
+                            caps.hard_bytes,
                             outcome.tainted || !sampled,
                             wall_time_ms,
                             cpu_time_ms,

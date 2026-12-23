@@ -343,12 +343,73 @@ impl Connections {
     }
 }
 
+/// How often a supervisor peer gets a `StatsPush` without `--tick-ms`.
+pub const DEFAULT_TICK: Duration = Duration::from_millis(250);
+
+/// One `StatsPush`: the child's load and the loop threads in a turn, both read now.
+fn push_stats(engine: &Engine, outbox: &Outbox) -> std::io::Result<()> {
+    let load = engine.load();
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let stamps = engine.turn_stamps();
+    let now = Instant::now();
+    let turns = stamps
+        .iter()
+        .map(|t| ipc::TurnAge {
+            age_ms: u32::try_from(now.saturating_duration_since(t.started).as_millis())
+                .unwrap_or(u32::MAX),
+            wall_cap_ms: u32::try_from(t.wall_cap.as_millis()).unwrap_or(u32::MAX),
+        })
+        .collect();
+    let payload = ipc::encode_stats_push_payload(&ipc::StatsPush {
+        rss_bytes: load.rss_bytes,
+        idle_bytes: load.idle_bytes,
+        max_cap_bytes: load.max_cap_bytes,
+        instances: count(load.instances),
+        running: count(load.running),
+        turns,
+        status: if load.under_pressure {
+            "under memory pressure"
+        } else {
+            "ok"
+        }
+        .to_string(),
+    });
+    outbox.send_frame(ipc::RustToTsMessageType::StatsPush, payload, Vec::new())
+}
+
+/// Push now, then every `tick` from a thread of its own, so a push does not
+/// wait on the demux or a core loop. The thread stops when the returned
+/// sender drops or a send fails.
+fn start_stats_push(
+    engine: &Arc<Engine>,
+    outbox: Outbox,
+    tick: Duration,
+) -> std::io::Result<crossbeam_channel::Sender<()>> {
+    push_stats(engine, &outbox)?;
+    let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+    let engine = Arc::clone(engine);
+    std::thread::Builder::new()
+        .name("iso4-stats-push".to_string())
+        .spawn(move || {
+            while let Err(crossbeam_channel::RecvTimeoutError::Timeout) = stopped.recv_timeout(tick)
+            {
+                if let Err(e) = push_stats(&engine, &outbox) {
+                    iso4_core::log!("[iso4-v8] StatsPush stopped: {e}");
+                    return;
+                }
+            }
+        })?;
+    Ok(stop)
+}
+
 /// `child` is this child's flags; every `Run` and `Precompile` must carry its key.
+/// A supervisor peer gets a `StatsPush` right after `Hello`, then every `tick`.
 pub fn handle_client(
     mut stream: UnixStream,
     engine: Arc<Engine>,
     child: Arc<ipc::ChildFacts>,
     conns: Arc<Connections>,
+    tick: Duration,
 ) {
     // ── Step 1 & 2: authenticate ──────────────────────────────────────────
 
@@ -547,6 +608,19 @@ pub fn handle_client(
         }
     }
     let _teardown = FailRunsOnDrop(Arc::clone(&conn_runs));
+    // Dropped when the demux ends, which stops the pusher.
+    let _pusher = if auth.role == ipc::PeerRole::Supervisor {
+        match start_stats_push(&engine, outbox.clone(), tick) {
+            Ok(stop) => Some(stop),
+            // A supervisor without pushes cannot tell this child from a stuck one.
+            Err(e) => {
+                iso4_core::log!("[iso4-v8] cannot push stats: {e} — closing");
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     loop {
         let frame =
@@ -894,6 +968,9 @@ mod tests {
         assert!(err.contains("stream chunk decode"), "{err}");
     }
 
+    /// A tick no test outlives: a supervisor session gets only the first push.
+    const ONE_PUSH: Duration = Duration::from_secs(3600);
+
     /// A child started with `--id 1`, no `--kind`, and `--key` when `key` is set.
     fn facts(key: Option<&str>) -> Arc<ipc::ChildFacts> {
         Arc::new(ipc::ChildFacts {
@@ -913,8 +990,9 @@ mod tests {
     fn handshake_as(payload: Vec<u8>, child: Arc<ipc::ChildFacts>) -> Option<ipc::RustToTsFrame> {
         let (mut host, runtime) = UnixStream::pair().unwrap();
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
-        let server =
-            std::thread::spawn(move || handle_client(runtime, engine, child, Arc::default()));
+        let server = std::thread::spawn(move || {
+            handle_client(runtime, engine, child, Arc::default(), DEFAULT_TICK)
+        });
 
         ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Authenticate, &payload)
             .unwrap();
@@ -948,7 +1026,7 @@ mod tests {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let child = facts(key);
         std::thread::spawn(move || {
-            handle_client(runtime, engine, child, conns);
+            handle_client(runtime, engine, child, conns, ONE_PUSH);
             let _ = done_tx.send(());
         });
         (host, done_rx)
@@ -1307,8 +1385,21 @@ mod tests {
         older_done
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the older supervisor's session ends");
-        assert!(
-            ipc::read_rust_to_ts_frame(&mut older).is_err(),
+        older
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        // Only stats pushes may precede the close.
+        let err = loop {
+            match ipc::read_rust_to_ts_frame(&mut older) {
+                Ok(frame) => {
+                    assert_eq!(frame.message_type, ipc::RustToTsMessageType::StatsPush);
+                }
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof,
             "the older supervisor's socket is closed"
         );
         assert!(
@@ -1470,7 +1561,7 @@ mod tests {
         ));
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
-            handle_client(runtime, engine, facts(None), Arc::default());
+            handle_client(runtime, engine, facts(None), Arc::default(), DEFAULT_TICK);
             let _ = done_tx.send(());
         });
         ipc::write_ts_to_rust_frame(
@@ -1523,6 +1614,10 @@ mod tests {
         .unwrap();
         let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
         assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+        if role == ipc::PeerRole::Supervisor {
+            let push = ipc::read_rust_to_ts_frame(&mut host).expect("the first StatsPush");
+            assert_eq!(push.message_type, ipc::RustToTsMessageType::StatsPush);
+        }
         (host, done)
     }
 
@@ -2364,5 +2459,166 @@ mod tests {
             handshake(payload).is_none(),
             "a malformed token must not be answered"
         );
+    }
+
+    // ── StatsPush ───────────────────────────────────────────────────────────
+
+    fn send(host: &mut UnixStream, kind: ipc::TsToRustMessageType, payload: &[u8]) {
+        ipc::write_ts_to_rust_frame(host, kind, payload).unwrap();
+    }
+
+    /// A supervisor session on `engine` pushing every `tick`; returns the host end.
+    fn pushing_supervisor(engine: Arc<Engine>, tick: Duration) -> UnixStream {
+        ticking_session(ipc::PeerRole::Supervisor, engine, tick)
+    }
+
+    /// A session for a peer of `role` with that `tick`, after its Hello.
+    fn ticking_session(role: ipc::PeerRole, engine: Arc<Engine>, tick: Duration) -> UnixStream {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            handle_client(runtime, engine, facts(None), Arc::default(), tick)
+        });
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate_as(role, iso4_core::wire::probe().to_vec()),
+        )
+        .unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+        host
+    }
+
+    fn next_push(host: &mut UnixStream) -> ipc::StatsPush {
+        let frame = ipc::read_rust_to_ts_frame(host).expect("a StatsPush within the timeout");
+        assert_eq!(frame.message_type, ipc::RustToTsMessageType::StatsPush);
+        ipc::parse_stats_push_payload(&frame.payload).expect("a valid StatsPush")
+    }
+
+    #[test]
+    fn a_supervisor_gets_a_push_after_hello_then_every_tick() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let tick = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut host = pushing_supervisor(engine, tick);
+        for _ in 0..4 {
+            let push = next_push(&mut host);
+            assert!(push.rss_bytes > 1024 * 1024, "{push:?}");
+            let idle = ipc::StatsPush {
+                rss_bytes: push.rss_bytes,
+                status: "ok".to_string(),
+                ..Default::default()
+            };
+            assert_eq!(push, idle, "nothing runs and nothing is held");
+        }
+        assert!(start.elapsed() >= 3 * tick, "the pushes came as a burst");
+    }
+
+    #[test]
+    fn a_push_reports_an_idle_warm_instance() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let mut host = pushing_supervisor(Arc::clone(&engine), Duration::from_millis(20));
+        let pre = precompile_payload(1, "p", "export const f = () => 1");
+        let hash = hash_of(&pre);
+        send(&mut host, ipc::TsToRustMessageType::Precompile, &pre);
+        let run = prefix_run_payload(1, "p", hash);
+        send(&mut host, ipc::TsToRustMessageType::PrefixRun, &run);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let push = loop {
+            assert!(Instant::now() < deadline, "no push shows the idle instance");
+            let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a frame");
+            if frame.message_type != ipc::RustToTsMessageType::StatsPush {
+                continue;
+            }
+            let push = ipc::parse_stats_push_payload(&frame.payload).unwrap();
+            if push.idle_bytes > 0 && push.turns.is_empty() {
+                break push;
+            }
+        };
+        assert_eq!((push.instances, push.running), (1, 0));
+        let stats = engine.stats();
+        assert_eq!(push.idle_bytes, stats.idle_memory_bytes);
+        let heap = engine.list_prefixes()[0].heap;
+        assert_eq!(
+            push.max_cap_bytes,
+            u64::from(heap.hard_memory_mb) * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn a_node_peer_gets_no_push() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let tick = Duration::from_millis(20);
+        let mut host = ticking_session(ipc::PeerRole::Node, engine, tick);
+        host.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let err = ipc::read_rust_to_ts_frame(&mut host).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn pushes_keep_coming_and_carry_the_turns_while_every_loop_thread_is_busy() {
+        let engine = Arc::new(iso4_core::testing::engine_on_cores(0, 0, 1, 4));
+        let mut hog = None;
+        let (link, _results) = iso4_core::testing::channel_link();
+        let caller = Caller {
+            link,
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        engine
+            .run(
+                types::RunRequest {
+                    run_id: 1,
+                    code: "for (;;) {}".to_string(),
+                    filename: None,
+                    heap: types::HeapLimits {
+                        hard_memory_mb: 96,
+                        ..Default::default()
+                    },
+                    limits: types::RunLimits {
+                        cpu_time_ms: 30_000,
+                        wall_time_ms: 30_000,
+                        ..Default::default()
+                    },
+                    globals: Vec::new(),
+                    imports: Vec::new(),
+                    call: None,
+                },
+                &caller,
+                &mut |h| hog = Some(h),
+            )
+            .expect("the hog is admitted");
+        let mut host = pushing_supervisor(Arc::clone(&engine), Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let push = loop {
+            let push = next_push(&mut host);
+            // A turn takes the hang floor until its deadline is armed.
+            if push.turns.first().is_some_and(|t| t.wall_cap_ms > 10_000)
+                || Instant::now() > deadline
+            {
+                break push;
+            }
+        };
+        assert_eq!((push.instances, push.running), (1, 1));
+        assert_eq!(push.max_cap_bytes, 96 * 1024 * 1024);
+        assert_eq!(push.idle_bytes, 0);
+        let busy = push.turns;
+        assert_eq!(busy.len(), 1, "the one loop thread is in the hog's turn");
+        // The run's 30 s wall deadline starts a little after its turn does.
+        assert!((25_000..=35_000).contains(&busy[0].wall_cap_ms), "{busy:?}");
+        // The thread stays busy; the pushes still arrive, the turn older each time.
+        let later = next_push(&mut host).turns;
+        assert_eq!(later.len(), 1);
+        assert!(later[0].age_ms >= busy[0].age_ms);
+        hog.expect("the hog registered")
+            .deliver(Inbound::Terminate {
+                mode: types::TerminateMode::Hard,
+            });
     }
 }

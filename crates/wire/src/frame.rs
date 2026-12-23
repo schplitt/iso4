@@ -120,6 +120,9 @@ pub enum RustToTsMessageType {
     DisposePrefixResult = 0x0C,
     /// Answer to a `ListPrefixes`: the stored prefixes, or a refusal.
     ListPrefixesResult = 0x0D,
+    /// The child's heartbeat to a supervisor peer: sent right after the
+    /// handshake, then every tick.
+    StatsPush = 0x0E,
 }
 
 /// Handshake status reported on a `Hello` frame.
@@ -520,6 +523,17 @@ impl<'a> PayloadReader<'a> {
         let b = self.data[self.offset];
         self.offset += 1;
         Ok(b)
+    }
+
+    fn read_u64(&mut self) -> io::Result<u64> {
+        let Some(bytes) = self.data[self.offset..].first_chunk() else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "payload too short reading u64",
+            ));
+        };
+        self.offset += 8;
+        Ok(u64::from_be_bytes(*bytes))
     }
 
     fn read_u32(&mut self) -> io::Result<u32> {
@@ -1159,6 +1173,118 @@ pub fn parse_stream_end_payload(payload: &[u8]) -> io::Result<StreamEndPayload> 
     })
 }
 
+/// One loop thread in a turn, as a `StatsPush` carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnAge {
+    /// How long the turn has run, at send time.
+    pub age_ms: u32,
+    /// How long it may run before it counts as hung.
+    pub wall_cap_ms: u32,
+}
+
+/// A child's `StatsPush`: docs/protocol.md §5.11 defines each field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StatsPush {
+    /// The child's own resident memory; 0 = unreadable.
+    pub rss_bytes: u64,
+    /// Memory its idle warm instances hold.
+    pub idle_bytes: u64,
+    /// The largest memory cap of the isolates it holds.
+    pub max_cap_bytes: u64,
+    /// The isolates it holds.
+    pub instances: u32,
+    /// Its runs in flight.
+    pub running: u32,
+    /// Its loop threads in a turn now.
+    pub turns: Vec<TurnAge>,
+    /// Free text for people, at most [`STATUS_MAX_BYTES`]; decide nothing from it.
+    pub status: String,
+}
+
+/// The longest `StatsPush` status, in bytes.
+pub const STATUS_MAX_BYTES: usize = 256;
+
+/// The bytes of a `StatsPush` before its turns.
+const STATS_PUSH_FIXED: usize = 3 * 8 + 2 * 4;
+
+/// Encode a `StatsPush` payload.
+///
+/// Wire layout:
+/// ```text
+/// u64   rssBytes
+/// u64   idleBytes
+/// u64   maxCapBytes
+/// u32   instances
+/// u32   running
+/// u32   turnCount, then per turn: u32 ageMs, u32 wallCapMs
+/// String status
+/// ```
+pub fn encode_stats_push_payload(push: &StatsPush) -> Vec<u8> {
+    debug_assert!(push.status.len() <= STATUS_MAX_BYTES);
+    let mut out =
+        Vec::with_capacity(STATS_PUSH_FIXED + 4 + push.turns.len() * 8 + 4 + push.status.len());
+    out.extend_from_slice(&push.rss_bytes.to_be_bytes());
+    out.extend_from_slice(&push.idle_bytes.to_be_bytes());
+    out.extend_from_slice(&push.max_cap_bytes.to_be_bytes());
+    out.extend_from_slice(&push.instances.to_be_bytes());
+    out.extend_from_slice(&push.running.to_be_bytes());
+    out.extend_from_slice(&(push.turns.len() as u32).to_be_bytes());
+    for turn in &push.turns {
+        out.extend_from_slice(&turn.age_ms.to_be_bytes());
+        out.extend_from_slice(&turn.wall_cap_ms.to_be_bytes());
+    }
+    out.extend_from_slice(&(push.status.len() as u32).to_be_bytes());
+    out.extend_from_slice(push.status.as_bytes());
+    out
+}
+
+/// Parse a `StatsPush` payload (the supervisor's side).
+pub fn parse_stats_push_payload(payload: &[u8]) -> io::Result<StatsPush> {
+    // Eight bytes per turn: bound the count before `read_list` reserves for it.
+    let list = payload.get(STATS_PUSH_FIXED..).unwrap_or_default();
+    let count_field = list.get(..4).and_then(|b| b.try_into().ok());
+    if count_field.is_some_and(|b| u32::from_be_bytes(b) as usize > (list.len() - 4) / 8) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "turn count exceeds the payload",
+        ));
+    }
+    let mut r = PayloadReader::new(payload);
+    let rss_bytes = r.read_u64()?;
+    let idle_bytes = r.read_u64()?;
+    let max_cap_bytes = r.read_u64()?;
+    let instances = r.read_u32()?;
+    let running = r.read_u32()?;
+    let (count, mut turns) = r.read_list("turn")?;
+    for _ in 0..count {
+        let age_ms = r.read_u32()?;
+        let wall_cap_ms = r.read_u32()?;
+        turns.push(TurnAge {
+            age_ms,
+            wall_cap_ms,
+        });
+    }
+    let status_len = r.read_u32()? as usize;
+    if status_len > STATUS_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "status is longer than 256 bytes",
+        ));
+    }
+    let status = String::from_utf8(r.read_bytes(status_len)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "status is not valid UTF-8"))?;
+    r.assert_done()?;
+    Ok(StatsPush {
+        rss_bytes,
+        idle_bytes,
+        max_cap_bytes,
+        instances,
+        running,
+        turns,
+        status,
+    })
+}
+
 /// Encode a `StreamPull` payload: `u32 runId, u32 streamId, u32 credit`.
 pub fn encode_stream_pull_payload(run_id: u32, stream_id: u32, credit: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
@@ -1271,6 +1397,7 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
         0x0B => Ok(RustToTsMessageType::StreamEnd),
         0x0C => Ok(RustToTsMessageType::DisposePrefixResult),
         0x0D => Ok(RustToTsMessageType::ListPrefixesResult),
+        0x0E => Ok(RustToTsMessageType::StatsPush),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown Rust->TS message type: {byte:#04x}"),
@@ -2687,6 +2814,65 @@ mod tests {
         assert_eq!(
             parse_run_payload(&bytes).unwrap_err().kind(),
             io::ErrorKind::InvalidData,
+        );
+    }
+
+    #[test]
+    fn stats_push_payload_round_trips_and_rejects_trailing_bytes() {
+        // Every field its own value, so a swapped pair fails.
+        let push = StatsPush {
+            rss_bytes: u64::MAX,
+            idle_bytes: 1 << 33,
+            max_cap_bytes: 128 * 1024 * 1024,
+            instances: 7,
+            running: u32::MAX,
+            turns: vec![
+                TurnAge {
+                    age_ms: 12,
+                    wall_cap_ms: 30_000,
+                },
+                TurnAge {
+                    age_ms: u32::MAX,
+                    wall_cap_ms: 10_000,
+                },
+            ],
+            status: "ok, gewärmt".to_string(),
+        };
+        let payload = encode_stats_push_payload(&push);
+        assert_eq!(parse_stats_push_payload(&payload).unwrap(), push);
+        assert_eq!(payload[8..16], (1u64 << 33).to_be_bytes());
+        assert_eq!(payload[24..28], 7u32.to_be_bytes());
+        let idle = StatsPush::default();
+        assert_eq!(
+            parse_stats_push_payload(&encode_stats_push_payload(&idle)).unwrap(),
+            idle
+        );
+        let mut long = payload.clone();
+        long.push(0);
+        assert!(parse_stats_push_payload(&long).is_err());
+        for cut in 0..payload.len() {
+            assert!(parse_stats_push_payload(&payload[..cut]).is_err(), "{cut}");
+        }
+        // A count the bytes cannot hold is refused before anything is reserved.
+        let mut huge = vec![0; STATS_PUSH_FIXED];
+        huge.extend_from_slice(&1_000u32.to_be_bytes());
+        huge.resize(huge.len() + 1_000, 0);
+        let err = parse_stats_push_payload(&huge).unwrap_err();
+        assert!(err.to_string().contains("exceeds the payload"), "{err}");
+        // Any text up to the limit passes; longer or not UTF-8 does not.
+        let with_status = |status: &[u8]| {
+            let mut out = vec![0; STATS_PUSH_FIXED + 4];
+            out.extend_from_slice(&(status.len() as u32).to_be_bytes());
+            out.extend_from_slice(status);
+            parse_stats_push_payload(&out)
+        };
+        let longest = with_status(&[b'x'; STATUS_MAX_BYTES]).unwrap();
+        assert_eq!(longest.status.len(), STATUS_MAX_BYTES);
+        assert!(with_status(&[b'x'; STATUS_MAX_BYTES + 1]).is_err());
+        assert!(with_status(&[0xFF]).is_err());
+        assert_eq!(
+            parse_rust_to_ts_message_type(0x0E).unwrap(),
+            RustToTsMessageType::StatsPush
         );
     }
 }
