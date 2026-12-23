@@ -194,7 +194,7 @@ mod linux {
         // SAFETY: all zeros is a valid sigaction; the fields are set below.
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = on_sigsys as *const () as libc::sighandler_t;
-        // Thread stack, as 0.x: abort's SIGABRT handler would nest on the small alternate stack.
+        // Thread stack: abort's SIGABRT handler would nest on the small alternate stack.
         action.sa_flags = libc::SA_SIGINFO;
         // A crash signal nesting mid-line would wait ~100 ms in report() for the
         // suspended writer below it, then die by that signal: the line would be lost.

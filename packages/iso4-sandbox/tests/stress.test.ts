@@ -25,9 +25,8 @@ const COUNTER = 'let n = 0\nexport function bump() { return ++n }'
 
 describe('stress smoke: execution model under concurrent load', () => {
   test('concurrent prepare() calls all succeed (the historic crash vector)', async () => {
-    // Concurrent precompiles on separate pool connections were exactly what
-    // segfaulted the child under V8 14.7. prepare() no longer creates
-    // snapshots; this pins that it stays safe to call concurrently.
+    // Concurrent precompiles on separate pool connections: prepare() must
+    // stay safe to call concurrently.
     await using sandbox = await createSandbox({ maxConcurrentRuns: 4 })
     for (let round = 0; round < 3; round++) {
       const prefixes = await Promise.all(

@@ -4296,7 +4296,7 @@ describe('bridge report', () => {
   test('aborted runs carry the bridge report from the graceful terminate result', async () => {
     // Graceful termination: the abort lands while the run is suspended
     // awaiting `hang()`, so Rust sends a real ERR_ABORTED result carrying the
-    // in-flight bridge record and timings — no longer synthesized zeros.
+    // in-flight bridge record and timings, not synthesized zeros.
     const controller = new AbortController()
     setTimeout(() => controller.abort(), 50)
     const result = await runtime.run({

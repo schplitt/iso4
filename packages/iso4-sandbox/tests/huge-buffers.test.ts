@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { createSandbox } from '../src/index.js'
 
 // A single buffer above the hard line (or 32 GiB minus 1 uncapped) is a
-// RangeError in the guest; it used to abort the child with every run in it.
+// RangeError in the guest; the child and its other runs survive.
 
 const ABOVE_ANY_CAP = [
   'new ArrayBuffer(2 ** 40)',

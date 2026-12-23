@@ -242,7 +242,7 @@ describe('processImports — data leaves cross uninspected', () => {
   })
 
   it('leaves an unsupported value to the codec, which rejects it', () => {
-    // Registration no longer throws — the function reaches `serializeValue`,
+    // Registration does not throw — the function reaches `serializeValue`,
     // which is where the boundary is actually enforced.
     expect(() =>
       processImports({ 'host:bad': { list: [() => 1] as unknown as never } })).not.toThrow()

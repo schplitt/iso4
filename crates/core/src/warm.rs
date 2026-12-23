@@ -29,7 +29,7 @@
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::collections::HashMap;
@@ -3087,8 +3087,8 @@ mod tests {
     #[test]
     fn a_hard_abort_mid_turn_taints_and_resets_co_residents() {
         // The hard abort's kill lands inside a microtask-checkpoint
-        // continuation — the spot where V8's terminate flag used to be
-        // consumed silently, leaving the run parked forever.
+        // continuation — the spot where V8's terminate flag alone is
+        // consumed silently and would leave the run parked forever.
         // The reason cell written by `abort_executing` makes the outcome
         // deterministic: culprit ERR_ABORTED + taint, innocents reset with
         // cause `abort` and the culprit's wire id.
@@ -3275,8 +3275,7 @@ mod tests {
         // Shape: suspend A (short wall) and B (no wall), then pump benign
         // frames at B from a producer thread that far outruns the loop's
         // drain rate. A must conclude WallTimeout while the queue is still
-        // non-empty — the old code could only conclude it on a drained-empty
-        // queue.
+        // non-empty, not only once the queue drained empty.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
         let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");

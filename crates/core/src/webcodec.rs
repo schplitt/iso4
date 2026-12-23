@@ -939,9 +939,8 @@ mod tests {
     fn round_trip_survives_deleted_and_shadowed_classes() {
         // Type identity is the construction-time private stamp and the class
         // references captured at install(), so neither serializing nor
-        // deserializing depends on what guest code did to `globalThis`.
-        // (Previously, deleting Response made an intact Response unserializable
-        // and rewiring the prototype came from the guest-visible class.)
+        // deserializing depends on what guest code did to `globalThis`:
+        // deleting Response leaves an intact Response serializable.
         let out = round_trip(
             "(() => { const r = new Response('x', { status: 201 }); \
                delete globalThis.Headers; globalThis.Response = class Fake {}; \

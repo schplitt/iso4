@@ -455,8 +455,7 @@ struct OutboxState {
     /// Live [`Outbox`] handles. The writer drains and exits when this hits
     /// zero: the outbox lives exactly as long as something can still write
     /// — the demux, a run state, a release hook — so a run concluding
-    /// AFTER the demux tore down still gets its final frame out, the same
-    /// lifetime the direct-write socket clone used to have.
+    /// AFTER the demux tore down still gets its final frame out.
     producers: usize,
     /// The socket token: exactly one party writes at a time — the writer
     /// thread, or a producer on the inline fast path. Guards byte-level
@@ -495,7 +494,7 @@ impl OutboxShared {
 /// with a writer thread behind it.
 ///
 /// Session runs share their connection, and a socket write blocks when the
-/// peer stops draining — under the old direct-write lock that stalled the
+/// peer stops draining — under a direct-write lock that would stall the
 /// writing instance mid-turn AND every other instance sharing the
 /// connection, unboundedly. The queue + writer thread bound that: a stalled
 /// peer parks the WRITER, producers fill the queue (bounded by
@@ -2210,7 +2209,7 @@ mod tests {
             parse_dispose_prefix_payload(&v).unwrap(),
             (7, "p".to_string())
         );
-        // The pre-answer layout (a bare id) no longer parses.
+        // A bare id without the answer field does not parse.
         let mut bare = Vec::new();
         push_string(&mut bare, "p");
         assert!(parse_dispose_prefix_payload(&bare).is_err());
@@ -3151,7 +3150,7 @@ mod tests {
 
     #[test]
     fn parse_terminate_payload_rejects_missing_mode_unknown_mode_and_trailing_bytes() {
-        // The bare-runId v0 shape is no longer valid.
+        // A bare runId without a mode is invalid.
         let payload = 1u32.to_be_bytes();
         assert_eq!(
             parse_terminate_payload(&payload).unwrap_err().kind(),

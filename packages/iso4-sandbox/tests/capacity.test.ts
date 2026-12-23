@@ -45,8 +45,7 @@ const hostSleep = (ms: number): Promise<void> => sleep(ms)
 describe('memory budget → live-isolate cap', () => {
   test('idle instances outlive the run-slot count under the default budget', async () => {
     // One run slot, but the budget-derived live cap (machine memory minus
-    // the safety net) keeps BOTH prefixes resident — the old slot model would
-    // have evicted A to warm B.
+    // the safety net) keeps BOTH prefixes resident: warming B evicts nothing.
     await using single = await createSandbox({ maxConcurrentRuns: 1 })
     await using prefixA = await single.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixB = await single.prepare({ id: crypto.randomUUID(), code: COUNTER })
@@ -67,8 +66,7 @@ describe('memory budget → live-isolate cap', () => {
   test('a healthy explicit budget keeps every prefix resident', async () => {
     // Memory, not instance count, decides how much stays warm: with RSS
     // far below the soft mark of a generous budget, warming a third prefix
-    // evicts nothing — under the old count model (256 ÷ 128 = 2 slots) prefix
-    // C would have displaced A here.
+    // evicts nothing.
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 4096 })
     await using prefixA = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
     await using prefixB = await sandbox.prepare({ id: crypto.randomUUID(), code: COUNTER })
@@ -181,8 +179,8 @@ describe('memory budget → live-isolate cap', () => {
   test('a small-memory host floors the default budget instead of disabling it', async () => {
     // On a host at or below the 128 MB host reserve the derived default
     // goes to zero or negative — which must NOT silently disable the
-    // watermarks on exactly the machines that need them (the count cap that
-    // used to backstop this case is gone). The default floors at 64 MB.
+    // watermarks on exactly the machines that need them (no count cap
+    // backstops this case). The default floors at 64 MB.
     const constrained = vi
       .spyOn(process, 'constrainedMemory')
       .mockReturnValue(128 * 1024 * 1024)
@@ -707,8 +705,8 @@ export default grown.byteLength`,
 
   test('a 40 GiB buffer is a catchable RangeError, not a dead child', async () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
-    // Used to abort the child: V8's CHECK on a 32 GiB external change. Now
-    // above the size cap: the hard line, or 32 GiB - 1 uncapped.
+    // V8 CHECKs on a 32 GiB external change; the size cap stops the buffer
+    // first: the hard line, or 32 GiB - 1 uncapped.
     const code = `let r = 'none'
 try { globalThis.b = new ArrayBuffer(40 * 1024 ** 3); r = 'ok' } catch (e) { r = e.name }
 export default r`
@@ -722,7 +720,7 @@ export default r`
 
   test('a resizable buffer grown in one step is stopped while the step runs', async () => {
     await using sandbox = await createSandbox({ maxConcurrentRuns: 1 })
-    // memoryMb 128: hard 160. Growth bypasses the allocator; it used to pass.
+    // memoryMb 128: hard 160. Growth bypasses the allocator.
     await using prefix = await sandbox.prepare({
       id: crypto.randomUUID(),
       code: `export function grow() {
@@ -785,7 +783,7 @@ describe('prefix-aware acquire', () => {
 
 describe('lazy connections', () => {
   test('connections open on demand and are kept for reuse', async () => {
-    // createSandbox no longer opens one socket per capacity unit up front:
+    // createSandbox opens no run socket up front:
     // only the stats control connection exists at creation (not counted in
     // openConnections), so a fresh sandbox reports zero run connections
     // however large the admission cap is.

@@ -3,7 +3,7 @@
 //! [`HostLink`] and never sees a frame.
 #![expect(
     clippy::expect_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::collections::HashMap;

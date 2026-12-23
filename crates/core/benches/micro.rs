@@ -63,9 +63,8 @@ fn sentence(rand: &mut impl FnMut() -> f64, words: usize) -> String {
 }
 
 /// A payload fixture, described independently of any codec and materialised
-/// into a V8 object graph by [`to_v8`]. The wire codec used to double as the
-/// fixture builder; with a single V8-native codec the benches build the object
-/// graph directly.
+/// into a V8 object graph by [`to_v8`]. The benches build the object graph
+/// directly rather than through a codec.
 #[derive(Clone)]
 enum Shape {
     Bool(bool),

@@ -21,7 +21,7 @@ impl fmt::Display for ChildId {
     }
 }
 
-/// One supervisor start: its number, and the ids of the children it spawns.
+/// One incarnation of the pool: its number, and the ids of the children it spawns.
 #[derive(Debug)]
 pub struct Incarnation {
     number: u64,

@@ -161,7 +161,7 @@ pub struct RunTable {
     /// owner-only post-turn re-queue — the loop drains this after each turn.
     pub(super) timers_touched: RefCell<BTreeSet<u64>>,
     /// Console output produced outside any run — prefix warm-up — delivered
-    /// on the cold-start call (the old `warmup_logs_pending` flow).
+    /// on the cold-start call.
     pub(super) setup_logs: RefCell<LogBuffers>,
     /// A started call has concluded on this instance.
     pub(super) call_concluded: Cell<bool>,
@@ -197,9 +197,8 @@ impl RunTable {
 ///
 /// Returns the run's state pointer (null when the attributed run has no
 /// live entry — setup code, or a stale continuation whose turn owner
-/// already concluded), resolved in ONE table borrow: the old
-/// token-then-`state_ptr` pair cost a second hash lookup per bridge call
-/// and console line.
+/// already concluded), resolved in ONE table borrow, so a bridge call or
+/// console line costs one hash lookup.
 ///
 /// The pointer is valid for the remainder of the current turn (entries are
 /// only removed between turns); callers must not hold it longer.

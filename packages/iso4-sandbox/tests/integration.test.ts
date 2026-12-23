@@ -1888,9 +1888,8 @@ describe('export types — full coverage', () => {
     expect(result.skippedExports).toEqual(['default'])
   })
 
-  // Cycles used to be rejected by the hand-written codec. The V8
-  // serialization format has back-references, so they now round-trip with
-  // object identity preserved.
+  // The V8 serialization format has back-references, so cycles round-trip
+  // with object identity preserved.
   test('cyclic object round-trips with its self-reference', async () => {
     const result = await runtime.run({
       code: 'const o = {}; o.self = o; export default o',
@@ -2566,9 +2565,8 @@ describe('globals bridge — BridgeWithShim', () => {
   })
 
   test('line numbers: a user error reports its real line even with globals configured', async () => {
-    // Regression test: globals used to be installed by prepending generated
-    // source to user code, which shifted every stack-trace line. Native install
-    // means user code starts at line 1 regardless of how many globals exist.
+    // Globals are installed natively, not prepended as source, so user code
+    // starts at line 1 regardless of how many globals exist.
     const result = await runtime.run({
       // `throw` is on line 1 of the user code.
       code: `throw new Error('boom')`,
@@ -2587,7 +2585,7 @@ describe('globals bridge — BridgeWithShim', () => {
     if (result.ok)
       return
     expect(result.error.message).toBe('boom')
-    // The throw is on line 1; the preamble no longer offsets it.
+    // The throw is on line 1; nothing offsets it.
     expect(result.error.stack).toContain(':1:')
     expect(result.error.stack).not.toContain(':2:')
   })

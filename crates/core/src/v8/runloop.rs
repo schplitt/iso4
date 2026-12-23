@@ -2,7 +2,7 @@
 //! and output assembly.
 #![expect(
     clippy::expect_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::cell::RefCell;
@@ -3019,10 +3019,9 @@ pub fn run_call_on_core(
 
     // Per-call reset of the termination-reason slot, then a fresh run entry
     // in the instance's table. The cold-start call adopts the warm-up
-    // console output: it belongs to the run that paid for the warm-up —
-    // previously the prefix re-evaluated per run, so its output appeared on
-    // every result. (Warm-up bytes count against the first call's caps,
-    // exactly as when the buffers were shared.)
+    // console output: it belongs to the run that paid for the warm-up, so
+    // it appears on one result only. (Warm-up bytes count against the first
+    // call's caps.)
     core.reason.reset();
     let token = alloc_run_token();
     let entry = RunCallState::new(
@@ -3518,7 +3517,7 @@ mod tests {
     #[test]
     fn cyclic_object_roundtrips() {
         // The V8 format has back-references, so a cycle survives intact
-        // instead of failing the run (the old wire codec rejected it).
+        // instead of failing the run.
         let out = run_ok(
             r#"
             const obj = { x: 1 };
@@ -4058,8 +4057,8 @@ mod tests {
         .unwrap();
     }
 
-    // Top-level `await` used to fail every prefix because nothing
-    // drained the microtask queue after module evaluation.
+    // Top-level `await` in a prefix needs the microtask queue drained
+    // after module evaluation.
 
     #[test]
     fn prefix_top_level_await_settles() {
@@ -4565,7 +4564,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires signal/abort support"]
-    #[expect(clippy::todo, reason = "placeholder until the feature lands")]
+    #[expect(clippy::todo, reason = "ignored stub: abort signals are not supported")]
     fn aborted_signal_before_run_is_err_aborted() {
         // If the caller aborts the signal before the run starts, the result
         // should be ERR_ABORTED immediately without executing any JS.
@@ -4575,7 +4574,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires signal/abort support"]
-    #[expect(clippy::todo, reason = "placeholder until the feature lands")]
+    #[expect(clippy::todo, reason = "ignored stub: abort signals are not supported")]
     fn aborted_signal_during_async_run_is_err_aborted() {
         // Signal is aborted while the sandbox is mid-execution (e.g., waiting
         // on a host bridge call). Rust calls terminate_execution().

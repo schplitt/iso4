@@ -89,7 +89,7 @@ pub(crate) fn init_platform_with(settings: impl FnOnce()) -> bool {
         // Keep concurrent recompilation on (no --single-threaded, --predictable or
         // --no-concurrent-recompilation): code_install.cc re-requests its install.
 
-        // As in workerd and on 0.x.
+        // As in workerd.
         v8::V8::set_flags_from_string("--noincremental-marking");
         // Buffers freed in the collection, so a refused request's retry sees them.
         // Remove with our own V8 build (Cloudflare external-memory patch).
@@ -217,11 +217,10 @@ pub(crate) enum TerminationReason {
 /// the watchdog, the near-heap callback, the ArrayBuffer allocator, and
 /// the classification sites.
 ///
-/// Used to be a `OnceLock`, which cannot be re-armed. The allocator and the
+/// Not a `OnceLock`, which cannot be re-armed: the allocator and the
 /// near-heap callback are registered once per *isolate* while guards and
 /// classification are per *call*, so a reused isolate (warm instances)
-/// needs one long-lived cell that resets between calls instead of a fresh
-/// `OnceLock` the isolate-lifetime consumers can never re-point to.
+/// needs one long-lived cell that resets between calls.
 pub(crate) struct ReasonCell {
     reason: Mutex<Option<TerminationReason>>,
     /// A fatal bridge violation terminated without a reason; no JS check may
@@ -302,7 +301,7 @@ const TEARDOWN_HEAP_LIMIT: usize = 1 << 40;
 // allocator counts the backing stores V8 allocates (not host-made ones such as
 // stream chunks), refuses a request that cannot fit the budget with the objects
 // of the last full collection, and asks for a collection once buffers grew a
-// step past the last one (0.x's rule). Into V8 it only calls the thread-safe
+// step past the last one. Into V8 it only calls the thread-safe
 // `request_interrupt`.
 //
 // The state is heap-allocated via `Arc` so it can be shared between the
@@ -407,7 +406,7 @@ impl BudgetAllocState {
         true
     }
 
-    /// workerd's external-memory rule (`HandleExternalMemoryInterrupt`), as on 0.x.
+    /// workerd's external-memory rule (`HandleExternalMemoryInterrupt`).
     /// Remove with our own V8 build (Cloudflare external-memory patch).
     fn gc_due(&self, used: usize) -> bool {
         used > self
@@ -908,7 +907,7 @@ pub struct InstanceCore<I = v8::OwnedIsolate> {
     pub(super) run_table: CoreTable,
     /// Termination-reason slot shared with the near-heap callback and the
     /// ArrayBuffer allocator, which are registered once per isolate. Reset
-    /// per call — the reason a [`ReasonCell`] replaced the old `OnceLock`.
+    /// per call, which is why it is a [`ReasonCell`].
     pub(super) reason: Arc<ReasonCell>,
     /// The allocator state; the allocator holds its own reference too. Its
     /// `used` counter accumulates across calls: the cap is per instance.
@@ -1313,7 +1312,7 @@ pub(super) fn heap_check(
     reason: &ReasonCell,
 ) -> Option<(MemoryReading, bool)> {
     let Some(line) = isolate.get_slot::<HeapLine>().map(|l| l.0) else {
-        // Uncapped needs only the external total, a counter read (as on 0.x).
+        // Uncapped needs only the external total, a counter read.
         let ext = isolate.adjust_amount_of_external_allocated_memory(0) as u64;
         if isolate
             .get_slot::<Arc<BudgetAllocState>>()
@@ -1471,8 +1470,8 @@ mod tests {
         assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
     }
 
-    /// Used to abort at the next GC; now the flatten's own call fails
-    /// (64 MB at a 32 MB cap: no collection).
+    /// The flatten's own call fails rather than a later GC aborting the
+    /// process (64 MB at a 32 MB cap: no collection).
     #[test]
     fn a_flatten_past_the_cap_ends_its_own_call_not_the_process() {
         init_platform();
@@ -1745,9 +1744,9 @@ mod tests {
         assert!(matches!(err, Err(RunError::MemoryLimit)), "got {err:?}");
     }
 
-    /// Used to abort the process: V8's CHECK on a 32 GiB external change. Now
-    /// above the cap: a catchable RangeError, capped (hard line) and uncapped
-    /// (32 GiB - 1).
+    /// V8 CHECKs on a 32 GiB external change, which would abort the process;
+    /// above the cap is a catchable RangeError instead, capped (hard line) and
+    /// uncapped (32 GiB - 1).
     #[test]
     fn a_40_gib_buffer_is_a_range_error_not_a_crash() {
         let code = "let r = 'none'\n\
