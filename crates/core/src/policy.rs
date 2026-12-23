@@ -13,17 +13,19 @@
 //! `CELLD_MAX_RSS_MB` shape, 0 disables) is the ceiling: the child's RSS
 //! at/above it latches shedding — evict idle instances by score AND stop
 //! pooling new ones (a run without an instance goes cold one-off; idle
-//! reuse stays allowed, it adds no memory; `warm.rs` refuses joins) — and the latch releases at 4/5
-//! of the ceiling, the hysteresis gap that stops evict/admit flapping. There
-//! is deliberately NO instance-count cap (celld defaults its resident
-//! ceiling to `usize::MAX`; a default count cap caused them eviction
-//! churn) and no grace period after last use — the `memory × idleTime^1.2`
+//! reuse stays allowed, it adds no memory; `warm.rs` refuses joins of a
+//! busy instance) — and the latch releases at 4/5 of the ceiling, the
+//! hysteresis gap that stops evict/admit flapping. There is deliberately NO
+//! instance-count cap (celld defaults its resident ceiling to `usize::MAX`
+//! for the same reason: a count cap evicts on churn, not on memory) and no
+//! grace period after last use — the `memory × idleTime^1.2`
 //! score already sends a just-used instance to the back of every pass
 //! (celld sheds in plain LRU order for the same reason).
 //!
 //! Above the budget sits ONE more line: the hard admission line at
 //! 90% of (container limit − host reserve). [`admit_isolate`] refuses to
-//! CREATE an isolate that could cross it; it never gates reuse. Both rules
+//! CREATE an isolate that could cross it; it never gates reuse or joins.
+//! Both rules
 //! read this child's own RSS (`rss.rs`).
 
 use std::time::Instant;
@@ -70,8 +72,8 @@ pub const AGE_EXPONENT: f64 = 1.2;
 /// stay distinct (an integer-second clock would zero them and push the
 /// choice into the tie-break).
 ///
-/// Overflow is unreachable, which is why this needs no saturating guard
-/// where the old `u128` product did: the absolute worst case is
+/// Overflow is unreachable, which is why this needs no saturating guard:
+/// the absolute worst case is
 /// `u64::MAX` bytes × `Duration::MAX` seconds raised to the exponent,
 /// ≈ 1.8e19 × 1.3e23 ≈ 2e42, some 266 orders of magnitude below `f64::MAX`.
 /// Past 2^53 the product loses exact integer precision, but only in the
@@ -282,8 +284,8 @@ pub fn target_slots(prefixes: &[SlotFacts], cores: usize) -> usize {
 ///   once memory is already tight. Budget disabled ⇒ the caller opted out
 ///   of protection ⇒ admit.
 ///
-/// Reuse/join is deliberately NOT gated here: an existing isolate adds no
-/// memory.
+/// Reuse and join are not gated here: an existing isolate adds no isolate
+/// memory. `warm.rs` refuses joins of a busy instance at the budget.
 pub fn admit_isolate(facts: &AdmitFacts) -> bool {
     if facts.run_cap_bytes == 0 {
         return facts.budget_bytes == 0 || facts.usage_bytes < facts.budget_bytes;
@@ -433,7 +435,7 @@ mod tests {
     #[test]
     fn scoring_prefers_a_young_hoarder_over_a_modest_idler() {
         let now = Instant::now();
-        // 90 MB × 10 s ≈ 9.4e14 outweighs 3 MB × 60 s ≈ 1.9e14.
+        // 90 MB × (10 s)^1.2 ≈ 1.5e9 outweighs 3 MB × (60 s)^1.2 ≈ 4.3e8.
         let idle = [
             fact(3, Duration::from_secs(60), now),
             fact(90, Duration::from_secs(10), now),
@@ -444,8 +446,9 @@ mod tests {
     #[test]
     fn scoring_prefers_a_long_idler_over_a_just_used_hoarder() {
         let now = Instant::now();
-        // 1 MB × 1 h ≈ 3.8e15 outweighs 50 MB × 1 ms ≈ 5.2e10: enough age
-        // beats any heap advantage — the product works in both directions.
+        // 1 MB × (3600 s)^1.2 ≈ 1.9e10 outweighs 50 MB × (1 ms)^1.2 ≈ 1.3e4
+        // (bytes × seconds^1.2): enough age beats any heap advantage — the
+        // product works in both directions.
         let idle = [
             fact(50, Duration::from_millis(1), now),
             fact(1, Duration::from_secs(3600), now),
@@ -468,8 +471,8 @@ mod tests {
     #[test]
     fn an_absurd_heap_still_scores_and_orders() {
         let now = Instant::now();
-        // ~3e23 — the `f64` product has no overflow path where the old
-        // `u128` one needed saturation, and stays ordered at that size.
+        // ~3e23 — the `f64` product has no overflow path and stays ordered
+        // at that size.
         let idle = [
             VictimFact {
                 memory_bytes: u64::MAX,
@@ -500,7 +503,7 @@ mod tests {
     fn zero_heap_degenerates_to_lru() {
         let now = Instant::now();
         // The accounting-test case: no call ever ran, all heaps are 0. The
-        // pick must match the old evict_lru choice (least recently used).
+        // pick is the least recently used instance.
         let idle = [
             fact(0, Duration::from_secs(2), now),
             fact(0, Duration::from_secs(7), now),

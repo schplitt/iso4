@@ -3,7 +3,7 @@
 //! and host → sandbox calls against a module's exports.
 #![expect(
     clippy::expect_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::collections::HashMap;
@@ -2428,7 +2428,7 @@ mod tests {
         // literal `{ __proto__: x }` sets the prototype instead). V8's
         // serializer carries it as an own data property in both directions —
         // it is never re-applied through the prototype accessor, so no
-        // pollution is possible. (The old wire codec dropped the key.)
+        // pollution is possible, and the key is not dropped.
         let out = run_ok(
             r#"
             const obj = {};

@@ -3,7 +3,7 @@
 //! the taint sweep, one turn at a time.
 #![expect(
     clippy::expect_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::cell::RefCell;

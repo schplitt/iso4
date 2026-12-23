@@ -2,7 +2,7 @@
 //! process-global watchdog thread, which terminates the isolate on expiry.
 #![expect(
     clippy::expect_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::cmp::Reverse;
@@ -57,7 +57,7 @@ struct GuardShared {
     handle: v8::IsolateHandle,
     /// First-writer-wins verdict slot, written before terminating.
     reason: Arc<ReasonCell>,
-    /// Polled while a turn executes, uncapped too (as on 0.x).
+    /// Polled while a turn executes, uncapped too.
     memory: Arc<BudgetAllocState>,
 }
 
@@ -87,7 +87,7 @@ impl GuardCtl {
     /// The reason is recorded BEFORE the terminate so the turn end detects
     /// the kill deterministically — V8's terminate flag alone is unreliable
     /// (a microtask checkpoint consumes it without surfacing anything,
-    /// which used to leave the aborted run parked forever).
+    /// which would leave the aborted run parked forever).
     pub fn abort_executing(&self, token: u64) -> bool {
         let _lock = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
         if self.shared.executing.load(Ordering::Relaxed) == token {
@@ -371,7 +371,7 @@ mod tests {
         Limits, Output, PrefixSpec, RunError, RunIo,
     };
 
-    /// As on 0.x, a turn with no memory, CPU or wall cap is polled too: the
+    /// A turn with no memory, CPU or wall cap is polled too: the
     /// collect rule for resizable growth applies there.
     #[test]
     fn an_uncapped_turn_polls_memory() {

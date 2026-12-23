@@ -221,7 +221,7 @@ describe('buffered frame reader', () => {
 
   test('close settles pending reads even when the buffered prefix is unreadable', async () => {
     // close() drains buffered frames before rejecting. That drain re-reads the
-    // same bad prefix and throws, which used to skip the rejection loop and
+    // same bad prefix and throws; that must not skip the rejection loop and
     // leave the read unsettled forever (a hung run holding a pool slot).
     const reader = new FrameReader()
     const pending = reader.readFrame()

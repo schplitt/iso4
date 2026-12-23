@@ -756,8 +756,8 @@ mod tests {
     #[test]
     fn a_huge_thrown_error_still_fits_in_one_frame() {
         // `throw Object.assign(new Error('A'.repeat(70e6)), { p: <100 MB> })`:
-        // the shape that used to encode past the frame ceiling, fail to write,
-        // and take the connection down with it — one dead pool slot per run.
+        // a shape that, encoded whole, would pass the frame ceiling, fail to
+        // write, and take the connection down with it.
         let payload = failure_payload(
             "A".repeat(70_000_000),
             Some("B".repeat(70_000_000)),

@@ -355,7 +355,7 @@ pub fn install_with_streams(
 
     // The factory returns [Headers, Request, Response]. Keep each under a
     // private slot on the global object: `make_instance` wires prototypes from
-    // these captured references, so deserialization no longer depends on the
+    // these captured references, so deserialization does not depend on the
     // guest-mutable `globalThis` properties. Private slots survive anything
     // guest code can do and are readable without running JS.
     let classes: v8::Local<v8::Array> = returned

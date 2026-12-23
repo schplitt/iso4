@@ -929,8 +929,7 @@ mod tests {
     #[test]
     fn exporting_non_plain_builtins_roundtrips_as_real_instances() {
         // The V8 serialization format carries these natively, so they arrive
-        // as real instances rather than being rejected (the old wire codec)
-        // or silently flattened to `{}`.
+        // as real instances, neither rejected nor flattened to `{}`.
         for (code, expected) in [
             (
                 "export default new Date(1700000000000)",
@@ -1191,9 +1190,8 @@ mod tests {
 
     #[test]
     fn prefix_unresolved_import_is_clean_error_not_crash() {
-        // Regression (snapshot era): an unresolvable import used to segfault
-        // (unconditional create_blob after a failed instantiate). The cold
-        // start must return a clean ModuleNotFound.
+        // A failed instantiate must stop the cold start with a clean
+        // ModuleNotFound, never crash it.
         let err = evaluate_prefix(
             "import x from 'totally-nonexistent-xyz'; export default x;",
             &[],

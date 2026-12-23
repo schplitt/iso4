@@ -4,7 +4,7 @@
 //! wakes it.
 #![expect(
     clippy::expect_used,
-    reason = "not yet reworked; later PRs remove this"
+    reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
 use std::cell::{OnceCell, RefCell};
@@ -1428,7 +1428,7 @@ mod tests {
         assert!(host.recv_timeout(Duration::ZERO).is_none(), "the body ran");
     }
 
-    // Departs from 0.x `cpu_permit_abort_while_waiting_for_a_permit_lands_once_it_gets_one`.
+    // A parked run's abort is answered at once; it never waits for a core.
     #[test]
     fn an_abort_while_parked_is_answered_without_a_core() {
         for hard in [false, true] {

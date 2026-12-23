@@ -1098,7 +1098,7 @@ mod tests {
     #[test]
     fn impossible_v8_format_version_is_refused_loudly() {
         // A probe claiming a serialization format far newer than anything this
-        // V8 can read. The old protocol closed the socket silently here.
+        // V8 can read is refused with a reason, not a silent close.
         let probe = vec![iso4_core::wire::V8_BLOB_HEADER_TAG, 0x63, 0x30];
         let frame = handshake(authenticate(probe)).expect("expected a Hello frame");
         let (status, _, message) = parse_hello(&frame.payload);
@@ -2127,7 +2127,7 @@ mod tests {
     #[test]
     fn hard_terminate_mid_continuation_concludes_promptly() {
         // The kill lands inside a microtask-checkpoint continuation, where
-        // V8's terminate flag used to be consumed silently: prompt
+        // V8's terminate flag alone is consumed silently: prompt
         // ERR_ABORTED, never a hang to the wall.
         iso4_core::testing::init_platform();
         let (mut host, _done) = open_session();

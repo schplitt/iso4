@@ -66,9 +66,8 @@ describe('warm instances', () => {
   })
 
   test('no count cap: warming another prefix displaces nothing', async () => {
-    // The earlier count-based eviction is gone — celld's stance (their
-    // resident ceiling defaults to unlimited after a default count cap
-    // caused eviction churn). Even with a single run slot and a budget far
+    // No count-based eviction, as in celld (their resident ceiling
+    // defaults to unlimited). Even with a single run slot and a budget far
     // above RSS, warming B leaves A resident; only RSS pressure
     // (capacity.test.ts) or dispose() evicts.
     await using tiny = await createSandbox({ maxConcurrentRuns: 1, memoryBudgetMb: 4096 })
@@ -140,7 +139,7 @@ describe('warm instances', () => {
   test('a wall timeout while suspended keeps the instance warm', async () => {
     // The run is parked awaiting a bridge response when its wall budget runs
     // out: a boundary failure, not a mid-execution kill — the instance and
-    // its state survive (this used to evict).
+    // its state survive.
     await using prefix = await single.prepare({
       id: crypto.randomUUID(),
       code: `${COUNTER}\nexport async function hangOnBridge() { n++; await hang(); return n }`,
