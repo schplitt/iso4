@@ -109,7 +109,11 @@ iso4/                              ← workspace root
         oom.rs                     ← oom_score_adj at startup (Linux), so the kernel kills the child before Node
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
-        ipc.rs, wire.rs            ← frames, payload parsers and encoders
+        outbox.rs                  ← the connection's outbound frame queue and writer thread
+        wire.rs                    ← encoders for what the engine sends back (results, stats, prefix lists)
+    wire/                          ← iso4-wire (lib, no V8, no sockets): the child's frame codec
+      src/
+        frame.rs                   ← envelope, message types, handshake, the payloads that need no V8
     pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
       src/
         lib.rs                     ← the export list
@@ -119,7 +123,8 @@ iso4/                              ← workspace root
 
 ### `crates/`
 
-Four crates. `server` → `core` → `types`; `pool` stands apart (no V8).
+Five crates. `server` → `core` → `types`; `server` → `wire` → `types`;
+`pool` stands apart (no V8).
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,
@@ -129,9 +134,13 @@ Four crates. `server` → `core` → `types`; `pool` stands apart (no V8).
 - **`iso4-types`** owns the plain shared types: limits, prefix spec, bridge
   targets, error payloads. No V8, no sockets. `core/src/types.rs` re-exports
   it.
+- **`iso4-wire`** owns the child's frame bytes: the envelope, the message
+  types, the handshake payloads and every payload that needs no V8. No V8,
+  no sockets: bytes in, bytes out. The encoders that take engine types stay
+  in `server/src/wire.rs`.
 - **`iso4-server`** owns the Unix socket, the frame protocol in
-  `docs/protocol.md`, the handshake, the per-connection demux and writer. It
-  is the only crate that knows the Node wire. It has no lib target.
+  `docs/protocol.md` (through `iso4-wire`), the handshake, the
+  per-connection demux and writer. It has no lib target.
 - **`iso4-pool`** owns the pool supervisor's logic (DESIGN §17): its
   children and their records on disk. It never links V8, so it never
   depends on `core`.

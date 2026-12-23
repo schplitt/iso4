@@ -3,6 +3,12 @@
 //! completions. Depends on nothing else in the repository: no V8, no
 //! sockets, no encoding.
 
+/// Exact byte length of the descriptor token carried in the `Authenticate`
+/// frame (`docs/protocol.md` §5.1). 128 random bits: unguessable, and never
+/// surfaced to guest JS (descriptors are replaced wholesale before a value
+/// reaches the isolate's code).
+pub const DESCRIPTOR_TOKEN_LEN: usize = 16;
+
 /// Default resource limits. The runtime owns its safety posture: the TS client
 /// sends only the limits the caller explicitly set (each wire field is
 /// `Optional<u32>`), and any absent field is filled from these constants. An

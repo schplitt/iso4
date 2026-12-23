@@ -1,0 +1,21 @@
+[package]
+name = "iso4-wire"
+version = "0.0.0"
+edition = "2021"
+description = "The iso4 child's frame codec: envelope, message types, handshake, payloads. No V8, no sockets"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_wire"
+path = "src/lib.rs"
+bench = false
+
+[dependencies]
+iso4-types = { path = "../types" }
+
+# The prefix code hash over each Precompile
+sha2 = "0.11"
+
+[lints]
+workspace = true

@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn a_list_prefixes_result_carries_the_rows() {
-        let max = crate::ipc::DEFAULT_MAX_FRAME_LENGTH;
+        let max = iso4_wire::frame::DEFAULT_MAX_FRAME_LENGTH;
         assert_eq!(
             encode_list_prefixes_result_payload(3, Ok(&[]), max),
             [0, 0, 0, 3, 1, 0, 0, 0, 0, 0]
@@ -716,7 +716,7 @@ mod tests {
         let refused = encode_list_prefixes_result_payload(
             4,
             Err(&error),
-            crate::ipc::DEFAULT_MAX_FRAME_LENGTH,
+            iso4_wire::frame::DEFAULT_MAX_FRAME_LENGTH,
         );
         let mut expected = vec![0, 0, 0, 4, 0, 1];
         encode_run_error_payload(&error, &mut expected);
@@ -765,7 +765,7 @@ mod tests {
         );
 
         assert!(
-            payload.len() < crate::ipc::DEFAULT_MAX_FRAME_LENGTH as usize,
+            payload.len() < iso4_wire::frame::DEFAULT_MAX_FRAME_LENGTH as usize,
             "failure payload was {} bytes, over the frame ceiling",
             payload.len()
         );

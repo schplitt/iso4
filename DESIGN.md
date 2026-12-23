@@ -1878,6 +1878,7 @@ iso4/
       build.rs                      ← snapshot + clock_platform.cc + oom_handler.cc, core modules only
       src/
         v8/                         ← the engine core: run loop, instance loop, isolates, run table, exceptions, bridge, console, timers, guard
+    wire/                           ← iso4-wire (lib, no V8, no sockets): the child's frame codec
     server/                         ← iso4-server (bin iso4-v8): socket frontend for Node
       src/
     pool/                           ← iso4-pool (lib, no V8): the pool supervisor's logic (§17)
@@ -1886,9 +1887,9 @@ iso4/
     build-native.ts                 ← cargo build + copy the binary into the platform package
 ```
 
-Dependency direction: `server` depends on `core` and `types`; `core` depends
-on `types`; `types` depends on nothing in the repository; `pool` never
-depends on `core`. What each crate owns:
+Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
+depends on `types`; `wire` depends on `types`; `types` depends on nothing in
+the repository; `pool` never depends on `core`. What each crate owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
   prefix store, web globals, console, the value codec, the memory meter, the
@@ -1896,9 +1897,11 @@ depends on `core`. What each crate owns:
   no socket.
 - `iso4-types` owns the plain shared types: limits, prefix spec, bridge
   targets, error payloads. No V8, no sockets.
-- `iso4-server` owns the Unix socket, the frame protocol in
-  `docs/protocol.md`, the handshake, the per-connection demux and writer. It
-  is the only crate that knows the Node wire.
+- `iso4-wire` owns the child's frame bytes: the envelope, the message types,
+  the handshake and every payload that needs no V8. No V8, no sockets, so a
+  process without V8 can speak the child wire.
+- `iso4-server` owns the Unix socket, the handshake, the per-connection
+  demux and writer, and the encoders that take engine types.
 - `iso4-pool` owns the pool supervisor's logic: its children and their
   records on disk (§17). It never links V8.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide

@@ -622,15 +622,23 @@ dependencies = [
  "crossbeam-channel",
  "iso4-core",
  "iso4-types",
+ "iso4-wire",
  "landlock",
  "libc",
  "seccompiler",
- "sha2",
 ]
 
 [[package]]
 name = "iso4-types"
 version = "0.0.0"
+
+[[package]]
+name = "iso4-wire"
+version = "0.0.0"
+dependencies = [
+ "iso4-types",
+ "sha2",
+]
 
 [[package]]
 name = "itertools"
