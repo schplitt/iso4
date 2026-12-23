@@ -32,6 +32,7 @@ fn main() {
         max_waiting,
         node_pid,
         child,
+        tick,
     } = parse_args();
     let child = Arc::new(child);
 
@@ -126,7 +127,9 @@ fn main() {
                 let engine = Arc::clone(&engine);
                 let child = Arc::clone(&child);
                 let conns = Arc::clone(&conns);
-                std::thread::spawn(move || session::handle_client(stream, engine, child, conns));
+                std::thread::spawn(move || {
+                    session::handle_client(stream, engine, child, conns, tick)
+                });
             }
             Err(e) => {
                 iso4_core::log!("[iso4-v8] accept error: {e}");
@@ -145,6 +148,7 @@ struct Args {
     max_waiting: Option<NonZeroUsize>,
     node_pid: Option<i32>,
     child: ipc::ChildFacts,
+    tick: std::time::Duration,
 }
 
 fn parse_args() -> Args {
@@ -155,6 +159,7 @@ fn parse_args() -> Args {
     let mut idle_settle_secs: u64 = 0;
     let mut cores: Option<NonZeroUsize> = None;
     let mut max_waiting: Option<NonZeroUsize> = None;
+    let mut tick = session::DEFAULT_TICK;
     let mut node_pid: Option<i32> = None;
     let mut key: Option<String> = None;
     let mut id: Option<u64> = None;
@@ -235,6 +240,20 @@ fn parse_args() -> Args {
                     _ => {
                         iso4_core::log!(
                             "[iso4-v8] --max-waiting must be an integer of at least 1, got {:?}",
+                            args[i + 1]
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                i += 2;
+            }
+            "--tick-ms" if i + 1 < args.len() => {
+                // How often a supervisor peer gets a StatsPush.
+                match args[i + 1].parse::<u64>() {
+                    Ok(n) if n >= 1 => tick = std::time::Duration::from_millis(n),
+                    _ => {
+                        iso4_core::log!(
+                            "[iso4-v8] --tick-ms must be an integer of at least 1, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -326,5 +345,6 @@ fn parse_args() -> Args {
         max_waiting,
         node_pid,
         child: ipc::ChildFacts { id, kind, key },
+        tick,
     }
 }
