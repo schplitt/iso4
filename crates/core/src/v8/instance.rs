@@ -719,6 +719,7 @@ impl WarmBody {
             })
         });
         self.disposed = disposed;
+        self.load.clear_starting();
         let core = match created {
             Ok(core) => core,
             Err((failure, prefix_failed)) => {

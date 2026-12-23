@@ -110,6 +110,43 @@ impl Refusal {
     }
 }
 
+/// A frontend's own admission check, asked after the engine's CPU and memory
+/// lines passed for a fresh run. Called under the warm registry's lock: it
+/// must not block or call into the engine.
+pub trait Admission: Send + Sync + std::fmt::Debug {
+    /// `Err` refuses the run with that refusal, normally
+    /// [`Refusal::Capacity`] or [`Refusal::CapacityCpu`]; nothing ran. A
+    /// refused further spawn joins an existing instance instead, asked again
+    /// as [`AskKind::Join`].
+    fn admit(&self, ask: &Ask) -> Result<(), Refusal>;
+}
+
+/// One fresh run as [`Admission::admit`] sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub kind: AskKind,
+    /// The memory cap of the isolate the run would start, or of the
+    /// instance it joins or reuses; 0 = uncapped.
+    pub cap_bytes: u64,
+    /// The caps of isolates this engine admitted that are still starting:
+    /// a one-off until its first turn ends, an instance until its prefix is
+    /// evaluated. Part of it may already show in resident memory.
+    pub starting_bytes: u64,
+}
+
+/// What a fresh run needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskKind {
+    /// A one-off run: a new isolate.
+    OneOff,
+    /// A prefix call that starts a new warm instance.
+    Spawn,
+    /// A prefix call that joins an instance with runs in flight.
+    Join,
+    /// A prefix call on an idle instance.
+    Reuse,
+}
+
 /// A started run as its frontend holds it: where the run's inbound
 /// messages go. Handed to `register` before the run can receive anything;
 /// deliver only after `run`/`prefix_run` returned `Ok`, and drop it on `Err`.
@@ -187,6 +224,8 @@ pub struct EngineOptions {
     /// instance) that may wait for their first turn on a core before new ones
     /// get `ERR_CAPACITY_CPU`. `None` = [`sandbox::MAX_WAITING`] (1024).
     pub max_waiting: Option<NonZeroUsize>,
+    /// Asked for every fresh run after the engine's own lines; `None` = none.
+    pub admission: Option<Arc<dyn Admission>>,
 }
 
 impl Default for EngineOptions {
@@ -200,6 +239,7 @@ impl Default for EngineOptions {
             idle_settle_secs: 0,
             keep_read_only_heap: true,
             max_waiting: None,
+            admission: None,
         }
     }
 }
@@ -389,6 +429,7 @@ impl Preloaded {
         if options.admission_line == AdmissionLine::Auto {
             engine.warm = engine.warm.with_derived_line();
         }
+        engine.warm = engine.warm.with_admission(options.admission);
         // The loop threads start after V8, as the Locker requires. A failed
         // start is retried by the next run, which is refused if it fails again.
         match sandbox::core_loops() {
@@ -623,9 +664,7 @@ impl Engine {
         let run_id = req.run_id;
         let ticket = self.loops()?.reserve().map_err(Refusal::CapacityCpu)?;
         let run_cap_bytes = u64::from(req.heap.hard_memory_mb) * 1024 * 1024;
-        self.warm
-            .reserve_oneoff(run_cap_bytes)
-            .map_err(Refusal::Capacity)?;
+        let starting = self.warm.reserve_oneoff(run_cap_bytes)?;
 
         let token = sandbox::alloc_run_token();
         let ctl = Arc::new(OnceLock::new());
@@ -670,28 +709,31 @@ impl Engine {
             sandbox::finish_run(Some(&*link), run_id, msg, || {});
             Some(Box::new(release) as sandbox::OnFreed)
         });
-        ticket.submit(sandbox::OneoffRun::new(
-            req.code,
-            req.filename.unwrap_or_else(|| "<iso4>".to_string()),
-            sandbox::Limits::new(&req.limits, req.heap),
-            req.globals,
-            req.imports,
-            sandbox::RunIo::Channel {
-                events,
-                link: Arc::clone(&caller.link),
-            },
-            token,
-            Arc::clone(&caller.call_ids),
-            req.call,
-            Some(ctl),
-            Arc::clone(&caller.observer),
-            Some(sandbox::EpilogueSpec {
-                run_id,
-                report_memory: true,
-            }),
-            Some(caller.brand_key.clone()),
-            on_done,
-        ));
+        ticket.submit(
+            sandbox::OneoffRun::new(
+                req.code,
+                req.filename.unwrap_or_else(|| "<iso4>".to_string()),
+                sandbox::Limits::new(&req.limits, req.heap),
+                req.globals,
+                req.imports,
+                sandbox::RunIo::Channel {
+                    events,
+                    link: Arc::clone(&caller.link),
+                },
+                token,
+                Arc::clone(&caller.call_ids),
+                req.call,
+                Some(ctl),
+                Arc::clone(&caller.observer),
+                Some(sandbox::EpilogueSpec {
+                    run_id,
+                    report_memory: true,
+                }),
+                Some(caller.brand_key.clone()),
+                on_done,
+            )
+            .with_starting(starting),
+        );
         Ok(())
     }
 
@@ -777,22 +819,18 @@ impl Engine {
         let ctl = Arc::new(OnceLock::new());
 
         // Cold = shedding with no instance; Refused = the admission line, or a
-        // join at the budget; RefusedCpu = no first-turn place for the new
-        // instance or the join.
+        // join at the budget; Denied = the frontend's check.
         let loops = self.loops()?;
-        // The job holds its place until its first turn, whether it spawns,
-        // joins or reuses.
+        // The CPU line first: the job holds this place until its first turn,
+        // whether it spawns, joins or reuses; a later refusal drops it.
+        let ticket = std::cell::Cell::new(Some(loops.reserve().map_err(Refusal::CapacityCpu)?));
         let place = std::cell::Cell::new(None);
-        let refused = std::cell::Cell::new(None);
-        let join = || match loops.reserve() {
-            Ok(ticket) => {
+        let join = || match ticket.take() {
+            Some(ticket) => {
                 place.set(Some(ticket));
                 true
             }
-            Err(why) => {
-                refused.set(Some(why));
-                false
-            }
+            None => false,
         };
         let spawn = || {
             if !join() {
@@ -824,8 +862,10 @@ impl Engine {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),
+            warm::Acquired::Denied(refusal) => return Err(refusal),
+            // The place was reserved above; `join` hands it over once.
             warm::Acquired::RefusedCpu => {
-                return Err(Refusal::CapacityCpu(refused.take().unwrap_or_default()))
+                return Err(Refusal::Internal("no first-turn place to hand over".into()))
             }
         };
         let msgs_tx = match &taken {
@@ -1672,5 +1712,141 @@ mod tests {
             assert!(std::time::Instant::now() < gone, "never released");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    // ── The frontend's admission check ─────────────────────────────────────
+
+    fn checked_engine(line: u64, waiting: usize) -> (Arc<Engine>, Arc<warm::RecordingAdmission>) {
+        crate::v8::init_platform();
+        let asks = Arc::new(warm::RecordingAdmission::default());
+        let hook: Arc<dyn Admission> = asks.clone();
+        let mut engine = Engine::with_loops(
+            0,
+            line,
+            sandbox::Loops::start(1, waiting).expect("start core loops"),
+        );
+        engine.warm = engine.warm.with_admission(Some(hook));
+        (Arc::new(engine), asks)
+    }
+
+    #[test]
+    fn a_prefix_call_meets_the_cpu_line_before_the_memory_line_and_the_check() {
+        // A line that admits the uncapped one-offs but not a 2 GB prefix.
+        let rss = crate::rss::process_rss_bytes().expect("rss");
+        let (engine, asks) = checked_engine(rss + 1024 * 1024 * 1024, 1);
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits {
+                    soft_memory_mb: 0,
+                    hard_memory_mb: 2048,
+                },
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let (hog, queued) = fill_the_core(&engine, 1);
+        asks.seen.lock().unwrap().clear();
+        assert!(matches!(
+            prefix_call(&engine, 3),
+            Err(Refusal::CapacityCpu(_))
+        ));
+        drain_the_core(&hog, &queued);
+        assert!(matches!(prefix_call(&engine, 4), Err(Refusal::Capacity(_))));
+        assert!(
+            asks.kinds().is_empty(),
+            "both lines refuse before the check"
+        );
+    }
+
+    #[test]
+    fn a_new_isolate_counts_as_starting_until_its_first_turn() {
+        let (engine, asks) = checked_engine(0, 3);
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits {
+                    soft_memory_mb: 0,
+                    hard_memory_mb: 64,
+                },
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        // The hog holds the core in its first turn; the spawn waits behind it.
+        let hog = one_off(&engine, 1, "tool(); for (;;) {}", 400);
+        call_id(&hog);
+        let (call, call_host) = prefix_call(&engine, 2).expect("admitted");
+        let queued = one_off(&engine, 3, "export default 1", 5_000);
+        assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
+        assert_eq!(result_code(&queued), None);
+        let call_id = call_id(&call_host);
+        // Every isolate above is created: nothing is starting.
+        let last = one_off(&engine, 4, "export default 1", 5_000);
+        assert_eq!(result_code(&last), None);
+        let seen = asks.seen.lock().unwrap().clone();
+        let kinds: Vec<AskKind> = seen.iter().map(|a| a.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                AskKind::OneOff,
+                AskKind::Spawn,
+                AskKind::OneOff,
+                AskKind::OneOff
+            ]
+        );
+        let mb64 = 64 * 1024 * 1024;
+        assert_eq!(seen[1].cap_bytes, mb64);
+        // The hog spins in its first turn: the queued one-off sees its cap
+        // and the waiting spawn's.
+        assert_eq!(seen[2].starting_bytes, seen[0].cap_bytes + mb64);
+        assert_eq!(seen[3].starting_bytes, 0);
+        call.deliver(Inbound::BridgeResponse {
+            call_id,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        assert_eq!(result_code(&call_host), None);
+    }
+
+    #[test]
+    fn an_aborted_queued_spawn_stops_counting_as_starting() {
+        let (engine, asks) = checked_engine(0, 2);
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }".to_string(),
+                None,
+                types::HeapLimits {
+                    soft_memory_mb: 0,
+                    hard_memory_mb: 64,
+                },
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let hog = one_off(&engine, 1, "tool(); for (;;) {}", 400);
+        call_id(&hog);
+        let (aborted, aborted_host) = prefix_call(&engine, 2).expect("admitted");
+        aborted.deliver(Inbound::Terminate {
+            mode: types::TerminateMode::Soft,
+        });
+        assert_eq!(result_code(&aborted_host).as_deref(), Some("ERR_ABORTED"));
+        // Its instance has no isolate: the next call starts one, and is asked so.
+        let (next, next_host) = prefix_call(&engine, 3).expect("admitted");
+        let seen = asks.seen.lock().unwrap().clone();
+        assert_eq!(seen[2].kind, AskKind::Spawn);
+        assert_eq!(seen[2].starting_bytes, seen[0].cap_bytes, "only the hog");
+        assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
+        answer(&next, &next_host);
+        assert_eq!(engine.warm.stats().warm_idle, 1);
     }
 }

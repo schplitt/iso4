@@ -33,10 +33,11 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::engine::{Admission, Ask, AskKind, Refusal};
 use crate::policy;
 use crate::prefix::PrefixData;
 use crate::rss;
@@ -131,6 +132,8 @@ impl Drop for InstanceHandle {
     /// in-flight runs drain. An explicit message rather than sender-count
     /// disconnect, so a leaked sender clone can never strand the instance.
     fn drop(&mut self) {
+        // The body may wait for a core before it goes.
+        self.load.clear_starting();
         self.msgs
             .send(sandbox::RoutedEvent::new(0, sandbox::RunEvent::Retire))
             .ok();
@@ -163,6 +166,32 @@ pub fn spawn_instance(
     }
 }
 
+/// Test double: records every ask, refuses the kinds in `refuse`.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct RecordingAdmission {
+    pub seen: Mutex<Vec<Ask>>,
+    pub refuse: Mutex<Vec<AskKind>>,
+}
+
+#[cfg(test)]
+impl Admission for RecordingAdmission {
+    fn admit(&self, ask: &Ask) -> Result<(), Refusal> {
+        self.seen.lock().unwrap().push(*ask);
+        if self.refuse.lock().unwrap().contains(&ask.kind) {
+            return Err(Refusal::Capacity(format!("no {:?}", ask.kind)));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl RecordingAdmission {
+    pub(crate) fn kinds(&self) -> Vec<AskKind> {
+        self.seen.lock().unwrap().iter().map(|a| a.kind).collect()
+    }
+}
+
 /// What `acquire` hands the session thread.
 pub enum Acquired {
     /// A pooled instance took the run — reused idle, joined busy, or
@@ -180,6 +209,8 @@ pub enum Acquired {
     /// or a reuse or join. Fail the run with `ERR_CAPACITY_CPU`; no instance
     /// or run state was taken (the arrival still counts toward demand).
     RefusedCpu,
+    /// The frontend's [`Admission`] refused; nothing was taken.
+    Denied(Refusal),
 }
 
 /// A point-in-time snapshot of the registry for `stats()`. Counts are
@@ -224,6 +255,10 @@ pub struct WarmRegistry {
     hard_line_bytes: u64,
     /// The line was derived from the container limit, not set by the embedder.
     line_derived: bool,
+    /// The frontend's check after the engine's lines.
+    admission: Option<Arc<dyn Admission>>,
+    /// Caps of admitted isolates not created yet, counted while a check is set.
+    starting: Arc<AtomicU64>,
     /// Test seam: watermark tests inject a usage sample instead of reading
     /// the real meter (u64::MAX = unset). Never set outside tests.
     #[cfg(test)]
@@ -543,6 +578,8 @@ impl WarmRegistry {
             warm_budget_bytes,
             hard_line_bytes,
             line_derived: false,
+            admission: None,
+            starting: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             usage_override: std::sync::atomic::AtomicU64::new(u64::MAX),
         }
@@ -552,6 +589,27 @@ impl WarmRegistry {
     pub(crate) fn with_derived_line(mut self) -> Self {
         self.line_derived = true;
         self
+    }
+
+    /// Ask `admission` for every fresh run after the engine's own lines.
+    pub(crate) fn with_admission(mut self, admission: Option<Arc<dyn Admission>>) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// The frontend's check, last. A run that starts an isolate gets its cap
+    /// counted as starting until the isolate exists.
+    fn check(&self, kind: AskKind, cap_bytes: u64) -> Result<Option<sandbox::Starting>, Refusal> {
+        let Some(admission) = &self.admission else {
+            return Ok(None);
+        };
+        admission.admit(&Ask {
+            kind,
+            cap_bytes,
+            starting_bytes: self.starting.load(Ordering::Relaxed),
+        })?;
+        Ok(matches!(kind, AskKind::OneOff | AskKind::Spawn)
+            .then(|| sandbox::Starting::new(&self.starting, cap_bytes)))
     }
 
     /// One usage sample (this child's RSS) for the pressure/admission
@@ -716,9 +774,15 @@ impl WarmRegistry {
             if let Err(refusal) = self.admit(usage, run_cap_bytes) {
                 return Acquired::Refused(refusal);
             }
+            let starting = match self.check(AskKind::Spawn, run_cap_bytes) {
+                Ok(starting) => starting,
+                Err(refusal) => return Acquired::Denied(refusal),
+            };
             let Some(handle) = spawn() else {
                 return Acquired::RefusedCpu;
             };
+            // Set before any job can reach the instance: jobs go out after this returns.
+            handle.load.set_starting(starting);
             inner.total += 1;
             if !admit_warm {
                 // Shedding: serve this call on an unpooled isolate.
@@ -750,14 +814,22 @@ impl WarmRegistry {
             })
             .max_by_key(|&pos| entry.instances[pos].handle.last_used);
 
-        // A further instance is admitted on the measured heap average, not the cap.
+        // A further instance is admitted on the measured heap average, not the
+        // cap. Refused by a line or the check, the call joins instead.
         let spawned = if free.is_none() && core_free && admit_warm && live < inner.cores {
             let spawn_cap = entry
                 .demand
                 .memory_bytes
                 .get()
                 .map_or(run_cap_bytes, |h| h as u64);
-            self.admit(usage, spawn_cap).ok().and_then(|()| spawn())
+            self.admit(usage, spawn_cap)
+                .ok()
+                .and_then(|()| self.check(AskKind::Spawn, run_cap_bytes).ok())
+                .and_then(|starting| {
+                    let handle = spawn()?;
+                    handle.load.set_starting(starting);
+                    Some(handle)
+                })
         } else {
             None
         };
@@ -797,6 +869,14 @@ impl WarmRegistry {
                 self.warm_budget_bytes / MB,
             ));
         }
+        let kind = if inst.in_flight == 0 {
+            AskKind::Reuse
+        } else {
+            AskKind::Join
+        };
+        if let Err(refusal) = self.check(kind, run_cap_bytes) {
+            return Acquired::Denied(refusal);
+        }
         if !join() {
             return Acquired::RefusedCpu;
         }
@@ -812,17 +892,20 @@ impl WarmRegistry {
     /// reused). Shedding never refuses it — transient work gives its
     /// memory back on its own (celld keeps stateless admission open under
     /// pressure for the same reason) — but the hard admission line does:
-    /// a one-off is an isolate creation like any other. `Err` = refuse the
-    /// run with `ERR_CAPACITY_MEMORY`; no counters were taken.
-    pub fn reserve_oneoff(&self, run_cap_bytes: u64) -> Result<(), String> {
+    /// a one-off is an isolate creation like any other, and so is the
+    /// frontend's check. `Err` = refuse the run; no counters were taken.
+    /// `Ok` carries the run's cap counted as starting, when a check is set.
+    pub fn reserve_oneoff(&self, run_cap_bytes: u64) -> Result<Option<sandbox::Starting>, Refusal> {
         // One-offs are never pooled, so only the hard line matters here.
         let usage = self.sample_usage();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.pressure_pass(usage, self.warm_budget_bytes);
-        self.admit(usage, run_cap_bytes)?;
+        self.admit(usage, run_cap_bytes)
+            .map_err(Refusal::Capacity)?;
+        let starting = self.check(AskKind::OneOff, run_cap_bytes)?;
         inner.total += 1;
         inner.oneoff_running += 1;
-        Ok(())
+        Ok(starting)
     }
 
     /// A one-off run finished. Also the release path for `Cold` instances:
@@ -918,6 +1001,11 @@ impl WarmRegistry {
                     }
                 }
                 if outcome_tainted || !prefix_alive {
+                    inst.dead = true;
+                }
+                // Its calls ended before any created the isolate: pooled, its
+                // cap would count as starting until a next call.
+                if inst.in_flight == 0 && inst.handle.load.is_starting() {
                     inst.dead = true;
                 }
                 if inst.dead {
@@ -1275,6 +1363,7 @@ mod tests {
             Acquired::Cold(_) => panic!("expected Attached, got Cold"),
             Acquired::Refused(msg) => panic!("expected Attached, got Refused: {msg}"),
             Acquired::RefusedCpu => panic!("expected Attached, got RefusedCpu"),
+            Acquired::Denied(refusal) => panic!("expected Attached, got Denied: {refusal:?}"),
         }
     }
 
@@ -1944,7 +2033,7 @@ mod tests {
         // Usage past the line itself: the message says nothing fits instead
         // of naming a largest admissible cap.
         registry.set_usage_for_test(950 * TEST_MB);
-        let Err(msg) = registry.reserve_oneoff(64 * TEST_MB) else {
+        let Err(Refusal::Capacity(msg)) = registry.reserve_oneoff(64 * TEST_MB) else {
             panic!("usage over the line must refuse any capped run");
         };
         assert!(
@@ -3904,5 +3993,188 @@ mod tests {
             late.result.unwrap_err().error,
             sandbox::RunError::Internal(_) | sandbox::RunError::WarmupLimit
         ));
+    }
+
+    // ── The frontend's admission check ──────────────────────────────────
+
+    fn checked(registry: WarmRegistry) -> (WarmRegistry, Arc<RecordingAdmission>) {
+        let asks = Arc::new(RecordingAdmission::default());
+        let hook: Arc<dyn Admission> = asks.clone();
+        (registry.with_admission(Some(hook)), asks)
+    }
+
+    fn acquire_busy(reg: &WarmRegistry, prefix: &str) -> Acquired {
+        reg.acquire(
+            prefix,
+            0,
+            caps(TEST_CAP),
+            false,
+            &|| panic!("no free core: the call must not spawn"),
+            &|| true,
+        )
+    }
+
+    #[test]
+    fn every_fresh_run_asks_the_check_with_its_kind_and_the_starting_caps() {
+        let (registry, asks) = checked(WarmRegistry::new(0, 0));
+        let starting = |r: &WarmRegistry| r.starting.load(Ordering::Relaxed);
+        let oneoff = registry.reserve_oneoff(TEST_CAP).unwrap();
+        assert!(oneoff.is_some(), "a one-off starts an isolate");
+        let first = att(acquire(&registry, "p", TEST_CAP));
+        assert_eq!(
+            starting(&registry),
+            2 * TEST_CAP,
+            "a spawn starts an isolate"
+        );
+        let joined = att(acquire_busy(&registry, "p"));
+        assert_eq!(starting(&registry), 2 * TEST_CAP, "a join starts none");
+        // The instance's first job creates its isolate.
+        assert_eq!(bump_value(&call_via(&first, bump_job())), 1.0);
+        assert_eq!(starting(&registry), TEST_CAP);
+        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        let reused = att(acquire_busy(&registry, "p"));
+        assert_eq!(starting(&registry), TEST_CAP, "a reuse starts none");
+        assert_eq!(
+            asks.kinds(),
+            [
+                AskKind::OneOff,
+                AskKind::Spawn,
+                AskKind::Join,
+                AskKind::Reuse
+            ]
+        );
+        let seen: Vec<u64> = asks
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.starting_bytes)
+            .collect();
+        assert_eq!(seen, [0, TEST_CAP, 2 * TEST_CAP, TEST_CAP]);
+        assert!(asks
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|a| a.cap_bytes == TEST_CAP));
+        drop(oneoff);
+        assert_eq!(starting(&registry), 0);
+        registry.release("p", reused.id, false, 0, 0.0, 0.0, true);
+        registry.release_oneoff(false, 0.0, 0.0);
+    }
+
+    #[test]
+    fn a_refusal_by_the_check_takes_nothing() {
+        let (registry, asks) = checked(WarmRegistry::new(0, 0));
+        asks.refuse.lock().unwrap().push(AskKind::OneOff);
+        assert!(matches!(
+            registry.reserve_oneoff(TEST_CAP),
+            Err(Refusal::Capacity(msg)) if msg == "no OneOff"
+        ));
+        assert_eq!(registry.stats().oneoff_running, 0);
+
+        asks.refuse.lock().unwrap().push(AskKind::Spawn);
+        assert!(matches!(
+            acquire(&registry, "p", TEST_CAP),
+            Acquired::Denied(Refusal::Capacity(msg)) if msg == "no Spawn"
+        ));
+        assert_eq!(registry.stats().warm_busy, 0);
+        assert_eq!(registry.starting.load(Ordering::Relaxed), 0);
+
+        asks.refuse.lock().unwrap().clear();
+        let first = att(acquire(&registry, "p", TEST_CAP));
+        asks.refuse.lock().unwrap().push(AskKind::Join);
+        assert!(matches!(
+            acquire_busy(&registry, "p"),
+            Acquired::Denied(Refusal::Capacity(msg)) if msg == "no Join"
+        ));
+        assert_eq!(
+            (registry.stats().warm_busy, registry.stats().warm_runs),
+            (1, 1)
+        );
+        assert_eq!(bump_value(&call_via(&first, bump_job())), 1.0);
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+
+        asks.refuse.lock().unwrap().push(AskKind::Reuse);
+        assert!(matches!(
+            acquire_busy(&registry, "p"),
+            Acquired::Denied(Refusal::Capacity(msg)) if msg == "no Reuse"
+        ));
+        assert_eq!(registry.stats().warm_idle, 1);
+        assert_eq!(registry.starting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_memory_lines_refuse_before_the_check_is_asked() {
+        // The admission line: 128 MB at 800 of 900 MB does not fit.
+        let (registry, asks) = checked(WarmRegistry::new(0, 900 * TEST_MB));
+        registry.set_usage_for_test(800 * TEST_MB);
+        assert!(matches!(
+            acquire(&registry, "p", TEST_CAP),
+            Acquired::Refused(_)
+        ));
+        assert!(matches!(
+            registry.reserve_oneoff(TEST_CAP),
+            Err(Refusal::Capacity(_))
+        ));
+        assert!(asks.kinds().is_empty());
+
+        // A join at the warm budget.
+        let (registry, asks) = checked(WarmRegistry::new(100 * TEST_MB, 0));
+        registry.set_usage_for_test(50 * TEST_MB);
+        let first = att(acquire(&registry, "p", TEST_CAP));
+        registry.set_usage_for_test(200 * TEST_MB);
+        assert!(matches!(acquire_busy(&registry, "p"), Acquired::Refused(_)));
+        assert_eq!(asks.kinds(), [AskKind::Spawn]);
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+    }
+
+    #[test]
+    fn a_further_spawn_the_check_refuses_joins_instead() {
+        if sandbox::core_count() < 2 {
+            return;
+        }
+        sandbox::init_platform();
+        let (registry, asks) = checked(WarmRegistry::new(0, 0));
+        let spin =
+            prefix_of("export function bump() { for (let i = 0; i < 1e9; i++) {} return 1 }");
+        let first = att(registry.acquire(
+            "p",
+            0,
+            caps(TEST_CAP),
+            true,
+            &|| spawn_test(Arc::clone(&spin), 0),
+            &|| true,
+        ));
+        // The instance runs JS: a free core would open another one.
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let mut job = bump_job();
+        job.release = Some(Box::new(move |outcome| {
+            tx.send(outcome).ok();
+        }));
+        first
+            .sender()
+            .send(sandbox::RoutedEvent::new(
+                0,
+                sandbox::RunEvent::Job(Box::new(job)),
+            ))
+            .expect("instance accepts the job");
+        std::thread::sleep(Duration::from_millis(50));
+        asks.refuse.lock().unwrap().push(AskKind::Spawn);
+        asks.seen.lock().unwrap().clear();
+        let joined = att(registry.acquire(
+            "p",
+            0,
+            caps(TEST_CAP),
+            true,
+            &|| panic!("the refused spawn must not start"),
+            &|| true,
+        ));
+        assert_eq!(joined.id, first.id);
+        assert_eq!(asks.kinds(), [AskKind::Spawn, AskKind::Join]);
+        assert!(rx.recv().expect("instance answers").result.is_ok());
+        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
     }
 }

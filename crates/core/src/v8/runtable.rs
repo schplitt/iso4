@@ -10,7 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::link::{Addr, Observer};
 use crate::v8::bridge::GlobalCallbackData;
@@ -42,6 +42,8 @@ pub struct InstanceLoad {
     settled_memory_bytes: std::sync::atomic::AtomicU64,
     /// The instance retired itself while idle; the registry evicts it.
     retired: std::sync::atomic::AtomicBool,
+    /// The instance's cap, counted as starting until its isolate exists.
+    starting: Mutex<Option<crate::v8::Starting>>,
 }
 
 impl InstanceLoad {
@@ -49,7 +51,26 @@ impl InstanceLoad {
         Self {
             settled_memory_bytes: std::sync::atomic::AtomicU64::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
+            starting: Mutex::new(None),
         }
+    }
+
+    /// Count `starting` until the instance's isolate is created.
+    pub fn set_starting(&self, starting: Option<crate::v8::Starting>) {
+        *self.starting.lock().unwrap_or_else(|p| p.into_inner()) = starting;
+    }
+
+    /// The isolate exists, or never will: stop counting its cap.
+    pub fn clear_starting(&self) {
+        self.set_starting(None);
+    }
+
+    /// The cap still counts as starting: no job created the isolate yet.
+    pub fn is_starting(&self) -> bool {
+        self.starting
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     pub(super) fn publish_settled_memory(&self, bytes: u64) {
