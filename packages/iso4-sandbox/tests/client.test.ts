@@ -4,9 +4,12 @@ import { join } from 'node:path'
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { HandshakeError, RuntimeIpcClient } from '../src/client'
+import { HandshakeError, PeerLostError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from '../src/client'
 import {
+  DEFAULT_MAX_FRAME_LENGTH,
   FrameReader,
+  PIECE_DATA_BYTES,
+  PIECE_MAX_FRAME,
   HelloStatus,
   VERSION,
   RustToTsMessageTypes,
@@ -14,6 +17,9 @@ import {
   decodeAuthenticatePayload,
   decodePrecompileResultPayload,
   encodeHelloPayload,
+  encodePieceHead,
+  encodePrecompilePayload,
+  encodeRunPayload,
   encodeRustToTsFrame,
 } from '../src/ipc'
 import { serializationProbe, serializeValue } from '../src/v8-codec'
@@ -546,6 +552,25 @@ describe('RuntimeIpcClient', () => {
     await expect(
       RuntimeIpcClient.connect({ socketPath, descriptorToken }),
     ).rejects.toThrow(/expected a Hello frame/)
+  })
+
+  test.each([
+    ['before the Hello', false],
+    ['before a valid Hello', true],
+  ])('a piece %s ends the handshake', async (_name, hello) => {
+    const socketPath = await listen((socket) => {
+      socket.resume()
+      const data = Buffer.alloc(PIECE_DATA_BYTES)
+      data[0] = RustToTsMessageTypes.Result
+      data.writeUInt32BE(1, 1)
+      socket.write(encodePieceHead(RustToTsMessageTypes.Piece, 1, 1024 * 1024, data.byteLength))
+      socket.write(data)
+      if (hello)
+        writeHello(socket)
+    })
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(HandshakeError)
+    expect((error as Error).message).toContain('got message type 0x11')
   })
 
   test('a failed handshake ends the connection without Close', async () => {
@@ -1313,5 +1338,674 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
     )
     expect(client.usable).toBe(false)
     await client.dispose()
+  })
+})
+
+describe('RuntimeIpcClient messages in pieces', () => {
+  const { BridgeResponse, Piece, Precompile, Run, StreamChunk, Terminate } = TsToRustMessageTypes
+  const MiB = 1024 * 1024
+
+  interface Seen {
+    type: number
+    runId: number
+    /**
+     * Only for a piece.
+     */
+    left: number
+    payload: Buffer
+  }
+
+  interface Fake {
+    client: RuntimeIpcClient
+    /**
+     * Every frame after `Authenticate`, in order.
+     */
+    seen: Seen[]
+    socket: Socket
+    send: (type: Parameters<typeof encodeRustToTsFrame>[0], payload: Uint8Array) => void
+  }
+
+  let fake: Fake | undefined
+
+  afterEach(async () => {
+    await fake?.client.dispose()
+    fake?.socket.destroy()
+    fake = undefined
+  })
+
+  /**
+   * Connects to a runtime that records what it reads and answers as `on` says.
+   * @param on called for every frame
+   */
+  async function connect(on: (frame: Seen, fake: Fake) => void = () => {}): Promise<Fake> {
+    const made = { seen: [] as Seen[] } as Fake
+    made.send = (type, payload) => {
+      made.socket.write(encodeRustToTsFrame(type, payload))
+    }
+    const socketPath = await listen(async (socket) => {
+      made.socket = socket
+      socket.on('error', () => {})
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      for (;;) {
+        const { messageType, payload: bytes } = await reader.readFrame()
+        const payload = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+        const frame = {
+          type: messageType,
+          runId: payload.byteLength >= 4 ? payload.readUInt32BE(0) : 0,
+          left: messageType === Piece ? payload.readUInt32BE(4) : -1,
+          payload,
+        }
+        made.seen.push(frame)
+        on(frame, made)
+      }
+    })
+    made.client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    fake = made
+    return made
+  }
+
+  function answer(runId: number, { send }: Fake): void {
+    send(RustToTsMessageTypes.Result, resultPayload(runId, 'ok'))
+  }
+
+  /**
+   * What a run's pieces are, joined: type byte + payload.
+   * @param seen
+   * @param runId
+   */
+  function joined(seen: Seen[], runId: number): Buffer {
+    return Buffer.concat(seen.filter((f) => f.type === Piece && f.runId === runId).map((f) => f.payload.subarray(8)))
+  }
+
+  function isLast(frame: Seen): boolean {
+    return frame.type === Piece && frame.left === frame.payload.byteLength - 8 && frame.left > 0
+  }
+
+  /**
+   * Short names for a run's frames, runs of pieces as one entry.
+   * @param seen
+   * @param runId
+   */
+  function story(seen: Seen[], runId: number): string[] {
+    const names = seen.filter((f) => f.runId === runId).map((f) => {
+      if (f.type === Piece)
+        return f.left === 0 ? 'empty piece' : 'pieces'
+      if (f.type === Terminate)
+        return f.payload[4] === 1 ? 'hard terminate' : 'soft terminate'
+      return Object.entries(TsToRustMessageTypes).find(([, type]) => type === f.type)![0]
+    })
+    return names.filter((name, at) => name !== 'pieces' || names[at - 1] !== 'pieces')
+  }
+
+  function call(runId: number, callId: number, name: string, to: Fake): void {
+    to.send(RustToTsMessageTypes.BridgeCall, bridgeCallPayload(runId, callId, name))
+  }
+
+  async function settle(ms = 30): Promise<void> {
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms)
+    })
+  }
+
+  async function firstPiece(seen: Seen[], runId: number): Promise<void> {
+    await vi.waitFor(() => expect(seen.some((f) => f.type === Piece && f.runId === runId)).toBe(true))
+  }
+
+  const overhead = encodeRunPayload({ runId: 1, code: '' }).byteLength + 1
+
+  test.each([
+    [65535, false],
+    [65536, false],
+    [65537, true],
+    [2 * PIECE_DATA_BYTES, true],
+    [2 * PIECE_DATA_BYTES + 1, true],
+    [DEFAULT_MAX_FRAME_LENGTH, true],
+  ])('a Run of %i bytes arrives unchanged (in pieces: %s)', async (length, pieces) => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Run || isLast(frame))
+        answer(frame.runId, to)
+    })
+    const code = 'abcdefg'.repeat(Math.ceil(length / 7)).slice(0, length - overhead)
+    await client.runRawCode(code)
+    const body = Buffer.concat([Buffer.of(Run), encodeRunPayload({ runId: 1, code })])
+    expect(body.byteLength).toBe(length)
+    if (!pieces) {
+      expect(seen.map((f) => f.type)).toEqual([Run])
+      expect(seen[0]!.payload.equals(body.subarray(1))).toBe(true)
+      return
+    }
+    expect(joined(seen, 1).equals(body)).toBe(true)
+    expect(seen).toHaveLength(Math.ceil(length / PIECE_DATA_BYTES))
+    seen.forEach((frame, at) => {
+      expect(frame.left).toBe(length - at * PIECE_DATA_BYTES)
+      expect(frame.payload.byteLength - 8).toBe(Math.min(frame.left, PIECE_DATA_BYTES))
+    })
+    // Nothing stays scheduled once all is sent.
+    expect((client as unknown as { outbound: { nextTurn: unknown } }).outbound.nextTurn).toBeUndefined()
+  })
+
+  test('a Run over the frame limit still throws before anything is sent', async () => {
+    const { client, seen } = await connect((frame, to) => answer(frame.runId, to))
+    await expect(client.runRawCode('x'.repeat(DEFAULT_MAX_FRAME_LENGTH - overhead + 1)))
+      .rejects
+      .toThrow('frame length 67108865 exceeds max frame length 67108864')
+    await client.runRawCode('1')
+    expect(seen.map((f) => f.type)).toEqual([Run])
+  })
+
+  test('small runs go in between the pieces of a large one and finish first', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Run || isLast(frame))
+        answer(frame.runId, to)
+    })
+    const order: string[] = []
+    const large = client.runRawCode('x'.repeat(16 * MiB)).then(() => order.push('large'))
+    for (let i = 0; i < 5; i++) {
+      await client.runRawCode('1')
+      order.push('small')
+    }
+    await large
+    expect(order).toEqual([...Array.from({ length: 5 }, () => 'small'), 'large'])
+    expect(seen.findLastIndex((f) => f.type === Run)).toBeLessThan(seen.findIndex(isLast))
+  })
+
+  test('two large values take turns', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (isLast(frame))
+        answer(frame.runId, to)
+    })
+    await Promise.all([client.runRawCode('a'.repeat(8 * MiB)), client.runRawCode('b'.repeat(8 * MiB))])
+    // The first gets a head start of one turn at most; from then on they alternate.
+    const both = seen.slice(4, -4).map((f) => f.runId)
+    expect(both.every((id, at) => at === 0 || id !== both[at - 1])).toBe(true)
+  })
+
+  test('values that together exceed 64 MiB wait, and none begins before one that waits', async () => {
+    const begun = new Map<number, number>()
+    let most = 0
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type !== Piece)
+        return
+      if (!begun.has(frame.runId))
+        begun.set(frame.runId, frame.left)
+      most = Math.max(most, [...begun.values()].reduce((sum, n) => sum + n))
+      if (isLast(frame)) {
+        begun.delete(frame.runId)
+        answer(frame.runId, to)
+      }
+    })
+    await Promise.all([30, 30, 30, 2].map((size) => client.runRawCode('x'.repeat(size * MiB))))
+    expect(most).toBeGreaterThan(60 * MiB)
+    expect(most).toBeLessThanOrEqual(64 * MiB)
+    const first = (runId: number): number => seen.findIndex((f) => f.runId === runId)
+    expect(first(3)).toBeGreaterThan(seen.findIndex(isLast))
+    expect(first(4)).toBeGreaterThan(first(3))
+  })
+
+  /**
+   * The most that was announced at any point: values begun and not finished,
+   * and a long whole frame beside them.
+   * @param seen
+   */
+  function mostAnnounced(seen: Seen[]): number {
+    const begun = new Map<number, number>()
+    let most = 0
+    for (const frame of seen) {
+      const length = frame.payload.byteLength + 1
+      if (frame.type === Piece && !begun.has(frame.runId))
+        begun.set(frame.runId, frame.left)
+      const whole = frame.type !== Piece && frame.type !== StreamChunk && length > PIECE_MAX_FRAME ? length : 0
+      most = Math.max(most, [...begun.values()].reduce((sum, n) => sum + n, whole))
+      if (isLast(frame) || frame.left === 0)
+        begun.delete(frame.runId)
+    }
+    return most
+  }
+
+  function answerAll(frame: Seen, to: Fake): void {
+    if (frame.type === Precompile)
+      to.send(RustToTsMessageTypes.PrecompileResult, Buffer.concat([frame.payload.subarray(0, 4), Buffer.of(1, 0)]))
+    else if (frame.type === Run || isLast(frame))
+      answer(frame.runId, to)
+  }
+
+  test('a large prepare() waits until it fits beside the values begun; a small one does not', async () => {
+    const { client, seen } = await connect(answerAll)
+    const runs = [40, 20].map((size) => client.runRawCode('x'.repeat(size * MiB)))
+    const code = 'abcdefg'.repeat(4 * MiB)
+    const large = client.precompile({ id: 'large', code })
+    const small = client.precompile({ id: 'small', code: '1' })
+    const later = client.runRawCode('x'.repeat(MiB))
+    await Promise.all([...runs, large, small, later])
+
+    const [first, second] = seen.filter((f) => f.type === Precompile)
+    expect(first!.payload.byteLength).toBeLessThan(PIECE_MAX_FRAME)
+    expect(seen.indexOf(first!)).toBeLessThan(seen.findIndex(isLast))
+    expect(second!.payload.equals(encodePrecompilePayload({ requestId: 1, id: 'large', code }).payload)).toBe(true)
+    expect(seen.indexOf(second!)).toBeGreaterThan(seen.findIndex(isLast))
+    expect(seen.findIndex((f) => f.runId === 3)).toBeGreaterThan(seen.indexOf(second!))
+    expect(mostAnnounced(seen)).toBeLessThanOrEqual(DEFAULT_MAX_FRAME_LENGTH)
+    expect(joined(seen, 1).byteLength).toBe(40 * MiB + overhead)
+    expect(joined(seen, 2).byteLength).toBe(20 * MiB + overhead)
+  })
+
+  test('a prepare() that exactly fits goes out at once between the pieces, one byte more waits', async () => {
+    const { client, seen } = await connect(answerAll)
+    const run = client.runRawCode('x'.repeat(40 * MiB))
+    const { waiting } = (client as unknown as { outbound: { waiting: Set<unknown> } }).outbound
+    const empty = encodePrecompilePayload({ requestId: 1, id: 'p', code: '' }).payload.byteLength + 1
+    const room = 24 * MiB - overhead
+    const over = client.precompile({ id: 'p', code: 'x'.repeat(room - empty + 1) })
+    expect(waiting.size).toBe(2)
+    await Promise.all([run, over])
+    seen.length = 0
+    const again = client.runRawCode('x'.repeat(40 * MiB))
+    const fits = client.precompile({ id: 'p', code: 'x'.repeat(room - empty) })
+    expect(waiting.size).toBe(1)
+    await Promise.all([again, fits])
+    const at = seen.findIndex((f) => f.type === Precompile)
+    expect(at).toBeGreaterThan(0)
+    expect(at).toBeLessThan(seen.findIndex(isLast))
+    expect(mostAnnounced(seen)).toBe(DEFAULT_MAX_FRAME_LENGTH)
+  })
+
+  test('a large prepare() with nothing under way is written at once', async () => {
+    const { client } = await connect(answerAll)
+    const { socket } = client as unknown as { socket: Socket }
+    const write = vi.spyOn(socket, 'write')
+    const prepared = client.precompile({ id: 'p', code: 'x'.repeat(8 * MiB) })
+    expect(write).toHaveBeenCalledTimes(1)
+    await prepared
+    expect(write).toHaveBeenCalledTimes(1)
+  })
+
+  test.each(['value', 'prepare()'])('a %s close to 64 MiB gets its turn under steady large traffic', async (what) => {
+    const { client, seen } = await connect(answerAll)
+    let big = false
+    let started = 0
+    let startedBefore = 0
+    // Three large runs are always under way, and one small one.
+    const traffic = async (code: string, runs: number): Promise<void> => {
+      for (let i = 0; i < runs; i++) {
+        started++
+        await client.runRawCode(code)
+      }
+    }
+    const large = 'x'.repeat(8 * MiB)
+    const steady = [traffic(large, 6), traffic(large, 6), traffic(large, 6), traffic('1', 200)]
+    startedBefore = started
+    const code = 'x'.repeat(63 * MiB)
+    const waited = (what === 'value' ? client.runRawCode(code) : client.precompile({ id: 'p', code })).then(() => {
+      big = true
+    })
+    await Promise.all([...steady, waited])
+    expect(big).toBe(true)
+
+    const at = seen.findIndex((f) => what === 'value' ? f.left > 60 * MiB : f.type === Precompile)
+    const largeBefore = new Set(seen.slice(0, at).filter((f) => f.type === Piece).map((f) => f.runId))
+    expect(largeBefore.size).toBe(startedBefore - 1)
+    expect(seen.slice(0, at).filter((f) => f.type === Run).length).toBeGreaterThan(1)
+    expect(mostAnnounced(seen)).toBeLessThanOrEqual(DEFAULT_MAX_FRAME_LENGTH)
+  })
+
+  test.each(['lost', 'disposed'])('a prepare() that waits for room fails when the connection is %s', async (how) => {
+    const { client, seen, ...rest } = await connect((frame, to) => {
+      if (frame.type === Piece)
+        to.socket.pause()
+    })
+    const run = client.runRawCode('x'.repeat(40 * MiB))
+    const settled = Promise.allSettled([run, client.precompile({ id: 'p', code: 'x'.repeat(40 * MiB) })])
+    await firstPiece(seen, 1)
+    if (how === 'lost')
+      rest.socket.destroy()
+    else
+      await client.dispose()
+    expect((await settled).map((one) => one.status)).toEqual(['rejected', 'rejected'])
+    expect(seen.some((f) => f.type === Precompile)).toBe(false)
+    const { outbound, load } = client as unknown as { outbound: { idle: boolean }, load: number }
+    expect([outbound.idle, load]).toEqual([true, 0])
+  })
+
+  test('the messages of one run keep their order behind a large answer', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Run) {
+        call(1, 1, 'large', to)
+        call(1, 2, 'small', to)
+        call(1, 3, 'large', to)
+        call(1, 4, 'stream', to)
+      }
+      if (frame.type === StreamChunk)
+        answer(1, to)
+    })
+    await client.runRawCode('1', {
+      streams: new StreamSourceRegistry(),
+      dispatch: {
+        large: () => new Uint8Array(2 * MiB),
+        small: () => 1,
+        stream: () => new Response(new Uint8Array(65536 * 3)),
+      },
+    })
+    await settle()
+    expect(story(seen, 1).slice(0, 6)).toEqual(['Run', 'pieces', 'BridgeResponse', 'pieces', 'BridgeResponse', 'StreamChunk'])
+    // The largest chunk is a longer frame than a piece and still goes whole.
+    expect(seen.find((f) => f.type === StreamChunk)!.payload.byteLength).toBe(12 + 65536)
+  })
+
+  test.each(['soft', 'hard'])('a %s abort in the middle of the argument drops it at once, without Terminate', async (how) => {
+    const { client, seen, socket } = await connect((frame, to) => {
+      if (frame.type === Piece && seen.length === 1)
+        to.socket.pause()
+      if (frame.type === Run)
+        answer(frame.runId, to)
+    })
+    const abort = new AbortController()
+    const progress = { started: false }
+    const run = client.runRawCode('x'.repeat(16 * MiB), {
+      [how === 'soft' ? 'signal' : 'hardAbortSignal']: abort.signal,
+      progress,
+    })
+    await firstPiece(seen, 1)
+    expect(client.quiescent).toBe(false)
+    abort.abort('why')
+    // The runtime reads nothing now, so this did not wait for it.
+    const error = await run.catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(RunAbortedError)
+    expect((error as RunAbortedError).reason).toBe('why')
+    expect(progress.started).toBe(false)
+    expect(client.load).toBe(0)
+    // Past the time a hard abort waits for an answer.
+    await settle(150)
+    expect(client.usable).toBe(true)
+    socket.resume()
+    await client.runRawCode('1')
+    expect(story(seen, 1)).toEqual(['pieces', 'empty piece'])
+    expect(client.quiescent).toBe(true)
+  })
+
+  test('a run whose signal had already fired drops its large argument', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Run)
+        answer(frame.runId, to)
+    })
+    const progress = { started: false }
+    await expect(client.runRawCode('x'.repeat(16 * MiB), { signal: AbortSignal.abort(), progress })).rejects.toThrow(RunAbortedError)
+    expect(progress.started).toBe(false)
+    await client.runRawCode('1')
+    expect(story(seen, 1)).toEqual(['pieces', 'empty piece'])
+  })
+
+  test('an aborted argument that had not begun leaves no trace on the wire', async () => {
+    const { client, seen, socket } = await connect((frame, to) => {
+      if (frame.type === Piece && seen.length === 1)
+        to.socket.pause()
+      if (isLast(frame))
+        answer(frame.runId, to)
+    })
+    const first = client.runRawCode('x'.repeat(40 * MiB))
+    const abort = new AbortController()
+    const second = client.runRawCode('x'.repeat(40 * MiB), { signal: abort.signal })
+    await firstPiece(seen, 1)
+    abort.abort()
+    await expect(second).rejects.toThrow(RunAbortedError)
+    socket.resume()
+    await first
+    expect(story(seen, 2)).toEqual([])
+  })
+
+  test('an abort once the last piece is handed over sends Terminate as before', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Terminate)
+        answer(frame.runId, to)
+    })
+    const abort = new AbortController()
+    const run = client.runRawCode('x'.repeat(2 * MiB), { signal: abort.signal })
+    await vi.waitFor(() => expect(seen.some(isLast)).toBe(true))
+    abort.abort()
+    await run
+    expect(story(seen, 1)).toEqual(['pieces', 'soft terminate'])
+  })
+
+  test('an abort in the middle of an answer sends Terminate, then the empty piece, then only a hard Terminate', async () => {
+    const { client, seen, socket } = await connect((frame, to) => {
+      if (frame.type === Run && frame.runId === 1) {
+        call(1, 1, 'large', to)
+        call(1, 2, 'behind', to)
+        call(1, 3, 'late', to)
+        call(1, 4, 'lateLarge', to)
+      } else if (frame.type === Run) {
+        answer(frame.runId, to)
+      } else if (frame.type === Piece && seen.length === 2) {
+        to.socket.pause()
+      } else if (frame.type === Terminate && frame.payload[4] === 1) {
+        answer(1, to)
+      }
+    })
+    let late!: () => void
+    const gate = new Promise<void>((resolve) => {
+      late = resolve
+    })
+    const soft = new AbortController()
+    const hard = new AbortController()
+    const run = client.runRawCode('1', {
+      signal: soft.signal,
+      hardAbortSignal: hard.signal,
+      dispatch: {
+        large: () => new Uint8Array(16 * MiB),
+        behind: () => 1,
+        late: () => gate,
+        lateLarge: async () => {
+          await gate
+          return new Uint8Array(MiB)
+        },
+      },
+    })
+    await firstPiece(seen, 1)
+    soft.abort()
+    late()
+    await settle()
+    hard.abort()
+    socket.resume()
+    await run
+    await client.runRawCode('1')
+    expect(story(seen, 1)).toEqual(['Run', 'pieces', 'soft terminate', 'empty piece', 'hard terminate'])
+    expect(client.usable).toBe(true)
+  })
+
+  test('a hard abort after a soft one still goes out when the Result came in between', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type !== Terminate)
+        return
+      if (seen.length === 2)
+        to.send(RustToTsMessageTypes.Result, backgroundResultPayload(1))
+      else if (frame.payload[4] === 1)
+        to.send(RustToTsMessageTypes.RunComplete, runCompletePayload(1))
+    })
+    const soft = new AbortController()
+    const hard = new AbortController()
+    const run = client.runRawCode('1', { signal: soft.signal, hardAbortSignal: hard.signal })
+    await vi.waitFor(() => expect(seen).toHaveLength(1))
+    soft.abort()
+    const { epilogue } = await run
+    hard.abort()
+    expect(await epilogue).toBeDefined()
+    expect(story(seen, 1).at(-1)).toBe('hard terminate')
+    expect(client.usable).toBe(true)
+  })
+
+  test.each(['a Result', 'a RunComplete', 'an abort of the background work'])('%s drops an answer still going out, and a late large one never starts', async (how) => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Run && frame.runId === 1) {
+        if (how !== 'a Result')
+          to.send(RustToTsMessageTypes.Result, backgroundResultPayload(1))
+        call(1, 1, 'large', to)
+        call(1, 2, 'late', to)
+      } else if (frame.type === Run) {
+        answer(frame.runId, to)
+      }
+    })
+    const { socket } = fake!
+    let late!: () => void
+    const gate = new Promise<void>((resolve) => {
+      late = resolve
+    })
+    const abort = new AbortController()
+    const run = client.runRawCode('1', {
+      signal: abort.signal,
+      dispatch: {
+        large: () => {
+          // Read nothing more until the run is over.
+          socket.pause()
+          return new Uint8Array(16 * MiB)
+        },
+        late: async () => {
+          await gate
+          return new Uint8Array(MiB)
+        },
+      },
+    })
+    if (how === 'a Result') {
+      await settle()
+      answer(1, fake!)
+      await run
+    } else {
+      const { epilogue } = await run
+      await settle()
+      if (how === 'an abort of the background work')
+        abort.abort()
+      await settle()
+      fake!.send(RustToTsMessageTypes.RunComplete, runCompletePayload(1))
+      expect(await epilogue).toBeDefined()
+    }
+    late()
+    await settle()
+    socket.resume()
+    await client.runRawCode('1')
+    await settle()
+    expect(story(seen, 1)).toEqual(how === 'an abort of the background work'
+      ? ['Run', 'pieces', 'soft terminate', 'empty piece']
+      : ['Run', 'pieces', 'empty piece'])
+    expect(client.quiescent).toBe(true)
+  })
+
+  test('a large answer that settles after its run is never started', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type !== Run)
+        return
+      if (frame.runId === 1)
+        call(1, 1, 'late', to)
+      answer(frame.runId, to)
+    })
+    let late!: () => void
+    const gate = new Promise<void>((resolve) => {
+      late = resolve
+    })
+    await client.runRawCode('1', {
+      dispatch: {
+        late: async () => {
+          await gate
+          return new Uint8Array(MiB)
+        },
+      },
+    })
+    late()
+    await settle()
+    await client.runRawCode('1')
+    expect(story(seen, 1)).toEqual(['Run'])
+  })
+
+  test('an error answer that waits behind a large one does not stop routing for other runs', async () => {
+    const { client, seen, socket } = await connect((frame, to) => {
+      if (frame.type === Run && frame.runId === 2) {
+        call(2, 1, 'large', to)
+      } else if (frame.type === Piece && frame.left > 0) {
+        if (seen.filter((f) => f.type === Piece).length > 1)
+          return
+        to.socket.pause()
+        // Its arguments cannot be read, so the client answers on its own.
+        const bad = bridgeCallPayload(2, 2, 'large')
+        bad.fill(0xFF, bad.byteLength - 4)
+        to.send(RustToTsMessageTypes.BridgeCall, bad)
+        answer(1, to)
+      } else if (frame.type === BridgeResponse) {
+        answer(2, to)
+      }
+    })
+    const other = client.runRawCode('1')
+    const run = client.runRawCode('1', { dispatch: { large: () => new Uint8Array(16 * MiB) } })
+    await other
+    expect(client.quiescent).toBe(false)
+    socket.resume()
+    await run
+    expect(story(seen, 2)).toEqual(['Run', 'pieces', 'BridgeResponse'])
+  })
+
+  test.each(['destroy', 'end'] as const)('a connection lost in the middle of an argument (%s): every waiting run fails and none started', async (how) => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Piece && seen.length === 1) {
+        to.socket.pause()
+        setTimeout(() => to.socket[how](), 20)
+      }
+    })
+    const progress = [{ started: false }, { started: false }]
+    const runs = await Promise.allSettled(progress.map((p) => client.runRawCode('x'.repeat(40 * MiB), { progress: p })))
+    for (const run of runs)
+      expect(run).toMatchObject({ status: 'rejected', reason: expect.any(PeerLostError) })
+    expect(progress).toEqual([{ started: false }, { started: false }])
+    expect(client.usable).toBe(false)
+  })
+
+  test.each([false, true])('a connection lost in the middle of a result fails the run (code had started: %s)', async (started) => {
+    const { client } = await connect((frame, to) => {
+      if (started)
+        to.send(RustToTsMessageTypes.Started, Buffer.from([0, 0, 0, frame.runId]))
+      const data = Buffer.alloc(PIECE_DATA_BYTES)
+      data[0] = RustToTsMessageTypes.Result
+      data.writeUInt32BE(frame.runId, 1)
+      to.socket.write(encodePieceHead(RustToTsMessageTypes.Piece, frame.runId, MiB, data.byteLength))
+      to.socket.end(data)
+    })
+    const progress = { started: false }
+    await expect(client.runRawCode('1', { progress })).rejects.toThrow(PeerLostError)
+    expect(progress.started).toBe(started)
+  })
+
+  test.each<[string, number, Buffer]>([
+    ['a small piece announcing 64 MiB', DEFAULT_MAX_FRAME_LENGTH, Buffer.of(RustToTsMessageTypes.Result)],
+    ['an empty piece', 0, Buffer.alloc(0)],
+  ])('%s from the runtime is a desync that fails every run', async (_name, left, data) => {
+    const { client } = await connect((frame, to) => {
+      if (frame.runId === 2) {
+        to.socket.write(encodePieceHead(RustToTsMessageTypes.Piece, 1, left, data.byteLength))
+        to.socket.write(data)
+      }
+    })
+    const runs = await Promise.allSettled([client.runRawCode('1'), client.runRawCode('1')])
+    for (const run of runs)
+      expect(run).toMatchObject({ status: 'rejected', reason: expect.any(ProtocolDesyncError) })
+    expect(client.usable).toBe(false)
+  })
+
+  test('dispose() with half-sent and waiting values settles everything', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Run)
+        call(frame.runId, 1, 'large', to)
+      else if (frame.type === Piece)
+        to.socket.pause()
+    })
+    const runs = [
+      client.runRawCode('1', { dispatch: { large: () => new Uint8Array(30 * MiB) } }),
+      client.runRawCode('x'.repeat(30 * MiB)),
+      client.runRawCode('x'.repeat(30 * MiB)),
+    ]
+    const settled = Promise.allSettled(runs)
+    await vi.waitFor(() => expect(seen.some((f) => f.type === Piece)).toBe(true))
+    await client.dispose()
+    expect((await settled).map((run) => run.status)).toEqual(['rejected', 'rejected', 'rejected'])
+    const { outbound } = client as unknown as { outbound: { idle: boolean, nextTurn: unknown } }
+    expect(outbound.idle).toBe(true)
+    expect(outbound.nextTurn).toBeUndefined()
   })
 })

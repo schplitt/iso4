@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use iso4_core::trace;
@@ -23,6 +23,7 @@ use iso4_types as types;
 use crate::outbox::Outbox;
 use crate::wire;
 use iso4_wire::frame as ipc;
+use iso4_wire::pieces::{Arrival, Assembler, TS_TO_RUST_SPLIT};
 
 /// How long a freshly accepted connection has to deliver its whole
 /// `Authenticate` frame, measured from the first byte of the length prefix.
@@ -91,6 +92,9 @@ fn send_hello(
 struct ConnLink {
     outbox: Outbox,
     runs: ConnRuns,
+    /// The demux owns it: half values go with the connection, which a run
+    /// can outlive.
+    pieces: Weak<Mutex<Assembler>>,
     /// Read per completion for the slot allowance it carries.
     engine: Arc<Engine>,
 }
@@ -184,13 +188,20 @@ impl HostLink for ConnLink {
     }
 
     /// The run's route goes before its final answer, so the host can reuse
-    /// the id as soon as it has the answer.
+    /// the id as soon as it has the answer. Half a value for it is freed.
     fn finished(&self, to: Addr) {
         let Addr::Run(run_id) = to;
         self.runs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&run_id);
+        if let Some(pieces) = self.pieces.upgrade() {
+            let mut pieces = pieces.lock().unwrap_or_else(|p| p.into_inner());
+            // A half `Run` under this id is a duplicate, still to be refused.
+            if pieces.begun(run_id).is_some_and(|t| !starts_a_run(t)) {
+                pieces.discard(run_id);
+            }
+        }
     }
 }
 
@@ -242,6 +253,11 @@ fn inbound_of(frame: ipc::TsToRustFrame) -> Result<Inbound, String> {
             .map_err(|e| format!("stream cancel decode: {e}")),
         other => Err(format!("{other:?} is not a run message")),
     }
+}
+
+fn starts_a_run(message_type: u8) -> bool {
+    message_type == ipc::TsToRustMessageType::Run as u8
+        || message_type == ipc::TsToRustMessageType::PrefixRun as u8
 }
 
 /// One in-flight run as the demux routes it.
@@ -297,6 +313,17 @@ pub struct Connections {
     table: Mutex<ConnTable>,
     /// Set once a `Drain` found no run in flight. A run start holds it shared.
     drained: RwLock<bool>,
+    /// Runs whose `Run` or `PrefixRun` is arriving in pieces.
+    arriving: AtomicUsize,
+}
+
+/// One run counted in [`Connections::arriving`].
+struct ArrivingRun(Arc<Connections>);
+
+impl Drop for ArrivingRun {
+    fn drop(&mut self) {
+        self.0.arriving.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -404,6 +431,14 @@ impl Connections {
         })
     }
 
+    /// Count a run from its first piece on, until the guard drops.
+    fn run_arriving(self: &Arc<Self>) -> ArrivingRun {
+        // So a `Drain` being decided sees this run or comes before it.
+        let _drained = self.drained.read().unwrap_or_else(|p| p.into_inner());
+        self.arriving.fetch_add(1, Ordering::SeqCst);
+        ArrivingRun(Arc::clone(self))
+    }
+
     /// Whether a `Drain` was answered `drained`.
     pub fn is_drained(&self) -> bool {
         *self.drained.read().unwrap_or_else(|p| p.into_inner())
@@ -432,7 +467,7 @@ impl Connections {
         }
         if !self.is_drained() {
             let mut drained = self.drained.write().unwrap_or_else(|p| p.into_inner());
-            if engine.load().running > 0 {
+            if self.arriving.load(Ordering::SeqCst) > 0 || engine.load().running > 0 {
                 return Some(ipc::DrainStatus::Busy);
             }
             *drained = true;
@@ -464,6 +499,8 @@ pub const DEFAULT_TICK: Duration = Duration::from_millis(250);
 
 /// One `StatsPush`: the child's load and the loop threads in a turn, both read now.
 fn push_stats(engine: &Engine, conns: &Connections, outbox: &Outbox) -> std::io::Result<()> {
+    // Read first: a run that starts in between counts twice rather than not at all.
+    let arriving = conns.arriving.load(Ordering::SeqCst);
     let load = engine.load();
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let stamps = engine.turn_stamps();
@@ -481,7 +518,7 @@ fn push_stats(engine: &Engine, conns: &Connections, outbox: &Outbox) -> std::io:
         idle_bytes: load.idle_bytes,
         max_cap_bytes: load.max_cap_bytes,
         instances: count(load.instances),
-        running: count(load.running),
+        running: count(load.running + arriving),
         turns,
         status: conns.status(load.under_pressure).to_string(),
     });
@@ -694,21 +731,6 @@ pub fn handle_client(
             return;
         }
     };
-    let conn_runs: ConnRuns = Arc::new(Mutex::new(HashMap::new()));
-    let caller = Caller {
-        link: Arc::new(ConnLink {
-            outbox: outbox.clone(),
-            runs: Arc::clone(&conn_runs),
-            engine: Arc::clone(&engine),
-        }),
-        observer: Arc::new(NoopObserver),
-        // Bridge call ids never repeat on this connection, across runs.
-        call_ids: Arc::new(AtomicU32::new(0)),
-        // Only host-type descriptors stamped with this key rehydrate
-        // (docs/protocol.md §4.4.6).
-        brand_key: iso4_core::wire::brand_key_for_token(&auth.descriptor_token),
-    };
-
     // Before `registered` drops, which may exit: a peer that only ended its
     // write side still reads what is queued for it.
     struct FlushOnDrop(Outbox);
@@ -718,6 +740,24 @@ pub fn handle_client(
         }
     }
     let _flush = FlushOnDrop(outbox.clone());
+    let conn_runs: ConnRuns = Arc::new(Mutex::new(HashMap::new()));
+    // Declared after `_flush`, so half values go before a flush that can wait long.
+    let pieces = Arc::new(Mutex::new(Assembler::new(TS_TO_RUST_SPLIT)));
+    let mut arriving_runs: HashMap<u32, ArrivingRun> = HashMap::new();
+    let caller = Caller {
+        link: Arc::new(ConnLink {
+            outbox: outbox.clone(),
+            runs: Arc::clone(&conn_runs),
+            pieces: Arc::downgrade(&pieces),
+            engine: Arc::clone(&engine),
+        }),
+        observer: Arc::new(NoopObserver),
+        // Bridge call ids never repeat on this connection, across runs.
+        call_ids: Arc::new(AtomicU32::new(0)),
+        // Only host-type descriptors stamped with this key rehydrate
+        // (docs/protocol.md §4.4.6).
+        brand_key: iso4_core::wire::brand_key_for_token(&auth.descriptor_token),
+    };
 
     // However the demux ends, a panic included, every run in flight on this
     // connection fails cleanly; a warm instance's channel outlives it.
@@ -750,22 +790,102 @@ pub fn handle_client(
         None
     };
 
+    // `Assembler::room`, which only a piece changes.
+    let mut room = ipc::DEFAULT_MAX_FRAME_LENGTH;
     loop {
-        let frame =
-            match ipc::read_ts_to_rust_frame_with_limit(&mut stream, ipc::DEFAULT_MAX_FRAME_LENGTH)
+        let mut frame = match ipc::read_ts_to_rust_frame_with_limit(&mut stream, room) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                iso4_core::log!("[iso4-v8] connection closed without close frame");
+                break;
+            }
+            Err(e)
+                if room < ipc::DEFAULT_MAX_FRAME_LENGTH
+                    && e.get_ref().is_some_and(|e| e.is::<ipc::FrameTooLong>()) =>
             {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    iso4_core::log!("[iso4-v8] connection closed without close frame");
-                    break;
+                iso4_core::log!(
+                    "[iso4-v8] connection error: {e} (messages begun in pieces leave room for \
+                     {room} of {} bytes)",
+                    ipc::DEFAULT_MAX_FRAME_LENGTH
+                );
+                break;
+            }
+            Err(e) => {
+                iso4_core::log!("[iso4-v8] connection error: {e}");
+                break;
+            }
+        };
+
+        // Held until the run is started.
+        let mut _arriving_run = None;
+        if frame.message_type == ipc::TsToRustMessageType::Piece {
+            match take_piece(&pieces, &conn_runs, &frame.payload, &mut room) {
+                Ok(Arrival::Begun {
+                    run_id,
+                    message_type,
+                    ..
+                }) => {
+                    if starts_a_run(message_type) {
+                        arriving_runs.insert(run_id, conns.run_arriving());
+                    }
+                    continue;
+                }
+                Ok(Arrival::More) => continue,
+                Ok(Arrival::Gone { run_id }) => {
+                    arriving_runs.remove(&run_id);
+                    continue;
+                }
+                Ok(Arrival::Whole {
+                    run_id,
+                    frame: whole,
+                }) => {
+                    _arriving_run = arriving_runs.remove(&run_id);
+                    frame = match ipc::parse_ts_to_rust_message_type(whole.message_type) {
+                        Ok(message_type) => ipc::TypedFrame {
+                            message_type,
+                            payload: whole.payload,
+                        },
+                        Err(e) => {
+                            iso4_core::log!("[iso4-v8] {e} — closing");
+                            break;
+                        }
+                    };
                 }
                 Err(e) => {
-                    iso4_core::log!("[iso4-v8] connection error: {e}");
+                    iso4_core::log!("[iso4-v8] corrupt piece: {e} — closing");
                     break;
                 }
-            };
+            }
+        }
+
+        // A run's later messages wait for its value; only `Terminate` overtakes.
+        let ordered = matches!(
+            frame.message_type,
+            ipc::TsToRustMessageType::Run
+                | ipc::TsToRustMessageType::PrefixRun
+                | ipc::TsToRustMessageType::BridgeResponse
+                | ipc::TsToRustMessageType::StreamChunk
+                | ipc::TsToRustMessageType::StreamEnd
+                | ipc::TsToRustMessageType::StreamPull
+                | ipc::TsToRustMessageType::StreamCancel
+        );
+        if let Some(run_id) = peek_run_id(&frame.payload).filter(|_| ordered) {
+            let pieces = pieces.lock().unwrap_or_else(|p| p.into_inner());
+            if pieces.begun(run_id).is_some() {
+                iso4_core::log!(
+                    "[iso4-v8] {:?} inside a message in pieces of run {run_id} — closing",
+                    frame.message_type
+                );
+                break;
+            }
+        }
 
         match frame.message_type {
+            // Only whole messages come out of the pieces.
+            ipc::TsToRustMessageType::Piece => {
+                iso4_core::log!("[iso4-v8] a piece inside pieces — closing");
+                break;
+            }
             ipc::TsToRustMessageType::Close => {
                 trace!("[iso4-v8] connection closed by host");
                 break;
@@ -984,6 +1104,69 @@ pub fn handle_client(
     // here and a panic unwind.
 }
 
+/// Take one `Piece`. The first piece of a run's message decides its fate: for
+/// an unknown run it is thrown away, over the run's allowance it fails that
+/// run now and the rest is thrown away. `room` is what it leaves for a whole frame.
+fn take_piece(
+    pieces: &Mutex<Assembler>,
+    conn_runs: &ConnRuns,
+    payload: &[u8],
+    room: &mut u32,
+) -> std::io::Result<Arrival> {
+    // Held over the route lookup, so a run that ends now either is unknown
+    // here or frees the value in `finished`.
+    let mut pieces = pieces.lock().unwrap_or_else(|p| p.into_inner());
+    let arrival = pieces.push(payload)?;
+    *room = pieces.room();
+    let Arrival::Begun {
+        run_id,
+        message_type,
+        total,
+    } = arrival
+    else {
+        return Ok(arrival);
+    };
+    if starts_a_run(message_type) {
+        return Ok(arrival);
+    }
+    let route = conn_runs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&run_id)
+        .map(|route| (route.handle.clone(), route.frame_cap));
+    match route {
+        None => {
+            pieces.discard(run_id);
+            log_late(ipc::parse_ts_to_rust_message_type(message_type)?);
+        }
+        Some((handle, cap)) if total > cap => {
+            pieces.discard(run_id);
+            drop(pieces);
+            handle.deliver(over_cap(total as usize, cap));
+        }
+        Some(_) => {}
+    }
+    Ok(arrival)
+}
+
+fn log_late(message_type: ipc::TsToRustMessageType) {
+    match message_type {
+        ipc::TsToRustMessageType::BridgeResponse => {
+            iso4_core::log!("[iso4-v8] ignoring late BridgeResponse (run already completed)")
+        }
+        _ => iso4_core::log!("[iso4-v8] ignoring late stream frame (run already completed)"),
+    }
+}
+
+/// What a message over its run's inbound allowance does to the run.
+fn over_cap(frame_len: usize, cap: u32) -> Inbound {
+    Inbound::ConnectionLost {
+        detail: Some(format!(
+            "frame length {frame_len} exceeds max frame length {cap}"
+        )),
+    }
+}
+
 /// Route one run-tagged frame (BridgeResponse / stream frames) to its run.
 /// Every such payload leads with the wire run id. Unknown runs get the
 /// late-frame discard (the run completed while the frame was in flight);
@@ -1001,12 +1184,7 @@ fn route_run_frame(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
     };
     let runs = conn_runs.lock().unwrap_or_else(|p| p.into_inner());
     let Some(route) = runs.get(&run_id) else {
-        match frame.message_type {
-            ipc::TsToRustMessageType::BridgeResponse => {
-                iso4_core::log!("[iso4-v8] ignoring late BridgeResponse (run already completed)")
-            }
-            _ => iso4_core::log!("[iso4-v8] ignoring late stream frame (run already completed)"),
-        }
+        log_late(frame.message_type);
         return Ok(());
     };
     let frame_len = frame.payload.len().saturating_add(1);
@@ -1015,11 +1193,7 @@ fn route_run_frame(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
     // Decoding copies the payload; finishing runs take this lock.
     drop(runs);
     let msg = if frame_len > cap as usize {
-        Inbound::ConnectionLost {
-            detail: Some(format!(
-                "frame length {frame_len} exceeds max frame length {cap}"
-            )),
-        }
+        over_cap(frame_len, cap)
     } else {
         match inbound_of(frame) {
             Ok(msg) => msg,
@@ -1115,6 +1289,9 @@ fn start_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iso4_wire::pieces::{
+        encode_piece_header, PIECE_MAX_DATA, RUST_TO_TS_SPLIT, STREAM_CHUNK_MAX_FRAME,
+    };
     use std::io::Write;
 
     fn run_frame(message_type: ipc::TsToRustMessageType, payload: Vec<u8>) -> ipc::TsToRustFrame {
@@ -1715,6 +1892,22 @@ mod tests {
         }
     }
 
+    /// [`next_frame`], with the values that come in pieces joined by `pieces`.
+    fn next_whole(host: &mut UnixStream, pieces: &mut Assembler) -> ipc::RustToTsFrame {
+        loop {
+            let frame = next_frame(host).expect("a frame");
+            if frame.message_type != ipc::RustToTsMessageType::Piece {
+                return frame;
+            }
+            if let Arrival::Whole { frame, .. } = pieces.push(&frame.payload).unwrap() {
+                return ipc::TypedFrame {
+                    message_type: ipc::parse_rust_to_ts_message_type(frame.message_type).unwrap(),
+                    payload: frame.payload,
+                };
+            }
+        }
+    }
+
     /// Read the next `n` frames of every kind as (type, run id).
     fn next_kinds(host: &mut UnixStream, n: usize) -> Vec<(ipc::RustToTsMessageType, u32)> {
         (0..n)
@@ -1793,7 +1986,10 @@ mod tests {
 
     /// Read one Result frame: (runId, ok, payload text).
     fn read_result(host: &mut UnixStream) -> (u32, bool, String) {
-        let frame = next_frame(host).expect("a Result frame");
+        result_of(&next_frame(host).expect("a Result frame"))
+    }
+
+    fn result_of(frame: &ipc::RustToTsFrame) -> (u32, bool, String) {
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         (
@@ -2498,6 +2694,10 @@ mod tests {
                     before = before.max(hosts.quick_pair(100 + 2 * i));
                 }
             }
+            // Small answers ahead of the slow runs: a value in pieces holds up no other run.
+            for _ in 0..8000 {
+                send(&mut hosts.slow, ipc::TsToRustMessageType::Stats, &[]);
+            }
             hosts.slow_pair();
             // Read a little, so that the connection outlives its stall limit.
             let mut reader = hosts.slow.try_clone().unwrap();
@@ -2531,6 +2731,9 @@ mod tests {
             let mut kinds = Vec::new();
             while kinds.len() < 4 {
                 let frame = ipc::read_rust_to_ts_frame(&mut rest).expect("a frame");
+                if frame.message_type == ipc::RustToTsMessageType::StatsResult {
+                    continue;
+                }
                 let run_id = peek_run_id(&frame.payload).unwrap();
                 if run_id != 1 {
                     kinds.push((run_id, frame.message_type));
@@ -2575,11 +2778,18 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(100));
             let mut results = Vec::new();
+            let mut pieces = Assembler::new(RUST_TO_TS_SPLIT);
             while results.len() < 3 {
                 let frame = ipc::read_rust_to_ts_frame(&mut hosts.slow).expect("a frame");
                 let run_id = peek_run_id(&frame.payload).unwrap();
                 if frame.message_type == ipc::RustToTsMessageType::Started {
                     assert_eq!(run_id, 1, "hard={hard}: only the first run started");
+                    continue;
+                }
+                if frame.message_type == ipc::RustToTsMessageType::Piece {
+                    if let Arrival::Whole { run_id, .. } = pieces.push(&frame.payload).unwrap() {
+                        results.push(run_id);
+                    }
                     continue;
                 }
                 if run_id != 1 {
@@ -2601,8 +2811,9 @@ mod tests {
         assert_eq!(hosts.engine.stats().warm_busy, 1);
         assert_eq!(drain(&mut hosts.supervisor, 1), ipc::DrainStatus::Busy);
         // Both finish once the host reads on; then the drain is answered.
+        let mut pieces = Assembler::new(RUST_TO_TS_SPLIT);
         for _ in 0..3 {
-            assert!(read_result(&mut hosts.slow).1);
+            assert!(result_of(&next_whole(&mut hosts.slow, &mut pieces)).1);
         }
         drain_when_idle(&mut hosts.supervisor);
     }
@@ -3488,5 +3699,524 @@ mod tests {
             .deliver(Inbound::Terminate {
                 mode: types::TerminateMode::Hard,
             });
+    }
+
+    // ── Pieces ──────────────────────────────────────────────────────────────
+
+    use ipc::TsToRustMessageType::{BridgeResponse, PrefixRun, Run, StreamCancel, StreamEnd};
+
+    const MIB: usize = 1024 * 1024;
+    const TOOL: &str = "export default (await tool()).length";
+
+    /// `payload` as the frames of its pieces.
+    fn pieces_of(kind: ipc::TsToRustMessageType, payload: &[u8]) -> Vec<Vec<u8>> {
+        let mut body = vec![kind as u8];
+        body.extend_from_slice(payload);
+        let run_id = peek_run_id(payload).unwrap();
+        let mut left = body.len();
+        body.chunks(PIECE_MAX_DATA)
+            .map(|data| {
+                let mut frame = piece_header(run_id, left, data.len());
+                frame.extend_from_slice(data);
+                left -= data.len();
+                frame
+            })
+            .collect()
+    }
+
+    fn piece_header(run_id: u32, left: usize, len: usize) -> Vec<u8> {
+        let piece = ipc::TsToRustMessageType::Piece as u8;
+        encode_piece_header(piece, run_id, left as u32, len).to_vec()
+    }
+
+    /// The piece that drops `run_id`'s value.
+    fn empty_piece(run_id: u32) -> Vec<u8> {
+        piece_header(run_id, 0, 0)
+    }
+
+    /// A one-off with `len` bytes of comment that returns its run id.
+    fn large_run(run_id: u32, len: usize) -> Vec<u8> {
+        let code = format!("export default {run_id} /*{}*/", "x".repeat(len));
+        run_payload(run_id, &code, 10_000)
+    }
+
+    /// An answer whose value is a string of `len` characters.
+    fn large_answer(run_id: u32, call_id: u32, len: usize) -> Vec<u8> {
+        let mut p = run_id.to_be_bytes().to_vec();
+        p.extend_from_slice(&call_id.to_be_bytes());
+        p.extend_from_slice(&[1, 1]); // ok, value present
+        let blob = testval::to_blob(&TestValue::String("y".repeat(len)));
+        p.extend_from_slice(&(blob.len() as u32).to_be_bytes());
+        p.extend_from_slice(&blob);
+        p
+    }
+
+    fn default_of(exports: TestValue) -> TestValue {
+        match exports {
+            TestValue::Object(fields) => fields.into_iter().next().expect("an export").1,
+            other => panic!("exports blob did not hold an object: {other:?}"),
+        }
+    }
+
+    /// Run a small one-off to its end: the connection still works.
+    fn assert_usable(host: &mut UnixStream, run_id: u32) {
+        send(host, Run, &run_payload(run_id, "export default 7", 10_000));
+        assert_eq!(read_success_result(host).0, run_id);
+    }
+
+    #[test]
+    fn a_run_in_pieces_runs_beside_small_runs_sent_between_them() {
+        let (mut host, _done) = open_session();
+        let pieces = pieces_of(Run, &large_run(1, 2 * MIB));
+        for (i, piece) in pieces.iter().enumerate() {
+            host.write_all(piece).unwrap();
+            if i == 3 {
+                assert_usable(&mut host, 2);
+            }
+        }
+        let (run_id, exports) = read_success_result(&mut host);
+        assert_eq!((run_id, default_of(exports)), (1, TestValue::Number(1.0)));
+    }
+
+    #[test]
+    fn a_prefix_run_in_pieces_runs() {
+        let (mut host, _done) = open_session();
+        let pre = precompile_payload(1, "p", "export const f = (s) => s.length");
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+        let mut call = prefix_run_payload(1, "p", hash);
+        // The call's args blob is the payload's last field.
+        let none = testval::to_blob(&TestValue::Array(Vec::new()));
+        assert!(call.ends_with(&none), "{call:?}");
+        call.truncate(call.len() - none.len() - 4);
+        let args = testval::to_blob(&TestValue::Array(vec![TestValue::String("z".repeat(MIB))]));
+        call.extend_from_slice(&(args.len() as u32).to_be_bytes());
+        call.extend_from_slice(&args);
+        for piece in pieces_of(PrefixRun, &call) {
+            host.write_all(&piece).unwrap();
+        }
+        let (_, exports) = read_success_result(&mut host);
+        assert_eq!(exports, TestValue::Number(MIB as f64));
+    }
+
+    #[test]
+    fn an_answer_in_pieces_reaches_the_guest() {
+        let (mut host, _done) = open_session();
+        send(&mut host, Run, &run_payload(1, TOOL, 10_000));
+        let (_, call_id) = read_bridge_call(&mut host);
+        for piece in pieces_of(BridgeResponse, &large_answer(1, call_id, 3 * MIB)) {
+            host.write_all(&piece).unwrap();
+        }
+        let (_, exports) = read_success_result(&mut host);
+        assert_eq!(default_of(exports), TestValue::Number((3 * MIB) as f64));
+    }
+
+    #[test]
+    fn an_answer_over_the_runs_allowance_fails_that_run_at_its_first_piece() {
+        let (mut host, _done) = open_session();
+        // 8 MB of memory: 8 MiB of inbound allowance.
+        let small = run_payload_full(1, TOOL, Some(8), None, 10_000);
+        send(&mut host, Run, &small);
+        send(&mut host, Run, &run_payload(2, TOOL, 10_000));
+        let calls = HashMap::from([read_bridge_call(&mut host), read_bridge_call(&mut host)]);
+        let pieces = pieces_of(BridgeResponse, &large_answer(1, calls[&1], 9 * MIB));
+        host.write_all(&pieces[0]).unwrap();
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false));
+        assert!(text.contains("exceeds max frame length 8388608"), "{text}");
+        // The rest is thrown away, and the other run goes on.
+        for piece in &pieces[1..] {
+            host.write_all(piece).unwrap();
+        }
+        for piece in pieces_of(BridgeResponse, &large_answer(2, calls[&2], MIB)) {
+            host.write_all(&piece).unwrap();
+        }
+        assert_eq!(read_success_result(&mut host).0, 2);
+    }
+
+    #[test]
+    fn a_half_run_keeps_the_child_busy_until_it_is_dropped() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        for (kind, run_id) in [(Run, 1), (PrefixRun, 2)] {
+            let half = &pieces_of(kind, &large_run(run_id, MIB))[0];
+            host.write_all(half).unwrap();
+            assert_eq!(drain(&mut host, 1), ipc::DrainStatus::Busy);
+            host.write_all(&empty_piece(run_id)).unwrap();
+        }
+        // No Result for either: the next frame is the answer.
+        assert_eq!(drain(&mut host, 2), ipc::DrainStatus::Drained);
+    }
+
+    #[test]
+    fn a_half_run_keeps_the_child_busy_until_its_connection_ends() {
+        let conns = Arc::new(Connections::default());
+        let (mut node, done) = spawn_session_on(None, Arc::clone(&conns));
+        let auth = authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec());
+        send(&mut node, ipc::TsToRustMessageType::Authenticate, &auth);
+        next_frame(&mut node).expect("a Hello frame");
+        let (mut sup, _, _) = supervisor_on(&conns, None);
+        next_frame(&mut sup).expect("the first StatsPush");
+        node.write_all(&pieces_of(Run, &large_run(1, MIB))[0])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while conns.arriving.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "never counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(drain(&mut sup, 1), ipc::DrainStatus::Busy);
+        drop(node);
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("the session ends");
+        assert_eq!(drain(&mut sup, 2), ipc::DrainStatus::Drained);
+    }
+
+    #[test]
+    fn a_run_that_was_in_pieces_is_counted_once_after_its_start() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        for piece in pieces_of(Run, &large_run(1, MIB)) {
+            host.write_all(&piece).unwrap();
+        }
+        assert_eq!(read_success_result(&mut host).0, 1);
+        drain_when_idle(&mut host);
+    }
+
+    #[test]
+    fn a_run_in_pieces_that_ends_on_a_drained_child_is_refused() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        assert_eq!(drain(&mut host, 1), ipc::DrainStatus::Drained);
+        for piece in pieces_of(Run, &large_run(1, MIB)) {
+            host.write_all(&piece).unwrap();
+        }
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false));
+        assert!(text.contains("draining"), "{text}");
+    }
+
+    fn wait_for_running(host: &mut UnixStream, running: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while next_push(host).running != running {
+            assert!(Instant::now() < deadline, "never {running}");
+        }
+    }
+
+    #[test]
+    fn a_half_run_shows_as_running_in_the_push() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let mut host = pushing_supervisor(engine, Duration::from_millis(20));
+        assert_eq!(next_push(&mut host).running, 0);
+        host.write_all(&pieces_of(Run, &large_run(1, MIB))[0])
+            .unwrap();
+        wait_for_running(&mut host, 1);
+        host.write_all(&empty_piece(1)).unwrap();
+        wait_for_running(&mut host, 0);
+    }
+
+    #[test]
+    fn a_dropped_half_run_leaves_room_and_its_id_to_the_next() {
+        let (mut host, _done) = open_session();
+        send(&mut host, Run, &run_payload(9, TOOL, 10_000));
+        let (_, call_id) = read_bridge_call(&mut host);
+        // Two that were not forgotten would announce more than 64 MiB.
+        let half = &pieces_of(Run, &large_run(1, 60 * MIB))[0];
+        for _ in 0..3 {
+            host.write_all(half).unwrap();
+            host.write_all(&empty_piece(1)).unwrap();
+        }
+        // No Result for run 1, and run 9 goes on.
+        assert_usable(&mut host, 1);
+        send(&mut host, BridgeResponse, &large_answer(9, call_id, 5));
+        assert_eq!(read_success_result(&mut host).0, 9);
+    }
+
+    #[test]
+    fn pieces_for_a_run_that_is_gone_are_thrown_away() {
+        let (mut host, _done) = open_session();
+        assert_usable(&mut host, 1);
+        let mut end = ipc::encode_stream_end_payload(1, 1, Some(&"e".repeat(MIB)));
+        for (kind, payload) in [
+            (BridgeResponse, large_answer(1, 1, MIB)),
+            (StreamEnd, std::mem::take(&mut end)),
+            (
+                StreamCancel,
+                ipc::encode_stream_cancel_payload(1, 1, &"c".repeat(MIB)),
+            ),
+        ] {
+            for piece in pieces_of(kind, &payload) {
+                host.write_all(&piece).unwrap();
+            }
+        }
+        assert_usable(&mut host, 2);
+    }
+
+    #[test]
+    fn a_run_that_ends_frees_its_half_answer_at_once() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let conns = Arc::new(Connections::default());
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let runs = ConnRuns::default();
+        let pieces = Arc::new(Mutex::new(Assembler::new(TS_TO_RUST_SPLIT)));
+        let caller = Caller {
+            link: Arc::new(ConnLink {
+                outbox: Outbox::spawn(&runtime).unwrap(),
+                runs: Arc::clone(&runs),
+                pieces: Arc::downgrade(&pieces),
+                engine: Arc::clone(&engine),
+            }),
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        let (_, run) = ipc::parse_run_payload(&run_payload(1, TOOL, 500)).unwrap();
+        start_run(&engine, &conns, &runs, &caller, 1, |register| {
+            engine.run(run, &caller, register)
+        });
+        let (_, call_id) = read_bridge_call(&mut host);
+        let answer = pieces_of(BridgeResponse, &large_answer(1, call_id, MIB));
+        let push = |i: usize| take_piece(&pieces, &runs, &answer[i][5..], &mut 0).unwrap();
+        push(0);
+        push(1);
+        assert!(pieces.lock().unwrap().held_bytes() > PIECE_MAX_DATA);
+        let (_, ok, text) = read_result(&mut host);
+        assert!(!ok && text.contains("ERR_WALL_TIMEOUT"), "{text}");
+        assert_eq!(pieces.lock().unwrap().held_bytes(), 0);
+        // The rest is followed to its end.
+        for i in 2..answer.len() - 1 {
+            assert_eq!(push(i), Arrival::More);
+        }
+        assert_eq!(push(answer.len() - 1), Arrival::Gone { run_id: 1 });
+        assert_eq!(pieces.lock().unwrap().held_bytes(), 0);
+    }
+
+    #[test]
+    fn a_half_run_outlives_the_end_of_an_earlier_run_with_its_id() {
+        let (mut host, _done) = open_session();
+        send(&mut host, Run, &run_payload(1, TOOL, 10_000));
+        read_bridge_call(&mut host);
+        let pieces = pieces_of(Run, &large_run(1, MIB));
+        host.write_all(&pieces[0]).unwrap();
+        terminate_hard(&mut host, 1);
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false));
+        assert!(text.contains("ERR_ABORTED"), "{text}");
+        for piece in &pieces[1..] {
+            host.write_all(piece).unwrap();
+        }
+        assert_eq!(read_success_result(&mut host).0, 1);
+    }
+
+    #[test]
+    fn a_corrupt_piece_closes_the_connection() {
+        let first = &pieces_of(Run, &large_run(1, MIB))[0];
+        let wrong_left = [first.clone(), first.clone()].concat();
+        let other_id = [first.clone(), empty_piece(2)].concat();
+        let precompile = pieces_of(
+            ipc::TsToRustMessageType::Precompile,
+            &precompile_payload(1, "p", &"x".repeat(MIB)),
+        );
+        for bytes in [&wrong_left, &empty_piece(1), &other_id, &precompile[0]] {
+            let (mut host, done) = open_session();
+            // The session may close before all of it is written.
+            let _ = host.write_all(bytes);
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("the session ends");
+        }
+    }
+
+    /// The first piece of a value that announces `total` bytes: a `Run`, or
+    /// an answer to a run that is not there, which is thrown away.
+    fn first_piece(kind: ipc::TsToRustMessageType, total: u32) -> Vec<u8> {
+        let payload = match kind {
+            Run => large_run(1, MIB),
+            _ => large_answer(1, 1, MIB),
+        };
+        let mut piece = pieces_of(kind, &payload).swap_remove(0);
+        piece[9..13].copy_from_slice(&total.to_be_bytes());
+        piece
+    }
+
+    #[test]
+    fn a_whole_frame_that_breaks_the_sum_closes_the_connection_at_its_length() {
+        let precompile = ipc::TsToRustMessageType::Precompile;
+        let empty = precompile_payload(1, "p", "").len() + 1;
+        for kind in [Run, BridgeResponse] {
+            let (mut host, done) = open_session();
+            let begun = ipc::DEFAULT_MAX_FRAME_LENGTH - 200_000;
+            host.write_all(&first_piece(kind, begun)).unwrap();
+            // Exactly what is left is served.
+            let code = "x".repeat(200_000 - empty);
+            send(&mut host, precompile, &precompile_payload(1, "p", &code));
+            let frame = next_frame(&mut host).expect("an answer");
+            assert_eq!(
+                frame.message_type,
+                ipc::RustToTsMessageType::PrecompileResult
+            );
+            // One byte more is refused before its payload comes.
+            host.write_all(&200_001u32.to_be_bytes()).unwrap();
+            host.write_all(&[precompile as u8]).unwrap();
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("the session ends");
+        }
+    }
+
+    #[test]
+    fn a_full_stream_chunk_is_taken_while_the_begun_values_fill_the_sum() {
+        let (mut host, done) = open_session();
+        host.write_all(&first_piece(Run, ipc::DEFAULT_MAX_FRAME_LENGTH))
+            .unwrap();
+        let mut chunk = 2u32.to_be_bytes().to_vec();
+        chunk.extend_from_slice(&1u32.to_be_bytes());
+        chunk.extend_from_slice(&types::STREAM_CHUNK_MAX_BYTES.to_be_bytes());
+        chunk.resize(chunk.len() + types::STREAM_CHUNK_MAX_BYTES as usize, 7);
+        assert_eq!(chunk.len() + 1, STREAM_CHUNK_MAX_FRAME as usize);
+        send(&mut host, ipc::TsToRustMessageType::StreamChunk, &chunk);
+        assert_usable(&mut host, 3);
+        // Nothing longer is.
+        host.write_all(&(STREAM_CHUNK_MAX_FRAME + 1).to_be_bytes())
+            .unwrap();
+        host.write_all(&[ipc::TsToRustMessageType::Precompile as u8])
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("the session ends");
+    }
+
+    #[test]
+    fn a_whole_message_inside_its_runs_value_closes_the_connection() {
+        let id = 1u32.to_be_bytes().to_vec();
+        for (kind, payload) in [
+            (Run, run_payload(1, "export default 1", 10_000)),
+            (PrefixRun, prefix_run_payload(1, "p", [0; 16])),
+            (BridgeResponse, id.clone()),
+            (ipc::TsToRustMessageType::StreamChunk, id.clone()),
+            (StreamEnd, id.clone()),
+            (ipc::TsToRustMessageType::StreamPull, id.clone()),
+            (StreamCancel, id),
+        ] {
+            let (mut host, done) = open_session();
+            host.write_all(&pieces_of(Run, &large_run(1, MIB))[0])
+                .unwrap();
+            // Another run's message may go in between, and so may a Terminate.
+            assert_usable(&mut host, 2);
+            terminate_hard(&mut host, 1);
+            assert_usable(&mut host, 3);
+            send(&mut host, kind, &payload);
+            done.recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{kind:?} did not close the connection"));
+        }
+    }
+
+    #[test]
+    fn a_half_run_is_gone_while_the_last_flush_still_waits() {
+        let conns = Arc::new(Connections::default());
+        let (mut node, done) = spawn_session_on(None, Arc::clone(&conns));
+        let auth = authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec());
+        send(&mut node, ipc::TsToRustMessageType::Authenticate, &auth);
+        next_frame(&mut node).expect("a Hello frame");
+        let (mut sup, _, _) = supervisor_on(&conns, None);
+        next_frame(&mut sup).expect("the first StatsPush");
+        let big = "export default 'x'.repeat(4 * 1024 * 1024)";
+        send(&mut node, Run, &run_payload(1, big, 10_000));
+        // One piece read: the rest of the result fills the socket.
+        let mut pieces = Assembler::new(RUST_TO_TS_SPLIT);
+        let first = next_frame(&mut node).unwrap();
+        assert_eq!(first.message_type, ipc::RustToTsMessageType::Piece);
+        pieces.push(&first.payload).unwrap();
+        node.write_all(&pieces_of(Run, &large_run(2, MIB))[0])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while conns.arriving.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "never counted");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        node.shutdown(std::net::Shutdown::Write).unwrap();
+        drain_when_idle(&mut sup);
+        assert!(done.try_recv().is_err(), "the flush still waits");
+        assert!(result_of(&next_whole(&mut node, &mut pieces)).1);
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("the session ends");
+    }
+
+    #[test]
+    fn a_piece_as_the_first_message_closes_the_connection() {
+        for frame in [
+            pieces_of(Run, &large_run(1, MIB)).swap_remove(0),
+            empty_piece(1),
+        ] {
+            let (mut host, done) = spawn_session();
+            let _ = host.write_all(&frame);
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("the session ends");
+            assert!(next_frame(&mut host).is_err(), "closed without a Hello");
+        }
+    }
+
+    #[test]
+    fn a_connection_cut_inside_a_value_ends_alone() {
+        let conns = Arc::new(Connections::default());
+        let open = || {
+            let (mut host, done) = spawn_session_on(None, Arc::clone(&conns));
+            let auth = authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec());
+            send(&mut host, ipc::TsToRustMessageType::Authenticate, &auth);
+            next_frame(&mut host).expect("a Hello frame");
+            (host, done)
+        };
+        let ((mut cut, cut_done), (mut other, _done)) = (open(), open());
+        let theirs = pieces_of(Run, &large_run(1, MIB));
+        other.write_all(&theirs[0]).unwrap();
+        // Between two pieces, then inside one.
+        let pieces = pieces_of(Run, &large_run(1, MIB));
+        cut.write_all(&pieces[0]).unwrap();
+        cut.write_all(&pieces[1][..1000]).unwrap();
+        drop(cut);
+        cut_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the session ends");
+        for piece in &theirs[1..] {
+            other.write_all(piece).unwrap();
+        }
+        assert_eq!(read_success_result(&mut other).0, 1);
+    }
+
+    #[test]
+    fn both_directions_full_with_the_largest_values_finish() {
+        let (mut host, _done) = open_session();
+        // Run 1 sends almost 64 MiB while run 2 is sent as much.
+        let len = 63 * MIB;
+        let out = format!("tool(new Uint8Array({len}).fill(5)); export default 1");
+        let unlimited = |run_id, code: &str| {
+            let mut p = run_payload_full(run_id, code, Some(0), None, 30_000);
+            // `maxBridgeCallBytes`, absent: the grace, the call count and 19
+            // bytes of globals, imports and call follow it.
+            let at = p.len() - 19 - 3;
+            p.splice(at..=at, [1, 0, 0, 0, 0]);
+            p
+        };
+        send(&mut host, Run, &unlimited(2, TOOL));
+        let (_, call_id) = read_bridge_call(&mut host);
+        send(&mut host, Run, &unlimited(1, &out));
+        // Nothing is read until both directions are under way.
+        let mut writer = host.try_clone().unwrap();
+        let answer = pieces_of(BridgeResponse, &large_answer(2, call_id, len));
+        let writing = std::thread::spawn(move || {
+            for piece in answer {
+                writer.write_all(&piece).unwrap();
+            }
+        });
+        let mut pieces = Assembler::new(RUST_TO_TS_SPLIT);
+        let mut results = Vec::new();
+        let mut called = 0;
+        while results.len() < 2 {
+            let frame = next_whole(&mut host, &mut pieces);
+            if frame.message_type == ipc::RustToTsMessageType::BridgeCall {
+                called = frame.payload.len();
+                continue;
+            }
+            let (run_id, ok, text) = result_of(&frame);
+            assert!(ok, "run {run_id}: {}", &text[..text.len().min(300)]);
+            results.push(run_id);
+        }
+        writing.join().unwrap();
+        assert!(called > len);
+        results.sort_unstable();
+        assert_eq!(results, [1, 2]);
     }
 }

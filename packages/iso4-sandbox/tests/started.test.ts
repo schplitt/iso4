@@ -7,7 +7,6 @@
  */
 
 import { Buffer } from 'node:buffer'
-import { execFileSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -15,7 +14,7 @@ import type { Socket } from 'node:net'
 import { tmpdir, totalmem } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { resolveRuntimeBinary } from '../src/binary.js'
 import { HandshakeError, RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
@@ -31,6 +30,7 @@ import {
 } from '../src/ipc.js'
 import { serializationProbe } from '../src/v8-codec.js'
 import { DESCRIPTOR_TOKEN_LEN } from '../src/web-codec.js'
+import { paused } from './paused.js'
 
 type AnyResult = RunResult | CallResult
 
@@ -85,19 +85,6 @@ async function withSandbox<T>(options: SandboxOptions, fn: (sandbox: Sandbox) =>
     internals(sandbox).proc.kill('SIGCONT')
     await sandbox.dispose()
   }
-}
-
-/**
- * Stop the process and wait until it no longer runs: the signal takes a
- * moment, and until then it still answers.
- * @param proc
- */
-async function paused(proc: ChildProcess): Promise<void> {
-  proc.kill('SIGSTOP')
-  await vi.waitFor(() => {
-    expect(execFileSync('ps', ['-o', 'state=', '-p', String(proc.pid)], { encoding: 'utf8' })).toMatch(/^T/)
-  }, { timeout: 5_000, interval: 5 })
-  await sleep(20)
 }
 
 async function killed(sandbox: Sandbox): Promise<void> {

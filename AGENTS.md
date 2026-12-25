@@ -114,6 +114,7 @@ iso4/                              ← workspace root
     wire/                          ← iso4-wire (lib, no V8, no sockets): the child's frame codec
       src/
         frame.rs                   ← envelope, message types, handshake, the payloads that need no V8
+        pieces.rs                  ← large run messages in pieces: the piece header, the receiver that joins them (no IO)
     pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
       src/
         lib.rs                     ← the export list

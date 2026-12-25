@@ -76,6 +76,8 @@ pub enum TsToRustMessageType {
     Drain = 0x0F,
     /// Drop a prefix if it holds this hash; supervisor role only. No answer.
     Revoke = 0x10,
+    /// One piece of a large run message; without data, the message is dropped.
+    Piece = 0x12,
 }
 
 /// Message types sent from Rust to the TypeScript host.
@@ -131,6 +133,8 @@ pub enum RustToTsMessageType {
     DrainResult = 0x0F,
     /// A run's code is about to run. In the socket before any of it does.
     Started = 0x10,
+    /// One piece of a large run message.
+    Piece = 0x11,
 }
 
 /// Handshake status reported on a `Hello` frame.
@@ -229,27 +233,46 @@ pub fn read_frame(reader: &mut impl Read) -> io::Result<Frame> {
     read_frame_with_limit(reader, DEFAULT_MAX_FRAME_LENGTH)
 }
 
+/// Inside the `InvalidData` error for a frame longer than the reader's cap.
+#[derive(Debug)]
+pub struct FrameTooLong {
+    length: u32,
+    max: u32,
+}
+
+impl std::fmt::Display for FrameTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { length, max } = self;
+        write!(f, "frame length {length} exceeds max frame length {max}")
+    }
+}
+
+impl std::error::Error for FrameTooLong {}
+
 /// Read a single raw frame from `reader` with an explicit frame-length cap.
 /// EOF before the first byte is an orderly close (`UnexpectedEof`); EOF
-/// mid-frame is `InvalidData`.
+/// mid-frame is `InvalidData`, and so is a longer frame ([`FrameTooLong`]).
 pub fn read_frame_with_limit(reader: &mut impl Read, max_frame_length: u32) -> io::Result<Frame> {
-    let mut length_prefix = [0; 4];
-    match read_until_eof(reader, &mut length_prefix)? {
+    // The type byte comes along if it is there; only the length is waited for.
+    let mut head = [0; 5];
+    let head_got = read_until_eof(reader, &mut head, 4)?;
+    match head_got {
         0 => {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "connection closed",
             ))
         }
-        4 => {}
-        got => {
+        1..4 => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("truncated frame: got {got} of 4 length-prefix bytes"),
+                format!("truncated frame: got {head_got} of 4 length-prefix bytes"),
             ))
         }
+        _ => {}
     }
-    let length = u32::from_be_bytes(length_prefix);
+    let [l0, l1, l2, l3, mut message_type] = head;
+    let length = u32::from_be_bytes([l0, l1, l2, l3]);
     if length == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -259,31 +282,39 @@ pub fn read_frame_with_limit(reader: &mut impl Read, max_frame_length: u32) -> i
     if length > max_frame_length {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("frame length {length} exceeds max frame length {max_frame_length}"),
+            FrameTooLong {
+                length,
+                max: max_frame_length,
+            },
         ));
     }
-    let mut buffer = vec![0; length as usize];
-    let got = read_until_eof(reader, &mut buffer)?;
-    if got < buffer.len() {
+    let mut got = head_got - 4;
+    if got == 0 {
+        got = read_until_eof(reader, std::slice::from_mut(&mut message_type), 1)?;
+    }
+    let mut payload = Vec::new();
+    if got == 1 {
+        payload = vec![0; length as usize - 1];
+        got += read_until_eof(reader, &mut payload, length as usize - 1)?;
+    }
+    if got < length as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("truncated frame: got {got} of {length} bytes"),
         ));
     }
 
-    let type_byte = buffer[0];
-    let payload = buffer[1..].to_vec();
-
     Ok(Frame {
-        message_type: type_byte,
+        message_type,
         payload,
     })
 }
 
-/// Fill `buf` like `read_exact`, but return the byte count on EOF instead of failing.
-fn read_until_eof(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+/// Read into `buf` until at least `enough` bytes are there; returns the byte
+/// count, less than `enough` only on EOF.
+fn read_until_eof(reader: &mut impl Read, buf: &mut [u8], enough: usize) -> io::Result<usize> {
     let mut got = 0;
-    while got < buf.len() {
+    while got < enough {
         match reader.read(&mut buf[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
@@ -1493,6 +1524,7 @@ pub fn parse_ts_to_rust_message_type(byte: u8) -> io::Result<TsToRustMessageType
         0x0E => Ok(TsToRustMessageType::ListPrefixes),
         0x0F => Ok(TsToRustMessageType::Drain),
         0x10 => Ok(TsToRustMessageType::Revoke),
+        0x12 => Ok(TsToRustMessageType::Piece),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown TS->Rust message type: {byte:#04x}"),
@@ -1521,6 +1553,7 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
         0x0E => Ok(RustToTsMessageType::StatsPush),
         0x0F => Ok(RustToTsMessageType::DrainResult),
         0x10 => Ok(RustToTsMessageType::Started),
+        0x11 => Ok(RustToTsMessageType::Piece),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown Rust->TS message type: {byte:#04x}"),
@@ -1837,6 +1870,10 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "frame length 2 exceeds max frame length 1");
+        assert!(err.get_ref().unwrap().is::<FrameTooLong>());
+        let cut_off = read_frame_with_limit(&mut [0, 0, 0, 2, 0x01].as_slice(), 2).unwrap_err();
+        assert_eq!(cut_off.kind(), io::ErrorKind::InvalidData);
+        assert!(!cut_off.get_ref().unwrap().is::<FrameTooLong>());
     }
 
     #[test]
@@ -1873,6 +1910,65 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(err.to_string(), "truncated frame: got 2 of 3 bytes");
+    }
+
+    /// Counts the reads; each gives at most `step` bytes.
+    struct CountingReader<'a> {
+        bytes: &'a [u8],
+        step: usize,
+        reads: usize,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            let n = buf.len().min(self.step);
+            self.bytes.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn a_frame_costs_two_reads_and_one_without_payload_costs_one() {
+        let bytes = [0, 0, 0, 3, 0x01, 0x02, 0x03, 0, 0, 0, 1, 0x04];
+        let mut reader = CountingReader {
+            bytes: &bytes,
+            step: usize::MAX,
+            reads: 0,
+        };
+        let frame = read_frame(&mut reader).unwrap();
+        assert_eq!((frame.message_type, frame.payload), (1, vec![2, 3]));
+        assert_eq!(reader.reads, 2);
+        let frame = read_frame(&mut reader).unwrap();
+        assert_eq!((frame.message_type, frame.payload), (4, vec![]));
+        assert_eq!(reader.reads, 3);
+    }
+
+    #[test]
+    fn a_frame_that_arrives_in_any_steps_is_read_whole() {
+        let bytes = [0, 0, 0, 3, 0x01, 0x02, 0x03];
+        for step in 1..=bytes.len() {
+            let mut reader = CountingReader {
+                bytes: &bytes,
+                step,
+                reads: 0,
+            };
+            let frame = read_frame(&mut reader).unwrap();
+            assert_eq!((frame.message_type, frame.payload), (1, vec![2, 3]));
+        }
+    }
+
+    #[test]
+    fn a_bad_length_is_refused_without_waiting_for_more() {
+        for length in [0, DEFAULT_MAX_FRAME_LENGTH + 1] {
+            let mut reader = CountingReader {
+                bytes: &length.to_be_bytes(),
+                step: usize::MAX,
+                reads: 0,
+            };
+            let err = read_frame(&mut reader).unwrap_err();
+            assert!(err.to_string().starts_with("frame length"), "{err}");
+            assert_eq!(reader.reads, 1);
+        }
     }
 
     #[test]
