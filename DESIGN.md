@@ -1536,10 +1536,11 @@ direction. Both tables start at `0x01`.
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
 | `0x0F` | `Drain`          | Take no new runs and exit once idle; supervisor role only, answered drained or busy; a Node peer is refused |
 | `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
+| `0x11` | `Grant`          | The memory ceiling and its lease (§17); supervisor role only, no reply |
 | `0x12` | `Piece`          | One piece of a large run message (§6.4); empty: the message is dropped |
 
-`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). `0x11` is
-reserved. Next free TS → Rust byte: `0x13`.
+`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
+TS → Rust byte: `0x13`.
 
 **Rust → TS**
 
@@ -1683,7 +1684,8 @@ in RSS too. With a check installed, an instance whose calls all ended before
 one created its isolate is dropped, not pooled. The check runs under the
 warm registry's lock, so it must not block or call into the engine. A refused further spawn joins an existing
 instance instead, asked again as a join, as a memory refusal does. No check is installed by
-default; the server installs none yet. A call queued on a busy or parked warm instance
+default; the server installs one that refuses nothing until a supervisor sends
+a memory ceiling (§17). A call queued on a busy or parked warm instance
 keeps its place until its turn, so a stalled instance's queue counts against
 the cap for every prefix. An abort or a lost connection does not wait for
 a core: a queued or parked run leaves the queue at once, frees its place and
@@ -3363,7 +3365,7 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 `iso4-v8` children; no supervisor process ships yet. What it holds today
 are the pool directory helpers, the slot that keeps one child running
 (across a restart of the supervisor), the hang detector and the memory
-decider. Each child pushes
+decider, which nothing calls yet. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, and the
@@ -3446,6 +3448,25 @@ child from a busy one; the text is for people only. The push has its own thread 
   can write to the file. Nothing is decided from them. A process that could
   not be ended is only logged, and its directory stays. A directory that
   cannot be removed is logged and left.
+- **A child holds a memory ceiling on a lease.** The slot sends its child a
+  `Grant` (`docs/protocol.md` §5.15) every tick: a ceiling in bytes, and a
+  lease of 10 s. A run that needs a new isolate is refused with
+  `ERR_CAPACITY_MEMORY` if the child's RSS plus the caps still starting plus
+  its own cap would cross the ceiling, or once the lease ran out. Warm
+  instances serve either way, so a silent supervisor costs cold starts, not
+  calls; the next grant ends that, also after a pause of the machine. The
+  child's own lines (§13.2.1) stay on beside it. RSS counts memory outside
+  V8 too, but only once it is used, and only a new isolate is checked.
+- **The first grant comes before ready.** After the handshake the slot sends
+  the grant, then a `ListPrefixes`, and reports the child ready or adopted
+  only after the answer, which has to come within half a lease. The child
+  handles frames in order, so every run sent after that report meets the
+  ceiling. At an adoption both are sent once more after the other old children
+  were looked at, which can outlast a lease; until then the child may refuse
+  new isolates.
+- **The ceiling is a fixed number** that whoever starts the slot chooses. The
+  slot does not adapt it to other children or to the container's limit, so
+  several children can together hold more than the container has.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
   bytes it could evict, its largest per-isolate cap) and one reading of the
   container's working set against the admission line. The room it hands

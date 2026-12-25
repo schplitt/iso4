@@ -76,6 +76,9 @@ pub enum TsToRustMessageType {
     Drain = 0x0F,
     /// Drop a prefix if it holds this hash; supervisor role only. No answer.
     Revoke = 0x10,
+    /// How much memory the child may hold and for how long that is valid;
+    /// supervisor role only. No answer.
+    Grant = 0x11,
     /// One piece of a large run message; without data, the message is dropped.
     Piece = 0x12,
 }
@@ -1283,6 +1286,35 @@ pub fn encode_revoke_payload(id: &str, hash: &[u8; 16]) -> Vec<u8> {
     out
 }
 
+/// What a `Grant` carries. Past either limit the child starts no isolate;
+/// existing instances keep serving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grant {
+    /// The child's own resident memory, a new isolate's cap included.
+    pub max_bytes: u64,
+    /// How long the grant holds, from when the child reads it.
+    pub lease_ms: u32,
+}
+
+/// Parse the payload bytes of a `Grant` frame: `u64 maxBytes, u32 leaseMs`.
+pub fn parse_grant_payload(payload: &[u8]) -> io::Result<Grant> {
+    let mut r = PayloadReader::new(payload);
+    let max_bytes = r.read_u64()?;
+    let lease_ms = r.read_u32()?;
+    r.assert_done()?;
+    Ok(Grant {
+        max_bytes,
+        lease_ms,
+    })
+}
+
+/// Encode a `Grant` payload (the supervisor's side).
+pub fn encode_grant_payload(grant: Grant) -> Vec<u8> {
+    let mut out = grant.max_bytes.to_be_bytes().to_vec();
+    out.extend_from_slice(&grant.lease_ms.to_be_bytes());
+    out
+}
+
 /// A supervisor's `DisposePrefixResult` past the request id: `u8 0` when
 /// nothing of the prefix is left; `u8 1, u32 instances, u32 running` when
 /// instances are still finishing runs.
@@ -1613,6 +1645,7 @@ pub fn parse_ts_to_rust_message_type(byte: u8) -> io::Result<TsToRustMessageType
         0x0E => Ok(TsToRustMessageType::ListPrefixes),
         0x0F => Ok(TsToRustMessageType::Drain),
         0x10 => Ok(TsToRustMessageType::Revoke),
+        0x11 => Ok(TsToRustMessageType::Grant),
         0x12 => Ok(TsToRustMessageType::Piece),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -3224,6 +3257,19 @@ mod tests {
             parse_ts_to_rust_message_type(0x10).unwrap(),
             TsToRustMessageType::Revoke
         );
+        assert_eq!(
+            parse_ts_to_rust_message_type(0x11).unwrap(),
+            TsToRustMessageType::Grant
+        );
+        let grant = Grant {
+            max_bytes: 0x0102_0304_0506_0708,
+            lease_ms: 10_000,
+        };
+        let payload = encode_grant_payload(grant);
+        assert_eq!(payload, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0x27, 0x10]);
+        assert_eq!(parse_grant_payload(&payload).unwrap(), grant);
+        assert!(parse_grant_payload(&payload[..11]).is_err());
+        assert!(parse_grant_payload(&[&payload[..], &[0]].concat()).is_err());
         assert_eq!(
             parse_rust_to_ts_message_type(0x0F).unwrap(),
             RustToTsMessageType::DrainResult
