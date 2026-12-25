@@ -276,6 +276,10 @@ export class ConnectionRegistry {
     return this.connections.length + this.opening
   }
 
+  get clients(): RuntimeIpcClient[] {
+    return this.connections.map(({ client }) => client)
+  }
+
   /**
    * A usable connection below the per-connection run cap, or `undefined`
    * when every one is full (the caller opens a fresh one via {@link open}).
@@ -437,6 +441,13 @@ export class RunPool {
 
   get openConnections(): number {
     return this.connections.openConnections
+  }
+
+  /**
+   * The open connections.
+   */
+  get clients(): RuntimeIpcClient[] {
+    return this.connections.clients
   }
 
   /**

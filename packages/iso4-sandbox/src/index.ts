@@ -1183,7 +1183,7 @@ class SandboxImpl implements Sandbox {
    * @param id the prefix id
    */
   private async dropPrefix(id: string): Promise<void> {
-    const send = (): Promise<boolean> => this.pool.withClient((client) => client.disposePrefix(id))
+    const send = (): Promise<boolean> => this.pool.withClient((client) => client.disposePrefix(id, this.pool.clients))
     const disposed = (async () => {
       if (await send() || !this._alive)
         return

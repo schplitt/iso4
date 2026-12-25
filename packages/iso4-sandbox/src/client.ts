@@ -7,6 +7,7 @@ import {
   HelloStatus,
   VERSION,
   PeerRole,
+  assertFrameLength,
 
   RustToTsMessageTypes,
   TsToRustMessageTypes,
@@ -43,6 +44,7 @@ import {
   decodeImportKey,
 } from './ipc'
 import type { WireHeapLimits, BridgeTarget, CallPayload, DecodedRunComplete, GlobalDefPayload, HelloPayload, ImportBindingPayload, ImportRebindPayload, RustToTsFrame, RuntimeStatsPayload } from './ipc'
+import { Outbound, RunLane, travelsInPieces } from './outbound'
 import type { HostExportFunction, ResourceLimits } from './types.js'
 import type { ImportHandlerMap } from './imports.js'
 import { deserializeValue, serializationProbe, serializeHostValue } from './v8-codec.js'
@@ -258,6 +260,10 @@ const PEER_LOST_CODES: ReadonlySet<string | undefined> = new Set(['EPIPE', 'ECON
  */
 interface RunEntry {
   progress: RunProgress
+  /**
+   * Everything sent for the run except `Terminate` goes through here.
+   */
+  lane: RunLane
   dispatcher: BridgeCallDispatcher | undefined
   streams: StreamSourceRegistry | undefined
   /**
@@ -272,6 +278,22 @@ interface RunEntry {
   droppedCallIds?: Set<number>
   resolve: (result: RawRunResult) => void
   reject: (error: Error) => void
+  /**
+   * The prefix a `PrefixRun` calls.
+   */
+  prefixId: string | undefined
+  /**
+   * Settles once the request is handed to the socket or dropped.
+   */
+  requestOut: Promise<void>
+  /**
+   * Resolves once the run has its value or failure; it holds neither.
+   */
+  settled: Promise<void>
+  /**
+   * Set by a disposal that waits for this run's `Started`.
+   */
+  onStarted?: () => void
   /**
    * Present once the run's Result reported pending `waitUntil` work: settles
    * the epilogue promise handed to the caller. Its presence also marks the
@@ -302,6 +324,7 @@ interface ControlWaiter {
 export class RuntimeIpcClient {
   private readonly socket: Socket
   private readonly reader: FrameReader
+  private readonly outbound: Outbound
   private disposed = false
   /**
    * Set when this connection was torn down (abort fallback, desync, peer
@@ -313,10 +336,6 @@ export class RuntimeIpcClient {
    * The peer closed its end of the socket.
    */
   private peerEnded = false
-  /**
-   * Writes the socket took in full.
-   */
-  private writesDone = 0
 
   /**
    * Runs in flight on this connection, keyed by run id — the router's only
@@ -332,29 +351,37 @@ export class RuntimeIpcClient {
   private graceRuns = 0
 
   /**
+   * Disposals held back until the calls before them are safe; each entry ends
+   * its wait.
+   */
+  private readonly waitingDisposals = new Set<() => void>()
+
+  /**
    * What the pool's per-connection cap bounds: foreground runs plus in-flight
-   * control requests. Grace-phase runs are deliberately excluded — counting
-   * an epilogue for its whole grace wall opens fresh connections (2 runtime
-   * threads each) for traffic that rides an existing one, and their frames
-   * are mux-routed by run id anyway. The counts move synchronously from the
-   * call that adds them (`runRawCode`/`prefixRun`/`precompile`), which keeps
-   * the pool's same-tick load observation exact.
+   * control requests, waiting disposals included. Grace-phase runs are
+   * deliberately excluded — counting an epilogue for its whole grace wall
+   * opens fresh connections (2 runtime threads each) for traffic that rides
+   * an existing one, and their frames are mux-routed by run id anyway. The
+   * counts move synchronously from the call that adds them
+   * (`runRawCode`/`prefixRun`/`precompile`), which keeps the pool's same-tick
+   * load observation exact.
    */
   get load(): number {
     return (
       this.runs.size - this.graceRuns
       + this.requestWaiters.size
       + this.controlWaiters.length
+      + this.waitingDisposals.size
     )
   }
 
   /**
    * Nothing is routed here at all — grace phases included — and nothing is
-   * left in the socket's write buffer. The pool reaps only quiescent
-   * connections, so closing one never drops a frame already written.
+   * left to send, here or in the socket's write buffer. The pool reaps only
+   * quiescent connections, so closing one never drops a frame already written.
    */
   get quiescent(): boolean {
-    return this.load === 0 && this.graceRuns === 0 && this.socket.writableLength === 0
+    return this.load === 0 && this.graceRuns === 0 && this.outbound.idle && this.socket.writableLength === 0
   }
 
   /**
@@ -391,6 +418,7 @@ export class RuntimeIpcClient {
     this.socket = socket
     this.brandKey = brandKey
     this.reader = new FrameReader()
+    this.outbound = new Outbound(socket, (error) => this.lossOf(error))
     socket.on('data', (chunk: Buffer) => {
       this.reader.push(chunk)
     })
@@ -615,19 +643,17 @@ export class RuntimeIpcClient {
     const runId = this.nextRunIdValue()
     return this.executeRun(
       runId,
-      encodeTsToRustFrame(
-        TsToRustMessageTypes.Run,
-        encodeRunPayload({
-          runId,
-          code,
-          filename: options?.filename,
-          heap: options?.heap,
-          limits: options?.limits,
-          globals: options?.globals,
-          imports: options?.imports,
-          call: options?.call,
-        }),
-      ),
+      TsToRustMessageTypes.Run,
+      encodeRunPayload({
+        runId,
+        code,
+        filename: options?.filename,
+        heap: options?.heap,
+        limits: options?.limits,
+        globals: options?.globals,
+        imports: options?.imports,
+        call: options?.call,
+      }),
       makeDispatcher(options?.dispatch ?? {}, options?.importDispatch),
       options?.signal,
       options?.hardAbortSignal,
@@ -658,23 +684,22 @@ export class RuntimeIpcClient {
     const runId = this.nextRunIdValue()
     return this.executeRun(
       runId,
-      encodeTsToRustFrame(
-        TsToRustMessageTypes.PrefixRun,
-        encodePrefixRunPayload({
-          prefixId: options.prefixId,
-          hash: options.hash,
-          limits: options.limits,
-          globals: options.globals,
-          importRebinds: options.importRebinds,
-          call: options.call,
-          runId,
-        }),
-      ),
+      TsToRustMessageTypes.PrefixRun,
+      encodePrefixRunPayload({
+        prefixId: options.prefixId,
+        hash: options.hash,
+        limits: options.limits,
+        globals: options.globals,
+        importRebinds: options.importRebinds,
+        call: options.call,
+        runId,
+      }),
       makeDispatcher(options.dispatch ?? {}, options.importDispatch),
       options.signal,
       options.hardAbortSignal,
       options.streams,
       options.progress,
+      options.prefixId,
     )
   }
 
@@ -708,45 +733,58 @@ export class RuntimeIpcClient {
    * `BridgeResponse` from an orphaned handler is harmless on every path:
    * routed connections discard it runtime-side (stale callId), a torn-down
    * socket is gone.
+   *
+   * While a long request is still going out in pieces the runtime knows no
+   * run to stop: either abort drops the request and settles here at once.
    * @param runId
-   * @param frame the encoded `Run`/`PrefixRun` frame
+   * @param type `Run` or `PrefixRun`
+   * @param payload the encoded request
    * @param dispatcher
    * @param signal
    * @param hardAbortSignal
    * @param streams
    * @param progress updated as the run goes, final once this settles
+   * @param prefixId the prefix a `PrefixRun` calls
    */
   private async executeRun(
     runId: number,
-    frame: Buffer,
+    type: typeof TsToRustMessageTypes.Run | typeof TsToRustMessageTypes.PrefixRun,
+    payload: Buffer,
     dispatcher: BridgeCallDispatcher | undefined,
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
     streams?: StreamSourceRegistry,
     progress: RunProgress = { started: false },
+    prefixId?: string,
   ): Promise<RawRunResult> {
+    assertFrameLength(payload.byteLength + 1)
+    const lane = new RunLane(this.outbound, runId)
     const entry: RunEntry = {
       progress,
+      lane,
       dispatcher,
       streams,
       outStreams: new OutboundStreamRegistry({
         pull: (streamId, credit) => {
-          this.write(encodeTsToRustFrame(
+          lane.send(
             TsToRustMessageTypes.StreamPull,
             encodeStreamPullPayload(runId, streamId, credit),
-          )).catch(() => {})
+          ).catch(() => {})
         },
         cancel: (streamId, reason) => {
-          this.write(encodeTsToRustFrame(
+          lane.send(
             TsToRustMessageTypes.StreamCancel,
             encodeStreamCancelPayload(runId, streamId, reason),
-          )).catch(() => {})
+          ).catch(() => {})
         },
       }),
       signal,
       hardAbortSignal,
       resolve: NOOP,
       reject: NOOP,
+      prefixId,
+      requestOut: Promise.resolve(),
+      settled: Promise.resolve(),
       detachAbort: NOOP,
     }
     const settled = new Promise<RawRunResult>((resolve, reject) => {
@@ -754,14 +792,28 @@ export class RuntimeIpcClient {
       entry.reject = reject
     })
     // A teardown can reject `settled` during the request write below, before
-    // the `await settled` handler is attached — keep that window from
-    // surfacing as an unhandled rejection (the real await still observes it).
-    settled.catch(() => {})
+    // the `await settled` handler is attached — this handler keeps that window
+    // from surfacing as an unhandled rejection (the real await still observes it).
+    entry.settled = settled.then(NOOP, NOOP)
     let graceTimer: ReturnType<typeof setTimeout> | undefined
+    // The request never reached the runtime as a whole, so nothing ran.
+    let unsent = false
+    const dropRequest = (): boolean => {
+      if (!lane.holdsRequest)
+        return false
+      unsent = true
+      this.runs.delete(runId)
+      entry.detachAbort()
+      lane.drop()
+      entry.reject(new Error('run was aborted'))
+      return true
+    }
     // Ask Rust to stop and send a real ERR_ABORTED Result. Fire-and-forget:
     // if the write fails the socket is already broken and a reader error
     // resolves the run anyway.
     const beginSoftAbort = (): void => {
+      if (dropRequest())
+        return
       this.write(
         encodeTsToRustFrame(
           TsToRustMessageTypes.Terminate,
@@ -770,8 +822,11 @@ export class RuntimeIpcClient {
       ).catch(() => {
         // Socket already gone — nothing to terminate.
       })
+      lane.drop()
     }
     const beginHardAbort = (): void => {
+      if (dropRequest())
+        return
       this.write(
         encodeTsToRustFrame(
           TsToRustMessageTypes.Terminate,
@@ -780,6 +835,7 @@ export class RuntimeIpcClient {
       ).catch(() => {
         // Socket already gone — nothing to terminate.
       })
+      lane.drop()
       if (graceTimer === undefined) {
         graceTimer = setTimeout(() => {
           this.abortConnection(new ConnectionLostError(new Error(
@@ -807,27 +863,32 @@ export class RuntimeIpcClient {
     // Buffered frames go out in one batch once the write before them is done,
     // and a failed batch does not say which of its frames got out. A frame
     // that failed alone, or before that batch was handed over, never did.
-    const alone = this.socket.writableLength === 0
-    const writesDone = this.writesDone
-    let unsent = false
+    // The last piece of a long request is always written alone.
+    const alone = this.socket.writableLength === 0 || travelsInPieces(type, payload)
+    const writesDone = this.outbound.writesDone
     try {
       try {
-        await this.write(frame)
+        const written = lane.send(type, payload)
+        entry.requestOut = written
+        if (hardAbortSignal?.aborted || signal?.aborted)
+          dropRequest()
+        await written
       } catch (error) {
-        unsent = alone || this.writesDone === writesDone
+        unsent = alone || this.outbound.writesDone === writesDone
           || (error as { code?: string }).code === 'ERR_STREAM_DESTROYED'
         throw error
       }
       // The frame carrying stream handles is on the wire; start their pumps.
-      this.activateStreams(streams, runId)
+      if (!unsent)
+        this.activateStreams(streams, lane)
       // If a signal aborted between the run-entry check in index.ts and
       // here, its listener above never fired (it was attached to an
       // un-aborted signal, or never attached): take the same paths. The
       // runtime registers the run's route before dispatching it, so a
       // Terminate sent right behind the request frame lands.
-      if (hardAbortSignal?.aborted)
+      if (!unsent && hardAbortSignal?.aborted)
         beginHardAbort()
-      else if (signal?.aborted)
+      else if (!unsent && signal?.aborted)
         beginSoftAbort()
     } catch (error) {
       if (this.runs.delete(runId)) {
@@ -881,7 +942,7 @@ export class RuntimeIpcClient {
     // rejection (the caller's await still observes it).
     reply.catch(NOOP)
     try {
-      await this.write(frame)
+      await this.outbound.writeLarge(frame)
     } catch (error) {
       this.requestWaiters.delete(requestId)
       throw error
@@ -964,13 +1025,55 @@ export class RuntimeIpcClient {
   }
 
   /**
-   * Drop a prefix. `true` once the runtime answered that it is gone, `false`
-   * when this client or its connection ended first; a failed write rejects.
+   * What a disposal of the prefix has to wait for on this connection: calls
+   * not answered yet that it could overtake.
    * @param prefixId the prefix's id
+   * @param sameConnection the disposal goes out here, behind every request
+   * written. Another connection has no order with this one, so there only
+   * `Started` or the call's end proves that the runtime holds the prefix for it.
    */
-  async disposePrefix(prefixId: string): Promise<boolean> {
+  private callsAhead(prefixId: string, sameConnection: boolean): Promise<unknown>[] {
+    const ahead: Promise<unknown>[] = []
+    for (const entry of this.runs.values()) {
+      if (entry.prefixId !== prefixId || entry.epilogue !== undefined)
+        continue
+      if (sameConnection) {
+        if (entry.lane.holdsRequest)
+          ahead.push(entry.requestOut)
+      } else if (!entry.progress.started) {
+        ahead.push(Promise.race([entry.settled, new Promise<void>((resolve) => {
+          entry.onStarted = resolve
+        })]))
+      }
+    }
+    return ahead
+  }
+
+  /**
+   * Drop a prefix, behind the calls of it already made. `true` once the
+   * runtime answered that it is gone, `false` when this client or its
+   * connection ended first; a failed write rejects.
+   * @param prefixId the prefix's id
+   * @param connections the sandbox's open connections, whose calls count too
+   */
+  async disposePrefix(prefixId: string, connections: readonly RuntimeIpcClient[] = [this]): Promise<boolean> {
     if (this.disposed)
       return false
+    const ahead = connections.flatMap((client) => client.callsAhead(prefixId, client === this))
+    if (ahead.length > 0) {
+      // Nothing would end the wait anymore.
+      if (!this.usable)
+        return false
+      let endWait = NOOP
+      await new Promise<void>((resolve) => {
+        endWait = resolve
+        this.waitingDisposals.add(endWait)
+        Promise.allSettled(ahead).then(() => resolve())
+      })
+      this.waitingDisposals.delete(endWait)
+      if (!this.usable)
+        return false
+    }
     const requestId = this.nextRequestIdValue()
     const { reply } = await this.idRequest(
       requestId,
@@ -1048,13 +1151,10 @@ export class RuntimeIpcClient {
     (async () => {
       try {
         for await (const frame of this.reader) {
-          // routeFrame is synchronous for every arm except a BridgeCall that
-          // needs an inline response write — await only when it says so, so
-          // the steady-state per-frame cost is a switch and a Map lookup,
-          // not a promise (the frame rate scales with multiplexing).
-          const pending = this.routeFrame(frame)
-          if (pending !== undefined)
-            await pending
+          // Synchronous, so the steady-state per-frame cost is a switch and
+          // a Map lookup, not a promise (the frame rate scales with
+          // multiplexing), and no run's answer holds up another run's frames.
+          this.routeFrame(frame)
         }
       } catch (error) {
         this.broken = true
@@ -1088,6 +1188,9 @@ export class RuntimeIpcClient {
         }
         this.runs.clear()
         this.graceRuns = 0
+        this.outbound.close(failure)
+        for (const endWait of this.waitingDisposals)
+          endWait()
         for (const waiter of this.controlWaiters.splice(0))
           waiter.reject(failure)
         for (const [, waiter] of this.requestWaiters)
@@ -1099,24 +1202,21 @@ export class RuntimeIpcClient {
 
   /**
    * Dispatch one frame to its owner. Throws to end the connection (the
-   * router's catch fails everything in flight). Synchronous except for a
-   * BridgeCall that writes an inline response — that arm returns a promise
-   * for the loop to await; everything else returns `undefined` so routing a
-   * frame costs no promise.
+   * router's catch fails everything in flight).
    * @param frame
    */
-  private routeFrame(frame: RustToTsFrame): Promise<void> | undefined {
+  private routeFrame(frame: RustToTsFrame): void {
     switch (frame.messageType) {
       case RustToTsMessageTypes.Result:
         this.routeResult(frame.payload)
-        return undefined
+        return
 
       case RustToTsMessageTypes.RunComplete:
         this.routeRunComplete(frame.payload)
-        return undefined
+        return
 
       case RustToTsMessageTypes.Log:
-        return undefined
+        return
 
       case RustToTsMessageTypes.Started: {
         if (frame.payload.byteLength !== 4)
@@ -1127,7 +1227,8 @@ export class RuntimeIpcClient {
         if (entry === undefined)
           throw new ProtocolDesyncError(`Started carries runId ${runId} but no run with that id is in flight on this connection`)
         entry.progress.started = true
-        return undefined
+        entry.onStarted?.()
+        return
       }
 
       case RustToTsMessageTypes.PrecompileResult:
@@ -1151,7 +1252,7 @@ export class RuntimeIpcClient {
           throw new ProtocolDesyncError(`DisposePrefixResult payload is ${frame.payload.byteLength} bytes, expected 4`)
         this.requestWaiters.delete(requestId)
         waiter.resolve(frame.payload)
-        return undefined
+        return
       }
 
       case RustToTsMessageTypes.StatsResult: {
@@ -1164,7 +1265,7 @@ export class RuntimeIpcClient {
         }
         this.controlWaiters.shift()
         waiter.resolve(frame.payload)
-        return undefined
+        return
       }
 
       case RustToTsMessageTypes.BridgeCall: {
@@ -1179,48 +1280,49 @@ export class RuntimeIpcClient {
         // exactly as the runtime discards late BridgeResponses — the run is
         // gone on both sides, so nobody is parked on an answer.
         if (entry === undefined)
-          return undefined
-        return this.dispatchBridgeCallFrame(frame.payload, entry, runId)
+          return
+        this.dispatchBridgeCallFrame(frame.payload, entry)
+        return
       }
 
       case RustToTsMessageTypes.StreamChunk: {
         const chunk = decodeStreamChunkPayload(frame.payload)
         // Late frames for a completed run are discarded like BridgeCalls.
         this.runs.get(chunk.runId)?.outStreams.deliverChunk(chunk.streamId, chunk.data)
-        return undefined
+        return
       }
 
       case RustToTsMessageTypes.StreamEnd: {
         const end = decodeStreamEndPayload(frame.payload)
         this.runs.get(end.runId)?.outStreams.deliverEnd(end.streamId, end.error)
-        return undefined
+        return
       }
 
       case RustToTsMessageTypes.StreamPull: {
         const pull = decodeStreamPullPayload(frame.payload)
         const owner = this.streamOwner(pull.runId)
         if (owner === undefined)
-          return undefined
+          return
         const source = owner.streams.sources.get(pull.streamId)
         if (source === undefined)
-          return undefined
+          return
         source.credit += pull.credit
-        this.pumpStream(owner.streams, owner.runId, pull.streamId)
-        return undefined
+        this.pumpStream(owner.streams, owner.lane, pull.streamId)
+        return
       }
 
       case RustToTsMessageTypes.StreamCancel: {
         const cancel = decodeStreamCancelPayload(frame.payload)
         const owner = this.streamOwner(cancel.runId)
         if (owner === undefined)
-          return undefined
+          return
         const source = owner.streams.sources.get(cancel.streamId)
         if (source === undefined)
-          return undefined
+          return
         source.done = true
         source.reader.cancel(cancel.reason).catch(() => {})
         owner.streams.sources.delete(cancel.streamId)
-        return undefined
+        return
       }
 
       default:
@@ -1262,6 +1364,7 @@ export class RuntimeIpcClient {
       // The run is over: release any body source still registered
       // (the runtime cancelled its side already).
       this.runs.delete(runId)
+      entry.lane.drop()
       entry.streams?.releaseAll()
       entry.resolve({
         result: payload,
@@ -1300,14 +1403,17 @@ export class RuntimeIpcClient {
       ).catch(() => {
         // Socket already gone — the epilogue resolves through the router.
       })
+      entry.lane.drop()
     }
     const cancelSoft = cancelGrace(false)
     const cancelHard = cancelGrace(true)
-    if (hardAbortSignal?.aborted || signal?.aborted) {
-      (hardAbortSignal?.aborted ? cancelHard : cancelSoft)()
-      entry.detachAbort = NOOP
+    if (hardAbortSignal?.aborted) {
+      cancelHard()
     } else {
-      signal?.addEventListener('abort', cancelSoft, { once: true })
+      if (signal?.aborted)
+        cancelSoft()
+      else
+        signal?.addEventListener('abort', cancelSoft, { once: true })
       hardAbortSignal?.addEventListener('abort', cancelHard, { once: true })
       entry.detachAbort = () => {
         signal?.removeEventListener('abort', cancelSoft)
@@ -1347,6 +1453,7 @@ export class RuntimeIpcClient {
     this.runs.delete(report.runId)
     this.graceRuns--
     entry.detachAbort()
+    entry.lane.drop()
     entry.streams?.releaseAll()
     // The runtime ends every outbound stream before its RunComplete; a
     // stream without an outcome here would hang its consumer — error it.
@@ -1369,15 +1476,15 @@ export class RuntimeIpcClient {
    */
   private streamOwner(
     runId: number,
-  ): { streams: StreamSourceRegistry, runId: number } | undefined {
+  ): { streams: StreamSourceRegistry, lane: RunLane } | undefined {
     if (runId === 0) {
       throw new ProtocolDesyncError(
         'stream frame carries runId 0 — the runtime never leaves stream '
         + 'frames unattributed on a session connection',
       )
     }
-    const streams = this.runs.get(runId)?.streams
-    return streams === undefined ? undefined : { streams, runId }
+    const entry = this.runs.get(runId)
+    return entry?.streams === undefined ? undefined : { streams: entry.streams, lane: entry.lane }
   }
 
   /**
@@ -1385,9 +1492,9 @@ export class RuntimeIpcClient {
    * seeding each with the initial credit window. Called right after the
    * frame carrying the stream handles has been written.
    * @param streams the run's registry
-   * @param runId the run the streams belong to
+   * @param lane the lane of the run the streams belong to
    */
-  private activateStreams(streams: StreamSourceRegistry | undefined, runId: number): void {
+  private activateStreams(streams: StreamSourceRegistry | undefined, lane: RunLane): void {
     if (streams === undefined)
       return
     for (const id of streams.takeNewIds()) {
@@ -1395,7 +1502,7 @@ export class RuntimeIpcClient {
       if (source === undefined)
         continue
       source.credit = STREAM_CREDIT_WINDOW_BYTES
-      this.pumpStream(streams, runId, id)
+      this.pumpStream(streams, lane, id)
     }
   }
 
@@ -1405,10 +1512,10 @@ export class RuntimeIpcClient {
    * re-entered by credit grants. Errors end the stream with a `StreamEnd`
    * carrying the message — the sandbox's pending read rejects catchably.
    * @param streams the run's registry
-   * @param runId the run
+   * @param lane the run's lane
    * @param streamId the stream to pump
    */
-  private pumpStream(streams: StreamSourceRegistry, runId: number, streamId: number): void {
+  private pumpStream(streams: StreamSourceRegistry, lane: RunLane, streamId: number): void {
     const source = streams.sources.get(streamId)
     if (source === undefined || source.pumping || source.done)
       return
@@ -1422,11 +1529,9 @@ export class RuntimeIpcClient {
             if (done) {
               source.done = true
               streams.sources.delete(streamId)
-              await this.write(
-                encodeTsToRustFrame(
-                  TsToRustMessageTypes.StreamEnd,
-                  encodeStreamEndPayload(runId, streamId),
-                ),
+              await lane.send(
+                TsToRustMessageTypes.StreamEnd,
+                encodeStreamEndPayload(lane.runId, streamId),
               )
               return
             }
@@ -1440,25 +1545,21 @@ export class RuntimeIpcClient {
             chunk = chunk.subarray(0, limit)
           }
           source.credit -= chunk.byteLength
-          await this.write(
-            encodeTsToRustFrame(
-              TsToRustMessageTypes.StreamChunk,
-              encodeStreamChunkPayload(runId, streamId, chunk),
-            ),
+          await lane.send(
+            TsToRustMessageTypes.StreamChunk,
+            encodeStreamChunkPayload(lane.runId, streamId, chunk),
           )
         }
       } catch (error) {
         source.done = true
         source.reader.cancel().catch(() => {})
         streams.sources.delete(streamId)
-        await this.write(
-          encodeTsToRustFrame(
-            TsToRustMessageTypes.StreamEnd,
-            encodeStreamEndPayload(
-              runId,
-              streamId,
-              error instanceof Error ? error.message : String(error),
-            ),
+        await lane.send(
+          TsToRustMessageTypes.StreamEnd,
+          encodeStreamEndPayload(
+            lane.runId,
+            streamId,
+            error instanceof Error ? error.message : String(error),
           ),
         ).catch(() => {})
       } finally {
@@ -1480,14 +1581,12 @@ export class RuntimeIpcClient {
    * session.rs).
    * @param payload the frame payload
    * @param entry the owning run's routing entry
-   * @param runId the run the frame belongs to (already peeked by the router)
    */
-  private async dispatchBridgeCallFrame(
+  private dispatchBridgeCallFrame(
     payload: Uint8Array,
     entry: RunEntry,
-    runId: number,
-  ): Promise<void> {
-    const { dispatcher, streams } = entry
+  ): void {
+    const { dispatcher, streams, lane } = entry
     // The run is already gone: its answer can never be delivered, so do not
     // run host code for it. Handlers already in flight finish on their own.
     if (entry.signal?.aborted || entry.hardAbortSignal?.aborted) {
@@ -1510,40 +1609,36 @@ export class RuntimeIpcClient {
       const callId = peekBridgeCallId(payload)
       if (callId === undefined)
         throw error
-      await this.write(
-        encodeTsToRustFrame(
-          TsToRustMessageTypes.BridgeResponse,
-          encodeBridgeResponsePayload(
-            runId,
-            callId,
-            false,
-            undefined,
-            {
-              name: 'TypeError',
-              message: `host could not decode bridge call arguments: ${
-                error instanceof Error ? error.message : String(error)
-              }`,
-            },
-          ),
+      lane.send(
+        TsToRustMessageTypes.BridgeResponse,
+        encodeBridgeResponsePayload(
+          lane.runId,
+          callId,
+          false,
+          undefined,
+          {
+            name: 'TypeError',
+            message: `host could not decode bridge call arguments: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          },
         ),
-      )
+      ).catch(NOOP) // the socket is gone, and its own events end the connection
       return
     }
 
     if (dispatcher === undefined) {
-      // No handler — send a synchronous error response.
-      await this.write(
-        encodeTsToRustFrame(
-          TsToRustMessageTypes.BridgeResponse,
-          encodeBridgeResponsePayload(
-            call.runId,
-            call.callId,
-            false,
-            undefined,
-            { name: 'Error', message: 'no bridge dispatcher configured' },
-          ),
+      // No handler — answer with an error.
+      lane.send(
+        TsToRustMessageTypes.BridgeResponse,
+        encodeBridgeResponsePayload(
+          call.runId,
+          call.callId,
+          false,
+          undefined,
+          { name: 'Error', message: 'no bridge dispatcher configured' },
         ),
-      )
+      ).catch(NOOP)
     } else {
       // Fire-and-forget the handler.
       // Do NOT await it — the router reads the next frame immediately.
@@ -1565,51 +1660,46 @@ export class RuntimeIpcClient {
           try {
             encoded = await serializeHostValue(value, this.brandKey, streams)
           } catch (e) {
-            return this.write(
-              encodeTsToRustFrame(
-                TsToRustMessageTypes.BridgeResponse,
-                encodeBridgeResponsePayload(
-                  frameRunId,
-                  callId,
-                  false,
-                  undefined,
-                  {
-                    name: 'Error',
-                    message: e instanceof Error ? e.message : String(e),
-                  },
-                ),
+            return lane.send(
+              TsToRustMessageTypes.BridgeResponse,
+              encodeBridgeResponsePayload(
+                frameRunId,
+                callId,
+                false,
+                undefined,
+                {
+                  name: 'Error',
+                  message: e instanceof Error ? e.message : String(e),
+                },
               ),
             )
           }
-          await this.write(
-            encodeTsToRustFrame(
-              TsToRustMessageTypes.BridgeResponse,
-              encodeBridgeResponsePayload(frameRunId, callId, true, encoded),
-            ),
+          await lane.send(
+            TsToRustMessageTypes.BridgeResponse,
+            encodeBridgeResponsePayload(frameRunId, callId, true, encoded),
           )
-          if (this.runs.has(frameRunId)) {
+          if (this.runs.has(frameRunId) && !lane.silent) {
             // The response carrying stream handles is on the wire; start
             // their pumps.
-            this.activateStreams(streams, runId)
+            this.activateStreams(streams, lane)
           } else {
             // The run completed while this handler was in flight: its
             // registry was already released at the final frame, so anything
             // the serialization above just registered would sit locked
             // forever — the runtime discards the late response, and nothing
-            // will ever pump or cancel the source. Release it now.
+            // will ever pump or cancel the source. Release it now. The same
+            // holds for an answer dropped with an aborted run.
             streams?.releaseAll()
           }
         },
-        (err: unknown) => this.write(
-          encodeTsToRustFrame(
-            TsToRustMessageTypes.BridgeResponse,
-            encodeBridgeResponsePayload(
-              frameRunId,
-              callId,
-              false,
-              undefined,
-              bridgeErrorPayloadFromUnknown(err),
-            ),
+        (err: unknown) => lane.send(
+          TsToRustMessageTypes.BridgeResponse,
+          encodeBridgeResponsePayload(
+            frameRunId,
+            callId,
+            false,
+            undefined,
+            bridgeErrorPayloadFromUnknown(err),
           ),
         ),
       ).catch(async (err: unknown) => {
@@ -1623,16 +1713,14 @@ export class RuntimeIpcClient {
         // completes without it, and Rust discards responses for callIds it
         // no longer knows.
         try {
-          await this.write(
-            encodeTsToRustFrame(
-              TsToRustMessageTypes.BridgeResponse,
-              encodeBridgeResponsePayload(
-                frameRunId,
-                callId,
-                false,
-                undefined,
-                bridgeErrorPayloadFromUnknown(err),
-              ),
+          await lane.send(
+            TsToRustMessageTypes.BridgeResponse,
+            encodeBridgeResponsePayload(
+              frameRunId,
+              callId,
+              false,
+              undefined,
+              bridgeErrorPayloadFromUnknown(err),
             ),
           )
         } catch (lost) {
@@ -1663,17 +1751,8 @@ export class RuntimeIpcClient {
     return this.disposed ? error : new ConnectionLostError(error)
   }
 
-  private async write(frame: Buffer): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
-      this.socket.write(frame, (error?: Error | null) => {
-        if (error) {
-          reject(this.lossOf(error))
-          return
-        }
-        this.writesDone++
-        resolve()
-      })
-    })
+  private write(frame: Buffer): Promise<void> {
+    return this.outbound.write(frame)
   }
 }
 

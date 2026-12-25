@@ -1536,9 +1536,10 @@ direction. Both tables start at `0x01`.
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
 | `0x0F` | `Drain`          | Take no new runs and exit once idle; supervisor role only, answered drained or busy; a Node peer is refused |
 | `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
+| `0x12` | `Piece`          | One piece of a large run message (§6.4); empty: the message is dropped |
 
-`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
-TS → Rust byte: `0x11`.
+`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). `0x11` is
+reserved. Next free TS → Rust byte: `0x13`.
 
 **Rust → TS**
 
@@ -1554,9 +1555,11 @@ TS → Rust byte: `0x11`.
 | `0x0D` | `ListPrefixesResult` | The held prefixes (id, hash, state, cap), or a refusal |
 | `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, and the loop threads in a turn with their ages |
 | `0x0F` | `DrainResult`      | Answer to `Drain`: drained, busy, or refused                           |
+| `0x10` | `Started`          | A run's code is about to run (§5.2)                    |
+| `0x11` | `Piece`            | One piece of a large run message (§6.4)                |
 
 `0x07`–`0x0B` are `RunComplete` and the streaming frames (`docs/protocol.md`
-§2.2). Next free Rust → TS byte: `0x10`.
+§2.2). Next free Rust → TS byte: `0x12`.
 
 There is **no `StdioChunk` frame**: `console.*` output is buffered in the
 runtime and rides inside the `Result` frame, so a run's stdout/stderr arrive
@@ -1595,6 +1598,37 @@ Runtime (TypeScript)
       connection ──UDS──▶  same process,     routed by run id)
       ...opened when all are at the cap; count ≈ foreground concurrency / cap
 ```
+
+A large message does not hold up the other runs on its connection: a run
+message over 64 KiB travels in pieces of at most 64 KiB, and other runs'
+messages go in between (`docs/protocol.md` §5.14). Only its own run's later
+messages wait for it. Messages in pieces take turns, and those under way in
+one direction add up to at most 64 MiB, the size of the largest single
+message, so interleaving does not raise what a connection can make the child
+hold. A large message that waits for room there starts before every later one
+that needs room. The child holds memory only for bytes that arrived. A run
+that is still arriving counts as running: a `Drain` answers `busy`.
+`Precompile` is not split, but a large one counts in the 64 MiB.
+
+What the child holds for a connection that reads slowly is bounded. A message
+over 64 KiB is large; a `StreamChunk` is always small.
+
+- Everything together is at most 128 MiB: the messages under way in pieces,
+  each with its whole size until its last piece is out, a large whole frame
+  being written, and all messages waiting.
+- Small messages wait in at most 16 MiB of it.
+- A large message gets in only if the total then stays 1 MiB below the
+  128 MiB. So whatever large ones wait, small messages get in at once until
+  1 MiB of them waits, and up to their 16 MiB while the total allows it.
+- Large messages get in one after the other, in the order they came. Those
+  waiting and those under way, without the oldest under way, add up to at
+  most 16 MiB; a single one there may be larger.
+
+Outside the count are a small frame while it is being written and, past the
+limit, `Started` messages of a few bytes, which always get in. The rest of a
+whole frame that the socket took only in part goes back to the queue without
+asking for room, so the counts can pass their limits by the rest of that one
+frame.
 
 When `prefix.call()` or `sandbox.run()` is called:
 
@@ -2192,6 +2226,10 @@ calls that already returned. A
 later `dispose({ mode: 'abort' })` on a gracefully disposed handle still
 aborts what runs. Node only; the wire is unchanged. A `prepare()`
 of an id whose dispose is still unanswered waits for that answer first.
+The dispose never overtakes a call sent before it: `DisposePrefix` goes out
+once the arguments of the prefix's calls on the same connection are sent, and
+once its calls on other connections have started or ended, because two
+connections have no order between them.
 When the connection ends before the answer, the dispose is sent once more,
 only while the sandbox is still alive; a `Precompile` that still meets the old prefix is
 answered by the held-id rules.
@@ -2538,7 +2576,8 @@ run-tagged frame into an engine message before routing it. The engine
 never sees a frame or a socket: everything it sends (bridge calls, stream
 traffic, the run's result) goes through the `HostLink` trait, whose
 server-side impl is one serialized writer per connection, so concurrent
-runs never interleave mid-frame; console lines are also copied to an
+runs interleave between frames (a large message is several, §6.4), never
+inside one; console lines are also copied to an
 `Observer` as they happen (a no-op in the server today). Session dispatch
 never parks — when a run finishes, its release hook gives the instance
 back to the registry and then its completion goes out on the link. An
@@ -3042,6 +3081,12 @@ culprit's run id). A hard abort of a queued or suspended run degrades to
 the same clean abandon as soft, so firing it is never worse than a soft
 abort. Escalation policy belongs to the caller: fire `signal`, wait as long
 as you like, then fire `hardAbortSignal`.
+
+**Abort while a large message is on its way** (§6.4). If the run's own `Run` or
+`PrefixRun` is not all sent, the client drops it with an empty piece instead
+of a `Terminate`: the runtime forgets it and answers nothing, and the caller
+gets `aborted` with `started: false` at once. If a large answer for the run is
+under way, the `Terminate` goes out first and the empty piece after it.
 
 **Remap and reuse**: the `ERR_ABORTED` result flows back through the
 router; `index.ts` sees a fired signal + the code and remaps it to
