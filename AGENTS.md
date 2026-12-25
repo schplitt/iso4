@@ -120,12 +120,13 @@ iso4/                              ← workspace root
         lib.rs                     ← the export list
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
+        slot.rs                    ← one child kept running: spawn, supervisor handshake, exit, respawn with backoff
 ```
 
 ### `crates/`
 
 Five crates. `server` → `core` → `types`; `server` → `wire` → `types`;
-`pool` stands apart (no V8).
+`pool` → `wire` → `types` (no V8).
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,

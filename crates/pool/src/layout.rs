@@ -15,6 +15,20 @@ pub struct ChildId {
     pub n: u64,
 }
 
+impl ChildId {
+    /// The id as `--id` and `Hello` carry it: the incarnation in the upper 32
+    /// bits, `n` in the lower.
+    pub fn to_wire(self) -> io::Result<u64> {
+        match (u32::try_from(self.incarnation), u32::try_from(self.n)) {
+            (Ok(incarnation), Ok(n)) => Ok(u64::from(incarnation) << 32 | u64::from(n)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("child id {self} does not fit the wire"),
+            )),
+        }
+    }
+}
+
 impl fmt::Display for ChildId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.incarnation, self.n)
@@ -122,16 +136,16 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
     /// A fresh empty directory, removed on drop. A name left by an earlier
     /// run (a reused pid) is skipped, never cleaned.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let mut n = 0u32;
             loop {
                 let dir = std::env::temp_dir()
@@ -161,6 +175,16 @@ mod tests {
         assert_eq!(layout.child_dir(id), Path::new("/pool/3.7"));
         assert_eq!(layout.socket(id), Path::new("/pool/3.7/sock"));
         assert_eq!(layout.crash(id), Path::new("/pool/3.7/crash"));
+    }
+
+    #[test]
+    fn a_wire_id_holds_both_numbers_or_is_an_error() {
+        let wire = |incarnation, n| ChildId { incarnation, n }.to_wire();
+        assert_eq!(wire(3, 2).unwrap(), 0x0000_0003_0000_0002);
+        let max = u64::from(u32::MAX);
+        assert_eq!(wire(max, max).unwrap(), u64::MAX);
+        assert!(wire(max + 1, 1).is_err());
+        assert!(wire(1, max + 1).is_err());
     }
 
     #[test]

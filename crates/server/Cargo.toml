@@ -29,6 +29,8 @@ seccompiler = "=0.5.0"
 
 [dev-dependencies]
 iso4-core = { path = "../core", features = ["test-support"] }
+# tests/pool.rs runs the real binary under the pool
+iso4-pool = { path = "../pool" }
 
 [lints]
 workspace = true
