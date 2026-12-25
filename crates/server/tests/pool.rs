@@ -9,7 +9,9 @@ use std::process::ExitStatus;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use iso4_pool::{ChildEvent, ChildGone, ChildId, ChildSlot, CrashFile, Culprit, GoneCause, Layout};
+use iso4_pool::{
+    ChildEvent, ChildGone, ChildId, ChildSlot, CrashFile, Culprit, GoneCause, Hang, Layout,
+};
 use iso4_wire::frame;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -284,4 +286,181 @@ fn a_supervisor_that_wakes_up_after_a_takeover_leaves_the_child_alone() {
         assert_dead(connection);
         assert_eq!(entries(&old.dir.0), ["incarnation", "incarnation.lock"]);
     }
+}
+
+/// A Node connection to a ready child.
+fn connect_node(socket: &Path) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let auth = frame::encode_authenticate_payload(&frame::AuthenticatePayload {
+        version: frame::VERSION.to_string(),
+        role: frame::PeerRole::Node,
+        incarnation: None,
+        // A V8 null, format 15.
+        probe: vec![0xFF, 0x0F, 0x30],
+        descriptor_token: vec![2; 16],
+    });
+    let authenticate = frame::TsToRustMessageType::Authenticate;
+    frame::write_ts_to_rust_frame(&mut stream, authenticate, &auth).unwrap();
+    let hello = frame::read_rust_to_ts_frame(&mut stream).unwrap();
+    let hello = frame::parse_hello_payload(&hello.payload).unwrap();
+    assert_eq!(hello.status, frame::HelloStatus::Ok, "{}", hello.message);
+    stream
+}
+
+/// The next frame that is not the `Started` of a run.
+fn after_started(node: &mut UnixStream) -> frame::RustToTsFrame {
+    loop {
+        let frame = frame::read_rust_to_ts_frame(node).unwrap();
+        if frame.message_type != frame::RustToTsMessageType::Started {
+            return frame;
+        }
+    }
+}
+
+/// Starts a one-off run with these limits and defaults for the rest.
+fn run(stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32) {
+    let mut p = 1u32.to_be_bytes().to_vec();
+    p.push(0);
+    p.extend((code.len() as u32).to_be_bytes());
+    p.extend(code.as_bytes());
+    // No filename, the default heap lines.
+    p.extend([0, 0, 0]);
+    for limit in [cpu_time_ms, wall_time_ms] {
+        p.push(1);
+        p.extend(limit.to_be_bytes());
+    }
+    // The other six limits, then no globals, imports or call.
+    p.extend([0; 6]);
+    p.extend([0; 9]);
+    frame::write_ts_to_rust_frame(stream, frame::TsToRustMessageType::Run, &p).unwrap();
+}
+
+#[test]
+fn a_child_that_stops_pushing_is_ended_and_replaced() {
+    let Pool {
+        slot, events, dir, ..
+    } = pool();
+    let (first, pid) = next_ready(&events);
+    // Stopped, it cannot act on SIGABRT: only SIGKILL ends it.
+    let since = Instant::now();
+    signal(pid, libc::SIGSTOP);
+    let gone = next_gone(&events);
+    let took = since.elapsed();
+    assert_eq!(
+        (gone.id, gone.cause),
+        (first, GoneCause::Hung(Hang::Silent))
+    );
+    assert_eq!(gone.retry_in, Some(Duration::from_millis(250)));
+    // 5 s to SIGABRT, less one push before the stop, and 2 s to SIGKILL.
+    assert!(took > Duration::from_millis(6_500), "{took:?}");
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    assert_eq!(next_ready(&events).0.to_string(), "1.2");
+    drop(slot);
+    assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+}
+
+/// One native call V8 cannot interrupt: a string search that compares nearly
+/// all pairs.
+const FREEZE: &str = "const n = 2 ** 20;
+export default 'a'.repeat(n).indexOf('a'.repeat(200) + 'b' + 'a'.repeat(n / 2));";
+
+#[test]
+fn a_frozen_loop_thread_is_caught_though_the_child_pushes() {
+    let Pool {
+        slot,
+        events,
+        layout,
+        dir: _dir,
+    } = pool();
+    let (first, _) = next_ready(&events);
+    let mut node = connect_node(&layout.socket(first));
+    run(&mut node, FREEZE, 60_000, 500);
+    let since = Instant::now();
+    let gone = next_gone(&events);
+    let took = since.elapsed();
+    let GoneCause::Hung(Hang::Turn(turn)) = gone.cause else {
+        panic!("{gone:?}");
+    };
+    assert!(turn.wall_cap_ms <= 1_000, "{turn:?}");
+    assert!(turn.age_ms > turn.wall_cap_ms + 2_000, "{turn:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+    let CrashFile::Untrusted(crash) = gone.crash else {
+        panic!("no crash line");
+    };
+    assert!(crash.starts_with(b"[iso4-v8] fatal cause=SIGABRT"));
+    assert_eq!(next_ready(&events).0.to_string(), "1.2");
+    drop(slot);
+}
+
+#[test]
+fn an_idle_child_is_never_ended() {
+    let pool = pool();
+    next_ready(&pool.events);
+    let quiet = pool.events.recv_timeout(Duration::from_secs(15));
+    assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+}
+
+#[test]
+fn a_draining_child_is_not_taken_for_stuck() {
+    let pool = pool();
+    let (id, _) = next_ready(&pool.events);
+    let node = connect_node(&pool.layout.socket(id));
+    let mut supervisor = connect(&pool.layout.socket(id), 1);
+    let drain = frame::TsToRustMessageType::Drain;
+    frame::write_ts_to_rust_frame(&mut supervisor, drain, &1u32.to_be_bytes()).unwrap();
+    // The open Node connection keeps it from exiting.
+    let quiet = pool.events.recv_timeout(Duration::from_secs(7));
+    assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+    drop(node);
+    let gone = next_gone(&pool.events);
+    assert_eq!(gone.cause, GoneCause::Exited(ExitStatus::from_raw(0)));
+}
+
+#[test]
+fn a_stuck_adopted_child_is_ended_and_replaced() {
+    let old = pool();
+    let (id, pid) = next_ready(&old.events);
+    let (slot, events) = start_slot(&old.layout);
+    assert_eq!(next_adopted(&events), (id, pid));
+    drop(old.slot);
+    signal(pid, libc::SIGSTOP);
+    let gone = next_gone(&events);
+    assert_eq!((gone.id, gone.cause), (id, GoneCause::Hung(Hang::Silent)));
+    assert_eq!(next_ready(&events).0.to_string(), "2.1");
+    drop(slot);
+}
+
+/// The child, its supervisor and more busy threads than cores share one core.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_healthy_child_on_a_full_core_is_not_ended() {
+    // The pool, its child and the busy threads inherit this thread's core.
+    // SAFETY: all zeros is an empty set, and it is valid for the calls.
+    unsafe {
+        let mut one: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(usize::try_from(libc::sched_getcpu()).unwrap(), &mut one);
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        assert_eq!(libc::sched_setaffinity(0, size, &raw const one), 0);
+    }
+    let pool = pool();
+    let (id, _) = next_ready(&pool.events);
+    let mut node = connect_node(&pool.layout.socket(id));
+    let end = Instant::now() + Duration::from_secs(16);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| while Instant::now() < end {});
+        }
+        for _ in 0..5 {
+            // Ended by its wall limit, never by the supervisor.
+            let since = Instant::now();
+            run(&mut node, "while (true);", 60_000, 3_000);
+            let result = after_started(&mut node);
+            assert_eq!(result.message_type, frame::RustToTsMessageType::Result);
+            let code = b"ERR_WALL_TIMEOUT";
+            assert!(result.payload.windows(code.len()).any(|w| w == code));
+            assert!(since.elapsed() >= Duration::from_millis(2_900), "it ran");
+        }
+    });
+    assert_eq!(pool.events.try_recv(), Err(TryRecvError::Empty));
 }
