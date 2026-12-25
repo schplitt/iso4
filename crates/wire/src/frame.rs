@@ -72,6 +72,10 @@ pub enum TsToRustMessageType {
     /// Ask for the stored prefixes; supervisor role only. Answered with
     /// `ListPrefixesResult`.
     ListPrefixes = 0x0E,
+    /// Ask the child to drain; supervisor role only. Answered with `DrainResult`.
+    Drain = 0x0F,
+    /// Drop a prefix if it holds this hash; supervisor role only. No answer.
+    Revoke = 0x10,
 }
 
 /// Message types sent from Rust to the TypeScript host.
@@ -123,6 +127,8 @@ pub enum RustToTsMessageType {
     /// The child's heartbeat to a supervisor peer: sent right after the
     /// handshake, then every tick.
     StatsPush = 0x0E,
+    /// Answer to a `Drain`: drained, busy, or refused.
+    DrainResult = 0x0F,
 }
 
 /// Handshake status reported on a `Hello` frame.
@@ -1079,6 +1085,104 @@ pub fn parse_list_prefixes_payload(payload: &[u8]) -> io::Result<u32> {
     Ok(request_id)
 }
 
+/// Parse the payload bytes of a `Drain` frame: `u32 requestId` only.
+pub fn parse_drain_payload(payload: &[u8]) -> io::Result<u32> {
+    let mut r = PayloadReader::new(payload);
+    let request_id = r.read_u32()?;
+    r.assert_done()?;
+    Ok(request_id)
+}
+
+/// The answer a `DrainResult` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DrainStatus {
+    /// No run was in flight: the child takes no new runs from now on.
+    Drained = 0,
+    /// Runs were in flight; nothing changed.
+    Busy = 1,
+    /// The peer is not a supervisor; nothing changed.
+    Refused = 2,
+}
+
+/// Encode a `DrainResult` payload: `u32 requestId, u8 status`.
+pub fn encode_drain_result_payload(request_id: u32, status: DrainStatus) -> Vec<u8> {
+    let mut out = request_id.to_be_bytes().to_vec();
+    out.push(status as u8);
+    out
+}
+
+/// Parse a `DrainResult` payload (the supervisor's side).
+pub fn parse_drain_result_payload(payload: &[u8]) -> io::Result<(u32, DrainStatus)> {
+    let mut r = PayloadReader::new(payload);
+    let request_id = r.read_u32()?;
+    let status = match r.read_u8()? {
+        0 => DrainStatus::Drained,
+        1 => DrainStatus::Busy,
+        2 => DrainStatus::Refused,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown drain status {other}"),
+            ))
+        }
+    };
+    r.assert_done()?;
+    Ok((request_id, status))
+}
+
+/// Parse the payload bytes of a `Revoke` frame: `PrefixId id, hash (16 bytes)`.
+pub fn parse_revoke_payload(payload: &[u8]) -> io::Result<(String, [u8; 16])> {
+    let mut r = PayloadReader::new(payload);
+    let id = r.read_string()?;
+    let hash = r.read_hash()?;
+    r.assert_done()?;
+    Ok((id, hash))
+}
+
+/// Encode a `Revoke` payload (the supervisor's side).
+pub fn encode_revoke_payload(id: &str, hash: &[u8; 16]) -> Vec<u8> {
+    let mut out = (id.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(id.as_bytes());
+    out.extend_from_slice(hash);
+    out
+}
+
+/// A supervisor's `DisposePrefixResult` past the request id: `u8 0` when
+/// nothing of the prefix is left; `u8 1, u32 instances, u32 running` when
+/// instances are still finishing runs.
+pub fn encode_supervisor_dispose_result(request_id: u32, busy: Option<(u32, u32)>) -> Vec<u8> {
+    let mut out = request_id.to_be_bytes().to_vec();
+    match busy {
+        None => out.push(0),
+        Some((instances, running)) => {
+            out.push(1);
+            out.extend_from_slice(&instances.to_be_bytes());
+            out.extend_from_slice(&running.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// Parse a supervisor's `DisposePrefixResult`: the request id, then
+/// `None` when disposed or `Some((instances, running))` when busy.
+pub fn parse_supervisor_dispose_result(payload: &[u8]) -> io::Result<(u32, Option<(u32, u32)>)> {
+    let mut r = PayloadReader::new(payload);
+    let request_id = r.read_u32()?;
+    let busy = match r.read_u8()? {
+        0 => None,
+        1 => Some((r.read_u32()?, r.read_u32()?)),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown dispose status {other}"),
+            ))
+        }
+    };
+    r.assert_done()?;
+    Ok((request_id, busy))
+}
+
 /// Parse the payload bytes of a `Terminate` frame:
 /// `u32 runId, u8 mode` (`0` = soft — abandon at the run's next turn
 /// boundary; `1` = hard — interrupt executing JS immediately, tainting the
@@ -1372,6 +1476,8 @@ pub fn parse_ts_to_rust_message_type(byte: u8) -> io::Result<TsToRustMessageType
         0x0C => Ok(TsToRustMessageType::StreamCancel),
         0x0D => Ok(TsToRustMessageType::Close),
         0x0E => Ok(TsToRustMessageType::ListPrefixes),
+        0x0F => Ok(TsToRustMessageType::Drain),
+        0x10 => Ok(TsToRustMessageType::Revoke),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown TS->Rust message type: {byte:#04x}"),
@@ -1398,6 +1504,7 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
         0x0C => Ok(RustToTsMessageType::DisposePrefixResult),
         0x0D => Ok(RustToTsMessageType::ListPrefixesResult),
         0x0E => Ok(RustToTsMessageType::StatsPush),
+        0x0F => Ok(RustToTsMessageType::DrainResult),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown Rust->TS message type: {byte:#04x}"),
@@ -2814,6 +2921,48 @@ mod tests {
         assert_eq!(
             parse_run_payload(&bytes).unwrap_err().kind(),
             io::ErrorKind::InvalidData,
+        );
+    }
+
+    #[test]
+    fn drain_revoke_and_dispose_payloads_round_trip() {
+        for status in [
+            DrainStatus::Drained,
+            DrainStatus::Busy,
+            DrainStatus::Refused,
+        ] {
+            let payload = encode_drain_result_payload(9, status);
+            assert_eq!(parse_drain_result_payload(&payload).unwrap(), (9, status));
+        }
+        assert!(parse_drain_result_payload(&[0, 0, 0, 9, 3]).is_err());
+        assert_eq!(parse_drain_payload(&[0, 0, 0, 4]).unwrap(), 4);
+        assert!(parse_drain_payload(&[0, 0, 0, 4, 0]).is_err());
+
+        let revoke = encode_revoke_payload("p", &[7; 16]);
+        assert_eq!(
+            parse_revoke_payload(&revoke).unwrap(),
+            ("p".to_string(), [7; 16])
+        );
+        assert!(parse_revoke_payload(&revoke[..revoke.len() - 1]).is_err());
+
+        for busy in [None, Some((2, 5))] {
+            let payload = encode_supervisor_dispose_result(3, busy);
+            assert_eq!(
+                parse_supervisor_dispose_result(&payload).unwrap(),
+                (3, busy)
+            );
+        }
+        assert_eq!(
+            parse_ts_to_rust_message_type(0x0F).unwrap(),
+            TsToRustMessageType::Drain
+        );
+        assert_eq!(
+            parse_ts_to_rust_message_type(0x10).unwrap(),
+            TsToRustMessageType::Revoke
+        );
+        assert_eq!(
+            parse_rust_to_ts_message_type(0x0F).unwrap(),
+            RustToTsMessageType::DrainResult
         );
     }
 

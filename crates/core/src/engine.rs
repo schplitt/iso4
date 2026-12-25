@@ -609,17 +609,37 @@ impl Engine {
     }
 
     /// Forget a prefix and drop its idle instances. Busy instances finish
-    /// their runs and are dropped instead of pooled.
-    pub fn dispose_prefix(&self, prefix_id: &str) {
+    /// their runs and are dropped instead of pooled; returns how many, and
+    /// the runs on them.
+    pub fn dispose_prefix(&self, prefix_id: &str) -> (usize, usize) {
         // The store lock spans the warm dispose so it is atomic with a
         // concurrent release's aliveness check (lock order prefixes → warm).
-        let existed = {
+        let (existed, busy) = {
             let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
             let existed = store.remove(prefix_id).is_some();
-            self.warm.dispose_prefix(prefix_id);
-            existed
+            (existed, self.warm.dispose_prefix(prefix_id))
         };
-        crate::log!("[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (existed={existed})");
+        crate::log!(
+            "[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (existed={existed}, busy={busy:?})"
+        );
+        busy
+    }
+
+    /// Forget `prefix_id` if it holds `hash`, as `dispose_prefix` does:
+    /// calls already admitted finish, later ones get `ERR_PREFIX_UNKNOWN`.
+    /// Returns whether it did.
+    pub fn revoke_prefix(&self, prefix_id: &str, hash: &[u8; 16]) -> bool {
+        let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+        let held = match store.get(prefix_id) {
+            Some(PrefixEntry::Ready(data)) => data.hash == *hash,
+            Some(PrefixEntry::Broken { hash: h, .. }) => h == hash,
+            None => false,
+        };
+        if held {
+            store.remove(prefix_id);
+            self.warm.dispose_prefix(prefix_id);
+        }
+        held
     }
 
     pub fn stats(&self) -> warm::RegistryStats {

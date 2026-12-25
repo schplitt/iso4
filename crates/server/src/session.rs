@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicU32;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use iso4_core::trace;
@@ -268,7 +268,11 @@ fn check_key(
 
 /// Every open connection of this child, shared by all sessions.
 #[derive(Default)]
-pub struct Connections(Mutex<ConnTable>);
+pub struct Connections {
+    table: Mutex<ConnTable>,
+    /// Set once a `Drain` found no run in flight. A run start holds it shared.
+    drained: RwLock<bool>,
+}
 
 #[derive(Default)]
 struct ConnTable {
@@ -276,6 +280,34 @@ struct ConnTable {
     open: HashMap<u64, OpenConn>,
     /// The highest incarnation accepted from a supervisor.
     highest_incarnation: Option<u64>,
+    /// A `drained` answer is out: exit once no other is pending and no Node
+    /// connection is left.
+    exit_armed: bool,
+    /// `drained` answers not written yet.
+    drain_answers: usize,
+}
+
+impl ConnTable {
+    fn exit_due(&self) -> bool {
+        self.exit_armed
+            && self.drain_answers == 0
+            && self.open.values().all(|c| c.role != ipc::PeerRole::Node)
+    }
+
+    /// Whether a higher incarnation replaced the supervisor on connection `id`.
+    fn is_replaced(&self, id: u64) -> bool {
+        self.open
+            .get(&id)
+            .is_none_or(|c| c.incarnation.is_some() && c.incarnation < self.highest_incarnation)
+    }
+
+    fn exit_if_idle(&self) {
+        if self.exit_due() {
+            iso4_core::log!("[iso4-v8] drained and no Node connection left, exiting");
+            #[cfg(not(test))]
+            std::process::exit(0);
+        }
+    }
 }
 
 struct OpenConn {
@@ -293,24 +325,29 @@ struct Registered {
 
 impl Drop for Registered {
     fn drop(&mut self) {
-        let mut table = self.conns.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut table = self.conns.table.lock().unwrap_or_else(|p| p.into_inner());
         table.open.remove(&self.id);
+        table.exit_if_idle();
     }
 }
 
 impl Connections {
-    /// Add an authenticated connection. A supervisor below the highest
-    /// incarnation is refused (`Err` holds the highest); one above it closes the older ones.
+    /// Add an authenticated connection. A drained child refuses it
+    /// (`Err(None)`), and so does a supervisor below the highest incarnation
+    /// (`Err` holds the highest); one above it closes the older ones.
     fn admit(
         self: &Arc<Self>,
         role: ipc::PeerRole,
         incarnation: Option<u64>,
         socket: Option<UnixStream>,
-    ) -> Result<Registered, u64> {
-        let mut table = self.0.lock().unwrap_or_else(|p| p.into_inner());
+    ) -> Result<Registered, Option<u64>> {
+        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        if self.is_drained() {
+            return Err(None);
+        }
         if let (ipc::PeerRole::Supervisor, Some(n)) = (role, incarnation) {
             match table.highest_incarnation {
-                Some(highest) if n < highest => return Err(highest),
+                Some(highest) if n < highest => return Err(Some(highest)),
                 Some(highest) if n == highest => {}
                 _ => {
                     table.highest_incarnation = Some(n);
@@ -341,13 +378,67 @@ impl Connections {
             id,
         })
     }
+
+    /// Whether a `Drain` was answered `drained`.
+    pub fn is_drained(&self) -> bool {
+        *self.drained.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The `StatsPush` status. Never waits: while a `Drain` is being decided
+    /// it reports the memory state.
+    fn status(&self, under_pressure: bool) -> &'static str {
+        if self.drained.try_read().is_ok_and(|drained| *drained) {
+            "draining"
+        } else if under_pressure {
+            "under memory pressure"
+        } else {
+            "ok"
+        }
+    }
+
+    /// Take no fresh run from now on, if none is in flight; else change
+    /// nothing. `Drained` holds the exit until `drain_answered`. `None`: the
+    /// supervisor on connection `id` is replaced, nothing changed.
+    fn drain(&self, id: u64, engine: &Engine) -> Option<ipc::DrainStatus> {
+        // Held throughout, so a replacement is admitted before or after, not between.
+        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        if table.is_replaced(id) {
+            return None;
+        }
+        if !self.is_drained() {
+            let mut drained = self.drained.write().unwrap_or_else(|p| p.into_inner());
+            if engine.load().running > 0 {
+                return Some(ipc::DrainStatus::Busy);
+            }
+            *drained = true;
+        }
+        table.drain_answers += 1;
+        Some(ipc::DrainStatus::Drained)
+    }
+
+    /// A `drained` answer is out: exit now, or when the last other answer is
+    /// out and the last Node connection ended.
+    fn drain_answered(&self) {
+        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        table.drain_answers -= 1;
+        table.exit_armed = true;
+        table.exit_if_idle();
+    }
+
+    /// Revoke for the supervisor on connection `id`, unless it is replaced.
+    fn revoke(&self, id: u64, engine: &Engine, prefix_id: &str, hash: &[u8; 16]) {
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        let revoked = !table.is_replaced(id) && engine.revoke_prefix(prefix_id, hash);
+        drop(table);
+        iso4_core::log!("[iso4-v8] Revoke prefix_id={prefix_id:?} (revoked={revoked})");
+    }
 }
 
 /// How often a supervisor peer gets a `StatsPush` without `--tick-ms`.
 pub const DEFAULT_TICK: Duration = Duration::from_millis(250);
 
 /// One `StatsPush`: the child's load and the loop threads in a turn, both read now.
-fn push_stats(engine: &Engine, outbox: &Outbox) -> std::io::Result<()> {
+fn push_stats(engine: &Engine, conns: &Connections, outbox: &Outbox) -> std::io::Result<()> {
     let load = engine.load();
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let stamps = engine.turn_stamps();
@@ -367,12 +458,7 @@ fn push_stats(engine: &Engine, outbox: &Outbox) -> std::io::Result<()> {
         instances: count(load.instances),
         running: count(load.running),
         turns,
-        status: if load.under_pressure {
-            "under memory pressure"
-        } else {
-            "ok"
-        }
-        .to_string(),
+        status: conns.status(load.under_pressure).to_string(),
     });
     outbox.send_frame(ipc::RustToTsMessageType::StatsPush, payload, Vec::new())
 }
@@ -382,18 +468,19 @@ fn push_stats(engine: &Engine, outbox: &Outbox) -> std::io::Result<()> {
 /// sender drops or a send fails.
 fn start_stats_push(
     engine: &Arc<Engine>,
+    conns: &Arc<Connections>,
     outbox: Outbox,
     tick: Duration,
 ) -> std::io::Result<crossbeam_channel::Sender<()>> {
-    push_stats(engine, &outbox)?;
+    push_stats(engine, conns, &outbox)?;
     let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
-    let engine = Arc::clone(engine);
+    let (engine, conns) = (Arc::clone(engine), Arc::clone(conns));
     std::thread::Builder::new()
         .name("iso4-stats-push".to_string())
         .spawn(move || {
             while let Err(crossbeam_channel::RecvTimeoutError::Timeout) = stopped.recv_timeout(tick)
             {
-                if let Err(e) = push_stats(&engine, &outbox) {
+                if let Err(e) = push_stats(&engine, &conns, &outbox) {
                     iso4_core::log!("[iso4-v8] StatsPush stopped: {e}");
                     return;
                 }
@@ -532,9 +619,15 @@ pub fn handle_client(
         },
         _ => None,
     };
-    let _registered = match conns.admit(auth.role, auth.incarnation, socket) {
+    let registered = match conns.admit(auth.role, auth.incarnation, socket) {
         Ok(r) => r,
-        Err(highest) => {
+        Err(None) => {
+            iso4_core::log!(
+                "[iso4-v8] this child is drained and takes no new connection — closing"
+            );
+            return;
+        }
+        Err(Some(highest)) => {
             let message = format!(
                 "supervisor incarnation {} is stale: this child already accepted {highest}",
                 auth.incarnation.unwrap_or_default()
@@ -591,6 +684,16 @@ pub fn handle_client(
         brand_key: iso4_core::wire::brand_key_for_token(&auth.descriptor_token),
     };
 
+    // Before `registered` drops, which may exit: a peer that only ended its
+    // write side still reads what is queued for it.
+    struct FlushOnDrop(Outbox);
+    impl Drop for FlushOnDrop {
+        fn drop(&mut self) {
+            self.0.flush();
+        }
+    }
+    let _flush = FlushOnDrop(outbox.clone());
+
     // However the demux ends, a panic included, every run in flight on this
     // connection fails cleanly; a warm instance's channel outlives it.
     struct FailRunsOnDrop(ConnRuns);
@@ -610,7 +713,7 @@ pub fn handle_client(
     let _teardown = FailRunsOnDrop(Arc::clone(&conn_runs));
     // Dropped when the demux ends, which stops the pusher.
     let _pusher = if auth.role == ipc::PeerRole::Supervisor {
-        match start_stats_push(&engine, outbox.clone(), tick) {
+        match start_stats_push(&engine, &conns, outbox.clone(), tick) {
             Ok(stop) => Some(stop),
             // A supervisor without pushes cannot tell this child from a stuck one.
             Err(e) => {
@@ -660,7 +763,7 @@ pub fn handle_client(
                     engine.refuse(&caller, run_id, Refusal::Internal(message));
                     continue;
                 }
-                start_run(&engine, &conn_runs, &caller, run_id, |register| {
+                start_run(&engine, &conns, &conn_runs, &caller, run_id, |register| {
                     engine.run(req, &caller, register)
                 });
             }
@@ -707,18 +810,25 @@ pub fn handle_client(
                     }
                 };
                 let run_id = req.run_id;
-                start_run(&engine, &conn_runs, &caller, run_id, |register| {
+                start_run(&engine, &conns, &conn_runs, &caller, run_id, |register| {
                     engine.prefix_run(req, &caller, register)
                 });
             }
             ipc::TsToRustMessageType::DisposePrefix => {
                 match ipc::parse_dispose_prefix_payload(&frame.payload) {
                     Ok((request_id, prefix_id)) => {
-                        engine.dispose_prefix(&prefix_id);
+                        let (instances, running) = engine.dispose_prefix(&prefix_id);
+                        let payload = if auth.role == ipc::PeerRole::Supervisor {
+                            let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+                            let busy = (running > 0).then(|| (n(instances), n(running)));
+                            ipc::encode_supervisor_dispose_result(request_id, busy)
+                        } else {
+                            request_id.to_be_bytes().to_vec()
+                        };
                         // Answered once dropped, so the host's next Precompile of this id finds it gone.
                         if let Err(e) = outbox.send_frame(
                             ipc::RustToTsMessageType::DisposePrefixResult,
-                            request_id.to_be_bytes().to_vec(),
+                            payload,
                             Vec::new(),
                         ) {
                             iso4_core::log!(
@@ -732,6 +842,52 @@ pub fn handle_client(
                     }
                 }
             }
+            ipc::TsToRustMessageType::Drain => match ipc::parse_drain_payload(&frame.payload) {
+                Ok(request_id) => {
+                    let status = if auth.role == ipc::PeerRole::Supervisor {
+                        match conns.drain(registered.id, &engine) {
+                            Some(status) => status,
+                            None => {
+                                iso4_core::log!(
+                                    "[iso4-v8] Drain from a replaced supervisor — closing"
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        iso4_core::log!("[iso4-v8] Drain needs the supervisor role — refused");
+                        ipc::DrainStatus::Refused
+                    };
+                    if let Err(e) = outbox.send_frame(
+                        ipc::RustToTsMessageType::DrainResult,
+                        ipc::encode_drain_result_payload(request_id, status),
+                        Vec::new(),
+                    ) {
+                        iso4_core::log!("[iso4-v8] failed to write DrainResult frame: {e}");
+                    }
+                    if status == ipc::DrainStatus::Drained {
+                        outbox.flush();
+                        conns.drain_answered();
+                    }
+                }
+                Err(e) => {
+                    iso4_core::log!("[iso4-v8] malformed Drain payload: {e} — closing");
+                    break;
+                }
+            },
+            ipc::TsToRustMessageType::Revoke => match ipc::parse_revoke_payload(&frame.payload) {
+                Ok((prefix_id, hash)) => {
+                    if auth.role == ipc::PeerRole::Supervisor {
+                        conns.revoke(registered.id, &engine, &prefix_id, &hash);
+                    } else {
+                        iso4_core::log!("[iso4-v8] Revoke needs the supervisor role — ignored");
+                    }
+                }
+                Err(e) => {
+                    iso4_core::log!("[iso4-v8] malformed Revoke payload: {e} — closing");
+                    break;
+                }
+            },
             ipc::TsToRustMessageType::Stats => {
                 // Capacity/usage snapshot. Sent by the host's dedicated
                 // control connection, so it never queues behind runs; the
@@ -884,11 +1040,19 @@ fn peek_run_id(payload: &[u8]) -> Option<u32> {
 /// connection's only route inserter, so the check holds through the start.
 fn start_run(
     engine: &Engine,
+    conns: &Connections,
     conn_runs: &ConnRuns,
     caller: &Caller,
     run_id: u32,
     start: impl FnOnce(&mut dyn FnMut(RunHandle)) -> Result<(), Refusal>,
 ) {
+    // Held through the start, so a `Drain` sees this run or refuses it.
+    let drained = conns.drained.read().unwrap_or_else(|p| p.into_inner());
+    if *drained {
+        let refusal = Refusal::CapacityCpu("this child is draining and takes no new runs".into());
+        engine.refuse(caller, run_id, refusal);
+        return;
+    }
     let in_flight = conn_runs
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -2461,11 +2625,395 @@ mod tests {
         );
     }
 
-    // ── StatsPush ───────────────────────────────────────────────────────────
+    // ── Drain, Revoke, the supervisor's dispose answer ─────────────────────
+
+    fn drain(host: &mut UnixStream, request_id: u32) -> ipc::DrainStatus {
+        let answer = ask(
+            host,
+            ipc::TsToRustMessageType::Drain,
+            request_id.to_be_bytes().to_vec(),
+        );
+        assert_eq!(answer.message_type, ipc::RustToTsMessageType::DrainResult);
+        let (id, status) = ipc::parse_drain_result_payload(&answer.payload).unwrap();
+        assert_eq!(id, request_id);
+        status
+    }
 
     fn send(host: &mut UnixStream, kind: ipc::TsToRustMessageType, payload: &[u8]) {
         ipc::write_ts_to_rust_frame(host, kind, payload).unwrap();
     }
+
+    #[test]
+    fn a_node_peer_is_refused_a_drain_and_keeps_running() {
+        let (mut host, _done) = open_session();
+        assert_eq!(drain(&mut host, 3), ipc::DrainStatus::Refused);
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(1, "export default 7", 10_000),
+        );
+        assert_eq!(read_success_result(&mut host).0, 1);
+    }
+
+    /// Drain until the last run's slot is released.
+    fn drain_when_idle(host: &mut UnixStream) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while drain(host, 9) == ipc::DrainStatus::Busy {
+            assert!(Instant::now() < deadline, "the runs never ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn terminate_hard(host: &mut UnixStream, run_id: u32) {
+        let mut payload = run_id.to_be_bytes().to_vec();
+        payload.push(types::TerminateMode::Hard as u8);
+        send(host, ipc::TsToRustMessageType::Terminate, &payload);
+    }
+
+    #[test]
+    fn a_busy_drain_changes_nothing_and_a_drained_child_refuses_fresh_runs() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload_with_cpu(1, HOG, Some(30_000), 60_000),
+        );
+        assert_eq!(read_bridge_call(&mut host).0, 1, "the hog is in flight");
+        assert_eq!(drain(&mut host, 1), ipc::DrainStatus::Busy);
+
+        // Still taking runs after the busy answer.
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(2, "export default 7", 10_000),
+        );
+        // On one core run 2 starts only once the hog ends.
+        terminate_hard(&mut host, 1);
+        let mut results = [read_result(&mut host), read_result(&mut host)];
+        results.sort_by_key(|r| r.0);
+        assert_eq!((results[0].0, results[0].1), (1, false));
+        // Another test's work may fill the cores; only a drain would say so.
+        let (run_id, ok, text) = &results[1];
+        assert_eq!(*run_id, 2);
+        assert!(*ok || !text.contains("draining"), "{text}");
+
+        drain_when_idle(&mut host);
+        assert!(
+            drain(&mut host, 3) == ipc::DrainStatus::Drained,
+            "idempotent"
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(3, "export default 7", 10_000),
+        );
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (3, false));
+        assert!(
+            text.contains("ERR_CAPACITY_CPU") && text.contains("draining"),
+            "{text}"
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(4, "unknown", [0; 16]),
+        );
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (4, false));
+        assert!(text.contains("draining"), "{text}");
+    }
+
+    #[test]
+    fn a_drained_child_takes_no_new_connection() {
+        let conns = Arc::new(Connections::default());
+        let (mut sup, status, _) = supervisor_on(&conns, None);
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        ipc::read_rust_to_ts_frame(&mut sup).expect("the first StatsPush");
+        assert_eq!(drain(&mut sup, 1), ipc::DrainStatus::Drained);
+
+        let (mut late, done) = spawn_session_on(None, Arc::clone(&conns));
+        send(
+            &mut late,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec()),
+        );
+        done.recv_timeout(Duration::from_secs(5))
+            .expect("the session ends");
+        assert!(
+            ipc::read_rust_to_ts_frame(&mut late).is_err(),
+            "closed without a Hello"
+        );
+    }
+
+    #[test]
+    fn a_drain_holds_for_every_connection_of_the_child() {
+        let conns = Arc::new(Connections::default());
+        let (mut node, _) = spawn_session_on(None, Arc::clone(&conns));
+        send(
+            &mut node,
+            ipc::TsToRustMessageType::Authenticate,
+            &authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec()),
+        );
+        ipc::read_rust_to_ts_frame(&mut node).expect("a Hello frame");
+        let (mut sup, status, _) = supervisor_on(&conns, None);
+        assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        ipc::read_rust_to_ts_frame(&mut sup).expect("the first StatsPush");
+
+        assert_eq!(drain(&mut sup, 1), ipc::DrainStatus::Drained);
+        assert!(conns.is_drained());
+        send(
+            &mut node,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(1, "export default 7", 10_000),
+        );
+        let (run_id, ok, text) = read_result(&mut node);
+        assert_eq!((run_id, ok), (1, false));
+        assert!(text.contains("draining"), "{text}");
+    }
+
+    #[test]
+    fn a_run_on_another_connection_keeps_the_child_busy() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let conns = Arc::new(Connections::default());
+        let open = |role| {
+            let (mut host, runtime) = UnixStream::pair().unwrap();
+            let (engine, conns) = (Arc::clone(&engine), Arc::clone(&conns));
+            std::thread::spawn(move || {
+                handle_client(runtime, engine, facts(None), conns, ONE_PUSH)
+            });
+            let auth = authenticate_as(role, iso4_core::wire::probe().to_vec());
+            send(&mut host, ipc::TsToRustMessageType::Authenticate, &auth);
+            ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+            host
+        };
+        let mut node = open(ipc::PeerRole::Node);
+        let mut sup = open(ipc::PeerRole::Supervisor);
+        ipc::read_rust_to_ts_frame(&mut sup).expect("the first StatsPush");
+        send(
+            &mut node,
+            ipc::TsToRustMessageType::Run,
+            &run_payload_with_cpu(1, HOG, Some(30_000), 60_000),
+        );
+        read_bridge_call(&mut node);
+        assert_eq!(drain(&mut sup, 1), ipc::DrainStatus::Busy);
+        terminate_hard(&mut node, 1);
+        read_result(&mut node);
+        drain_when_idle(&mut sup);
+    }
+
+    #[test]
+    fn no_drain_is_decided_while_a_run_starts() {
+        let engine = iso4_core::testing::engine(0, 0);
+        let conns = Connections::default();
+        let (link, _results) = iso4_core::testing::channel_link();
+        let caller = Caller {
+            link,
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        let mut started = false;
+        start_run(&engine, &conns, &ConnRuns::default(), &caller, 1, |_| {
+            assert!(conns.drained.try_write().is_err(), "a drain has to wait");
+            started = true;
+            Ok(())
+        });
+        assert!(started);
+        assert!(conns.drained.try_write().is_ok());
+    }
+
+    #[test]
+    fn background_work_after_the_result_keeps_the_child_busy() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        let code = "export const f = () => { waitUntil(new Promise((r) => setTimeout(r, 1000))); return 1 }";
+        let pre = precompile_payload(1, "p", code);
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        let result = ipc::read_rust_to_ts_frame(&mut host).expect("the early Result");
+        assert_eq!(result.message_type, ipc::RustToTsMessageType::Result);
+        assert_eq!(drain(&mut host, 1), ipc::DrainStatus::Busy);
+        let complete = ipc::read_rust_to_ts_frame(&mut host).expect("the run's end");
+        assert_eq!(complete.message_type, ipc::RustToTsMessageType::RunComplete);
+        drain_when_idle(&mut host);
+    }
+
+    #[test]
+    fn a_replaced_supervisor_neither_drains_nor_revokes() {
+        let engine = iso4_core::testing::engine(0, 0);
+        let conns = Arc::new(Connections::default());
+        let admit = |n| {
+            conns
+                .admit(ipc::PeerRole::Supervisor, Some(n), None)
+                .unwrap_or_else(|_| panic!("incarnation {n} is admitted"))
+        };
+        let old = admit(1);
+        let code = "export const f = () => 1";
+        let pre = ipc::parse_precompile_payload(&precompile_payload(1, "p", code)).unwrap();
+        let hash = pre.hash;
+        engine
+            .prepare(
+                pre.id,
+                pre.code,
+                pre.filename,
+                pre.heap,
+                pre.globals,
+                pre.imports,
+                pre.hash,
+            )
+            .expect("stored");
+        let new = admit(2);
+
+        conns.revoke(old.id, &engine, "p", &hash);
+        assert_eq!(engine.list_prefixes().len(), 1);
+        assert!(conns.drain(old.id, &engine).is_none());
+        assert!(!conns.is_drained());
+        conns.revoke(new.id, &engine, "p", &hash);
+        assert!(engine.list_prefixes().is_empty());
+        assert_eq!(
+            conns.drain(new.id, &engine),
+            Some(ipc::DrainStatus::Drained)
+        );
+    }
+
+    #[test]
+    fn the_exit_waits_for_every_drained_answer_and_the_last_node_connection() {
+        let engine = iso4_core::testing::engine(0, 0);
+        let conns = Arc::new(Connections::default());
+        let admit = |role| {
+            conns
+                .admit(role, None, None)
+                .unwrap_or_else(|_| panic!("admitted"))
+        };
+        let (a, b) = (
+            admit(ipc::PeerRole::Supervisor),
+            admit(ipc::PeerRole::Supervisor),
+        );
+        let node = admit(ipc::PeerRole::Node);
+        let due = || conns.table.lock().unwrap().exit_due();
+        for id in [a.id, b.id] {
+            assert_eq!(conns.drain(id, &engine), Some(ipc::DrainStatus::Drained));
+        }
+        conns.drain_answered();
+        drop(node);
+        assert!(!due(), "the other answer is not out");
+        conns.drain_answered();
+        assert!(due());
+    }
+
+    #[test]
+    fn a_revoke_drops_the_prefix_only_with_its_hash() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        let pre = precompile_payload(1, "p", "export const f = () => 1");
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Revoke,
+            &ipc::encode_revoke_payload("p", &[0xee; 16]),
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        assert_eq!(
+            read_success_result(&mut host).0,
+            1,
+            "another hash leaves it"
+        );
+
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Revoke,
+            &ipc::encode_revoke_payload("p", &hash),
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(2, "p", hash),
+        );
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (2, false));
+        assert!(text.contains("ERR_PREFIX_UNKNOWN"), "{text}");
+    }
+
+    #[test]
+    fn a_node_peers_revoke_is_ignored() {
+        let (mut host, _done) = open_session();
+        let pre = precompile_payload(1, "p", "export const f = () => 1");
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Revoke,
+            &ipc::encode_revoke_payload("p", &hash),
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        assert_eq!(read_success_result(&mut host).0, 1);
+    }
+
+    #[test]
+    fn a_supervisors_dispose_reports_the_runs_still_finishing() {
+        let (mut host, _done) = open_session_as(ipc::PeerRole::Supervisor, None);
+        let pre = precompile_payload(1, "p", "export const f = () => { for (;;) {} }");
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+        // Frames are handled in order: the call holds its instance before the dispose is read.
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        let busy = ask(
+            &mut host,
+            ipc::TsToRustMessageType::DisposePrefix,
+            dispose_payload(5, "p"),
+        );
+        assert_eq!(
+            ipc::parse_supervisor_dispose_result(&busy.payload).unwrap(),
+            (5, Some((1, 1)))
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(2, "p", hash),
+        );
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (2, false), "disposed though busy");
+        assert!(text.contains("ERR_PREFIX_UNKNOWN"), "{text}");
+
+        terminate_hard(&mut host, 1);
+        let (run_id, ok, _) = read_result(&mut host);
+        assert_eq!((run_id, ok), (1, false));
+        // The instance is released just after the result.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let answer = ask(
+                &mut host,
+                ipc::TsToRustMessageType::DisposePrefix,
+                dispose_payload(6, "p"),
+            );
+            match ipc::parse_supervisor_dispose_result(&answer.payload).unwrap() {
+                (6, None) => break,
+                (6, Some(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    // ── StatsPush ───────────────────────────────────────────────────────────
 
     /// A supervisor session on `engine` pushing every `tick`; returns the host end.
     fn pushing_supervisor(engine: Arc<Engine>, tick: Duration) -> UnixStream {
@@ -2513,6 +3061,31 @@ mod tests {
             assert_eq!(push, idle, "nothing runs and nothing is held");
         }
         assert!(start.elapsed() >= 3 * tick, "the pushes came as a burst");
+    }
+
+    #[test]
+    fn a_push_says_that_the_child_is_draining() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let mut host = pushing_supervisor(engine, Duration::from_millis(20));
+        assert_eq!(next_push(&mut host).status, "ok");
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Drain,
+            &1u32.to_be_bytes(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "no push says draining");
+            let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a frame");
+            if frame.message_type == ipc::RustToTsMessageType::StatsPush
+                && ipc::parse_stats_push_payload(&frame.payload)
+                    .unwrap()
+                    .status
+                    == "draining"
+            {
+                break;
+            }
+        }
     }
 
     #[test]

@@ -66,7 +66,7 @@ the handshake hard-fails otherwise.
 | `0x02` | `Run`            | `RunPayload`            | zero or more `BridgeCall`, then exactly one `Result`; when it reports pending background work: more `BridgeCall`s, then one `RunComplete`                         |
 | `0x03` | `Precompile`     | `PrecompilePayload`     | exactly one `PrecompileResult`                                                                                                                                    |
 | `0x04` | `PrefixRun`      | `PrefixRunPayload`      | same as `Run`                                                                                                                                                     |
-| `0x05` | `DisposePrefix`  | `DisposePrefixPayload`  | exactly one `DisposePrefixResult`, once the prefix is dropped; idempotent (an id the runtime does not hold is answered the same way)                              |
+| `0x05` | `DisposePrefix`  | `DisposePrefixPayload`  | exactly one `DisposePrefixResult`, once the prefix is dropped; idempotent (an id the runtime does not hold is answered too)                                       |
 | `0x06` | `BridgeResponse` | `BridgeResponsePayload` | resumes the waiting sandbox bridge call                                                                                                                           |
 | `0x07` | `Terminate`      | `TerminatePayload`      | `u32 runId, u8 mode` — `0` soft: abandon at the run's next turn boundary; `1` hard: interrupt executing JS now. Rust answers one `Result` with `ERR_ABORTED` (§6) |
 | `0x08` | `Stats`          | empty                   | exactly one `StatsResult`                                                                                                                                         |
@@ -76,25 +76,28 @@ the handshake hard-fails otherwise.
 | `0x0C` | `StreamCancel`   | `StreamCancelPayload`   | the host cancelled an outbound streamed body (§5.5); no reply                                                                                                     |
 | `0x0D` | `Close`          | empty                   | orderly close: the host is done with the connection; no reply, Rust ends the session (§6)                                                                         |
 | `0x0E` | `ListPrefixes`   | `ListPrefixesPayload`   | exactly one `ListPrefixesResult`; supervisor role only, a `node` peer gets a refusal and the connection stays (§5.10)                                             |
+| `0x0F` | `Drain`          | `DrainPayload`          | one `DrainResult`, none if the connection ends first; a `node` peer gets `refused` and the connection stays (§5.12)                                               |
+| `0x10` | `Revoke`         | `RevokePayload`         | no reply; supervisor role only, ignored from a `node` peer (§5.12)                                                                                                |
 
 ### 2.2 Rust → TS
 
-|   Byte | Name                  | Payload                     | Notes                                                                                                            |
-| -----: | --------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `0x01` | `BridgeCall`          | `BridgeCallPayload`         | Sandbox called a configured host global/function or host import.                                                 |
-| `0x02` | `Result`              | `RunCompletionPayload`      | Final completion for `Run` or `PrefixRun`; sent exactly once. Includes captured stdout/stderr arrays.            |
-| `0x03` | `PrecompileResult`    | `PrecompileResultPayload`   | Result of `Precompile`.                                                                                          |
-| `0x04` | `Log`                 | `DiagnosticLogPayload`      | Internal runtime diagnostic; not sandbox stdout/stderr.                                                          |
-| `0x05` | `Hello`               | `HelloPayload`              | Handshake acknowledgement; the first frame the runtime sends, answering `Authenticate`.                          |
-| `0x06` | `StatsResult`         | `StatsPayload`              | Capacity/usage snapshot answering a `Stats` request.                                                             |
-| `0x07` | `RunComplete`         | `RunCompletePayload`        | Final frame of a run whose `Result` reported pending background work; frees the run's slot.                      |
-| `0x08` | `StreamPull`          | `StreamPullPayload`         | Credit grant: the sandbox consumed streamed-body bytes; the host may send that many more (§5.5).                 |
-| `0x09` | `StreamCancel`        | `StreamCancelPayload`       | The sandbox cancelled a streamed body; the host stops pumping and releases the source (§5.5).                    |
-| `0x0A` | `StreamChunk`         | `StreamChunkPayload`        | One chunk of an OUTBOUND (sandbox → host) streamed body, inside the host-granted credit window (§5.5).           |
-| `0x0B` | `StreamEnd`           | `StreamEndPayload`          | End of an outbound streamed body: clean EOF, or a guest source failure the consumer's read rejects with (§5.5).  |
-| `0x0C` | `DisposePrefixResult` | `u32 requestId`             | Answer to `DisposePrefix`, sent after the prefix is dropped (§5.3).                                              |
-| `0x0D` | `ListPrefixesResult`  | `ListPrefixesResultPayload` | Answer to `ListPrefixes`: the prefixes the runtime holds, or a refusal (§5.10).                                  |
-| `0x0E` | `StatsPush`           | `StatsPushPayload`          | Unrequested, supervisor peers only: load and the running turns, right after `Hello` and then every tick (§5.11). |
+|   Byte | Name                  | Payload                      | Notes                                                                                                            |
+| -----: | --------------------- | ---------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `0x01` | `BridgeCall`          | `BridgeCallPayload`          | Sandbox called a configured host global/function or host import.                                                 |
+| `0x02` | `Result`              | `RunCompletionPayload`       | Final completion for `Run` or `PrefixRun`; sent exactly once. Includes captured stdout/stderr arrays.            |
+| `0x03` | `PrecompileResult`    | `PrecompileResultPayload`    | Result of `Precompile`.                                                                                          |
+| `0x04` | `Log`                 | `DiagnosticLogPayload`       | Internal runtime diagnostic; not sandbox stdout/stderr.                                                          |
+| `0x05` | `Hello`               | `HelloPayload`               | Handshake acknowledgement; the first frame the runtime sends, answering `Authenticate`.                          |
+| `0x06` | `StatsResult`         | `StatsPayload`               | Capacity/usage snapshot answering a `Stats` request.                                                             |
+| `0x07` | `RunComplete`         | `RunCompletePayload`         | Final frame of a run whose `Result` reported pending background work; frees the run's slot.                      |
+| `0x08` | `StreamPull`          | `StreamPullPayload`          | Credit grant: the sandbox consumed streamed-body bytes; the host may send that many more (§5.5).                 |
+| `0x09` | `StreamCancel`        | `StreamCancelPayload`        | The sandbox cancelled a streamed body; the host stops pumping and releases the source (§5.5).                    |
+| `0x0A` | `StreamChunk`         | `StreamChunkPayload`         | One chunk of an OUTBOUND (sandbox → host) streamed body, inside the host-granted credit window (§5.5).           |
+| `0x0B` | `StreamEnd`           | `StreamEndPayload`           | End of an outbound streamed body: clean EOF, or a guest source failure the consumer's read rejects with (§5.5).  |
+| `0x0C` | `DisposePrefixResult` | `DisposePrefixResultPayload` | Answer to `DisposePrefix`, sent after the prefix is dropped (§5.3).                                              |
+| `0x0D` | `ListPrefixesResult`  | `ListPrefixesResultPayload`  | Answer to `ListPrefixes`: the prefixes the runtime holds, or a refusal (§5.10).                                  |
+| `0x0E` | `StatsPush`           | `StatsPushPayload`           | Unrequested, supervisor peers only: load and the running turns, right after `Hello` and then every tick (§5.11). |
+| `0x0F` | `DrainResult`         | `DrainResultPayload`         | Answer to `Drain`: drained, busy, or refused (§5.12).                                                            |
 
 ---
 
@@ -943,9 +946,23 @@ the prefix by a numeric alias instead.
 | `requestId` | `u32`      | Correlation id, echoed on the `DisposePrefixResult`. |
 | `prefixId`  | `PrefixId` | The prefix to drop, with its idle instances (§6).    |
 
-The runtime answers with one `DisposePrefixResult` whose payload is the
-`u32 requestId` alone, after the prefix is gone from its store, also when it
-held no such id. Busy instances finish their runs and are dropped then.
+The runtime answers with one `DisposePrefixResult` after the prefix is gone
+from its store, also when it held no such id. Busy instances finish their
+runs and are dropped then.
+
+`DisposePrefixResultPayload` is the `u32 requestId` alone for a `node` peer.
+A `supervisor` peer gets what is still finishing after it:
+
+| Field       | Encoding | Notes                                                                                |
+| ----------- | -------- | ------------------------------------------------------------------------------------ |
+| `requestId` | `u32`    | Echo of the request's correlation id.                                                |
+| `status`    | `u8`     | `0 = disposed`: no warm instance of it is left; `1 = busy`: some are finishing runs. |
+| `instances` | `u32`    | Present only when `busy`: the prefix's warm instances still serving runs.            |
+| `running`   | `u32`    | Present only when `busy`: the runs in flight on them.                                |
+
+A call served on an unpooled instance (the warm budget was shedding) and a
+call admitted at the same moment are not counted; both finish on the old
+code.
 
 ### 5.4 Bridge payloads
 
@@ -1352,7 +1369,7 @@ connection. A `node` peer never gets one. Nothing answers it.
 | `instances`   | `u32`           | Isolates the child has admitted and still holds: warm instances, idle or busy, and running one-offs. `oneoffRunning + warmBusy + warmIdle` of `StatsPayload`.                                                            |
 | `running`     | `u32`           | Runs in flight: one-offs and calls on warm instances. `oneoffRunning + warmRuns` of `StatsPayload`.                                                                                                                      |
 | `turns`       | `List<TurnAge>` | One entry per loop thread in a turn now, any order.                                                                                                                                                                      |
-| `status`      | `String`        | A short text for people: "ok", or "under memory pressure" while `underPressure` of `StatsPayload` is 1. At most 256 bytes.                                                                                               |
+| `status`      | `String`        | A short text for people: "draining" once the child is drained (§5.12), else "under memory pressure" while `underPressure` of `StatsPayload` is 1, else "ok". At most 256 bytes.                                          |
 
 The values are read when the push is built: the four after `rssBytes`
 together, `rssBytes` and `turns` just before and after them. They follow
@@ -1383,6 +1400,61 @@ room in its 16 MiB outbound queue.
 nothing may decide from it. `turns` and the numbers are the part for
 programs. A reader accepts any UTF-8 text of at most 256 bytes; a longer
 one, or anything after it, is a malformed payload.
+
+### 5.12 Drain and Revoke payloads
+
+Both are for a `supervisor` peer (§5.1).
+
+`DrainPayload`: `u32 requestId`; anything after it is a malformed payload
+and closes the connection.
+
+`DrainResultPayload`:
+
+| Field       | Encoding | Notes                                                                                                             |
+| ----------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
+| `requestId` | `u32`    | Echo of the request's correlation id.                                                                             |
+| `status`    | `u8`     | `0 = drained`, `1 = busy` (runs were in flight; nothing changed), `2 = refused` (a `node` peer; nothing changed). |
+
+`drained` means no run was in flight in the whole child (one-offs and
+calls on warm instances, background work included). From then on:
+
+- every fresh run (`Run`, `PrefixRun`) on any connection is refused with
+  `ERR_CAPACITY_CPU` ("this child is draining and takes no new runs"), an
+  unknown prefix included; only a `Run` with a wrong key still gets the key's
+  error;
+- a new connection, a supervisor's included, is closed before its handshake;
+  one that has not authenticated yet counts as new: it is closed once it
+  authenticates or its handshake times out (a wrong version or probe may
+  still get its error `Hello`), and the exit does not wait for it;
+- once the answer to every such `Drain` is written, or cannot be because its
+  connection failed, the child exits with status 0 as soon as no `node`
+  connection is open and what was queued for them is written; supervisor
+  connections do not keep it up.
+
+A supervisor that sent runs itself reads their results before it drains: a
+run's slot frees just before its final frame is written, so a drain in
+that gap can exit before the frame goes out.
+
+A later `Drain` is answered `drained` again, unless the child has exited.
+
+A `Drain` or `Revoke` from a supervisor that a higher incarnation has
+replaced (§5.1) does nothing, even when it was read before the replacement;
+its connection closes, and such a `Drain` gets no answer.
+
+`RevokePayload`:
+
+| Field  | Encoding   | Notes                                       |
+| ------ | ---------- | ------------------------------------------- |
+| `id`   | `PrefixId` | The prefix to drop.                         |
+| `hash` | 16 bytes   | Dropped only if the prefix holds this hash. |
+
+A matching prefix is dropped as by `DisposePrefix`: calls already admitted
+finish, later calls get `ERR_PREFIX_UNKNOWN`. Another hash or
+an unknown id changes nothing. There is no answer; frames on one connection
+are handled in order, so the answer to any later control frame (a
+`ListPrefixes`, say) shows the revoke done. A `node` peer's `Revoke` is
+logged and ignored. A malformed `Revoke` closes the connection of either
+peer.
 
 ---
 
@@ -1537,7 +1609,7 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_INSTANCE_RESET`                  | The run was an innocent victim: a co-resident run on the same shared instance was interrupted mid-execution (a CPU/memory/wall guard fired, a forced abort landed on running code, or it called dynamic `import()`, cause `unsupported`), so the instance could no longer be trusted and every run in flight on it failed. Carries `ResetInfo` (§5.6): the cause class and the culprit's wire run id (`0` when the instance retired while idle, with no run to blame). Telemetry fields are this run's real partial values. Never retried automatically — the victim may have had side effects.                                                                                                  |
 | `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, or a frame with no place in the run protocol, so the two sides lost frame alignment. The displaced run never reached an isolate: telemetry is zero rather than partial, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                                                                                                               |
 | `ERR_CAPACITY_MEMORY`                 | The memory admission refused the run: it needed a NEW isolate and the runtime process's RSS plus the run's own hard line (band included) would cross the admission line (90% of container limit − host reserve) — or the run is uncapped (`memoryMb: 0`) while usage is at/above the budget. Nothing ran, telemetry is zero; retry when memory frees. Also refused: joining a warm instance that already serves runs while usage is at/above the budget. Reuse of an idle warm instance is never refused for memory.                                                                                                                                                                             |
-| `ERR_CAPACITY_CPU`                    | The cores are full: the oldest waiting turn has waited over 20 ms, or the waiting cap (`--max-waiting`, 1,024 by default) of fresh runs already wait for their first turn on a core (DESIGN.md §6.4). The message says which. A fresh run (a one-off, a new instance, or a prefix run that joins or reuses one) is refused; replies, timers and aborts of admitted runs never are. Refused before anything ran; telemetry is zero; retry when load falls.                                                                                                                                                                                                                                        |
+| `ERR_CAPACITY_CPU`                    | The cores are full: the oldest waiting turn has waited over 20 ms, or the waiting cap (`--max-waiting`, 1,024 by default) of fresh runs already wait for their first turn on a core (DESIGN.md §6.4). The message says which. A fresh run (a one-off, a new instance, or a prefix run that joins or reuses one) is refused; replies, timers and aborts of admitted runs never are. A drained child (§5.12) refuses every fresh run with this code too. Refused before anything ran; telemetry is zero; retry when load falls (never helps on a drained child).                                                                                                                                   |
 | `ERR_QUEUE_FULL`                      | **Host-detected, never sent by the runtime.** The run was shed at the host's `maxQueuedRuns` bound — that many callers were already waiting for a run slot. Never reached the runtime; telemetry is zero.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `ERR_VERSION_MISMATCH`                | **Host-detected, never a run result.** The runtime answered `Authenticate` with `Hello` status `1`: it carries another package version (§5.1, §8). The host throws an `Error` with this `code` (name `Iso4HandshakeError`) from `createSandbox()`, naming both versions. Install `@iso4/sandbox` and `@iso4/v8-*` at the same version.                                                                                                                                                                                                                                                                                                                                                           |
 | `ERR_INTERNAL`                        | Runtime bug or unexpected host/runtime failure; also answers a call that reached a warm instance that had already ended, and a `Run` or `Precompile` whose key does not match the runtime's `--key` (§5.2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |

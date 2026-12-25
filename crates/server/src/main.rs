@@ -123,6 +123,8 @@ fn main() {
     let conns = Arc::new(session::Connections::default());
     for stream in listener.incoming() {
         match stream {
+            // A drained child serves no new connection.
+            Ok(stream) if conns.is_drained() => drop(stream),
             Ok(stream) => {
                 let engine = Arc::clone(&engine);
                 let child = Arc::clone(&child);
