@@ -472,34 +472,72 @@ mod linux {
 #[cfg(target_os = "linux")]
 mod tests {
     use iso4_core::{Engine, EngineOptions};
+    use iso4_pool::{ChildId, Layout};
+    use iso4_wire::frame::MAX_KEY_BYTES;
     use std::io::{Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     const CHILD: &str = "ISO4_TEST_HARDENING_CHILD";
     const DIR: &str = "ISO4_TEST_HARDENING_DIR";
+    const NEIGHBOUR: &str = "ISO4_TEST_HARDENING_NEIGHBOUR";
     const TEST: &str = "a_sandboxed_child_reads_no_files_and_keeps_its_threads";
+
+    /// A child's directory as the pool makes it, and what its key file holds.
+    fn child_dir(layout: &Layout, id: ChildId, key: &str) -> (std::path::PathBuf, Vec<u8>) {
+        let dir = layout.create_child_dir(id).expect("child dir");
+        let mut held = (key.len() as u32).to_be_bytes().to_vec();
+        held.extend(key.as_bytes());
+        held.resize(4 + MAX_KEY_BYTES, 0);
+        let mut options = std::fs::File::options();
+        let file = options.write(true).create_new(true).mode(0o400);
+        let mut file = file.open(layout.key(id)).expect("key file");
+        file.write_all(&held).expect("key file");
+        std::fs::File::create(layout.crash(id)).expect("crash file");
+        (dir, held)
+    }
 
     /// Runs `TEST` alone in a fresh copy of this test binary with `CHILD=mode`.
     /// Returns its status, stdout, stderr and crash file.
     fn run_child(mode: &str) -> (std::process::ExitStatus, String, String, String) {
-        let dir =
+        let pool =
             std::env::temp_dir().join(format!("iso4-hardening-{}-{mode}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("socket dir");
+        std::fs::create_dir_all(&pool).expect("pool dir");
+        let layout = Layout::new(&pool);
+        let mut incarnation = layout.next_incarnation().expect("incarnation");
+        let id = incarnation.next_child().expect("child id");
+        let (dir, key) = child_dir(&layout, id, "k");
+        let their_id = incarnation.next_child().expect("child id");
+        let (neighbour, their_key) = child_dir(&layout, their_id, "another, longer key");
+        let theirs = std::os::unix::net::UnixListener::bind(layout.socket(their_id))
+            .expect("neighbour socket");
+        theirs.set_nonblocking(true).expect("nonblocking");
         let name = format!("hardening::tests::{TEST}");
         let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
         command
             .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, mode)
-            .env(DIR, &dir);
+            .env(DIR, &dir)
+            .env(NEIGHBOUR, &neighbour);
         if mode == "off" {
             command.env(super::OFF_SWITCH, "1");
         } else {
             command.env_remove(super::OFF_SWITCH);
         }
-        let out = command.output().expect("child runs");
-        let crash = std::fs::read_to_string(dir.join("crash")).unwrap_or_default();
-        std::fs::remove_dir_all(&dir).ok();
+        let out = command.output();
+        let crash = std::fs::read_to_string(layout.crash(id)).unwrap_or_default();
+        let reached = theirs.accept().map(|_| ()).map_err(|e| e.kind());
+        let keys = [id, their_id].map(|id| {
+            let mode = std::fs::metadata(layout.key(id)).map(|m| m.permissions().mode() & 0o777);
+            (std::fs::read(layout.key(id)).ok(), mode.ok())
+        });
+        // Before the asserts: a failed one leaves nothing behind.
+        std::fs::remove_dir_all(&pool).ok();
+        let out = out.expect("child runs");
+        assert_eq!(reached, Err(std::io::ErrorKind::WouldBlock), "{mode}");
+        let written = [key, their_key].map(|key| (Some(key), Some(0o400)));
+        assert_eq!(keys, written, "{mode}");
         (
             out.status,
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -610,7 +648,7 @@ mod tests {
     fn a_sandboxed_child_reads_no_files_and_keeps_its_threads() {
         if let Ok(mode) = std::env::var(CHILD) {
             let dir = std::path::PathBuf::from(std::env::var_os(DIR).expect("dir"));
-            let socket = dir.join("s.sock");
+            let socket = dir.join("sock");
             let socket_path = socket.to_str().expect("utf-8 path");
             crate::crash::install(socket_path, Some("k"));
             let preloaded = Engine::preload(EngineOptions {
@@ -685,6 +723,22 @@ mod tests {
                     !localtime || open_err("/etc/localtime").is_ok()
                 );
             }
+            let theirs = std::path::PathBuf::from(std::env::var_os(NEIGHBOUR).expect("neighbour"));
+            let c_path = |path: std::path::PathBuf| {
+                std::ffi::CString::new(path.into_os_string().into_encoded_bytes()).expect("path")
+            };
+            let (own_key, own_crash) = (c_path(dir.join("key")), c_path(dir.join("crash")));
+            // SAFETY: zeroed address, filled below.
+            let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let their_socket = c_path(theirs.join("sock"));
+            for (to, from) in address.sun_path.iter_mut().zip(their_socket.as_bytes()) {
+                *to = *from as libc::c_char;
+            }
+            let address_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            // Made before the lock: only the connect is in question.
+            // SAFETY: plain syscall.
+            let unconnected = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
             let cpu_online = std::path::Path::new("/sys/devices/system/cpu/online").exists();
             let pair = std::os::unix::net::UnixStream::pair().expect("socket pair");
             let sock = std::os::unix::net::UnixListener::bind(&socket);
@@ -769,6 +823,18 @@ mod tests {
                         }
                         let own = std::fs::read_link("/proc/self/exe").map(|_| ());
                         println!("self exe readlink {:?}", own.map_err(|e| e.raw_os_error()));
+                        for (what, dir) in [("own", &dir), ("their", &theirs)] {
+                            let list = std::fs::read_dir(dir).map(|_| ());
+                            let key = c_path(dir.join("key"));
+                            let mut stat: libc::stat = std::mem::zeroed();
+                            println!(
+                                "{what} dir list {:?} key read {:?} stat {} size {}",
+                                list.map_err(|e| e.raw_os_error()),
+                                open_err(dir.join("key").to_str().expect("utf-8")),
+                                libc::stat(key.as_ptr(), &mut stat),
+                                stat.st_size,
+                            );
+                        }
                         println!("rss meter kept {}", engine.stats().rss_bytes > 0);
                         0
                     }
@@ -777,6 +843,27 @@ mod tests {
                         let (go, thread) = parked.take().expect("parked thread");
                         go.send(()).expect("thread waits");
                         thread.join().unwrap_or(-1)
+                    }
+                    "connect" => {
+                        libc::connect(unconnected, (&raw const address).cast(), address_len) as i64
+                    }
+                    "kill" => libc::kill(parent, 0) as i64,
+                    "key_write" => libc::open(own_key.as_ptr(), libc::O_WRONLY) as i64,
+                    "key_truncate" => {
+                        libc::open(own_key.as_ptr(), libc::O_RDONLY | libc::O_TRUNC) as i64
+                    }
+                    "key_delete" => {
+                        libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, own_key.as_ptr(), 0)
+                    }
+                    "key_replace" => libc::syscall(
+                        libc::SYS_renameat,
+                        libc::AT_FDCWD,
+                        own_crash.as_ptr(),
+                        libc::AT_FDCWD,
+                        own_key.as_ptr(),
+                    ),
+                    "key_chmod" => {
+                        libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, own_key.as_ptr(), 0o777)
                     }
                     // A SIGSYS the filter did not send.
                     "sigsys" => libc::syscall(libc::SYS_tgkill, pid, libc::gettid(), libc::SIGSYS),
@@ -871,6 +958,15 @@ mod tests {
                 libc::EACCES
             ),
             "self exe readlink Ok(())".to_string(),
+            // Sizes show; names and contents do not.
+            format!(
+                "own dir list Err(Some({0})) key read Err(Some({0})) stat 0 size 204",
+                libc::EACCES
+            ),
+            format!(
+                "their dir list Err(Some({0})) key read Err(Some({0})) stat 0 size 204",
+                libc::EACCES
+            ),
         ] {
             assert!(stdout.contains(&line), "missing {line:?}\n{report}");
         }
@@ -914,6 +1010,13 @@ mod tests {
             ("openat", libc::SYS_openat),
             ("prctl", libc::SYS_prctl),
             ("setsockopt", libc::SYS_setsockopt),
+            ("connect", libc::SYS_connect),
+            ("kill", libc::SYS_kill),
+            ("key_write", libc::SYS_openat),
+            ("key_truncate", libc::SYS_openat),
+            ("key_delete", libc::SYS_unlinkat),
+            ("key_replace", libc::SYS_renameat),
+            ("key_chmod", libc::SYS_fchmodat),
         ] {
             let (status, stdout, stderr, crash) = run_child(mode);
             let report = format!(
