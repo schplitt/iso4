@@ -16,6 +16,9 @@ iso4-core = { path = "../core" }
 iso4-types = { path = "../types" }
 iso4-wire = { path = "../wire" }
 
+# The log macros; core owns the logger. kv and std pull in no crate.
+log = { version = "0.4.35", features = ["kv", "std"] }
+
 # Lock-free channels between the demux thread and the connection's writer
 crossbeam-channel = "0.5"
 

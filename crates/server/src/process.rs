@@ -27,7 +27,7 @@ impl Node {
 }
 
 fn exit_gone(pid: i32) -> ! {
-    iso4_core::log!("[iso4-v8] node host pid {pid} is gone, exiting");
+    log::info!("node host pid {pid} is gone, exiting");
     std::process::exit(0);
 }
 
@@ -77,7 +77,7 @@ mod imp {
         if super::gone_at_open(e.raw_os_error(), kill_errno) {
             super::exit_gone(pid);
         }
-        iso4_core::log!("[iso4-v8] cannot watch node host pid {pid}: {e}");
+        log::error!("cannot watch node host pid {pid}: {e}");
         None
     }
 

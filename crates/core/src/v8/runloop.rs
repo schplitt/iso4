@@ -2295,7 +2295,7 @@ fn frame_turn(
             if in_grace {
                 // A host Terminate mid-grace (abort during the epilogue):
                 // truncate the phase cleanly — the value already shipped.
-                crate::log!("[iso4-v8] Terminate received for run {run_id} — truncating grace");
+                log::debug!("Terminate received for run {run_id} — truncating grace");
                 return finished(Ok(finish_post_phase(rs)));
             }
             // Graceful abort = direct abandon:
@@ -2304,7 +2304,7 @@ fn frame_turn(
             // interrupted mid-JS — so the instance is NOT tainted and
             // co-resident runs are unaffected. The failure carries the real
             // telemetry collected so far.
-            crate::log!("[iso4-v8] Terminate received for run {run_id} — abandoning");
+            log::debug!("Terminate received for run {run_id} — abandoning");
             return finished(Err(rs.fail(RunError::Aborted)));
         }
         msg @ (Inbound::StreamChunk { .. } | Inbound::StreamEnd { .. }) => {
@@ -2656,7 +2656,12 @@ pub(super) fn build_output_and_maybe_grace(
                 Err(e) => {
                     // Fall back to hold mode: the Result (without the
                     // pending flag) goes out after grace completes.
-                    crate::log!("[iso4-v8] early Result send failed ({e}); holding");
+                    log::error!(
+                        conn = link.conn();
+                        "early Result of run {} not sent ({}); holding",
+                        spec.run_id,
+                        e.kind()
+                    );
                     false
                 }
             }
@@ -2976,8 +2981,9 @@ pub struct CallJob {
 }
 
 /// The release hook a [`CallJob`] can carry: runs on the instance's loop thread
-/// when the run finishes and owns the outcome.
-pub type ReleaseHook = Box<dyn FnOnce(CallOutcome) + Send>;
+/// when the run finishes and owns the outcome. Its run line is emitted once
+/// the completion has gone to the link.
+pub type ReleaseHook = Box<dyn FnOnce(CallOutcome) -> Option<crate::log::RunLine> + Send>;
 
 /// What the warm layer needs to know after each call on an instance.
 pub struct CallOutcome {

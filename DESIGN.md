@@ -135,6 +135,54 @@ line, after the capacity line, says which:
 `[iso4-v8] sandbox off (not linux)`. The host is not told which parts are
 on.
 
+**The child's log lines.** The child logs to stderr, which the host
+inherits and never parses. A line is `[iso4-v8] <message>`, then, on a
+structured line, logfmt `key=value` pairs. A value with a space, `=`, `"`,
+`\` or a control character is quoted, with `\"`, `\\`, `\n`, `\r`, `\t`
+and four-digit `\uXXXX` escapes; control characters in the message are
+escaped the same way. A value keeps its first 256 bytes and a message its
+first 1024; a cut one ends in `…`. So each line the runtime writes once
+the logger is set up is one bounded write and none can forge another.
+Records from other code in the process get the same escaping of values
+and message, but no cap on their field count and no check of their keys.
+Every line is a blocking write: a host that stops draining stderr stalls
+the child once the pipe fills, after each run at `debug`. There is no
+queue: a line is lost only when its write fails (a closed or broken
+stderr), and never panics.
+`ISO4_LOG` sets the level: `error`, `warn`, `info` (the default), `debug`
+or `trace`. Unset or empty, `ISO4_V8_TRACE=1` (or `true`) means `trace`.
+Any other `ISO4_LOG` value, `off` included, falls back the same way (to
+`trace` under that alias, else `info`) with one warn line, so error lines
+always print. One unit of work is one line:
+
+- `run`, one per run, after its completion is handed to the connection's
+  writer: `run_id conn kind=oneoff|prefix prefix_id instance=pooled|cold
+  outcome=ok|<code> send=ok|too_large|failed code_bytes globals imports
+  duration_ms wall_ms cpu_ms bridge_calls stdout_lines stderr_lines
+  memory_bytes tainted grace=settled|truncated|failed grace_ms
+  grace_wall_ms grace_cpu_ms` (fields that do not apply are left out).
+  `globals` and `imports` count what came with the run, on a prefix run
+  the rebinds. The `grace` fields are the work after an early Result; the
+  bridge call and console counts include it, the other times do not. `debug`;
+  `error` when the runtime could not answer the run (`ERR_INTERNAL`, or a
+  completion too large or refused by the link).
+- `run refused`: `run_id conn prefix_id outcome send`, for a run refused
+  before it started. `debug`, `error` when the refusal could not be sent.
+- `connection`, when a connection ends, however it ends, unless the child
+  is killed first, as the host's `dispose()` does right after closing its
+  connections: `conn role handshake runs refused late_frames stray_terminates close
+  duration_ms`. `info` after a Close frame or EOF; `warn` after a refused
+  handshake, a protocol violation, a read error or a failed write; `error`
+  after an internal failure. A violation or failed write also gets its own
+  line, with the same `conn`, when it happens.
+- `prefix stored`, `prefix disposed` (`info`) and `prefix broken` (`warn`).
+
+Lines carry codes, counts and host-chosen ids (a prefix id), never guest
+text: no code, no arguments, no error messages, no console output. Their
+text is for people and may change in any version. The fatal line (§4.1)
+stays outside the logger: it is written without allocating and is never
+filtered.
+
 There is no in-process embedding (V8 inside the host process via NAPI);
 see §9.1.
 

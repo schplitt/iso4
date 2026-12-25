@@ -10,11 +10,10 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iso4_core::trace;
 use iso4_core::{
     Addr, Caller, Engine, HostLink, Inbound, LinkError, NoopObserver, Outbound, Refusal, RunHandle,
 };
@@ -75,13 +74,14 @@ fn send_hello(
     status: ipc::HelloStatus,
     child: &ipc::ChildFacts,
     message: &str,
+    conn: u64,
 ) {
     if let Err(e) = ipc::write_rust_to_ts_frame(
         stream,
         ipc::RustToTsMessageType::Hello,
         &ipc::encode_hello_payload(status, child, iso4_core::wire::probe(), message),
     ) {
-        iso4_core::log!("[iso4-v8] failed to write rejection Hello frame: {e}");
+        log::error!(conn = conn; "failed to write rejection Hello frame: {e}");
     }
 }
 
@@ -93,6 +93,7 @@ struct ConnLink {
     runs: ConnRuns,
     /// Read per completion for the slot allowance it carries.
     engine: Arc<Engine>,
+    conn: u64,
 }
 
 impl HostLink for ConnLink {
@@ -166,6 +167,10 @@ impl HostLink for ConnLink {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&run_id);
+    }
+
+    fn conn(&self) -> u64 {
+        self.conn
     }
 }
 
@@ -246,6 +251,7 @@ fn check_key(
     own: Option<&str>,
     frame: Option<&str>,
     what: impl FnOnce() -> String,
+    conn: u64,
 ) -> Result<(), String> {
     if own == frame {
         return Ok(());
@@ -255,11 +261,8 @@ fn check_key(
         Some(k) => format!("key {k:?}"),
         None => "no key".to_string(),
     };
-    iso4_core::log!(
-        "[iso4-v8] {what} carries {}, this runtime has {} — refusing",
-        describe(frame),
-        describe(own)
-    );
+    // The keys stay out of the log: codes and counts only.
+    log::warn!(conn = conn; "{what} carries a key that does not match this runtime — refusing");
     Err(format!(
         "{what} carries {}, which does not match this runtime",
         describe(frame)
@@ -343,6 +346,42 @@ impl Connections {
     }
 }
 
+/// One connection's facts, emitted as one line however `handle_client` returns.
+struct ConnLine {
+    conn: u64,
+    role: &'static str,
+    handshake: &'static str,
+    runs: u64,
+    refused: u64,
+    late_frames: u64,
+    stray_terminates: u64,
+    close: &'static str,
+    opened: Instant,
+}
+
+impl Drop for ConnLine {
+    fn drop(&mut self) {
+        let level = match self.close {
+            "frame" | "eof" => log::Level::Info,
+            "internal" => log::Level::Error,
+            _ => log::Level::Warn,
+        };
+        log::log!(
+            level,
+            conn = self.conn,
+            role = self.role,
+            handshake = self.handshake,
+            runs = self.runs,
+            refused = self.refused,
+            late_frames = self.late_frames,
+            stray_terminates = self.stray_terminates,
+            close = self.close,
+            duration_ms:% = format_args!("{:.3}", self.opened.elapsed().as_secs_f64() * 1000.0);
+            "connection"
+        );
+    }
+}
+
 /// `child` is this child's flags; every `Run` and `Precompile` must carry its key.
 pub fn handle_client(
     mut stream: UnixStream,
@@ -350,6 +389,19 @@ pub fn handle_client(
     child: Arc<ipc::ChildFacts>,
     conns: Arc<Connections>,
 ) {
+    static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+    let mut line = ConnLine {
+        conn: NEXT_CONN.fetch_add(1, Ordering::Relaxed),
+        role: "-",
+        handshake: "incomplete",
+        runs: 0,
+        refused: 0,
+        late_frames: 0,
+        stray_terminates: 0,
+        close: "handshake",
+        opened: Instant::now(),
+    };
+
     // ── Step 1 & 2: authenticate ──────────────────────────────────────────
 
     // The first frame comes from a peer that has shown nothing yet, so it is
@@ -363,7 +415,8 @@ pub fn handle_client(
         match ipc::read_ts_to_rust_frame_with_limit(&mut reader, ipc::AUTH_MAX_FRAME_LENGTH) {
             Ok(f) => f,
             Err(e) => {
-                iso4_core::log!("[iso4-v8] failed to read first frame: {e}");
+                log::warn!(conn = line.conn; "failed to read first frame: {e}");
+                line.handshake = "read_failed";
                 return;
             }
         }
@@ -374,15 +427,17 @@ pub fn handle_client(
     // takes. Failing to clear the deadline would put the handshake limit on an
     // idle connection, so it is fatal rather than best-effort.
     if let Err(e) = stream.set_read_timeout(None) {
-        iso4_core::log!("[iso4-v8] failed to clear the handshake deadline: {e} — closing");
+        log::error!(conn = line.conn; "failed to clear the handshake deadline: {e} — closing");
+        line.close = "internal";
         return;
     }
 
     if auth_frame.message_type != ipc::TsToRustMessageType::Authenticate {
-        iso4_core::log!(
-            "[iso4-v8] expected Authenticate, got {:?} — closing",
+        log::warn!(
+            conn = line.conn; "expected Authenticate, got {:?} — closing",
             auth_frame.message_type
         );
+        line.handshake = "not_authenticate";
         return;
     }
 
@@ -391,7 +446,8 @@ pub fn handle_client(
     let version = match ipc::parse_authenticate_version(&auth_frame.payload) {
         Ok(v) => v,
         Err(e) => {
-            iso4_core::log!("[iso4-v8] bad Authenticate payload: {e}");
+            log::warn!(conn = line.conn; "bad Authenticate payload: {e}");
+            line.handshake = "bad_payload";
             return;
         }
     };
@@ -401,12 +457,15 @@ pub fn handle_client(
              Install @iso4/sandbox and @iso4/v8-* at the same version.",
             ipc::VERSION
         );
-        iso4_core::log!("[iso4-v8] {message} — closing");
+        // The peer's text stays out of the line; its Hello carries it.
+        log::warn!(conn = line.conn, ours = ipc::VERSION; "iso4 version mismatch — closing");
+        line.handshake = "version_mismatch";
         send_hello(
             &mut stream,
             ipc::HelloStatus::VersionMismatch,
             &child,
             &message,
+            line.conn,
         );
         return;
     }
@@ -416,9 +475,14 @@ pub fn handle_client(
         Err(e) => {
             // The payload shape itself is wrong — the peer is not speaking this
             // protocol at all, so there is nothing meaningful to reply with.
-            iso4_core::log!("[iso4-v8] bad Authenticate payload: {e}");
+            log::warn!(conn = line.conn; "bad Authenticate payload: {e}");
+            line.handshake = "bad_payload";
             return;
         }
+    };
+    line.role = match auth.role {
+        ipc::PeerRole::Node => "node",
+        ipc::PeerRole::Supervisor => "supervisor",
     };
 
     // ── V8 serialization format check ────────────────────────────────────────
@@ -449,12 +513,14 @@ pub fn handle_client(
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "an unrecognised format".to_string()),
             );
-            iso4_core::log!("[iso4-v8] {message} — closing");
+            log::warn!(conn = line.conn; "{message} — closing");
+            line.handshake = "format_mismatch";
             send_hello(
                 &mut stream,
                 ipc::HelloStatus::V8FormatMismatch,
                 &child,
                 &message,
+                line.conn,
             );
             return;
         }
@@ -465,7 +531,8 @@ pub fn handle_client(
         (ipc::PeerRole::Supervisor, Some(_)) => match stream.try_clone() {
             Ok(s) => Some(s),
             Err(e) => {
-                iso4_core::log!("[iso4-v8] failed to clone the connection socket: {e} — closing");
+                log::error!(conn = line.conn; "failed to clone the connection socket: {e} — closing");
+                line.close = "internal";
                 return;
             }
         },
@@ -478,12 +545,14 @@ pub fn handle_client(
                 "supervisor incarnation {} is stale: this child already accepted {highest}",
                 auth.incarnation.unwrap_or_default()
             );
-            iso4_core::log!("[iso4-v8] {message} — closing");
+            log::warn!(conn = line.conn; "{message} — closing");
+            line.handshake = "stale_incarnation";
             send_hello(
                 &mut stream,
                 ipc::HelloStatus::StaleIncarnation,
                 &child,
                 &message,
+                line.conn,
             );
             return;
         }
@@ -494,11 +563,12 @@ pub fn handle_client(
         ipc::RustToTsMessageType::Hello,
         &ipc::encode_hello_payload(ipc::HelloStatus::Ok, &child, iso4_core::wire::probe(), ""),
     ) {
-        iso4_core::log!("[iso4-v8] failed to write Hello frame: {e}");
+        log::error!(conn = line.conn; "failed to write Hello frame: {e}");
+        line.close = "internal";
         return;
     }
-
-    iso4_core::log!("[iso4-v8] handshake complete");
+    line.handshake = "ok";
+    line.close = "internal";
 
     // ── Step 3: the demux loop ────────────────────────────────────────────
     //
@@ -508,10 +578,10 @@ pub fn handle_client(
     // outbound frames through ONE serialized writer, so frames from
     // concurrent runs never interleave mid-frame. Control frames
     // (Precompile, DisposePrefix, Stats, ListPrefixes) are handled inline here.
-    let outbox = match Outbox::spawn(&stream) {
+    let outbox = match Outbox::spawn(&stream, line.conn) {
         Ok(o) => o,
         Err(e) => {
-            iso4_core::log!("[iso4-v8] failed to start the connection writer: {e} — closing");
+            log::error!(conn = line.conn; "failed to start the connection writer: {e} — closing");
             return;
         }
     };
@@ -521,6 +591,7 @@ pub fn handle_client(
             outbox: outbox.clone(),
             runs: Arc::clone(&conn_runs),
             engine: Arc::clone(&engine),
+            conn: line.conn,
         }),
         observer: Arc::new(NoopObserver),
         // Bridge call ids never repeat on this connection, across runs.
@@ -554,52 +625,69 @@ pub fn handle_client(
             {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    iso4_core::log!("[iso4-v8] connection closed without close frame");
+                    line.close = "eof";
                     break;
                 }
                 Err(e) => {
-                    iso4_core::log!("[iso4-v8] connection error: {e}");
+                    log::warn!(conn = line.conn; "connection error: {e}");
+                    line.close = "error";
                     break;
                 }
             };
 
         match frame.message_type {
             ipc::TsToRustMessageType::Close => {
-                trace!("[iso4-v8] connection closed by host");
+                line.close = "frame";
                 break;
             }
             ipc::TsToRustMessageType::Authenticate => {
-                iso4_core::log!("[iso4-v8] unexpected second Authenticate — closing");
+                log::warn!(conn = line.conn; "unexpected second Authenticate — closing");
+                line.close = "violation";
                 break;
             }
             ipc::TsToRustMessageType::Run => {
                 let (frame_key, req) = match ipc::parse_run_payload(&frame.payload) {
                     Ok(p) => p,
                     Err(e) => {
-                        iso4_core::log!("[iso4-v8] malformed Run payload: {e} — closing");
+                        log::warn!(conn = line.conn; "malformed Run payload: {e} — closing");
+                        line.close = "violation";
                         break;
                     }
                 };
                 let run_id = req.run_id;
                 let what = || format!("run {run_id}");
-                if let Err(message) = check_key(child.key.as_deref(), frame_key.as_deref(), what) {
+                if let Err(message) =
+                    check_key(child.key.as_deref(), frame_key.as_deref(), what, line.conn)
+                {
                     engine.refuse(&caller, run_id, Refusal::Internal(message));
+                    line.refused += 1;
                     continue;
                 }
-                start_run(&engine, &conn_runs, &caller, run_id, |register| {
+                let started = start_run(&engine, &conn_runs, &caller, run_id, |register| {
                     engine.run(req, &caller, register)
                 });
+                if started {
+                    line.runs += 1;
+                } else {
+                    line.refused += 1;
+                }
             }
             ipc::TsToRustMessageType::Precompile => {
                 let payload = match ipc::parse_precompile_payload(&frame.payload) {
                     Ok(p) => p,
                     Err(e) => {
-                        iso4_core::log!("[iso4-v8] malformed Precompile payload: {e} — closing");
+                        log::warn!(conn = line.conn; "malformed Precompile payload: {e} — closing");
+                        line.close = "violation";
                         break;
                     }
                 };
                 let what = || format!("Precompile of prefix id {:?}", payload.id);
-                let error = match check_key(child.key.as_deref(), payload.key.as_deref(), what) {
+                let error = match check_key(
+                    child.key.as_deref(),
+                    payload.key.as_deref(),
+                    what,
+                    line.conn,
+                ) {
                     Err(message) => Some(Refusal::Internal(message).to_payload()),
                     Ok(()) => engine
                         .prepare(
@@ -621,21 +709,27 @@ pub fn handle_client(
                     result,
                     Vec::new(),
                 ) {
-                    iso4_core::log!("[iso4-v8] failed to write PrecompileResult frame: {e}");
+                    log::error!(conn = line.conn; "failed to write PrecompileResult frame: {e}");
                 }
             }
             ipc::TsToRustMessageType::PrefixRun => {
                 let req = match ipc::parse_prefix_run_payload(&frame.payload) {
                     Ok(p) => p,
                     Err(e) => {
-                        iso4_core::log!("[iso4-v8] malformed PrefixRun payload: {e} — closing");
+                        log::warn!(conn = line.conn; "malformed PrefixRun payload: {e} — closing");
+                        line.close = "violation";
                         break;
                     }
                 };
                 let run_id = req.run_id;
-                start_run(&engine, &conn_runs, &caller, run_id, |register| {
+                let started = start_run(&engine, &conn_runs, &caller, run_id, |register| {
                     engine.prefix_run(req, &caller, register)
                 });
+                if started {
+                    line.runs += 1;
+                } else {
+                    line.refused += 1;
+                }
             }
             ipc::TsToRustMessageType::DisposePrefix => {
                 match ipc::parse_dispose_prefix_payload(&frame.payload) {
@@ -647,13 +741,12 @@ pub fn handle_client(
                             request_id.to_be_bytes().to_vec(),
                             Vec::new(),
                         ) {
-                            iso4_core::log!(
-                                "[iso4-v8] failed to write DisposePrefixResult frame: {e}"
-                            );
+                            log::error!(conn = line.conn; "failed to write DisposePrefixResult frame: {e}");
                         }
                     }
                     Err(e) => {
-                        iso4_core::log!("[iso4-v8] malformed DisposePrefix payload: {e} — closing");
+                        log::warn!(conn = line.conn; "malformed DisposePrefix payload: {e} — closing");
+                        line.close = "violation";
                         break;
                     }
                 }
@@ -668,7 +761,8 @@ pub fn handle_client(
                     wire::encode_stats_payload(&stats),
                     Vec::new(),
                 ) {
-                    iso4_core::log!("[iso4-v8] failed to write StatsResult frame: {e}");
+                    log::error!(conn = line.conn; "failed to write StatsResult frame: {e}");
+                    line.close = "internal";
                     break;
                 }
             }
@@ -676,7 +770,8 @@ pub fn handle_client(
                 let request_id = match ipc::parse_list_prefixes_payload(&frame.payload) {
                     Ok(id) => id,
                     Err(e) => {
-                        iso4_core::log!("[iso4-v8] malformed ListPrefixes payload: {e} — closing");
+                        log::warn!(conn = line.conn; "malformed ListPrefixes payload: {e} — closing");
+                        line.close = "violation";
                         break;
                     }
                 };
@@ -688,7 +783,7 @@ pub fn handle_client(
                         ipc::DEFAULT_MAX_FRAME_LENGTH,
                     )
                 } else {
-                    iso4_core::log!("[iso4-v8] ListPrefixes from a node-role peer — refusing");
+                    log::warn!(conn = line.conn; "ListPrefixes from a node-role peer — refusing");
                     let refusal =
                         Refusal::Internal("ListPrefixes needs the supervisor role".to_string())
                             .to_payload();
@@ -703,7 +798,7 @@ pub fn handle_client(
                     result,
                     Vec::new(),
                 ) {
-                    iso4_core::log!("[iso4-v8] failed to write ListPrefixesResult frame: {e}");
+                    log::error!(conn = line.conn; "failed to write ListPrefixesResult frame: {e}");
                 }
             }
             ipc::TsToRustMessageType::BridgeResponse
@@ -711,18 +806,34 @@ pub fn handle_client(
             | ipc::TsToRustMessageType::StreamEnd
             | ipc::TsToRustMessageType::StreamPull
             | ipc::TsToRustMessageType::StreamCancel => {
-                if let Err(e) = route_run_frame(&conn_runs, frame) {
-                    iso4_core::log!("[iso4-v8] {e} — closing");
-                    break;
+                match route_run_frame(&conn_runs, frame, line.conn) {
+                    Ok(true) => {}
+                    Ok(false) => line.late_frames += 1,
+                    Err(e) => {
+                        log::warn!(conn = line.conn; "{e} — closing");
+                        line.close = "violation";
+                        break;
+                    }
                 }
             }
             ipc::TsToRustMessageType::Terminate => {
-                if let Err(e) = route_terminate(&conn_runs, frame) {
-                    iso4_core::log!("[iso4-v8] {e} — closing");
-                    break;
+                match route_terminate(&conn_runs, frame, line.conn) {
+                    Ok(true) => {}
+                    Ok(false) => line.stray_terminates += 1,
+                    Err(e) => {
+                        log::warn!(conn = line.conn; "{e} — closing");
+                        line.close = "violation";
+                        break;
+                    }
                 }
             }
         }
+    }
+
+    // A dead writer shuts the socket down: the loop sees an end, a read error
+    // or a failed answer.
+    if matches!(line.close, "eof" | "error" | "internal") && outbox.is_dead() {
+        line.close = "write_failed";
     }
 
     // Teardown happens in `FailRunsOnDrop` above — shared by the normal exit
@@ -736,8 +847,12 @@ pub fn handle_client(
 /// decode, fails that run alone. A payload too short to carry a run id is
 /// CORRUPT — `Err` closes the connection (the blast-radius rule:
 /// unparseable framing fails this connection's runs loudly rather than
-/// leaving one waiting forever).
-fn route_run_frame(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<(), String> {
+/// leaving one waiting forever). `Ok(false)` for a late frame.
+fn route_run_frame(
+    conn_runs: &ConnRuns,
+    frame: ipc::TsToRustFrame,
+    conn: u64,
+) -> Result<bool, String> {
     let Some(run_id) = peek_run_id(&frame.payload) else {
         return Err(format!(
             "truncated {:?} frame (no run id)",
@@ -746,13 +861,15 @@ fn route_run_frame(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
     };
     let runs = conn_runs.lock().unwrap_or_else(|p| p.into_inner());
     let Some(route) = runs.get(&run_id) else {
+        // Finishing runs take this lock, and a full stderr can block the line.
+        drop(runs);
         match frame.message_type {
             ipc::TsToRustMessageType::BridgeResponse => {
-                iso4_core::log!("[iso4-v8] ignoring late BridgeResponse (run already completed)")
+                log::debug!(conn = conn; "ignoring late BridgeResponse (run already completed)")
             }
-            _ => iso4_core::log!("[iso4-v8] ignoring late stream frame (run already completed)"),
+            _ => log::debug!(conn = conn; "ignoring late stream frame (run already completed)"),
         }
-        return Ok(());
+        return Ok(false);
     };
     let frame_len = frame.payload.len().saturating_add(1);
     let cap = route.frame_cap;
@@ -774,11 +891,16 @@ fn route_run_frame(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
         }
     };
     handle.deliver(msg);
-    Ok(())
+    Ok(true)
 }
 
 /// Route a Terminate to its run; [`RunHandle::deliver`] decides soft or hard.
-fn route_terminate(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<(), String> {
+/// `Ok(false)` when the run had already completed.
+fn route_terminate(
+    conn_runs: &ConnRuns,
+    frame: ipc::TsToRustFrame,
+    conn: u64,
+) -> Result<bool, String> {
     let (run_id, mode) = match ipc::parse_terminate_payload(&frame.payload) {
         Ok(parsed) => parsed,
         // A Terminate that cannot be parsed is corrupt framing — close the
@@ -792,11 +914,11 @@ fn route_terminate(conn_runs: &ConnRuns, frame: ipc::TsToRustFrame) -> Result<()
         .map(|route| route.handle.clone());
     let Some(handle) = handle else {
         // The run completed just before the abort landed: a benign race.
-        iso4_core::log!("[iso4-v8] ignoring stray Terminate (run {run_id} already completed)");
-        return Ok(());
+        log::debug!(conn = conn; "ignoring stray Terminate (run {run_id} already completed)");
+        return Ok(false);
     };
     handle.deliver(Inbound::Terminate { mode });
-    Ok(())
+    Ok(true)
 }
 
 /// The leading `u32` of a run-tagged payload.
@@ -814,21 +936,19 @@ fn start_run(
     caller: &Caller,
     run_id: u32,
     start: impl FnOnce(&mut dyn FnMut(RunHandle)) -> Result<(), Refusal>,
-) {
+) -> bool {
     let in_flight = conn_runs
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .contains_key(&run_id);
     if in_flight {
-        iso4_core::log!(
-            "[iso4-v8] run {run_id} is already in flight on this connection — refusing the duplicate"
-        );
+        log::warn!(conn = caller.link.conn(); "run {run_id} is already in flight on this connection — refusing the duplicate");
         let refusal = Refusal::Internal(format!(
             "run id {run_id} is already in flight on this connection; every \
              concurrent run needs a distinct id"
         ));
         engine.refuse(caller, run_id, refusal);
-        return;
+        return false;
     }
     let mut register = |handle: RunHandle| {
         let frame_cap = frame_cap_for(handle.heap);
@@ -844,7 +964,9 @@ fn start_run(
             .unwrap_or_else(|p| p.into_inner())
             .remove(&run_id);
         engine.refuse(caller, run_id, refusal);
+        return false;
     }
+    true
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

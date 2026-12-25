@@ -607,6 +607,7 @@ dependencies = [
  "iso4-core",
  "iso4-types",
  "libc",
+ "log",
  "unicode-ident",
  "v8",
 ]
@@ -625,6 +626,7 @@ dependencies = [
  "iso4-wire",
  "landlock",
  "libc",
+ "log",
  "seccompiler",
 ]
 

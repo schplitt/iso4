@@ -202,7 +202,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     '--host-reserve-bytes',
     String(hostReserveMb * 1024 * 1024),
   ], {
-    // stderr carries the [iso4-v8] lines; `ISO4_V8_TRACE=1` adds per-run traces.
+    // stderr carries the [iso4-v8] lines; `ISO4_LOG` sets their level.
     stdio: ['ignore', 'ignore', 'inherit'],
     env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
       CHILD_ENV.some((entry) => entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry))),

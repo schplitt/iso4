@@ -309,8 +309,8 @@ fn encode_run_error_payload(error: &RunErrorPayload, out: &mut Vec<u8>) {
     let fields = error.fields.as_ref().filter(|f| {
         let keep = f.len() <= MAX_ERROR_FIELDS_BYTES;
         if !keep {
-            iso4_core::log!(
-                "[iso4-v8] dropping {} bytes of error properties (limit {MAX_ERROR_FIELDS_BYTES})",
+            log::warn!(
+                "dropping {} bytes of error properties (limit {MAX_ERROR_FIELDS_BYTES})",
                 f.len()
             );
         }
@@ -408,8 +408,8 @@ pub fn encode_list_prefixes_result_payload(
                 n.saturating_add(4 + p.id.len() + 16 + 1 + 4 + 4)
             });
             if size > max_frame_length as usize {
-                iso4_core::log!(
-                    "[iso4-v8] ListPrefixes: {} prefixes need {size} bytes, over the frame limit — refusing",
+                log::warn!(
+                    "ListPrefixes: {} prefixes need {size} bytes, over the frame limit — refusing",
                     list.len()
                 );
                 too_large =
