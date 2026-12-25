@@ -124,6 +124,15 @@ the child, so on Linux the child locks itself down at startup
 - V8 seeds its random numbers from `getrandom` (`getentropy`, on Linux and
   macOS), since `/dev/urandom` is not readable.
 
+What this keeps apart when several children run side by side (§17): native
+code in one child cannot list another child's directory or read a file in it,
+cannot connect to its socket and so cannot send to it, and cannot signal
+another process. It cannot read, change, replace or remove its own key file.
+It can still see whether a path it guesses exists, and the size of the file
+there, which is why key files all have one size. The hardening test shows this.
+It holds only on Linux with the sandbox on; elsewhere nothing separates two
+children but their being two processes.
+
 Landlock and seccomp are both required: on a kernel without either, the
 child prints one `[iso4-v8] fatal: …` line naming the part and exits 1,
 with nothing in the crash file. `ISO4_NO_OS_SANDBOX=1` (exactly `1`) skips
@@ -3363,8 +3372,8 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 
 `iso4-pool` is a library without V8 for a future supervisor of several
 `iso4-v8` children; no supervisor process ships yet. What it holds today
-are the pool directory helpers, the slot that keeps one child running
-(across a restart of the supervisor), the hang detector and the memory
+are the pool directory helpers, the slot that keeps the child of one key
+running (across a restart of the supervisor), the hang detector and the memory
 decider, which nothing calls yet. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
@@ -3377,7 +3386,8 @@ child from a busy one; the text is for people only. The push has its own thread 
 
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
   the top; one directory per child, named by its id, holding the child's
-  `sock` and its `crash` file (the fatal line, `crates/server/src/crash.rs`).
+  `key` file, its `sock` and its `crash` file (the fatal line,
+  `crates/server/src/crash.rs`).
   A child directory is created owner-only; creating one that already
   exists fails.
 - **Child ids never repeat within a pool directory.** An id is
@@ -3388,10 +3398,19 @@ child from a busy one; the text is for people only. The push has its own thread 
 - **No torn files.** The `incarnation` file is written to a temporary
   file, synced, renamed into place, and the directory synced, so a crash
   leaves the old contents or the new.
-- **One child per slot, always replaced.** A `ChildSlot` starts a child
-  with the environment of §1.2 and the host's stderr, connects as its
+- **The key file says whose child it is.** It holds the key's length (`u32`,
+  big-endian), the key and zeros, always 204 bytes in all, so that its size
+  does not tell keys apart (§1.2). The slot writes it, read-only, before it
+  starts the process. A key is 1 to 200 bytes, the limit of `--key`
+  (`docs/protocol.md` §5.2), without a zero byte; the slot refuses any other
+  and never cuts one. A file that is not exactly of this form counts as
+  unreadable. What a locked child can do to the file is in §1.2.
+- **One child per slot, always replaced.** A `ChildSlot` belongs to one key.
+  It starts a child with that key, the environment of §1.2 and the host's
+  stderr, connects as its
   supervisor with its incarnation, and reports it ready after the child's
-  `Hello`. A child without a valid `Hello` 10 s after its start, or one
+  `Hello`. A child whose `Hello` names another key or none is killed.
+  A child without a valid `Hello` 10 s after its start, or one
   that closes the connection and is still there 2 s later, is killed; the
   slot never signals a process it has not just seen running. After
   every end the next child starts, under a new id, after 250 ms, doubling
@@ -3400,17 +3419,23 @@ child from a busy one; the text is for people only. The push has its own thread 
   it is reaped.
 - **A restart adopts the live child.** A supervisor that is itself killed
   leaves its child running, and nothing ends that child until the next
-  supervisor starts on the same directory. A slot first connects to the
-  children it finds there, newest first, and adopts the first one that
+  supervisor starts on the same directory. A slot first reads the key files
+  there. It leaves the children of other keys alone: it does not connect to
+  them, end them or remove anything of theirs. A directory without a readable
+  key file is logged and left as well. The slot connects to the
+  children of its own key, newest first, and adopts the first one that
   completes the handshake under its own version and answers `ListPrefixes`;
   it reports the prefixes with the adoption. Then it kills the others as
-  surplus. This rule holds only while the pool has one slot. If it can
-  adopt none, it kills them (another version, no answer in 10 s) and
+  surplus. If it can adopt none, it kills them (another version, no answer in 10 s) and
   starts a new child. None of these ends counts toward the wait. The
-  directory of a child whose socket refuses for 1 s is removed, and so is one
-  still without a socket 10 s after its start, going by its crash file (it
-  stays if it holds an unexpected file). A child too stuck to accept a
-  connection has no known pid, so it is logged and left running.
+  directory of a child of its key whose socket refuses for 1 s is removed, and
+  so is one still without a socket 10 s after its start, going by its crash file (it
+  stays if it holds an unexpected file). The latter may still be starting, so
+  the slot first puts a plain file at `sock`, which makes the bind fail, and
+  renames the directory to `<id>.dead`. No slot looks at a directory of that
+  name, also not at one left by a supervisor killed before the removal. A child
+  too stuck to accept a connection has no known pid, so it is logged and left
+  running.
 - **An adopted child is known by its pid and start time.** The pid comes from
   the socket (`SO_PEERCRED`, on macOS `LOCAL_PEERPID`), the start time from
   the process record, and both are compared again just before every kill. A
@@ -3421,8 +3446,10 @@ child from a busy one; the text is for people only. The push has its own thread 
   A slot checks the recorded number, under its lock, before it starts a
   child and before it kills one and removes its directory. If the number is
   higher than its own it does neither: it reports that it was taken over and
-  ends. If the number is lower or unreadable it does neither as well, and
-  logs it. So an old supervisor that wakes up late cannot harm the adopted
+  ends. A slot takes a whole incarnation, so this also happens to a slot once
+  another one starts in the same directory, whatever its key: several slots
+  cannot yet share one. If the number is lower or unreadable it does neither
+  as well, and logs it. So an old supervisor that wakes up late cannot harm the adopted
   child. A slot does not reconnect: while it is the newest, a lost
   connection ends the child, and so does a frame that cannot be read.
 - **A stuck child is ended and replaced.** There is no ping: the child's

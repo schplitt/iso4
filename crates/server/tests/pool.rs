@@ -2,6 +2,7 @@
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use iso4_pool::{
 use iso4_wire::frame;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+const KEY: &str = "a key";
 
 /// A slot over the real binary, in a pool directory of its own.
 struct Pool {
@@ -46,11 +48,20 @@ fn start_slot(layout: &Layout) -> (ChildSlot, Receiver<ChildEvent>) {
 }
 
 fn start_slot_under(layout: &Layout, ceiling_bytes: u64) -> (ChildSlot, Receiver<ChildEvent>) {
+    start_slot_of(layout, KEY, ceiling_bytes)
+}
+
+fn start_slot_of(
+    layout: &Layout,
+    key: &str,
+    ceiling_bytes: u64,
+) -> (ChildSlot, Receiver<ChildEvent>) {
     let (tx, events) = channel();
     let slot = ChildSlot::start(
         layout.clone(),
         layout.next_incarnation().unwrap(),
         PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8")),
+        key.to_string(),
         ceiling_bytes,
         tx,
     )
@@ -323,10 +334,12 @@ fn after_started(node: &mut UnixStream) -> frame::RustToTsFrame {
     }
 }
 
-/// Starts a one-off run with these limits and defaults for the rest.
+/// Starts a one-off run with [`KEY`], these limits and defaults for the rest.
 fn run(stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32) {
     let mut p = 1u32.to_be_bytes().to_vec();
-    p.push(0);
+    p.push(1);
+    p.extend((KEY.len() as u32).to_be_bytes());
+    p.extend(KEY.as_bytes());
     p.extend((code.len() as u32).to_be_bytes());
     p.extend(code.as_bytes());
     // No filename, the default heap lines.
@@ -557,6 +570,81 @@ fn a_pause_longer_than_the_lease_ends_with_the_next_grant() {
 
     drop(killed);
     supervisor.wait().unwrap();
+}
+
+/// The key file of a child of this key, as the slot writes it.
+fn assert_key_file(layout: &Layout, id: ChildId, key: &str) {
+    let mut written = (key.len() as u32).to_be_bytes().to_vec();
+    written.extend(key.as_bytes());
+    written.resize(4 + frame::MAX_KEY_BYTES, 0);
+    let path = layout.key(id);
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o400);
+}
+
+/// The system call filter is on in every thread of this process.
+#[cfg(target_os = "linux")]
+fn assert_locked(pid: u32) {
+    let mut threads = 0;
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let status = match std::fs::read_to_string(task.unwrap().path().join("status")) {
+            Ok(status) => status,
+            // The thread ended meanwhile.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
+            Err(e) => panic!("{e}"),
+        };
+        assert!(status.lines().any(|l| l == "Seccomp:\t2"), "{status}");
+        threads += 1;
+    }
+    assert!(threads > 1, "{threads} threads");
+}
+
+#[test]
+fn two_keys_run_in_two_processes_and_a_restart_adopts_only_its_own() {
+    let Pool {
+        slot: old_slot,
+        events: old_events,
+        layout,
+        dir: _dir,
+    } = pool();
+    let (one, one_pid) = next_ready(&old_events);
+    let (other_slot, other_events) = start_slot_of(&layout, "another, longer key", u64::MAX);
+    let (other, other_pid) = next_ready(&other_events);
+    // No slot is the newest for both children, so some are left at the end.
+    let mut killed = Killed(vec![one_pid, other_pid]);
+    assert_eq!(
+        (one.to_string(), other.to_string()),
+        ("1.1".into(), "2.1".into())
+    );
+    assert_ne!(one_pid, other_pid);
+
+    let mut node = connect_node(&layout.socket(one));
+    assert!(run_text(&mut node).contains("served"));
+    #[cfg(target_os = "linux")]
+    for pid in [one_pid, other_pid] {
+        assert_locked(pid);
+    }
+
+    let (slot, events) = start_slot(&layout);
+    assert_eq!(next_adopted(&events), (one, one_pid));
+    assert!(run_text(&mut node).contains("served"));
+    // Its own slot still has it: no other supervisor connected.
+    assert_eq!(other_events.try_recv(), Err(TryRecvError::Empty));
+    assert_key_file(&layout, one, KEY);
+    assert_key_file(&layout, other, "another, longer key");
+
+    drop(old_slot);
+    drop(slot);
+    let gone = next_gone(&events);
+    // Its pid may be another process's from now on.
+    killed.0.retain(|pid| *pid != one_pid);
+    assert_eq!((gone.id, gone.cause), (one, GoneCause::Stopped));
+    assert!(!layout.child_dir(one).exists());
+    // The end of the one child did not reach the other.
+    drop(connect(&layout.socket(other), 2));
+    assert_eq!(other_events.try_recv(), Err(TryRecvError::Empty));
+    drop(other_slot);
 }
 
 /// The child, its supervisor and more busy threads than cores share one core.

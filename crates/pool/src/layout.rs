@@ -1,11 +1,17 @@
 //! The pool directory: `incarnation` (and its `.lock`) at the top, one
-//! directory per child holding its `sock` and `crash` files.
+//! directory per child holding its `key`, `sock` and `crash` files.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write as _};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+
+use iso4_wire::frame::MAX_KEY_BYTES;
+
+/// Every key file has this size: a locked child can see the size of any file,
+/// so it must not tell keys apart.
+const KEY_FILE_BYTES: usize = 4 + MAX_KEY_BYTES;
 
 /// A child's id: never reused within a pool directory, because each
 /// [`Layout::next_incarnation`] takes a new incarnation.
@@ -84,11 +90,54 @@ impl Layout {
         self.child_dir(id).join("crash")
     }
 
+    /// The key the child was started with, as [`encode_key`] lays it out.
+    pub fn key(&self, id: ChildId) -> PathBuf {
+        self.child_dir(id).join("key")
+    }
+
+    /// Writes the child's key file, which must not exist yet.
+    pub(crate) fn write_key(&self, id: ChildId, key: &str) -> io::Result<()> {
+        let bytes = encode_key(key)?;
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(self.key(id))?
+            .write_all(&bytes)
+    }
+
+    /// The key in the child's key file; an error unless the file is exactly as
+    /// [`Layout::write_key`] writes it.
+    pub(crate) fn read_key(&self, id: ChildId) -> io::Result<String> {
+        let file = open_file(&self.key(id))?;
+        let mut bytes = Vec::new();
+        file.take(KEY_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        decode_key(&bytes).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the key file is not a whole one",
+            )
+        })
+    }
+
     /// Creates the child's directory, owner-only. Fails if it exists.
     pub fn create_child_dir(&self, id: ChildId) -> io::Result<PathBuf> {
         let dir = self.child_dir(id);
         DirBuilder::new().mode(0o700).create(&dir)?;
         Ok(dir)
+    }
+
+    /// Takes the socket's name: a child that has not bound yet no longer can.
+    /// `AlreadyExists` if it has.
+    pub(crate) fn block_socket(&self, id: ChildId) -> io::Result<()> {
+        File::create_new(self.socket(id)).map(drop)
+    }
+
+    /// Where a child's directory goes before its removal; [`Layout::children`]
+    /// does not list it.
+    pub(crate) fn dead_dir(&self, id: ChildId) -> PathBuf {
+        self.root.join(format!("{id}.dead"))
     }
 
     /// The pool directory itself was deleted.
@@ -150,6 +199,51 @@ impl Layout {
     }
 }
 
+/// Whether a child can be started with this key and name it in its `Hello`.
+pub(crate) fn check_key(key: &str) -> io::Result<()> {
+    let problem = if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        format!(
+            "a key must be 1 to {MAX_KEY_BYTES} bytes, got {}",
+            key.len()
+        )
+    } else if key.contains('\0') {
+        "a key must not hold a zero byte".to_string()
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidInput, problem))
+}
+
+/// `u32` big-endian length, the key, zeros up to [`KEY_FILE_BYTES`].
+fn encode_key(key: &str) -> io::Result<Vec<u8>> {
+    check_key(key)?;
+    let mut bytes = (key.len() as u32).to_be_bytes().to_vec();
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.resize(KEY_FILE_BYTES, 0);
+    Ok(bytes)
+}
+
+fn decode_key(bytes: &[u8]) -> Option<String> {
+    let (len, rest) = bytes.split_first_chunk::<4>()?;
+    let (key, padding) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
+    let key = std::str::from_utf8(key).ok()?;
+    let whole = bytes.len() == KEY_FILE_BYTES && padding.iter().all(|b| *b == 0);
+    (whole && check_key(key).is_ok()).then(|| key.to_string())
+}
+
+/// Opens a file in a child's directory, where anything could have been put:
+/// no link is followed and nothing blocks.
+pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a file"));
+    }
+    Ok(file)
+}
+
 /// Writes a temporary file and renames it over `path`, both synced, so a
 /// crash leaves the old contents or the new, never a torn file.
 fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -207,6 +301,7 @@ pub(crate) mod tests {
         assert_eq!(layout.child_dir(id), Path::new("/pool/3.7"));
         assert_eq!(layout.socket(id), Path::new("/pool/3.7/sock"));
         assert_eq!(layout.crash(id), Path::new("/pool/3.7/crash"));
+        assert_eq!(layout.key(id), Path::new("/pool/3.7/key"));
     }
 
     #[test]
@@ -313,6 +408,7 @@ pub(crate) mod tests {
             "2.x",
             "2",
             "1.1.1",
+            "1.1.dead",
             "incarnation",
         ] {
             fs::create_dir(tmp.0.join(name)).unwrap();
@@ -335,5 +431,117 @@ pub(crate) mod tests {
         );
         let err = layout.create_child_dir(id).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    /// A child directory without a key file.
+    fn child_dir(name: &str) -> (TempDir, Layout, ChildId) {
+        let tmp = TempDir::new(name);
+        let layout = Layout::new(&tmp.0);
+        let id = layout.next_incarnation().unwrap().next_child().unwrap();
+        layout.create_child_dir(id).unwrap();
+        (tmp, layout, id)
+    }
+
+    #[test]
+    fn a_key_file_reads_back_and_has_one_size_and_mode_for_all_keys() {
+        let longest = "k".repeat(MAX_KEY_BYTES);
+        let two_byte = "\u{e9}".repeat(MAX_KEY_BYTES / 2);
+        for key in ["a", "a b\"c\n", &two_byte, &longest] {
+            let (_tmp, layout, id) = child_dir("key");
+            layout.write_key(id, key).unwrap();
+            assert_eq!(layout.read_key(id).unwrap(), key);
+            let meta = fs::metadata(layout.key(id)).unwrap();
+            assert_eq!(meta.len(), 204);
+            assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+            let again = layout.write_key(id, "b").unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(layout.read_key(id).unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn a_bind_after_the_socket_name_is_taken_fails() {
+        use std::os::unix::net::UnixListener;
+        let (_tmp, layout, id) = child_dir("latebind");
+        layout.block_socket(id).unwrap();
+        let bind = || UnixListener::bind(layout.socket(id)).map(drop);
+        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        fs::rename(layout.child_dir(id), layout.dead_dir(id)).unwrap();
+        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_child_that_bound_first_keeps_its_directory_and_key_file() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let (_tmp, layout, id) = child_dir("boundfirst");
+        layout.write_key(id, "ab").unwrap();
+        let _listener = UnixListener::bind(layout.socket(id)).unwrap();
+        let err = layout.block_socket(id).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(layout.read_key(id).unwrap(), "ab");
+        UnixStream::connect(layout.socket(id)).unwrap();
+    }
+
+    #[test]
+    fn a_key_that_does_not_fit_is_refused_and_leaves_no_file() {
+        let (_tmp, layout, id) = child_dir("badkey");
+        let long = "k".repeat(MAX_KEY_BYTES + 1);
+        for key in ["", "a\0b", &long] {
+            let err = layout.write_key(id, key).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(!layout.key(id).exists());
+        }
+    }
+
+    #[test]
+    fn a_key_file_that_is_not_whole_is_an_error() {
+        let whole = encode_key("ab").unwrap();
+        assert_eq!(decode_key(&whole).as_deref(), Some("ab"));
+        let with = |at: usize, byte: u8| {
+            let mut bytes = whole.clone();
+            bytes[at] = byte;
+            bytes
+        };
+        let longer = [&whole[..], &[0]].concat();
+        let too_long = [&201u32.to_be_bytes()[..], &[b'k'; 200]].concat();
+        for (what, bytes) in [
+            ("empty file", vec![]),
+            ("torn in the length", whole[..3].to_vec()),
+            ("torn in the key", whole[..5].to_vec()),
+            ("torn in the padding", whole[..203].to_vec()),
+            ("too large", longer),
+            ("no length", with(3, 0)),
+            ("a length over the file", too_long),
+            ("a huge length", with(0, 0xFF)),
+            ("a length short of the key", with(3, 1)),
+            ("a length past the key", with(3, 3)),
+            ("a padding byte", with(203, 1)),
+            ("not UTF-8", with(4, 0xFF)),
+        ] {
+            let (_tmp, layout, id) = child_dir("notwhole");
+            fs::write(layout.key(id), bytes).unwrap();
+            let err = layout.read_key(id).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_file_is_read_as_a_key() {
+        let (tmp, layout, id) = child_dir("keylink");
+        assert_eq!(
+            layout.read_key(id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let target = tmp.0.join("target");
+        fs::write(&target, encode_key("ab").unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, layout.key(id)).unwrap();
+        assert!(layout.read_key(id).is_err());
+
+        // A pipe without a writer would block a plain open.
+        fs::remove_file(layout.key(id)).unwrap();
+        let path = std::ffi::CString::new(layout.key(id).to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a valid C string for the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(layout.read_key(id).is_err());
     }
 }
