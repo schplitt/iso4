@@ -36,6 +36,7 @@ pub use errors::{RunError, RuntimeErrorData};
 pub use link::{
     Addr, ConsoleStream, HostLink, Inbound, LinkError, NoopObserver, Observer, Outbound,
 };
+pub use rss::process_rss_bytes;
 pub use v8::{
     FatalCause, FatalHook, FatalInfo, FatalPhase, GraceReport, GraceStatus, ResetCause, TurnStamp,
 };

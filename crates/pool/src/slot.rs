@@ -5,6 +5,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write as _};
+use std::net::Shutdown;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,9 @@ const CRASH_MAX_BYTES: u64 = 1024;
 /// than a starting child takes from its bind to its listen.
 const DEAD_AFTER: Duration = Duration::from_secs(1);
 const CONNECT_POLL: Duration = Duration::from_millis(5);
+/// How long a child may start isolates without another grant; one goes out
+/// every [`TICK`].
+const LEASE: Duration = Duration::from_secs(10);
 /// The longest a read goes on before stop and exit are looked at.
 const READ_POLL: Duration = Duration::from_millis(50);
 
@@ -50,8 +54,9 @@ fn is_child_env(name: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildEvent {
-    /// The handshake is done; the child serves on [`Layout::socket`]. `pid` is
-    /// for logs: once the child is reaped it may name another process.
+    /// The handshake is done and the memory ceiling in force; the child serves
+    /// on [`Layout::socket`]. `pid` is for logs: once the child is reaped it
+    /// may name another process.
     Ready { id: ChildId, pid: u32 },
     /// Like `Ready`, for a child an earlier supervisor started, with the
     /// prefixes it holds.
@@ -165,11 +170,14 @@ pub struct ChildSlot {
 
 impl ChildSlot {
     /// `binary` is the path of `iso4-v8`. Every child gets the next id of
-    /// `incarnation`.
+    /// `incarnation`. The child starts no isolate whose cap would take its own
+    /// resident memory over `fixed_ceiling_bytes`. The slot sends that number
+    /// unchanged: it looks at no other child and at no limit of the machine.
     pub fn start(
         layout: Layout,
         incarnation: Incarnation,
         binary: PathBuf,
+        fixed_ceiling_bytes: u64,
         events: Sender<ChildEvent>,
     ) -> io::Result<Self> {
         // An incarnation too high for the wire would fail every spawn.
@@ -185,6 +193,7 @@ impl ChildSlot {
             layout,
             incarnation,
             binary,
+            fixed_ceiling_bytes,
             events,
             HANDSHAKE_DEADLINE,
             backoff,
@@ -195,6 +204,7 @@ impl ChildSlot {
         layout: Layout,
         incarnation: Incarnation,
         binary: PathBuf,
+        fixed_ceiling_bytes: u64,
         events: Sender<ChildEvent>,
         handshake_deadline: Duration,
         backoff: Backoff,
@@ -204,6 +214,7 @@ impl ChildSlot {
             layout,
             incarnation,
             binary,
+            fixed_ceiling_bytes,
             events,
             handshake_deadline,
             backoff,
@@ -411,6 +422,7 @@ struct Keeper {
     layout: Layout,
     incarnation: Incarnation,
     binary: PathBuf,
+    fixed_ceiling_bytes: u64,
     events: Sender<ChildEvent>,
     handshake_deadline: Duration,
     backoff: Backoff,
@@ -437,7 +449,14 @@ impl Keeper {
         loop {
             let (id, cause, ready_for, finish) = match adopted.take() {
                 Some((id, mut running, connected)) => {
-                    let (cause, ready_for) = self.watch(id, &mut running, connected);
+                    // Looking at the others may have outlasted the first grant.
+                    let deadline = Instant::now() + self.handshake_deadline;
+                    let agreed = self.agree(&mut running, connected.stream, deadline);
+                    let (cause, ready_for) = match agreed {
+                        Ok(connected) => self.watch(id, &mut running, connected),
+                        // Calls reached it under the earlier supervisor.
+                        Err(cause) => (cause, Duration::ZERO),
+                    };
                     let finish = self.finish(running, &cause);
                     (id, cause, Some(ready_for), finish)
                 }
@@ -768,6 +787,22 @@ impl Keeper {
     ) -> Result<Connected, GoneCause> {
         let deadline = Instant::now() + self.handshake_deadline;
         self.authenticate(id, running, &stream, deadline)?;
+        self.agree(running, stream, deadline)
+    }
+
+    /// Puts a grant in force and asks what the child holds. The child handles
+    /// frames in order: its answer shows that it has the grant.
+    fn agree(
+        &self,
+        running: &mut Running,
+        stream: UnixStream,
+        deadline: Instant,
+    ) -> Result<Connected, GoneCause> {
+        // So half the lease is left once the child is reported.
+        let deadline = deadline.min(Instant::now() + LEASE / 2);
+        if (&stream).write_all(&self.grant_frame()).is_err() {
+            return Err(self.closed(running, Some(deadline)));
+        }
         let list = frame::TsToRustMessageType::ListPrefixes;
         let request_id = 1u32;
         if frame::write_ts_to_rust_frame(&mut &stream, list, &request_id.to_be_bytes()).is_err() {
@@ -799,6 +834,30 @@ impl Keeper {
         }
     }
 
+    #[expect(clippy::expect_used, reason = "the message states the invariant")]
+    fn grant_frame(&self) -> Vec<u8> {
+        let payload = frame::encode_grant_payload(frame::Grant {
+            max_bytes: self.fixed_ceiling_bytes,
+            lease_ms: LEASE.as_millis() as u32,
+        });
+        let mut out = Vec::new();
+        let grant = frame::TsToRustMessageType::Grant;
+        frame::write_ts_to_rust_frame(&mut out, grant, &payload)
+            .expect("a grant is short and a Vec takes every write");
+        out
+    }
+
+    /// Sends a grant. One that finds the child's buffer full is left out, so a
+    /// child that reads nothing cannot hold this thread; the next tick has another.
+    fn grant(&self, mut stream: &UnixStream) {
+        let grant = self.grant_frame();
+        let _ = stream.set_write_timeout(Some(READ_POLL));
+        if stream.write(&grant).is_ok_and(|n| n < grant.len()) {
+            // Half a frame is out: nothing readable can follow.
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
     /// Reports the child ready, then returns why it is over and how long it
     /// was ready.
     fn watch(
@@ -814,8 +873,9 @@ impl Keeper {
             None => ChildEvent::Ready { id, pid },
         });
         let mut detector = HangDetector::new(ready);
+        let mut next_grant = ready + TICK;
         let cause = loop {
-            let mut wait = Wait::Push(&mut detector);
+            let mut wait = Wait::Push(&mut detector, &mut next_grant);
             let stream = &connected.stream;
             let push = match self.next_frame(running, stream, &mut wait, PUSH_MAX_LENGTH) {
                 // Anything else is no sign of life.
@@ -870,9 +930,10 @@ impl Keeper {
         let deadline = Instant::now() + self.handshake_deadline;
         let stream = self.connect(&self.layout.socket(id), running, deadline)?;
         self.authenticate(id, running, &stream, deadline)?;
+        let connected = self.agree(running, stream, deadline)?;
         Ok(Connected {
-            stream,
             prefixes: None,
+            ..connected
         })
     }
 
@@ -1000,9 +1061,13 @@ impl Keeper {
                     return Err(GoneCause::Handshake("no answer in time".to_string()));
                 }
                 Wait::Handshake(_) => {}
-                Wait::Push(detector) => {
+                Wait::Push(detector, next_grant) => {
                     if let Some(hang) = detector.check(now) {
                         return Err(GoneCause::Hung(hang));
+                    }
+                    if now >= **next_grant {
+                        self.grant(stream);
+                        **next_grant = now + TICK;
                     }
                 }
             }
@@ -1011,7 +1076,7 @@ impl Keeper {
                 Ok(0) | Err(_) => {
                     let handshake = match wait {
                         Wait::Handshake(deadline) => Some(*deadline),
-                        Wait::Push(_) => None,
+                        Wait::Push(..) => None,
                     };
                     return Err(self.closed(running, handshake));
                 }
@@ -1062,8 +1127,8 @@ impl Keeper {
 enum Wait<'a> {
     /// This deadline.
     Handshake(Instant),
-    /// The child being stuck.
-    Push(&'a mut HangDetector),
+    /// The child being stuck. A grant goes out whenever this time is reached.
+    Push(&'a mut HangDetector, &'a mut Instant),
 }
 
 /// [`Keeper::read`] as a `Read` for the frame codec; keeps the cause.
@@ -1104,6 +1169,7 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(30);
     const HOUR: Duration = Duration::from_secs(3600);
+    const CEILING: u64 = 123_456_789;
 
     /// A slot over a script from `testdata/`, in a pool directory of its own.
     /// `slot` comes first: it stops before the directory goes.
@@ -1135,6 +1201,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("testdata")
                 .join(script),
+            CEILING,
             tx,
             handshake_deadline,
             Backoff { next: first_wait },
@@ -1213,6 +1280,97 @@ mod tests {
         };
         let hello = frame::encode_hello_payload(status, &facts, &[], message);
         frame::write_rust_to_ts_frame(stream, frame::RustToTsMessageType::Hello, &hello).unwrap();
+    }
+
+    fn read_grant(stream: &mut UnixStream) -> frame::Grant {
+        let grant = frame::read_ts_to_rust_frame(stream).unwrap();
+        assert_eq!(grant.message_type, frame::TsToRustMessageType::Grant);
+        frame::parse_grant_payload(&grant.payload).unwrap()
+    }
+
+    /// Reads the first grant and the request after it; returns the request's payload.
+    fn read_grant_then_list(stream: &mut UnixStream) -> Vec<u8> {
+        let grant = frame::Grant {
+            max_bytes: CEILING,
+            lease_ms: 10_000,
+        };
+        assert_eq!(read_grant(stream), grant);
+        let list = frame::read_ts_to_rust_frame(stream).unwrap();
+        assert_eq!(list.message_type, frame::TsToRustMessageType::ListPrefixes);
+        list.payload
+    }
+
+    /// Answers a `ListPrefixes` with one held prefix.
+    fn answer_list(stream: &mut UnixStream, mut answer: Vec<u8>) {
+        answer.extend([1, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'p']);
+        answer.extend([7; 16]);
+        answer.extend([0, 0, 0, 0, 64, 0, 0, 0, 87]);
+        let result = frame::RustToTsMessageType::ListPrefixesResult;
+        frame::write_rust_to_ts_frame(stream, result, &answer).unwrap();
+    }
+
+    #[test]
+    fn a_child_that_reads_nothing_does_not_hold_up_its_grants() {
+        let dir = TempDir::new("full");
+        let layout = Layout::new(&dir.0);
+        let keeper = Keeper {
+            incarnation: layout.next_incarnation().unwrap(),
+            layout,
+            binary: PathBuf::new(),
+            fixed_ceiling_bytes: CEILING,
+            events: channel().0,
+            handshake_deadline: HOUR,
+            backoff: Backoff { next: HOUR },
+            stop: channel().1,
+        };
+        let (stream, mut child) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut sent = 0;
+        while (&stream).write_all(&keeper.grant_frame()).is_ok() {
+            sent += 1;
+        }
+        stream.set_nonblocking(false).unwrap();
+        let (tx, done) = channel();
+        std::thread::spawn(move || {
+            keeper.grant(&stream);
+            let _ = tx.send(());
+        });
+        assert_eq!(done.recv_timeout(TIMEOUT), Ok(()));
+        // What did go out is whole.
+        let mut read = 0;
+        while let Ok(grant) = frame::read_ts_to_rust_frame(&mut child) {
+            frame::parse_grant_payload(&grant.payload).unwrap();
+            read += 1;
+        }
+        assert_eq!(read, sent);
+    }
+
+    #[test]
+    fn a_child_that_confirms_its_grant_too_late_is_never_ready() {
+        let pool = pool("sleeps.sh", HOUR, HOUR);
+        let (mut stream, _) = pool.accept();
+        say_hello(
+            &mut stream,
+            frame::HelloStatus::Ok,
+            FIRST.to_wire().unwrap(),
+            "",
+        );
+        read_grant_then_list(&mut stream);
+        let since = Instant::now();
+        let cause = GoneCause::Handshake("no answer in time".to_string());
+        assert_eq!(pool.gone().cause, cause);
+        assert!(since.elapsed() < LEASE);
+    }
+
+    #[test]
+    fn a_ready_child_gets_a_grant_every_tick() {
+        let (pool, mut stream) = ready_pool();
+        let since = Instant::now();
+        for _ in 0..8 {
+            assert_eq!(read_grant(&mut stream).max_bytes, CEILING);
+        }
+        assert!(since.elapsed() >= TICK * 6 && since.elapsed() < TICK * 8 + LEASE / 2);
+        pool.stop();
     }
 
     #[test]
@@ -1335,6 +1493,11 @@ mod tests {
         let (mut stream, _) = pool.accept();
         let id = FIRST.to_wire().unwrap();
         say_hello(&mut stream, frame::HelloStatus::Ok, id, "");
+        let list = read_grant_then_list(&mut stream);
+        // Read, but not yet answered: the grant may not be in force.
+        let early = pool.events.recv_timeout(Duration::from_millis(100));
+        assert_eq!(early, Err(RecvTimeoutError::Timeout));
+        answer_list(&mut stream, list);
         let ready = pool.events.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(ready, ChildEvent::Ready { id: FIRST, .. }));
         (pool, stream)
@@ -1561,7 +1724,7 @@ mod tests {
         let layout = Layout::new(&dir.0);
         let incarnation = layout.next_incarnation().unwrap();
         let (tx, _events) = channel();
-        assert!(ChildSlot::start(layout, incarnation, PathBuf::new(), tx).is_err());
+        assert!(ChildSlot::start(layout, incarnation, PathBuf::new(), CEILING, tx).is_err());
     }
 
     #[test]
@@ -1609,20 +1772,19 @@ mod tests {
                 }
                 _ => {
                     say_hello(&mut stream, frame::HelloStatus::Ok, id, "");
-                    let list = frame::read_ts_to_rust_frame(&mut stream).unwrap();
-                    assert_eq!(list.message_type, frame::TsToRustMessageType::ListPrefixes);
+                    let mut answer = read_grant_then_list(&mut stream);
                     // A push may come before the answer.
                     let push = frame::RustToTsMessageType::StatsPush;
                     frame::write_rust_to_ts_frame(&mut stream, push, &[0; 9]).unwrap();
-                    let mut answer = list.payload;
                     if mode == "other request" {
                         answer[3] += 1;
                     }
-                    answer.extend([1, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'p']);
-                    answer.extend([7; 16]);
-                    answer.extend([0, 0, 0, 0, 64, 0, 0, 0, 87]);
-                    let result = frame::RustToTsMessageType::ListPrefixesResult;
-                    frame::write_rust_to_ts_frame(&mut stream, result, &answer).unwrap();
+                    answer_list(&mut stream, answer);
+                    // Asked again once the other children were looked at.
+                    if !matches!(mode.as_str(), "exits" | "answers once") {
+                        let list = read_grant_then_list(&mut stream);
+                        answer_list(&mut stream, list);
+                    }
                 }
             }
         }));
@@ -1938,6 +2100,18 @@ mod tests {
         let cause = GoneCause::Handshake("request 2 answered, not 1".to_string());
         assert_eq!(pool.gone().cause, cause);
         assert!(fakes[0].killed());
+        pool.stop();
+    }
+
+    #[test]
+    fn a_child_is_adopted_only_once_it_has_a_grant_from_after_the_others_ended() {
+        let (pool, mut fakes) = restart(&["silent", "answers once"], Duration::from_secs(3));
+        assert_eq!(pool.gone().id, fakes[0].id);
+        let gone = pool.gone();
+        assert_eq!(gone.id, fakes[1].id);
+        let cause = GoneCause::Handshake("no answer in time".to_string());
+        assert_eq!((gone.cause, gone.culprit), (cause, Culprit::Unknown));
+        assert!(fakes[1].killed());
         pool.stop();
     }
 
