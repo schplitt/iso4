@@ -224,6 +224,7 @@ recorded as future scope.
 | Specifier                           |     | Notes                                                                                       |
 | ----------------------------------- | --- | ------------------------------------------------------------------------------------------- |
 | `node:async_hooks`                  | 🟡  | `AsyncLocalStorage` only (`run`, `getStore`). Available in prefix code and one-off run code |
+| `node:process`                      | 🟡  | default export only: the `process` global, see [process](#process)                          |
 | every other `node:*`                | ❌  | `ERR_MODULE_NOT_FOUND`. No stub modules                                                     |
 | bare specifiers (`fs`, `lodash`, …) | ❌  | `ERR_MODULE_NOT_FOUND`                                                                      |
 | host-declared imports               | ✅  | the host declares every specifier a run may import, as source or as a data-shaped module    |
@@ -246,6 +247,62 @@ give a catchable error instead, before anything loads.
 
 ---
 
+## process
+
+A non-enumerable `process` global, also the default export of `node:process`.
+It is a small surface, not a Node emulation; what is not listed is
+`undefined`, never a stub.
+
+| Member                                                                                                   |     | Notes                                                                                                         |
+| -------------------------------------------------------------------------------------------------------- | --- | ------------------------------------------------------------------------------------------------------------- |
+| `env`                                                                                                    | ✅  | writable copy per run of the entries the host declared; writes coerce to strings and never reach the host     |
+| `exit(code)`                                                                                             | ✅  | ends the run with `ERR_PROCESS_EXIT`; never returns and cannot be caught. Discards a warm instance. See below |
+| `nextTick(cb, ...args)`                                                                                  | 🟡  | a microtask, no separate queue. An error it throws is dropped, like any unhandled rejection                   |
+| `platform` `arch`                                                                                        | ✅  | always `'linux'` / `'x64'`, whatever the host is                                                              |
+| `title` `argv` `argv0` `execArgv` `pid` `ppid`                                                           | ✅  | constants: `'iso4'` / `['iso4']` / `'iso4'` / `[]` / `1` / `0`                                                |
+| `getBuiltinModule(id)`                                                                                   | ✅  | `process` and `async_hooks`, with or without `node:`; `undefined` otherwise                                   |
+| `emitWarning(warning, type?)`                                                                            | 🟡  | emits `'warning'` to listeners; without one the warning lands on captured stderr                              |
+| `on` `once` `off` `emit` `addListener` `removeListener` `removeAllListeners` `listeners` `listenerCount` | 🟡  | a small emitter; the runtime itself only emits `'warning'`                                                    |
+| `memoryUsage()`                                                                                          | 🟡  | every field is `0`                                                                                            |
+| `version` `versions`                                                                                     | ❌  | absent, so `process.versions?.node` reports "not Node"                                                        |
+| `cwd` `chdir` `stdin` `stdout` `stderr` `hrtime` `uptime` …                                              | ❌  |                                                                                                               |
+
+**`process.env`.** The host declares entries with `prepare({ env })` and may
+replace them, as a whole, with `call({ env })`; `run({ env })` serves
+one-offs. Prefix code reads the prefix's entries. A module read by
+`readExports()` sees an empty env.
+
+`process.env` shows the entries of the run that reads it, also through a
+reference the prefix kept (`const { env } = process`). Code left over from a
+finished run or from the prefix gets the prefix's entries instead.
+
+Calls on one prefix can share a warm instance, so code in one call can patch
+builtins and see what a later call does, its `env` included. Give workloads
+that do not trust each other separate prefixes.
+
+**`process.exit()`.** In `waitUntil` work after the result, it ends that work:
+the `waitUntil` report is `truncated` and carries the message without a code.
+
+Differences from Node:
+
+- `process.env = {...}` throws a `TypeError`: the property has no setter.
+  Change entries instead.
+- `Object.freeze(process.env)` and `Object.setPrototypeOf(process.env, …)`
+  throw a `TypeError`.
+- `process.exit(code)` converts the code to a 32-bit integer and always exits:
+  `1.9` is `1`, `NaN` is `0`, and so is a value that cannot be converted, such
+  as a `Symbol` or a `BigInt`. Node throws for these.
+- `process.env` itself cannot leave the sandbox: returning it from a call
+  fails with `ERR_EXPORT_NOT_SERIALIZABLE`, and an export of it is skipped.
+  Return a copy, `{ ...process.env }`.
+- What prefix code writes to `process.env` is gone when a run starts. Runs
+  begin with the declared entries, so `process.env.NODE_ENV ??= 'production'`
+  in a prefix does not carry over; pass it in `env`.
+- Listeners, and other properties written to `process`, live as long as the
+  warm instance, like any other global state.
+
+---
+
 ## Host bridge values
 
 Arguments to a bridge global or import must not contain an array with holes
@@ -258,18 +315,19 @@ runs; uncaught, that is `ERR_HOST_BRIDGE`. Exports may still carry holes.
 
 ## Language and engine
 
-| API                                   |     | Notes                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------------------- | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ECMAScript built-ins                  | ✅  | whatever the embedded V8 provides, including `Temporal`, `Iterator` helpers, `AsyncDisposableStack`                                                                                                                                                                                                                                                                                                     |
-| `eval` / `new Function`               | 🟡  | allowed while prefix code evaluates, `EvalError` from run code. `DESIGN.md` §7.4                                                                                                                                                                                                                                                                                                                        |
-| `Error.captureStackTrace`             | ✅  | V8 extension; `Error.stackTraceLimit` is 10                                                                                                                                                                                                                                                                                                                                                             |
-| `ArrayBuffer`                         | 🟡  | a length, `maxByteLength` or `transfer()` length above the hard memory line, at most 32 GiB − 1 (also the cap with `memoryMb: 0`), is a catchable `RangeError`; a buffer that does not fit what is left of the line ends the run with `ERR_MEMORY_LIMIT`, also when the `RangeError` is caught. A resizable buffer sent by the host keeps its own `maxByteLength`, even above the cap. `DESIGN.md` §4.1 |
-| `ArrayBuffer.prototype.resize`        | 🟡  | replaced by a native wrapper: growing past the hard memory line ends the whole run with `ERR_MEMORY_LIMIT`, which cannot be caught. `TypeError` text for a bad receiver differs: `[object Number]` where V8 prints `42`, `#<Object>` (the global object) where V8 prints `undefined` or `null`. If the wrapper cannot run, it throws `[iso4] ArrayBuffer resize is unavailable`                         |
-| `SharedArrayBuffer`                   | ❌  | deleted from the global object                                                                                                                                                                                                                                                                                                                                                                          |
-| `Atomics`                             | 🟡  | present and legal on plain `ArrayBuffer`s; `Atomics.wait` is disabled isolate-wide                                                                                                                                                                                                                                                                                                                      |
-| `WebAssembly`                         | ❌  | deleted from the global object; wasm codegen is additionally denied isolate-wide. `DESIGN.md` §7.5                                                                                                                                                                                                                                                                                                      |
-| `process` `Buffer` `require` `global` | ❌  | Node globals are not provided                                                                                                                                                                                                                                                                                                                                                                           |
-| `navigator` `self` `caches` `crypto`  | ❌  |                                                                                                                                                                                                                                                                                                                                                                                                         |
+| API                                  |     | Notes                                                                                                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------ | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ECMAScript built-ins                 | ✅  | whatever the embedded V8 provides, including `Temporal`, `Iterator` helpers, `AsyncDisposableStack`                                                                                                                                                                                                                                                                                                     |
+| `eval` / `new Function`              | 🟡  | allowed while prefix code evaluates, `EvalError` from run code. `DESIGN.md` §7.4                                                                                                                                                                                                                                                                                                                        |
+| `Error.captureStackTrace`            | ✅  | V8 extension; `Error.stackTraceLimit` is 10                                                                                                                                                                                                                                                                                                                                                             |
+| `ArrayBuffer`                        | 🟡  | a length, `maxByteLength` or `transfer()` length above the hard memory line, at most 32 GiB − 1 (also the cap with `memoryMb: 0`), is a catchable `RangeError`; a buffer that does not fit what is left of the line ends the run with `ERR_MEMORY_LIMIT`, also when the `RangeError` is caught. A resizable buffer sent by the host keeps its own `maxByteLength`, even above the cap. `DESIGN.md` §4.1 |
+| `ArrayBuffer.prototype.resize`       | 🟡  | replaced by a native wrapper: growing past the hard memory line ends the whole run with `ERR_MEMORY_LIMIT`, which cannot be caught. `TypeError` text for a bad receiver differs: `[object Number]` where V8 prints `42`, `#<Object>` (the global object) where V8 prints `undefined` or `null`. If the wrapper cannot run, it throws `[iso4] ArrayBuffer resize is unavailable`                         |
+| `SharedArrayBuffer`                  | ❌  | deleted from the global object                                                                                                                                                                                                                                                                                                                                                                          |
+| `Atomics`                            | 🟡  | present and legal on plain `ArrayBuffer`s; `Atomics.wait` is disabled isolate-wide                                                                                                                                                                                                                                                                                                                      |
+| `WebAssembly`                        | ❌  | deleted from the global object; wasm codegen is additionally denied isolate-wide. `DESIGN.md` §7.5                                                                                                                                                                                                                                                                                                      |
+| `process`                            | 🟡  | small surface with a real per-run `env`, see [process](#process)                                                                                                                                                                                                                                                                                                                                        |
+| `Buffer` `require` `global`          | ❌  | Node globals are not provided                                                                                                                                                                                                                                                                                                                                                                           |
+| `navigator` `self` `caches` `crypto` | ❌  |                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 **Code generation** is a prefix-stage capability on purpose: setup code
 may compile fast paths from strings (the zod pattern), and the moment per-run

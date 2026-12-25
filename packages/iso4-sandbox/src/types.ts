@@ -202,13 +202,13 @@ export interface ResourceLimits {
  * as a name. Each value becomes a property of the sandbox's `globalThis`.
  *
  * Reserved names (rejected with `ERR_RESERVED_NAME`): `console`,
- * `waitUntil`, `setTimeout`, `clearTimeout`, `Headers`, `Request`,
- * `Response`, `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`, plus
- * `NaN`, `undefined`, `Infinity` and `__proto__`. The first are owned by the
- * runtime; shadowing `Response` would silently break serialization. `NaN`,
- * `undefined` and `Infinity` are non-writable on the global object, so a host
- * global could never take effect; assigning `__proto__` replaces a prototype
- * instead of creating a property.
+ * `waitUntil`, `setTimeout`, `clearTimeout`, `process`, `Headers`,
+ * `Request`, `Response`, `TextEncoder`, `TextDecoder`, `URL`,
+ * `URLSearchParams`, plus `NaN`, `undefined`, `Infinity` and `__proto__`.
+ * The first are owned by the runtime; shadowing `Response` would silently
+ * break serialization. `NaN`, `undefined` and `Infinity` are non-writable on
+ * the global object, so a host global could never take effect; assigning
+ * `__proto__` replaces a prototype instead of creating a property.
  *
  * A name that is not a JavaScript identifier (`my-tool`, `user.lookup`), or
  * is in `RESERVED_WORDS` other than `eval` and `arguments`, is
@@ -878,13 +878,13 @@ export interface Sandbox {
    * the prefix. It rejects only for options it can check without running
    * anything: a missing or bad `id`, a reserved or malformed global name,
    * an invalid import shape, a bad limit or `memoryMb`, or an `id` still
-   * held with other code or other memory limits (`ERR_PREFIX_ID_TAKEN`). A
+   * held with other code, memory limits or `env` (`ERR_PREFIX_ID_TAKEN`). A
    * prefix that does not compile, throws at top level, imports something
    * unknown, calls the bridge, never settles, or exceeds the warm-up budget
    * fails on its first `call()` as an
    * `{ ok: false }` result with the matching {@link RunErrorCode}
    * (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`,
-   * `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`,
+   * `ERR_PROCESS_EXIT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`,
    * `ERR_WARMUP_LIMIT`). Validating a prefix is the caller's job: parse the
    * source yourself (an `oxc`/`acorn` pass catches syntax errors), or do one
    * trial run after `prepare()` — its instance stays warm, so nothing is
@@ -978,10 +978,10 @@ export interface PrecompileOptions<
   /**
    * The prefix's id, chosen by the host: any non-empty, well-formed string
    * of at most 200 UTF-8 bytes (a `TypeError` otherwise). Preparing an id
-   * this sandbox still holds with the same code and memory limits returns
-   * another handle to the same prefix; the runtime drops it when the last
-   * handle is disposed. Other code or other memory limits under a held id
-   * throw `ERR_PREFIX_ID_TAKEN`.
+   * this sandbox still holds with the same code, memory limits and `env`
+   * returns another handle to the same prefix; the runtime drops it when the
+   * last handle is disposed. Other code, memory limits or `env` under a held
+   * id throw `ERR_PREFIX_ID_TAKEN`.
    */
   id: string
 
@@ -1035,6 +1035,22 @@ export interface PrecompileOptions<
    * specifiers exist and which exports may be rebound.
    */
   imports?: M
+
+  /**
+   * `process.env` for code on this prefix. Names and values must be
+   * well-formed strings (a `TypeError` otherwise).
+   *
+   * Prefix evaluation reads exactly these entries, and so does every call
+   * that passes no `env` of its own. Inside the sandbox `process.env` is a
+   * writable per-run copy: writes are coerced to strings (Node's rule) and
+   * never reach the host or a later run.
+   *
+   * Fixed for the prefix's lifetime: preparing a held id with other entries
+   * throws `ERR_PREFIX_ID_TAKEN`. Their order does not matter, and leaving
+   * `env` out is the same as `{}`.
+   * @default {}
+   */
+  env?: Record<string, string>
 
   /**
    * Default limits for every `call()` on this prefix. A call's
@@ -1215,6 +1231,14 @@ export interface PrefixCallOptions<
    */
   imports?: RebindImports<M>
   /**
+   * `process.env` for this call. Replaces the prefix's `env` as a whole (no
+   * merging); omit it to use the prefix's. Values must be strings. See
+   * {@link PrecompileOptions.env}. Calls on one prefix can share a warm
+   * instance, so do not pass one caller's secrets to a prefix that also runs
+   * code of callers it does not trust.
+   */
+  env?: Record<string, string>
+  /**
    * Limits for this call, applied field by field on top of the prefix's
    * `prepare({ limits })` defaults. `memoryMb` is not a per-run option here.
    */
@@ -1284,6 +1308,12 @@ export interface RunOptions {
   globals?: HostGlobals
   imports?: Imports
   /**
+   * `process.env` for this run, empty when omitted. Values must be strings.
+   * Inside the sandbox it is a writable copy: writes are coerced to strings
+   * and never reach the host.
+   */
+  env?: Record<string, string>
+  /**
    * Abort the run. Firing this is always SOFT: while queued the caller is
    * dequeued; a running run is abandoned at its next execution boundary —
    * nothing is interrupted mid-execution, the warm instance survives, and
@@ -1323,7 +1353,8 @@ export interface RunCallOptions extends RunOptions {
  * module once and read its declaration exports (IaC-style limits, connection
  * requirements, …). Function-valued exports are absent and reported in
  * {@link ReadExportsResult.skippedExports}, so reading the declarations of a
- * module that also exports handlers is not an error.
+ * module that also exports handlers is not an error. There is no `env`
+ * option: `process.env` is empty.
  */
 export interface ReadExportsOptions {
   code: string
@@ -1758,10 +1789,11 @@ export interface RunError {
   /**
    * `'prefix'` when the cold start this run paid for failed with one of the
    * prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`,
-   * `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), so
-   * the failure is the prefix's, not the run code's. Absent for run-code
-   * failures and for load-dependent cold-start failures (`ERR_WARMUP_LIMIT`,
-   * `ERR_MEMORY_LIMIT`), which do not break the prefix. The same run moves
+   * `ERR_IMPORT`, `ERR_PROCESS_EXIT`, `ERR_PREFIX_BRIDGE_CALL`,
+   * `ERR_PREFIX_DID_NOT_SETTLE`), so the failure is the prefix's, not the
+   * run code's. Absent for run-code failures and for load-dependent
+   * cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`), which do
+   * not break the prefix. The same run moves
    * {@link Prefix.status} to `'broken'` (DESIGN.md §16.4).
    */
   stage?: 'prefix'
@@ -1773,9 +1805,10 @@ export interface RunError {
  * (`culpritRunId`) did, never this run.
  *
  * `'unsupported'`: the culprit used something the runtime does not support
- * (today: dynamic `import()`), so the runtime ended it.
+ * (today: dynamic `import()`), so the runtime ended it. `'exit'`: it called
+ * `process.exit()`.
  */
-export type ResetCause = 'cpu' | 'memory' | 'wall' | 'abort' | 'internal' | 'unsupported'
+export type ResetCause = 'cpu' | 'memory' | 'wall' | 'abort' | 'internal' | 'unsupported' | 'exit'
 
 /**
  * Why a run's options were refused before anything ran. `sandbox.run()`,
@@ -1792,9 +1825,9 @@ export type SetupErrorCode =
     /**
      * The prefix is broken: its cold start failed with one of the prefix's
      * own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`,
-     * `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`),
-     * so no later run on it can succeed. The thrown error's `cause` is that
-     * stored failure, also available as {@link Prefix.error}. The run that
+     * `ERR_IMPORT`, `ERR_PROCESS_EXIT`, `ERR_PREFIX_BRIDGE_CALL`,
+     * `ERR_PREFIX_DID_NOT_SETTLE`), so no later run on it can succeed. The
+     * thrown error's `cause` is that stored failure, also available as {@link Prefix.error}. The run that
      * paid for the cold start got it as an `{ ok: false }` result with
      * `stage: 'prefix'`; every run after that is refused without booting an
      * isolate. The only retry is a new `prepare()`.
@@ -1827,8 +1860,8 @@ export type SetupErrorCode =
      */
   | 'ERR_INVALID_REBIND'
     /**
-     * `prepare()` named an id this sandbox still holds with other code or
-     * other memory limits; the message names which. Dispose every handle to
+     * `prepare()` named an id this sandbox still holds with other code,
+     * memory limits or `env`; the message names which. Dispose every handle to
      * the id first, or pick another id.
      */
   | 'ERR_PREFIX_ID_TAKEN'
@@ -1852,6 +1885,13 @@ export type RunErrorCode =
   | 'ERR_CPU_TIMEOUT'
   | 'ERR_WALL_TIMEOUT'
   | 'ERR_ABORTED'
+    /**
+     * Sandbox code called `process.exit(code)`; the message carries the code.
+     * It ends the run at once and sandbox code cannot catch it. A warm
+     * instance is discarded with it, so co-resident runs fail with
+     * `ERR_INSTANCE_RESET` (cause `exit`).
+     */
+  | 'ERR_PROCESS_EXIT'
     /**
      * No module with this specifier. The message names it, and the importing
      * module when that is not the run's own code.
@@ -1887,10 +1927,10 @@ export type RunErrorCode =
     /**
      * This run was an innocent victim: a co-resident run on the same shared
      * instance was interrupted mid-execution (CPU/memory guard, a forced
-     * abort, or a dynamic `import()`, reported as cause `unsupported`), so the
-     * instance could no longer be trusted and every run in flight on it
-     * failed. Carries `resetCause` and `culpritRunId`; the
-     * telemetry fields are this run's real partial values. Never retried
+     * abort, a dynamic `import()`, reported as cause `unsupported`, or
+     * `process.exit()`, reported as cause `exit`), so the instance could no
+     * longer be trusted and every run in flight on it failed. Carries
+     * `resetCause` and `culpritRunId`; the telemetry fields are this run's real partial values. Never retried
      * automatically — the victim may have had side effects.
      */
   | 'ERR_INSTANCE_RESET'

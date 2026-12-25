@@ -513,8 +513,8 @@ impl Engine {
 
     /// Store a prefix under the host's `prefix_id`. Nothing is evaluated: a
     /// broken prefix fails its first run instead. `heap` applies to every
-    /// run; every run must carry `hash`. A held id with the same hash and
-    /// heap is the same prefix; otherwise `PrefixIdTaken`.
+    /// run; every run must carry `hash`. A held id with the same hash, heap
+    /// and `env` (in any order) is the same prefix; otherwise `PrefixIdTaken`.
     #[allow(
         clippy::too_many_arguments,
         reason = "the prefix's parts, as the wire carries them"
@@ -527,6 +527,7 @@ impl Engine {
         heap: types::HeapLimits,
         globals: Vec<types::HostGlobalDef>,
         imports: Vec<types::ImportBinding>,
+        env: types::EnvEntries,
         hash: [u8; 16],
     ) -> Result<(), sandbox::RunError> {
         // Only bridge stubs are rebindable per run; value globals and shim
@@ -537,10 +538,16 @@ impl Engine {
             .collect();
         let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(held) = store.get(&prefix_id) {
-            let (held_hash, held_heap, broken) = match held {
-                PrefixEntry::Ready(data) => (data.hash, data.heap, false),
-                PrefixEntry::Broken { hash, heap, .. } => (*hash, *heap, true),
+            let (held_hash, held_heap, held_env, broken) = match held {
+                PrefixEntry::Ready(data) => (data.hash, data.heap, &data.env, false),
+                PrefixEntry::Broken {
+                    hash, heap, env, ..
+                } => (*hash, *heap, env, true),
             };
+            // A repeated name takes its last value, as in the sandbox.
+            fn by_name(env: &types::EnvEntries) -> std::collections::BTreeMap<&str, &str> {
+                env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect()
+            }
             let taken = if held_hash != hash {
                 Some(format!("prefix id \"{prefix_id}\" is held with other code"))
             } else if held_heap != heap {
@@ -556,6 +563,9 @@ impl Engine {
                     limits(held_heap),
                     limits(heap),
                 ))
+            } else if by_name(held_env) != by_name(&env) {
+                // Env values may be secrets: the message names neither side.
+                Some(format!("prefix id \"{prefix_id}\" is held with other env"))
             } else {
                 None
             };
@@ -595,6 +605,7 @@ impl Engine {
                 globals,
                 declared_globals,
                 declared_imports: imports,
+                env,
                 code_cache: OnceLock::new(),
             })),
         );
@@ -723,6 +734,7 @@ impl Engine {
                 token,
                 Arc::clone(&caller.call_ids),
                 req.call,
+                req.env,
                 Some(ctl),
                 Arc::clone(&caller.observer),
                 Some(sandbox::EpilogueSpec {
@@ -901,7 +913,7 @@ impl Engine {
                         if let Some(PrefixEntry::Ready(data)) =
                             store.get(&prefix_id).filter(|e| is_alias(e, alias))
                         {
-                            let (hash, heap) = (data.hash, data.heap);
+                            let (hash, heap, env) = (data.hash, data.heap, data.env.clone());
                             // Stored for the prefix's lifetime: clamp like the
                             // wire does and drop the fields blob it never carries.
                             let raw = failure.error.to_payload();
@@ -925,6 +937,7 @@ impl Engine {
                                 PrefixEntry::Broken {
                                     hash,
                                     heap,
+                                    env,
                                     cause: Arc::new(cause),
                                 },
                             );
@@ -989,6 +1002,7 @@ impl Engine {
             observer: Arc::clone(&caller.observer),
             call_id_counter: Arc::clone(&caller.call_ids),
             call: req.call,
+            env: req.env,
             epilogue: Some(sandbox::EpilogueSpec {
                 run_id,
                 report_memory: true,
@@ -1106,10 +1120,12 @@ mod tests {
             heap,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             [0; 16],
         )
         .expect("stored");
         let req = types::PrefixRunRequest {
+            env: None,
             run_id: 1,
             prefix_id,
             hash: [0; 16],
@@ -1156,11 +1172,13 @@ mod tests {
                 types::HeapLimits::default(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 [1; 16],
             )
             .expect("stored");
         for (prefix_id, hash) in [(prefix_id, [2; 16]), ("nope".to_string(), [1; 16])] {
             let req = types::PrefixRunRequest {
+                env: None,
                 run_id: 1,
                 prefix_id: prefix_id.clone(),
                 hash,
@@ -1195,10 +1213,12 @@ mod tests {
             PrefixEntry::Broken {
                 hash: [1; 16],
                 heap: types::HeapLimits::default(),
+                env: Vec::new(),
                 cause: Arc::new(cause),
             },
         );
         let req = |hash| types::PrefixRunRequest {
+            env: None,
             run_id: 1,
             prefix_id: "p".to_string(),
             hash,
@@ -1233,6 +1253,7 @@ mod tests {
             code.to_string(),
             None,
             heap,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             hash,
@@ -1292,6 +1313,68 @@ mod tests {
         assert_eq!(alias_of(&engine, "p"), 0, "the held prefix stays");
     }
 
+    fn store_env(
+        engine: &Engine,
+        env: &[(&str, &str)],
+        hash: [u8; 16],
+    ) -> Result<(), sandbox::RunError> {
+        let env = env
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        engine.prepare(
+            "p".to_string(),
+            "export const a = 1".to_string(),
+            None,
+            types::HeapLimits::default(),
+            Vec::new(),
+            Vec::new(),
+            env,
+            hash,
+        )
+    }
+
+    #[test]
+    fn a_held_id_with_another_env_is_taken_and_the_held_prefix_stays() {
+        let engine = Engine::new(0, 0);
+        store_env(&engine, &[("A", "1"), ("B", "s3cret")], [1; 16]).unwrap();
+        let alias = alias_of(&engine, "p");
+        store_env(&engine, &[("B", "s3cret"), ("A", "1")], [1; 16]).expect("order is ignored");
+        for env in [&[][..], &[("A", "1")], &[("A", "1"), ("B", "2")]] {
+            let error = store_env(&engine, env, [1; 16]).expect_err("taken");
+            assert_eq!(error.code(), "ERR_PREFIX_ID_TAKEN");
+            assert_eq!(error.message(), "prefix id \"p\" is held with other env");
+        }
+        // The code check comes first.
+        let error = store_env(&engine, &[], [2; 16]).expect_err("taken");
+        assert_eq!(error.message(), "prefix id \"p\" is held with other code");
+        assert_eq!(alias_of(&engine, "p"), alias, "the held prefix stays");
+        engine.dispose_prefix("p");
+        store_env(&engine, &[], [1; 16]).expect("a disposed id takes another env");
+        // A repeated name counts with its last value.
+        engine.dispose_prefix("p");
+        store_env(&engine, &[("A", "1"), ("A", "2")], [1; 16]).unwrap();
+        store_env(&engine, &[("A", "2")], [1; 16]).expect("the same env");
+        store_env(&engine, &[("A", "2"), ("A", "1")], [1; 16]).expect_err("taken");
+    }
+
+    #[test]
+    fn a_broken_id_with_another_env_is_taken() {
+        let engine = Engine::new(0, 0);
+        engine.prefixes.lock().unwrap().insert(
+            "p".to_string(),
+            PrefixEntry::Broken {
+                hash: [1; 16],
+                heap: types::HeapLimits::default(),
+                env: vec![("A".to_string(), "1".to_string())],
+                cause: Arc::new(Refusal::Internal("cold start".to_string()).to_payload()),
+            },
+        );
+        let taken = store_env(&engine, &[], [1; 16]);
+        assert!(matches!(taken, Err(sandbox::RunError::PrefixIdTaken(_))));
+        store_env(&engine, &[("A", "1")], [1; 16]).expect("rebuilt");
+    }
+
     #[test]
     fn a_disposed_id_takes_other_code() {
         let engine = Engine::new(0, 0);
@@ -1314,6 +1397,7 @@ mod tests {
         let broken = || PrefixEntry::Broken {
             hash: [1; 16],
             heap,
+            env: Vec::new(),
             cause: Arc::new(cause.clone()),
         };
         engine
@@ -1357,6 +1441,7 @@ mod tests {
             PrefixEntry::Broken {
                 hash: [3; 16],
                 heap: heap(128, 160),
+                env: Vec::new(),
                 cause: Arc::new(cause),
             },
         );
@@ -1424,6 +1509,7 @@ mod tests {
         engine
             .run(
                 types::RunRequest {
+                    env: None,
                     run_id,
                     code: code.to_string(),
                     filename: None,
@@ -1461,6 +1547,7 @@ mod tests {
     fn prefix_call(engine: &Arc<Engine>, run_id: u32) -> Result<(RunHandle, Host), Refusal> {
         let (caller, host) = new_caller();
         let req = types::PrefixRunRequest {
+            env: None,
             run_id,
             prefix_id: "p".to_string(),
             hash: [0; 16],
@@ -1503,6 +1590,7 @@ mod tests {
                 None,
                 types::HeapLimits::default(),
                 vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
                 Vec::new(),
                 [0; 16],
             )
@@ -1574,6 +1662,7 @@ mod tests {
                 types::HeapLimits::default(),
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
+                Vec::new(),
                 [0; 16],
             )
             .expect("stored");
@@ -1610,6 +1699,7 @@ mod tests {
                 types::HeapLimits::default(),
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
+                Vec::new(),
                 [0; 16],
             )
             .expect("stored");
@@ -1642,6 +1732,7 @@ mod tests {
                 None,
                 types::HeapLimits::default(),
                 vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
                 Vec::new(),
                 [0; 16],
             )
@@ -1681,6 +1772,7 @@ mod tests {
         engine
             .run(
                 types::RunRequest {
+                    env: None,
                     run_id: 1,
                     code: "export default await tool()".to_string(),
                     filename: None,
@@ -1745,6 +1837,7 @@ mod tests {
                 },
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
+                Vec::new(),
                 [0; 16],
             )
             .expect("stored");
@@ -1775,6 +1868,7 @@ mod tests {
                     hard_memory_mb: 64,
                 },
                 vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
                 Vec::new(),
                 [0; 16],
             )
@@ -1829,6 +1923,7 @@ mod tests {
                     hard_memory_mb: 64,
                 },
                 vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
                 Vec::new(),
                 [0; 16],
             )

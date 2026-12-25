@@ -677,6 +677,7 @@ impl WarmBody {
             code: &prefix.code,
             filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
             globals: &prefix.globals,
+            env: &prefix.env,
             code_cache: prefix.code_cache.get().map(|c| &c[..]),
         };
         let created = create_instance_core(
@@ -700,6 +701,7 @@ impl WarmBody {
                 RunError::RuntimeError(_)
                     | RunError::ModuleNotFound(_)
                     | RunError::Import(_)
+                    | RunError::ProcessExit(_)
                     | RunError::PrefixBridgeCall(_)
                     | RunError::PrefixDidNotSettle(_)
             );
@@ -1079,6 +1081,7 @@ fn dispatch_job(
     let entry = RunCallState::new(
         job.limits.max_stdout_bytes,
         job.limits.max_stderr_bytes,
+        job.env.take(),
         Arc::clone(&job.observer),
         Addr::Run(job.epilogue.map_or(0, |e| e.run_id)),
     );
@@ -1239,6 +1242,7 @@ fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
         Some(TerminationReason::Memory) => ResetCause::Memory,
         Some(TerminationReason::Wall) => ResetCause::Wall,
         Some(TerminationReason::Import(_)) => ResetCause::Unsupported,
+        Some(TerminationReason::Exit(_)) => ResetCause::Exit,
         Some(TerminationReason::Abort) | None => ResetCause::Abort,
     };
     // The culprit was concluded by the caller before the sweep, so it is
@@ -1298,6 +1302,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: OnceLock::new(),
         };
         let core = create_instance_core(
@@ -1305,6 +1310,7 @@ mod tests {
                 code: &prefix.code,
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -1357,6 +1363,7 @@ mod tests {
                         export_path: export_path.to_string(),
                         args_blob: testval::to_blob(&TestValue::Array(Vec::new())),
                     },
+                    env: None,
                     epilogue: None,
                     release: Some(Box::new(move |outcome| {
                         tx.send(outcome).ok();

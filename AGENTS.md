@@ -89,6 +89,7 @@ iso4/                              ← workspace root
           streams.rs               ← streamed bodies both ways: hydration, credit, pulls, delivery
           node/                    ← the node:* modules the sandbox mirrors, one file per specifier
             async_hooks.rs         ← node:async_hooks: AsyncLocalStorage over V8's CPED slot
+            process.rs             ← node:process: the process global, per-run env, process.exit
           testsupport.rs           ← test-only run shorthands + the in-memory host end of a link
         warm.rs                    ← warm-instance registry
         link.rs                    ← HostLink/Observer traits, Outbound/Inbound messages (the engine's only way out)

@@ -36,6 +36,9 @@ pub const STREAM_CHUNK_MAX_BYTES: u32 = 64 * 1024;
 /// `StreamPull` as the sandbox consumes. Bounds runtime-side buffering.
 pub const STREAM_CREDIT_WINDOW_BYTES: u32 = 256 * 1024;
 
+/// `process.env` entries, name then value, in the host's order.
+pub type EnvEntries = Vec<(String, String)>;
+
 /// The two heap lines, resolved: set per one-off `Run`, and once per
 /// prefix at prepare (every run on the prefix gets them). Zero = none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +281,8 @@ pub struct RunRequest {
     /// When present, the result is the called function's return value instead
     /// of the exports.
     pub call: Option<CallSpec>,
+    /// `process.env` for this run; absent = empty.
+    pub env: Option<EnvEntries>,
 }
 
 /// A call into a prepared prefix. Globals and import rebinds may only
@@ -294,6 +299,8 @@ pub struct PrefixRunRequest {
     pub globals: Vec<HostGlobalDef>,
     pub import_rebinds: Vec<ImportRebind>,
     pub call: CallSpec,
+    /// `process.env` for this run, replacing the prefix's whole env; absent uses the prefix's.
+    pub env: Option<EnvEntries>,
 }
 
 /// How a `Terminate` stops its run: soft abandons it at the next turn
@@ -342,6 +349,8 @@ pub enum ResetCause {
     /// The culprit used something the runtime does not support (today:
     /// dynamic `import()`), so the runtime ended it.
     Unsupported,
+    /// The culprit called `process.exit()`.
+    Exit,
 }
 
 /// The `ERR_INSTANCE_RESET` extras — see `RunErrorPayload::reset`.

@@ -188,9 +188,10 @@ There is no `SandboxOptions.backend` flag (§9.1).
 
 Explicitly **out of scope**:
 
-- Any Node.js standard library emulation (`fs`, `http`, `process`, `Buffer`,
+- Any Node.js standard library emulation (`fs`, `http`, `Buffer`,
   `child_process`, `crypto.createHash`, etc.). If the host wants those, the
-  host implements them via `imports`.
+  host implements them via `imports`. The two exceptions are the small
+  `node:async_hooks` (§16) and `process` (§4.2.2) surfaces.
 - Callbacks crossing the sandbox boundary in either direction. No
   `setTimeout(fn)` shipped by the host, no event listeners on host objects.
   Function values cannot cross — only data. (Tier 2 may add a callback-handle
@@ -795,8 +796,8 @@ deliberate, one cap per run.
 
 `waitUntil(value)` itself is a runtime-owned global (reserved name, installed
 non-enumerable like the web classes) and is also importable as
-`import { waitUntil } from 'iso4:runtime'` — the second runtime-owned module
-specifier after `node:async_hooks`. It is available to run code only: setup
+`import { waitUntil } from 'iso4:runtime'` — a runtime-owned module
+specifier like `node:async_hooks` and `node:process`. It is available to run code only: setup
 code (the prefix) gets a catchable error, since setup must finish inside the
 warm-up budget. Registered values that are not promises
 count as already-settled work. The host sees the outcome as
@@ -819,6 +820,7 @@ names that the host must not shadow:
   onto the frozen clock. `setInterval` does not exist and is not reserved —
   it is incoherent for run-scoped code (an interval never settles), a
   closed question rather than a pending tier.
+- `process` — a small Node-shaped object with the per-run `env` (§4.2.2).
 - The web runtime the runtime installs: `Headers`, `Request`, `Response`,
   `TextEncoder`, `TextDecoder`, `URL`, `URLSearchParams`.
 - `NaN`, `undefined` and `Infinity` — non-writable, non-configurable
@@ -974,6 +976,56 @@ and `URL.canParse` statics are included. `URLSearchParams` remains JS.
 Widening this set is additive and does not change the wire format
 (`docs/protocol.md` §4.4), which is why the tier was chosen deliberately rather
 than aiming at full compliance up front.
+
+### 4.2.2 `process` and env
+
+Worker-style code and its dependencies read `process.env`, so the runtime
+ships a small `process`, modelled on workerd's.
+
+- **Part of the startup snapshot (§11.7).** `process` is a non-enumerable
+  global that every isolate boots with; nothing is compiled per isolate.
+  `import process from 'node:process'` gives the same object, unless the host
+  declares that import itself (§7 item 1). The name is
+  reserved: a host that shipped its own `process` global moves the entries
+  to `env`.
+- **`env` is a writable copy per run.** The host declares it with
+  `prepare({ env })` and may replace it, as a whole, per `call()`; a one-off
+  passes it to `run()`. The entries become an object on the first read in a
+  run. `process.env` itself is one proxy that looks up the current run's
+  object on every operation, so `const { env } = process` at the top of a
+  prefix follows each run instead of keeping the prefix's entries.
+  Prefix evaluation reads the prefix's entries. What prefix code writes is
+  visible until evaluation ends and never reaches a run: runs start from
+  the declared entries, so a warm-up that computes something else each time
+  cannot make env differ between instances. Writes coerce to strings
+  (Node's rule), and nothing written survives the run or reaches the host.
+- **Each read gets its own run's env.** A read is attributed to the
+  run whose continuation executes, like console output, but more strictly:
+  code left over from a finished run, or from prefix evaluation, that
+  executes in another run's turn gets a copy of the prefix's env of its
+  own, never the other run's. This is attribution, not a trust boundary:
+  runs on a warm instance share one realm, so hostile code in one run can
+  patch a builtin and catch what a later run passes to it, env included.
+  Workloads that do not trust each other need separate prefixes.
+- **Strict input.** Names and values must be well-formed strings; anything
+  else, an array included, is a `TypeError` before anything is sent.
+  `readExports()` takes no `env`: the module it reads sees an empty one.
+- **`exit(code)` ends the run** with `ERR_PROCESS_EXIT`, through the same
+  termination path as a dynamic `import()` (§7 item 12), so no
+  `try`/`catch` sees it. It taints a warm instance, so co-resident runs
+  fail with `ERR_INSTANCE_RESET`, cause `exit`. As with `import()`, code
+  left over from another run or from the prefix ends the run whose turn it
+  executes in. In `waitUntil` work after the result it cuts the grace phase
+  short instead, and the report carries only the message. In prefix code it
+  breaks the prefix (§16.4); preparing the id again with the same `env`
+  gives it a fresh attempt.
+- **No stubs.** Beyond constants (`platform`, `arch`, `argv`, `pid`, …) there
+  are `nextTick` (a microtask), `getBuiltinModule`, `emitWarning`, a small
+  event emitter and an all-zero `memoryUsage()`. Everything else is
+  `undefined`, including `version` and `versions`: iso4 is not Node and does
+  not claim a Node version. `docs/conformance.md` has the table.
+
+`env` is not in the prefix's code hash; §11.3 says how a held id treats it.
 
 ### 4.3 Imports
 
@@ -1389,7 +1441,7 @@ aborted, except disposal: using a disposed prefix always throws
 `ERR_PREFIX_DISPOSED`, and using a broken one (§16.4) always throws
 `ERR_PREFIX_BROKEN`. Everything else — user code, limits,
 bridge failures, abort, capacity and queue refusals — stays a result. That
-includes `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`,
+includes `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PROCESS_EXIT`,
 `ERR_CALL_TARGET_NOT_FOUND`, `ERR_CAPACITY_MEMORY`, `ERR_CAPACITY_CPU`,
 `ERR_QUEUE_FULL`, `ERR_PREFIX_UNKNOWN` and `ERR_TYPE_NOT_SERIALIZABLE`.
 
@@ -1724,12 +1776,13 @@ wait anyway.
 
 Documented up front so we don't drift into rebuilding secure-exec:
 
-1. **No `node:*` builtins** (one exception). If a user does
+1. **No `node:*` builtins** (two exceptions). If a user does
    `import fs from "node:fs"`, it fails with `ERR_MODULE_NOT_FOUND` unless the host
    explicitly provided it via `imports`. The host can ship a curated
-   `node:fs` if they want; the runtime won't. The sole runtime-provided
-   `node:*` module is `node:async_hooks`, which exposes a minimal
-   `AsyncLocalStorage`. See §16. A host-declared
+   `node:fs` if they want; the runtime won't. The runtime-provided
+   `node:*` modules are `node:async_hooks`, which exposes a minimal
+   `AsyncLocalStorage` (§16), and `node:process`, whose default export is
+   the `process` global (§4.2.2). A host-declared
    import of the same specifier takes precedence over the built-in.
 
 2. **No callbacks across the boundary.** No host-shipped callbacks, no
@@ -2144,7 +2197,7 @@ otherwise). The runtime generates none and never changes one; its log
 lines print ids escaped, and the crash line names a prefix by a numeric
 alias. Preparing an id the sandbox still holds, with the same hash and
 the same heap lines, returns another handle to the same prefix and
-compiles nothing. The client counts handles per id; each handle's
+compiles nothing. (`env` counts too, see below.) The client counts handles per id; each handle's
 `dispose()` gives up one, and the last one sends `DisposePrefix` and
 resolves when the runtime answers that the prefix is dropped. Before that,
 `dispose({ mode })` ends the handle's own calls: those not sent yet
@@ -2161,9 +2214,13 @@ only while the sandbox is still alive; a `Precompile` that still meets the old p
 answered by the held-id rules.
 Warm instances carry the prefix's alias, so a run of a reused id never
 joins an instance that evaluated the old code. Other
-code or other heap lines under a held id throw the setup error
+code, other heap lines or another `env` under a held id throw the setup error
 `ERR_PREFIX_ID_TAKEN`, whose message names which; the held prefix stays.
-A held broken prefix prepared again with the same code and heap lines is
+The three are compared one after the other: the hash, then the heap lines,
+then `env`. `env` is not part of the hash, so changing it never changes a
+prefix's code hash. Its entries compare without order, an absent `env`
+equals an empty one, and the message never quotes names or values.
+A held broken prefix prepared again with the same code, heap lines and `env` is
 rebuilt instead: the runtime stores it afresh under a new alias, so a
 failure that does not repeat clears (workerd likewise drops an aborted
 worker and loads it afresh). A handle that saw the failure keeps its own
@@ -2283,7 +2340,7 @@ run; heavy prefixes and sub-ms calls belong to the warm-isolate model
 ### 11.7 The build-time startup snapshot
 
 The runtime surface (console, web types, `AsyncLocalStorage`, `waitUntil`,
-timers) is installed once, by `build.rs`, into a snapshot embedded in the
+timers, `process`) is installed once, by `build.rs`, into a snapshot embedded in the
 binary (`crates/core/src/snapshot.rs`). Every isolate boots from it, so
 no runtime JS is compiled or evaluated per isolate. This is the mksnapshot
 workflow §11.6 calls supported: one snapshot, made in a separate process,
@@ -2549,7 +2606,7 @@ dependency calling `console.table` on a debug path should not fail the run.
 **Taint-and-evict — narrowed to mid-execution interruption (epic #124).**
 An instance is discarded exactly when a turn was interrupted **while JS was
 executing**: a fired guard (CPU, heap, or a wall deadline hitting mid-turn)
-or a forced terminate — `terminate_execution` rips arbitrary mid-execution
+a dynamic `import()`, a `process.exit()`, or a forced terminate — `terminate_execution` rips arbitrary mid-execution
 state, so prefix coherence is unprovable afterwards. Everything that ends a
 run **between** turns is a clean per-run failure and does NOT taint: a
 suspended run's wall expiry, its connection dying, or an abort — soft aborts
@@ -2559,8 +2616,8 @@ a forced terminate and taints. Ordinary uncaught exceptions are clean
 completions. When a reset does happen, the interrupted
 run fails with its own classified error and every co-resident run in flight
 fails with `ERR_INSTANCE_RESET` (cause class + culprit run id; the class
-describes the culprit: `cpu`, `memory`, `wall`, `abort`, `internal`, or
-`unsupported` for a dynamic `import()`). The next
+describes the culprit: `cpu`, `memory`, `wall`, `abort`, `internal`,
+`unsupported` for a dynamic `import()`, or `exit` for `process.exit()`). The next
 call pays a cold start; never reuse a tainted instance; never evict a
 running one.
 
@@ -3251,8 +3308,8 @@ and evaluated when a run cold-starts an instance, and a broken prefix
 (syntax error, unresolved import such as `node:fs`, throwing
 top-level code, a bridge call, a never-settling await, a blown warm-up
 budget) fails that run with the matching code: `ERR_USER_CODE`,
-`ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`,
-`ERR_PREFIX_DID_NOT_SETTLE`, `ERR_WARMUP_LIMIT`. Runs that joined the
+`ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PROCESS_EXIT`,
+`ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`, `ERR_WARMUP_LIMIT`. Runs that joined the
 instance while it was cold-starting get the same failure. Every failure in
 that list except `ERR_WARMUP_LIMIT` (and `ERR_MEMORY_LIMIT` during warm-up)
 carries `stage: 'prefix'`, which is how a caller tells a broken prefix from
@@ -3260,7 +3317,8 @@ broken run code without parsing the stack.
 
 **A broken prefix is remembered.** When the cold start fails with one of
 the prefix's own, repeatable errors — `ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`,
-`ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE` — the
+`ERR_IMPORT`, `ERR_PROCESS_EXIT`, `ERR_PREFIX_BRIDGE_CALL`,
+`ERR_PREFIX_DID_NOT_SETTLE` — the
 runtime's prefix store swaps the entry for the failure itself (source and
 global blobs are dropped, the stored message and stack are clamped like the
 wire's, any resident instances of the prefix are dropped) and refuses every

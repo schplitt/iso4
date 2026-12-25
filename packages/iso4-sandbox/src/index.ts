@@ -555,6 +555,30 @@ function wireLimits(limits: ResourceLimits | undefined): ResourceLimits {
 }
 
 /**
+ * Copy `env`, refusing what an untyped caller may pass and strings UTF-8
+ * cannot carry. The copy is what gets sent, whatever the caller does to the
+ * object meanwhile.
+ * @param env the caller's `env` option
+ */
+function copyEnv(env: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (env === undefined)
+    return undefined
+  // Maps and other iterables would spread to the wrong entries or none.
+  if (env === null || typeof env !== 'object' || Array.isArray(env) || Symbol.iterator in env)
+    throw new TypeError('[@iso4/sandbox] env must be an object of strings')
+  const copy = { ...env }
+  if (Object.getOwnPropertySymbols(copy).length > 0)
+    throw new TypeError('[@iso4/sandbox] env must not have symbol keys')
+  for (const [name, value] of Object.entries(copy)) {
+    if (typeof value !== 'string')
+      throw new TypeError(`[@iso4/sandbox] env['${name}'] must be a string, got ${value === null ? 'null' : typeof value}`)
+    if (!name.isWellFormed() || !value.isWellFormed())
+      throw new TypeError(`[@iso4/sandbox] env['${name}'] has a lone surrogate in its name or value`)
+  }
+  return copy
+}
+
+/**
  * A heap cap must be an integer number of megabytes ≥ 0 (0 = uncapped):
  * the wire carries it as a u32, and a fractional or negative value would
  * silently misencode instead of capping.
@@ -849,6 +873,7 @@ class SandboxImpl implements Sandbox {
       )
     }
     validateMemoryMb(options.limits?.memoryMb, 'limits.memoryMb')
+    const env = copyEnv(options.env)
     const runMemoryMb = options.limits?.memoryMb ?? this.memoryMb
     const { defs, dispatch } = processGlobals(options.globals ?? {})
     // Drain any Request/Response body before the payload encoder, which is
@@ -885,6 +910,7 @@ class SandboxImpl implements Sandbox {
           signal: options.signal,
           hardAbortSignal: options.hardAbortSignal,
           call,
+          env,
           streams,
         })
         // `call` present ⇒ the value blob is the function's return value;
@@ -1014,6 +1040,7 @@ class SandboxImpl implements Sandbox {
       throw new TypeError(`prepare({ id }) must be at most ${MAX_PREFIX_ID_BYTES} UTF-8 bytes, got ${idBytes}`)
     validateMemoryMb(options.memoryMb, 'memoryMb')
     validateLimits(options.limits)
+    const env = copyEnv(options.env)
     // Per-prefix heap cap: sent once on Precompile; the runtime stores
     // it with the prefix and creates every instance serving it with it.
     const prefixMemoryMb = options.memoryMb ?? this.memoryMb
@@ -1054,6 +1081,7 @@ class SandboxImpl implements Sandbox {
           heap: heapCapsForWire(prefixMemoryMb),
           globals: defs,
           imports: bindings,
+          env,
         })
         const result = decodePrecompileResultPayload(reply)
 
@@ -1255,6 +1283,7 @@ implements Prefix<G, M> {
         + 'default via createSandbox({ memoryMb })',
       )
     }
+    const env = copyEnv(options.env)
     // Only bridge stubs are re-installed per run; value globals come from the prefix.
     const { defs, dispatch } = extractBridgeGlobals(
       (options.globals ?? {}) as RebindGlobals<HostGlobals>,
@@ -1306,6 +1335,7 @@ implements Prefix<G, M> {
           signal: options.signal,
           hardAbortSignal,
           call,
+          env,
           streams,
         })
         // The value blob is the function's return value. Streamed result
