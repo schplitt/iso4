@@ -15,7 +15,7 @@ bench = false
 iso4-types = { path = "../types" }
 iso4-wire = { path = "../wire" }
 
-[dev-dependencies]
+# Peer credentials, kill and process start times
 libc = "0.2"
 
 [lints]

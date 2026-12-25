@@ -708,6 +708,14 @@ mod tests {
             encode_list_prefixes_result_payload(3, Ok(&list), max),
             expected
         );
+        let (request_id, read) =
+            iso4_wire::frame::parse_list_prefixes_result_payload(&expected).unwrap();
+        assert_eq!((request_id, read.len()), (3, list.len()));
+        for (read, sent) in read.iter().zip(&list) {
+            assert_eq!((&read.id, read.hash), (&sent.id, sent.hash));
+            assert_eq!(read.broken, sent.broken);
+            assert_eq!((read.memory_mb, read.hard_memory_mb), (64, 87));
+        }
     }
 
     #[test]
