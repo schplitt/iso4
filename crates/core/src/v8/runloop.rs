@@ -395,6 +395,8 @@ pub struct OneoffRun {
     on_done: Option<OnDone>,
     /// Set while an answered run waits for its teardown.
     on_freed: Option<OnFreed>,
+    /// The run's cap, counted as starting until its first turn ends.
+    starting: Option<crate::v8::Starting>,
 }
 
 /// A started one-off between turns. Field order is drop order: what points
@@ -508,7 +510,14 @@ impl OneoffRun {
             live: None,
             on_done: Some(on_done),
             on_freed: None,
+            starting: None,
         }
+    }
+
+    /// Count the run's cap as starting until its first turn.
+    pub fn with_starting(mut self, starting: Option<crate::v8::Starting>) -> Self {
+        self.starting = starting;
+        self
     }
 
     pub(super) fn token(&self) -> u64 {
@@ -569,7 +578,9 @@ impl OneoffRun {
         } else if let Some(error) = self.ending() {
             return self.end(Err(queued_failure(error)), None);
         } else {
-            self.first_turn()
+            let turned = self.first_turn();
+            self.starting = None;
+            turned
         };
         match turned {
             Turned::Park(at) => Step::Park(at),
@@ -581,6 +592,8 @@ impl OneoffRun {
     }
 
     fn end(&mut self, result: Result<Output, FailureOutput>, memory: Option<u64>) -> Step {
+        // Before the answer: the host may retry on it.
+        self.starting = None;
         if let Some(done) = self.on_done.take() {
             self.on_freed = done(result, memory, self.live.is_none());
         }
@@ -5603,6 +5616,31 @@ mod tests {
                 host.send(bridge_resp_ok(call_id, &WireValue::Number(value)));
             }
             other => panic!("expected a BridgeCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_run_ended_while_queued_is_not_starting_when_it_answers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        for swept in [false, true] {
+            let starting = Arc::new(AtomicU64::new(0));
+            let (run, host, _done) = hand_run("export default 1");
+            let mut run = run.with_starting(Some(crate::v8::Starting::new(&starting, 64)));
+            let (tx, at_answer) = crossbeam_channel::bounded(1);
+            let counter = Arc::clone(&starting);
+            run.on_done = Some(Box::new(move |_, _, _| {
+                tx.send(counter.load(Ordering::Relaxed)).ok();
+                None
+            }));
+            host.send(Inbound::Terminate {
+                mode: crate::types::TerminateMode::Soft,
+            });
+            if swept {
+                assert!(!run.answer(RunError::Aborted));
+            } else {
+                assert!(matches!(run.turn(), Step::Done));
+            }
+            assert_eq!(at_answer.recv().unwrap(), 0, "swept={swept}");
         }
     }
 

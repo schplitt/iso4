@@ -23,7 +23,8 @@ Inside, the engine owns:
   and served by resident warm instances that skip that evaluation on reuse.
 - **Capacity policy** (`policy.rs`, `container.rs`, `rss.rs`): eviction and
   admission decisions that compare the child's RSS against lines drawn from
-  the container limit minus the host reserve.
+  the container limit minus the host reserve. An embedder can add its own
+  check after those lines (`Admission`, through `EngineOptions::admission`).
 - **The web runtime** (`webtypes.rs`, `webtypes.js`, `url.rs`, `v8/console.rs`,
   `v8/timers.rs`, `v8/globals.rs`, `v8/streams.rs`): the globals every isolate
   gets, installed natively into the build-time snapshot (`snapshot.rs`, built
@@ -46,7 +47,7 @@ network policy; `fetch` is a host-configured bridge global like any other.
   the public API: a fixed export list, every other module private (`log` and
   `trace_enabled` stay reachable, hidden, for the two macros). The list is `Engine`,
   `EngineOptions`, `Preloaded`, `StartError`, `AdmissionLine`, `Capacity`, `Caller`,
-  `RunHandle`, `Refusal`; `HostLink`, `Addr`, `Inbound`, `Outbound`,
+  `RunHandle`, `Refusal`, `Admission`, `Ask`, `AskKind`; `HostLink`, `Addr`, `Inbound`, `Outbound`,
   `LinkError`, `Observer`, `NoopObserver`, `ConsoleStream`; `RunError`,
   `RuntimeErrorData`; `FatalInfo`, `FatalCause`, `FatalPhase`, `FatalHook`,
   `ResetCause`, `GraceReport`, `GraceStatus`; `RegistryStats`; the `log!`

@@ -1618,10 +1618,25 @@ from a wait hold none. The next fresh run is refused with `ERR_CAPACITY_CPU`
 once the cap of places is taken (1,024 by default;
 `EngineOptions::max_waiting`, the child flag `--max-waiting`, set once at
 start), or once the line's oldest entry, of any kind, has waited over
-20 ms. The message says which. A prefix call
-that needs a new isolate meets the memory admission first, so it may get
-`ERR_CAPACITY_MEMORY` instead; a one-off meets the cap first. Nothing ran;
-the caller may retry later. A call queued on a busy or parked warm instance
+20 ms. The message says which. Every fresh run meets this CPU line first,
+then the memory lines (§13.2.1), then the embedder's own check
+(`EngineOptions::admission`, below); the first that refuses answers. Nothing
+ran; the caller may retry later.
+
+The embedder's check is a core trait, `Admission`, asked for every fresh run
+once the engine's own lines passed. It sees an `Ask`: the kind (`OneOff`,
+`Spawn`, `Join`, `Reuse`), the cap of the isolate the run would start or of
+the instance it would join, and `starting_bytes`, the caps of isolates this
+engine admitted that are still starting. Those are not fully in the child's
+RSS yet, so parallel admissions would otherwise all spend the same room. A
+one-off's cap counts until its first turn ends, a new instance's until its
+isolate is created and its prefix evaluated, or until either ends without
+one. The count is conservative: an isolate in that window may already show
+in RSS too. With a check installed, an instance whose calls all ended before
+one created its isolate is dropped, not pooled. The check runs under the
+warm registry's lock, so it must not block or call into the engine. A refused further spawn joins an existing
+instance instead, asked again as a join, as a memory refusal does. No check is installed by
+default; the server installs none yet. A call queued on a busy or parked warm instance
 keeps its place until its turn, so a stalled instance's queue counts against
 the cap for every prefix. An abort or a lost connection does not wait for
 a core: a queued or parked run leaves the queue at once, frees its place and
@@ -2628,8 +2643,9 @@ the admission line; joins add no isolate, and a join of a busy instance
 needs memory below the budget. Attach refuses only
 two things: dead (tainted/retiring) instances and a heap-cap mismatch — the
 `(soft, hard)` pair, so instances retiring at different points are not
-interchangeable. Joins and reuses still need a first-turn place on the core
-loops (§6.4), so full cores refuse them with `ERR_CAPACITY_CPU`.
+interchangeable. Every prefix call first takes a first-turn place on the core
+loops (§6.4), before memory is checked, so full cores refuse it with
+`ERR_CAPACITY_CPU`.
 Admission for a further instance of a recurring prefix uses its *measured*
 mean heap instead of the theoretical cap (seeded with the cap until data
 exists), so small-footprint prefixes scale further under the same line.

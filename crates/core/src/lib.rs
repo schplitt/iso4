@@ -29,8 +29,8 @@ mod webtypes;
 pub mod wire;
 
 pub use engine::{
-    AdmissionLine, Caller, Capacity, Engine, EngineOptions, PrefixInfo, Preloaded, Refusal,
-    RunHandle, StartError,
+    Admission, AdmissionLine, Ask, AskKind, Caller, Capacity, Engine, EngineOptions, PrefixInfo,
+    Preloaded, Refusal, RunHandle, StartError,
 };
 pub use errors::{RunError, RuntimeErrorData};
 pub use link::{
