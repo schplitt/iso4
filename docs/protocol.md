@@ -79,21 +79,22 @@ the handshake hard-fails otherwise.
 
 ### 2.2 Rust → TS
 
-|   Byte | Name                  | Payload                     | Notes                                                                                                           |
-| -----: | --------------------- | --------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `0x01` | `BridgeCall`          | `BridgeCallPayload`         | Sandbox called a configured host global/function or host import.                                                |
-| `0x02` | `Result`              | `RunCompletionPayload`      | Final completion for `Run` or `PrefixRun`; sent exactly once. Includes captured stdout/stderr arrays.           |
-| `0x03` | `PrecompileResult`    | `PrecompileResultPayload`   | Result of `Precompile`.                                                                                         |
-| `0x04` | `Log`                 | `DiagnosticLogPayload`      | Internal runtime diagnostic; not sandbox stdout/stderr.                                                         |
-| `0x05` | `Hello`               | `HelloPayload`              | Handshake acknowledgement; the first frame the runtime sends, answering `Authenticate`.                         |
-| `0x06` | `StatsResult`         | `StatsPayload`              | Capacity/usage snapshot answering a `Stats` request.                                                            |
-| `0x07` | `RunComplete`         | `RunCompletePayload`        | Final frame of a run whose `Result` reported pending background work; frees the run's slot.                     |
-| `0x08` | `StreamPull`          | `StreamPullPayload`         | Credit grant: the sandbox consumed streamed-body bytes; the host may send that many more (§5.5).                |
-| `0x09` | `StreamCancel`        | `StreamCancelPayload`       | The sandbox cancelled a streamed body; the host stops pumping and releases the source (§5.5).                   |
-| `0x0A` | `StreamChunk`         | `StreamChunkPayload`        | One chunk of an OUTBOUND (sandbox → host) streamed body, inside the host-granted credit window (§5.5).          |
-| `0x0B` | `StreamEnd`           | `StreamEndPayload`          | End of an outbound streamed body: clean EOF, or a guest source failure the consumer's read rejects with (§5.5). |
-| `0x0C` | `DisposePrefixResult` | `u32 requestId`             | Answer to `DisposePrefix`, sent after the prefix is dropped (§5.3).                                             |
-| `0x0D` | `ListPrefixesResult`  | `ListPrefixesResultPayload` | Answer to `ListPrefixes`: the prefixes the runtime holds, or a refusal (§5.10).                                 |
+|   Byte | Name                  | Payload                     | Notes                                                                                                            |
+| -----: | --------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `0x01` | `BridgeCall`          | `BridgeCallPayload`         | Sandbox called a configured host global/function or host import.                                                 |
+| `0x02` | `Result`              | `RunCompletionPayload`      | Final completion for `Run` or `PrefixRun`; sent exactly once. Includes captured stdout/stderr arrays.            |
+| `0x03` | `PrecompileResult`    | `PrecompileResultPayload`   | Result of `Precompile`.                                                                                          |
+| `0x04` | `Log`                 | `DiagnosticLogPayload`      | Internal runtime diagnostic; not sandbox stdout/stderr.                                                          |
+| `0x05` | `Hello`               | `HelloPayload`              | Handshake acknowledgement; the first frame the runtime sends, answering `Authenticate`.                          |
+| `0x06` | `StatsResult`         | `StatsPayload`              | Capacity/usage snapshot answering a `Stats` request.                                                             |
+| `0x07` | `RunComplete`         | `RunCompletePayload`        | Final frame of a run whose `Result` reported pending background work; frees the run's slot.                      |
+| `0x08` | `StreamPull`          | `StreamPullPayload`         | Credit grant: the sandbox consumed streamed-body bytes; the host may send that many more (§5.5).                 |
+| `0x09` | `StreamCancel`        | `StreamCancelPayload`       | The sandbox cancelled a streamed body; the host stops pumping and releases the source (§5.5).                    |
+| `0x0A` | `StreamChunk`         | `StreamChunkPayload`        | One chunk of an OUTBOUND (sandbox → host) streamed body, inside the host-granted credit window (§5.5).           |
+| `0x0B` | `StreamEnd`           | `StreamEndPayload`          | End of an outbound streamed body: clean EOF, or a guest source failure the consumer's read rejects with (§5.5).  |
+| `0x0C` | `DisposePrefixResult` | `u32 requestId`             | Answer to `DisposePrefix`, sent after the prefix is dropped (§5.3).                                              |
+| `0x0D` | `ListPrefixesResult`  | `ListPrefixesResultPayload` | Answer to `ListPrefixes`: the prefixes the runtime holds, or a refusal (§5.10).                                  |
+| `0x0E` | `StatsPush`           | `StatsPushPayload`          | Unrequested, supervisor peers only: load and the running turns, right after `Hello` and then every tick (§5.11). |
 
 ---
 
@@ -1333,6 +1334,55 @@ the connection stays usable for every other frame.
 **Size.** There is no paging. A list whose frame would exceed the frame
 ceiling (§2) is answered with `ok = false` and `ERR_INTERNAL` ("prefix list
 too large") instead.
+
+### 5.11 StatsPush payloads
+
+The runtime pushes a `StatsPush` to every `supervisor` peer (§5.1): the
+first after its `Hello` and before any other frame, then one a tick
+(`--tick-ms`, default 250) after the previous one was queued on the
+connection. A `node` peer never gets one. Nothing answers it.
+
+`StatsPushPayload`:
+
+| Field         | Encoding        | Notes                                                                                                                                                                                                                    |
+| ------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rssBytes`    | `u64`           | The runtime process's own resident memory, in bytes: `rssBytes` of `StatsPayload` (§5.9). 0 = unreadable.                                                                                                                |
+| `idleBytes`   | `u64`           | Memory held by the idle warm instances, in bytes: `idleMemoryBytes` of `StatsPayload`, each measured after its last call (or after the idle settle). Not a share of `rssBytes`: evicting them all may free more or less. |
+| `maxCapBytes` | `u64`           | The largest hard memory line (`hardMemoryMb`) among the `instances`, in bytes. One without a line (0) adds nothing. 0 = none has one.                                                                                    |
+| `instances`   | `u32`           | Isolates the child has admitted and still holds: warm instances, idle or busy, and running one-offs. `oneoffRunning + warmBusy + warmIdle` of `StatsPayload`.                                                            |
+| `running`     | `u32`           | Runs in flight: one-offs and calls on warm instances. `oneoffRunning + warmRuns` of `StatsPayload`.                                                                                                                      |
+| `turns`       | `List<TurnAge>` | One entry per loop thread in a turn now, any order.                                                                                                                                                                      |
+| `status`      | `String`        | A short text for people: "ok", or "under memory pressure" while `underPressure` of `StatsPayload` is 1. At most 256 bytes.                                                                                               |
+
+The values are read when the push is built: the four after `rssBytes`
+together, `rssBytes` and `turns` just before and after them. They follow
+the child's bookkeeping, not V8's: an admitted run counts while it still
+waits for a core and its isolate does not exist yet, and a dropped idle
+instance stops counting at once, its memory freed shortly after. A one-off
+counts until its isolate is gone: just before its result is sent, or shortly
+after when the result goes out first. A prefix call on an unpooled instance
+(the warm budget was shedding) counts as a one-off, but only until just
+before its answer is sent.
+
+`TurnAge`:
+
+| Field       | Encoding | Notes                                                                                                                                                                                                                                |
+| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ageMs`     | `u32`    | How long the turn has run, saturating.                                                                                                                                                                                               |
+| `wallCapMs` | `u32`    | How long that turn may run, from its start: the run's wall deadline; for a run without one, its CPU limit, at least 10 000; before the deadline is set, 10 000. Once the run's limits are cleared, at least 10 000 past that moment. |
+
+A thread whose turn is older than its `wallCapMs` plus a margin is stuck.
+The pushes come from their own thread, so they keep arriving while every
+loop thread is busy. A push waits behind the frames already queued on its
+connection, so a peer that reads slowly gets pushes late, several at once,
+each with the values of its own tick. As with any other frame, the connection
+ends when it takes no bytes for 5 seconds, or when a push waits too long for
+room in its 16 MiB outbound queue.
+
+`status` is for diagnostics only: its text may change at any time, and
+nothing may decide from it. `turns` and the numbers are the part for
+programs. A reader accepts any UTF-8 text of at most 256 bytes; a longer
+one, or anything after it, is a malformed payload.
 
 ---
 

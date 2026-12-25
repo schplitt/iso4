@@ -126,6 +126,34 @@ fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     hello
 }
 
+/// [`authenticate`] as a supervisor; returns after the first `StatsPush`.
+fn authenticate_supervisor(stream: &mut UnixStream) {
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
+    auth.extend_from_slice(VERSION.as_bytes());
+    auth.push(1);
+    auth.push(0);
+    auth.extend_from_slice(&3u32.to_be_bytes());
+    auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
+    auth.extend_from_slice(&16u32.to_be_bytes());
+    auth.extend_from_slice(&[0xAB; 16]);
+    stream.write_all(&frame(0x01, &auth)).unwrap();
+    assert_eq!(read_frame(stream)[..2], [0x05, 0], "Hello, status ok");
+    assert_eq!(read_frame(stream)[0], 0x0E, "the first StatsPush");
+}
+
+/// The pusher thread works under the child's OS sandbox too.
+#[test]
+fn a_real_child_keeps_pushing_its_stats() {
+    let (spawned, node) = spawn(&["--tick-ms", "20"]);
+    drop(node);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    for _ in 0..3 {
+        assert_eq!(read_frame(&mut sup)[0], 0x0E, "a StatsPush every tick");
+    }
+}
+
 /// A `Run` frame (run id 1) with no key or filename, default limits but
 /// `memory_mb`, no globals, imports or call.
 fn send_run(stream: &mut UnixStream, code: &str, memory_mb: Option<u32>) {

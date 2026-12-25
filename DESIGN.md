@@ -1527,9 +1527,10 @@ TS → Rust byte: `0x0F`.
 | `0x06` | `StatsResult`      | The registry snapshot answering a `Stats` request      |
 | `0x0C` | `DisposePrefixResult` | A `DisposePrefix` is done: the prefix is dropped    |
 | `0x0D` | `ListPrefixesResult` | The held prefixes (id, hash, state, cap), or a refusal |
+| `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, and the loop threads in a turn with their ages |
 
 `0x07`–`0x0B` are `RunComplete` and the streaming frames (`docs/protocol.md`
-§2.2). Next free Rust → TS byte: `0x0E`.
+§2.2). Next free Rust → TS byte: `0x0F`.
 
 There is **no `StdioChunk` frame**: `console.*` output is buffered in the
 runtime and rides inside the `Result` frame, so a run's stdout/stderr arrive
@@ -3297,7 +3298,13 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 
 `iso4-pool` is a library without V8 for a future supervisor of several
 `iso4-v8` children; no supervisor process ships yet. What it holds today
-are the pool directory helpers and the memory decider.
+are the pool directory helpers and the memory decider. Each child pushes
+a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
+`docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
+largest memory cap of the isolates it holds, their count, its run count, and the
+age and wall cap of every turn running now, and a short status text. The
+first three are the decider's input; the turns let a supervisor tell a stuck
+child from a busy one; the text is for people only. The push has its own thread and waits on no turn.
 
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
   the top; one directory per child, named by its id, holding the child's

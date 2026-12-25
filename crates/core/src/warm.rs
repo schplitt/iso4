@@ -32,7 +32,7 @@
     reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -240,6 +240,24 @@ pub struct RegistryStats {
     pub hard_line_bytes: u64,
     /// The shedding latch: the child's RSS reached the warm budget and has
     /// not yet fallen back to 4/5 of it.
+    pub under_pressure: bool,
+}
+
+/// What a `StatsPush` reports of the registry; the counts agree with
+/// [`RegistryStats`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChildLoad {
+    /// As `RegistryStats::rss_bytes`.
+    pub rss_bytes: u64,
+    /// As `RegistryStats::idle_memory_bytes`.
+    pub idle_bytes: u64,
+    /// The largest hard memory cap of these instances; an uncapped one adds nothing.
+    pub max_cap_bytes: u64,
+    /// Warm instances, idle or busy, and running one-offs, from admission on.
+    pub instances: usize,
+    /// Runs in flight: one-offs and calls on warm instances.
+    pub running: usize,
+    /// As `RegistryStats::under_pressure`.
     pub under_pressure: bool,
 }
 
@@ -453,6 +471,8 @@ struct RegistryInner {
     total: usize,
     /// Running one-off isolates — stats only; they also count in `total`.
     oneoff_running: usize,
+    /// The hard caps of the running one-off isolates, each with its count.
+    oneoff_caps: BTreeMap<u64, usize>,
     /// Idle (in_flight == 0, non-dead) instances across all prefixes —
     /// maintained (not recomputed) so the per-event pressure check stays
     /// O(1). `stats()` cross-checks it against the recomputed sum.
@@ -518,6 +538,21 @@ impl RegistryInner {
         SLOT_ALLOWANCE.store(slots, Ordering::Relaxed);
     }
 
+    /// Forget the instances that retired themselves while idle, so no count
+    /// or reading includes them.
+    fn drop_retired(&mut self) {
+        let mut gone = 0;
+        for entry in self.prefixes.values_mut() {
+            let held = entry.instances.len();
+            entry
+                .instances
+                .retain(|i| !(i.in_flight == 0 && i.handle.load.is_retired()));
+            gone += held - entry.instances.len();
+        }
+        self.total = self.total.saturating_sub(gone);
+        self.idle_total = self.idle_total.saturating_sub(gone);
+    }
+
     /// Fold one RSS sample through the watermark policy and perform the
     /// verdict: update the latch, shed the pass's worth of victims, record
     /// the pass for the futility check. Returns whether a NEW instance may
@@ -566,6 +601,7 @@ impl WarmRegistry {
                 prefixes: HashMap::new(),
                 total: 0,
                 oneoff_running: 0,
+                oneoff_caps: BTreeMap::new(),
                 idle_total: 0,
                 next_instance_id: 1,
                 shedding: false,
@@ -787,6 +823,7 @@ impl WarmRegistry {
             if !admit_warm {
                 // Shedding: serve this call on an unpooled isolate.
                 inner.oneoff_running += 1;
+                *inner.oneoff_caps.entry(run_cap_bytes).or_default() += 1;
                 return Acquired::Cold(handle);
             }
             inner.next_instance_id += 1;
@@ -905,6 +942,7 @@ impl WarmRegistry {
         let starting = self.check(AskKind::OneOff, run_cap_bytes)?;
         inner.total += 1;
         inner.oneoff_running += 1;
+        *inner.oneoff_caps.entry(run_cap_bytes).or_default() += 1;
         Ok(starting)
     }
 
@@ -913,15 +951,28 @@ impl WarmRegistry {
     /// dispose the isolate asynchronously — the ledger decrements
     /// slightly ahead of the actual memory release, which the next usage
     /// sample absorbs.
+    /// @param run_cap_bytes the hard cap the run was admitted with
     /// @param tainted the run was terminated — its timings describe the
     /// termination, not the work, so they are kept out of the slot formula
     /// @param wall_time_ms the run's counted wall time
     /// @param cpu_time_ms the run's active execution time
-    pub fn release_oneoff(&self, tainted: bool, wall_time_ms: f64, cpu_time_ms: f64) {
+    pub fn release_oneoff(
+        &self,
+        run_cap_bytes: u64,
+        tainted: bool,
+        wall_time_ms: f64,
+        cpu_time_ms: f64,
+    ) {
         let usage = self.sample_usage();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.total = inner.total.saturating_sub(1);
         inner.oneoff_running = inner.oneoff_running.saturating_sub(1);
+        if let Some(n) = inner.oneoff_caps.get_mut(&run_cap_bytes) {
+            *n -= 1;
+            if *n == 0 {
+                inner.oneoff_caps.remove(&run_cap_bytes);
+            }
+        }
         if !tainted {
             inner.note_slot_sample(None, wall_time_ms, cpu_time_ms);
         }
@@ -1059,9 +1110,34 @@ impl WarmRegistry {
         }
     }
 
+    /// The registry's part of a `StatsPush`. No holder keeps the lock across
+    /// guest code, so a busy loop thread cannot stall it.
+    pub fn load(&self) -> ChildLoad {
+        let rss_bytes = self.measured_rss().unwrap_or(0);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.drop_retired();
+        let mut load = ChildLoad {
+            rss_bytes,
+            idle_bytes: 0,
+            max_cap_bytes: inner.oneoff_caps.keys().next_back().copied().unwrap_or(0),
+            instances: inner.total,
+            running: inner.oneoff_running,
+            under_pressure: inner.shedding,
+        };
+        for inst in inner.prefixes.values().flat_map(|e| &e.instances) {
+            load.max_cap_bytes = load.max_cap_bytes.max(inst.caps.hard_bytes);
+            load.running += inst.in_flight;
+            if inst.in_flight == 0 && !inst.dead {
+                load.idle_bytes += inst.handle.idle_memory_bytes();
+            }
+        }
+        load
+    }
+
     /// Snapshot the registry for the `Stats` frame.
     pub fn stats(&self) -> RegistryStats {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.drop_retired();
         let mut warm_busy = 0;
         let mut warm_runs = 0;
         let mut warm_idle = 0;
@@ -2006,7 +2082,7 @@ mod tests {
         registry
             .reserve_oneoff(cap)
             .expect("256 + 24 = 280 MB fits under the ~280.8 MB line");
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(cap, false, 0.0, 0.0);
         registry.set_usage_for_test(257 * TEST_MB);
         assert!(
             registry.reserve_oneoff(cap).is_err(),
@@ -2028,7 +2104,7 @@ mod tests {
             .reserve_oneoff(64 * TEST_MB)
             .expect("a smaller run fits");
         assert_eq!(registry.stats().oneoff_running, 1);
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(64 * TEST_MB, false, 0.0, 0.0);
 
         // Usage past the line itself: the message says nothing fits instead
         // of naming a largest admissible cap.
@@ -2082,7 +2158,7 @@ mod tests {
         // and it must be "a" — released first, idle longest.
         registry.set_usage_for_test(100 * TEST_MB);
         registry.reserve_oneoff(TEST_CAP).unwrap();
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         let stats = registry.stats();
         assert_eq!(stats.warm_idle, 1);
         assert_eq!(stats.per_prefix, vec![("b".to_string(), 1, 0)]);
@@ -2100,7 +2176,7 @@ mod tests {
             registry.release(prefix, a.id, false, 0, 0.0, 0.0, true);
         }
         registry.reserve_oneoff(TEST_CAP).unwrap();
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         for (prefix, id) in ids {
             let again = att(acquire(&registry, prefix, TEST_CAP));
             assert_eq!(again.id, id, "warmth survives untouched");
@@ -2125,27 +2201,29 @@ mod tests {
         registry.reserve_oneoff(TEST_CAP).unwrap();
         let stats = registry.stats();
         assert!(stats.under_pressure);
+        assert!(registry.load().under_pressure);
         assert_eq!(stats.warm_idle, 1);
         assert_eq!(stats.per_prefix, vec![("small".to_string(), 1, 0)]);
 
         // Same usage on the next event: flat sample → futility stops the
         // walk, "small" survives.
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         assert_eq!(registry.stats().warm_idle, 1);
 
         // The latch holds between the release line (80) and the mark, and
         // a moved sample re-arms the walk — it takes the last idle one.
         registry.set_usage_for_test(90 * TEST_MB);
         registry.reserve_oneoff(TEST_CAP).unwrap();
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         let stats = registry.stats();
         assert!(stats.under_pressure);
         assert_eq!(stats.warm_idle, 0);
 
         registry.set_usage_for_test(80 * TEST_MB);
         registry.reserve_oneoff(TEST_CAP).unwrap();
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         assert!(!registry.stats().under_pressure);
+        assert!(!registry.load().under_pressure);
     }
 
     #[test]
@@ -2172,7 +2250,7 @@ mod tests {
         assert_eq!(stats.oneoff_running, 1);
         assert_eq!(stats.warm_busy, 1);
         drop(handle);
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         registry.release("p", p.id, false, TEST_MB, 0.0, 0.0, true);
 
         // Latch released (at/below 80% of the mark): normal pooling.
@@ -2191,8 +2269,10 @@ mod tests {
             panic!("under the latch the first isolate must be cold");
         };
         assert_eq!(registry.stats().oneoff_running, 1);
+        assert_eq!(registry.load().max_cap_bytes, TEST_CAP);
         drop(handle);
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
+        assert_eq!(registry.load().max_cap_bytes, 0);
         let stats = registry.stats();
         assert_eq!(stats.oneoff_running, 0);
         assert_eq!(stats.warm_busy, 0);
@@ -2225,7 +2305,7 @@ mod tests {
 
         // Drain everything (tainted, so nothing is pooled): counts return
         // to zero and the per-prefix row disappears.
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         registry.release("a", a1.id, true, 0, 0.0, 0.0, true);
         let a3 = att(acquire(&registry, "a", TEST_CAP));
         registry.release("a", a3.id, true, 0, 0.0, 0.0, true);
@@ -2236,6 +2316,66 @@ mod tests {
         assert_eq!(stats.warm_idle, 0);
         assert_eq!(stats.idle_memory_bytes, 0);
         assert!(stats.per_prefix.is_empty());
+    }
+
+    #[test]
+    fn the_load_agrees_with_the_stats_and_names_the_largest_live_cap() {
+        let registry = WarmRegistry::new(0, 0);
+        registry.inner.lock().unwrap().cores = 4;
+        registry.set_usage_for_test(77 * TEST_MB);
+        let empty = ChildLoad {
+            rss_bytes: 77 * TEST_MB,
+            idle_bytes: 0,
+            max_cap_bytes: 0,
+            instances: 0,
+            running: 0,
+            under_pressure: false,
+        };
+        assert_eq!(registry.load(), empty);
+
+        // "a" has a busy and an idle instance; of the four one-offs one is uncapped.
+        let a1 = att(acquire(&registry, "a", 64 * TEST_MB));
+        running(&registry, "a", a1.id, true);
+        let a2 = att(acquire(&registry, "a", 64 * TEST_MB));
+        registry.release("a", a2.id, false, 1_000, 0.0, 0.0, true);
+        registry.reserve_oneoff(32 * TEST_MB).unwrap();
+        registry.reserve_oneoff(256 * TEST_MB).unwrap();
+        registry.reserve_oneoff(256 * TEST_MB).unwrap();
+        registry.reserve_oneoff(0).unwrap();
+        let load = registry.load();
+        assert_eq!(
+            load,
+            ChildLoad {
+                rss_bytes: 77 * TEST_MB,
+                idle_bytes: 1_000,
+                max_cap_bytes: 256 * TEST_MB,
+                instances: 6,
+                running: 5,
+                under_pressure: false,
+            }
+        );
+        let stats = registry.stats();
+        assert_eq!(load.rss_bytes, stats.rss_bytes);
+        assert_eq!(load.idle_bytes, stats.idle_memory_bytes);
+        assert_eq!(load.running, stats.oneoff_running + stats.warm_runs);
+        assert_eq!(
+            load.instances,
+            stats.oneoff_running + stats.warm_busy + stats.warm_idle
+        );
+
+        // The cap falls only with the last isolate holding it.
+        registry.release_oneoff(256 * TEST_MB, false, 0.0, 0.0);
+        assert_eq!(registry.load().max_cap_bytes, 256 * TEST_MB);
+        registry.release_oneoff(256 * TEST_MB, true, 0.0, 0.0);
+        assert_eq!(registry.load().max_cap_bytes, 64 * TEST_MB);
+        registry.release_oneoff(32 * TEST_MB, false, 0.0, 0.0);
+        registry.release_oneoff(0, false, 0.0, 0.0);
+        // An idle instance still counts.
+        registry.release("a", a1.id, true, 0, 0.0, 0.0, true);
+        assert_eq!(registry.load().instances, 1);
+        assert_eq!(registry.load().max_cap_bytes, 64 * TEST_MB);
+        registry.dispose_prefix("a");
+        assert_eq!(registry.load(), empty);
     }
 
     #[test]
@@ -2254,7 +2394,7 @@ mod tests {
         assert_eq!(stats.idle_memory_bytes, 0);
         assert_eq!(stats.oneoff_running, 1);
         assert!(stats.per_prefix.is_empty());
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
 
         // Pressure gone: pooling resumes and the counts follow.
         registry.set_usage_for_test(10 * TEST_MB);
@@ -2355,6 +2495,32 @@ mod tests {
             outcome.result.unwrap_err().error,
             sandbox::RunError::Internal(_)
         ));
+    }
+
+    #[test]
+    fn an_instance_retired_while_idle_leaves_the_counts() {
+        let retired = |read: fn(&WarmRegistry)| {
+            let registry = WarmRegistry::new(0, 0);
+            let a = att(acquire(&registry, "a", TEST_CAP));
+            registry.release("a", a.id, false, 1_000, 0.0, 0.0, true);
+            assert_eq!(registry.load().idle_bytes, 1_000);
+            registry.inner.lock().unwrap().prefixes["a"].instances[0]
+                .handle
+                .load
+                .mark_retired();
+            read(&registry);
+        };
+        retired(|r| {
+            let load = r.load();
+            assert_eq!(
+                (load.idle_bytes, load.max_cap_bytes, load.instances),
+                (0, 0, 0)
+            );
+        });
+        retired(|r| {
+            let stats = r.stats();
+            assert_eq!((stats.warm_idle, stats.idle_memory_bytes), (0, 0));
+        });
     }
 
     #[test]
@@ -4061,7 +4227,7 @@ mod tests {
         drop(oneoff);
         assert_eq!(starting(&registry), 0);
         registry.release("p", reused.id, false, 0, 0.0, 0.0, true);
-        registry.release_oneoff(false, 0.0, 0.0);
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
     }
 
     #[test]

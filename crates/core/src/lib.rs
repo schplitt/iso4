@@ -39,7 +39,7 @@ pub use link::{
 pub use v8::{
     FatalCause, FatalHook, FatalInfo, FatalPhase, GraceReport, GraceStatus, ResetCause, TurnStamp,
 };
-pub use warm::RegistryStats;
+pub use warm::{ChildLoad, RegistryStats};
 
 /// Reached by [`trace!`]; not API.
 #[doc(hidden)]
