@@ -44,14 +44,14 @@ network policy; `fetch` is a host-configured bridge global like any other.
 ## Layout
 
 - `src/native.rs` embeds the snapshot `build.rs` makes; `src/lib.rs` holds
-  the public API: a fixed export list, every other module private (`log` and
-  `trace_enabled` stay reachable, hidden, for the two macros). The list is `Engine`,
+  the public API: a fixed export list, every other module private (`log`,
+  the stderr logger the server installs, stays reachable, hidden). The list is `Engine`,
   `EngineOptions`, `Preloaded`, `StartError`, `AdmissionLine`, `Capacity`, `Caller`,
   `RunHandle`, `Refusal`, `Admission`, `Ask`, `AskKind`; `HostLink`, `Addr`, `Inbound`, `Outbound`,
   `LinkError`, `Observer`, `NoopObserver`, `ConsoleStream`; `RunError`,
   `RuntimeErrorData`; `FatalInfo`, `FatalCause`, `FatalPhase`, `FatalHook`,
-  `ResetCause`, `GraceReport`, `GraceStatus`; `RegistryStats`; the `log!`
-  and `trace!` macros. Two side doors: `wire` (bytes the frame layer must
+  `ResetCause`, `GraceReport`, `GraceStatus`; `RegistryStats`.
+  Two side doors: `wire` (bytes the frame layer must
   agree on) and `testing` (feature `test-support`).
 - `src/types.rs` re-exports `iso4-types`, so the modules keep saying
   `crate::types`.

@@ -41,10 +41,6 @@ pub use v8::{
 };
 pub use warm::RegistryStats;
 
-/// Reached by [`trace!`]; not API.
-#[doc(hidden)]
-pub use engine::trace_enabled;
-
 // `testval` lives in `testing`; core's tests keep saying `crate::testval`.
 #[cfg(test)]
 use testing::testval;

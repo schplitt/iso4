@@ -97,6 +97,7 @@ impl InstanceHandle {
         let (tx, rx) = crossbeam_channel::bounded(1);
         job.release = Some(Box::new(move |outcome| {
             tx.send(outcome).ok();
+            None
         }));
         let msg = sandbox::RoutedEvent::new(0, sandbox::RunEvent::Job(Box::new(job)));
         if self.msgs.send(msg).is_err() {
@@ -1371,6 +1372,7 @@ mod tests {
         let (tx, rx) = crossbeam_channel::bounded(1);
         job.release = Some(Box::new(move |outcome| {
             tx.send(outcome).ok();
+            None
         }));
         a.sender()
             .send(sandbox::RoutedEvent::new(
@@ -2347,6 +2349,7 @@ mod tests {
         let mut job = bump_job();
         job.release = Some(Box::new(move |outcome| {
             tx.send(outcome).ok();
+            None
         }));
         drop(job);
         let outcome = rx.try_recv().expect("the drop answered");
@@ -2693,6 +2696,7 @@ mod tests {
             }),
             release: Some(Box::new(move |outcome| {
                 otx.send(outcome).ok();
+                None
             })),
             ctl_slot,
             place: None,
@@ -3981,6 +3985,7 @@ mod tests {
         let mut job = bump_job();
         job.release = Some(Box::new(move |outcome| {
             tx.send(outcome).ok();
+            None
         }));
         let msg = sandbox::RoutedEvent::new(0, sandbox::RunEvent::Job(Box::new(job)));
         let late = match sender.send(msg) {
@@ -4152,6 +4157,7 @@ mod tests {
         let mut job = bump_job();
         job.release = Some(Box::new(move |outcome| {
             tx.send(outcome).ok();
+            None
         }));
         first
             .sender()

@@ -109,6 +109,16 @@ impl fmt::Display for LinkError {
     }
 }
 
+impl LinkError {
+    /// The kind alone, for log lines: a frontend's detail may quote the message.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            LinkError::TooLarge(_) => "too large",
+            LinkError::Closed(_) => "connection closed",
+        }
+    }
+}
+
 /// Implemented by each frontend. Called from the isolate thread and from
 /// the frontend's own threads; must not block beyond the frontend's own
 /// outbox discipline.
@@ -118,6 +128,12 @@ pub trait HostLink: Send + Sync {
     /// A started run at `to` is over: called once, before its final message.
     /// A frontend drops its routing state for the run here.
     fn finished(&self, _to: Addr) {}
+
+    /// The frontend's number for this connection, named on log lines; 0
+    /// when it has none.
+    fn conn(&self) -> u64 {
+        0
+    }
 }
 
 /// Which console stream a line went to.

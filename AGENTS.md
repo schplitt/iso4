@@ -92,7 +92,7 @@ iso4/                              ← workspace root
           testsupport.rs           ← test-only run shorthands + the in-memory host end of a link
         warm.rs                    ← warm-instance registry
         link.rs                    ← HostLink/Observer traits, Outbound/Inbound messages (the engine's only way out)
-        log.rs                     ← `log!`: one stderr line per write, never panics
+        log.rs                     ← the stderr logger: `[iso4-v8]` + logfmt pairs, level from ISO4_LOG, one write per line, never panics
         snapshot.rs                ← build-time startup snapshot: create, boot, external refs
         clock_platform.cc          ← V8 platform whose wall clock is the isolate's frozen clock
         oom_handler.cc             ← binds V8's data-carrying OOM handler + the process-wide OOM callback
@@ -454,8 +454,11 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
   references when you touch a comment that has one. The gitignored
   `internal/` notes are the exception and may cite issues freely.
 - Do not use `eprintln!` in `crates/`: it panics when the write fails, and a
-  release build aborts on panic. Log with `iso4_core::log!` (`crate::log!`
-  inside core), which drops the line instead.
+  release build aborts on panic. Log with the `log` crate's macros at a
+  level (`log::warn!`, `log::debug!(run_id = id; "msg")`); core's logger
+  drops a line it cannot write and adds the `[iso4-v8] ` prefix itself.
+  Never log guest text (code, arguments, error messages, console output) in
+  a line: codes, counts and host-chosen ids only.
 - Do not write an `unsafe` block or `unsafe impl` without a `// SAFETY:`
   comment above it that states the invariant making it sound. If you cannot
   state one, the code needs a fix, not a comment.

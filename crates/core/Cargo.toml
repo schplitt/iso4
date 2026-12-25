@@ -31,6 +31,9 @@ iso4-types = { path = "../types" }
 # Embedded V8 via the official rusty_v8 crate
 v8 = "158.1"
 
+# Leveled stderr lines with key=value pairs (src/log.rs); kv and std pull in no crate.
+log = { version = "0.4.35", features = ["kv", "std"] }
+
 # Lock-free channels between the run threads and the watchdog
 crossbeam-channel = "0.5"
 
@@ -57,6 +60,7 @@ crossbeam-channel = "0.5"
 libc = "0.2"
 ada-url = "4"
 unicode-ident = "1"
+log = { version = "0.4.35", features = ["kv", "std"] }
 
 [dev-dependencies]
 iso4-types = { path = "../types", features = ["test-support"] }
