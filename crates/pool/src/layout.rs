@@ -91,9 +91,33 @@ impl Layout {
         Ok(dir)
     }
 
-    /// Takes the next incarnation (1 when none is recorded) and records it
-    /// durably before returning.
-    pub fn next_incarnation(&self) -> io::Result<Incarnation> {
+    /// The pool directory itself was deleted.
+    pub(crate) fn is_gone(&self) -> bool {
+        matches!(self.root.try_exists(), Ok(false))
+    }
+
+    /// The children that have a directory, oldest first.
+    pub(crate) fn children(&self) -> io::Result<Vec<ChildId>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            let Some((incarnation, n)) = name.to_str().and_then(|s| s.split_once('.')) else {
+                continue;
+            };
+            if let (Ok(incarnation), Ok(n)) = (incarnation.parse(), n.parse()) {
+                let id = ChildId { incarnation, n };
+                if name.to_str() == Some(&id.to_string()) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    /// The recorded incarnation (0 when none is), and the lock that keeps it
+    /// from changing.
+    pub(crate) fn lock(&self) -> io::Result<(File, u64)> {
         let lock = File::create(self.root.join("incarnation.lock"))?;
         lock.lock()?;
         let path = self.root.join("incarnation");
@@ -107,6 +131,14 @@ impl Layout {
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e),
         };
+        Ok((lock, last))
+    }
+
+    /// Takes the next incarnation (1 when none is recorded) and records it
+    /// durably before returning.
+    pub fn next_incarnation(&self) -> io::Result<Incarnation> {
+        let (_lock, last) = self.lock()?;
+        let path = self.root.join("incarnation");
         let number = last
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incarnation overflow"))?;
@@ -268,6 +300,26 @@ pub(crate) mod tests {
         fs::write(tmp.0.join("incarnation"), format!("{}\n", u64::MAX)).unwrap();
         let err = Layout::new(&tmp.0).next_incarnation().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn only_child_directories_are_listed_oldest_first() {
+        let tmp = TempDir::new("list");
+        for name in [
+            "10.1",
+            "2.11",
+            "2.2",
+            "02.3",
+            "2.x",
+            "2",
+            "1.1.1",
+            "incarnation",
+        ] {
+            fs::create_dir(tmp.0.join(name)).unwrap();
+        }
+        let ids = Layout::new(&tmp.0).children().unwrap();
+        let names: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        assert_eq!(names, ["2.2", "2.11", "10.1"]);
     }
 
     #[test]

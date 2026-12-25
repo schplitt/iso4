@@ -1165,6 +1165,48 @@ pub fn parse_list_prefixes_payload(payload: &[u8]) -> io::Result<u32> {
     Ok(request_id)
 }
 
+/// One prefix a child holds, from its `ListPrefixesResult`. The child's own
+/// text: escape it before showing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldPrefix {
+    pub id: String,
+    pub hash: [u8; 16],
+    pub broken: bool,
+    pub memory_mb: u32,
+    pub hard_memory_mb: u32,
+}
+
+/// Parse a `ListPrefixesResult` payload (the supervisor's side). A refusal is
+/// an error; its details are on the child's stderr.
+pub fn parse_list_prefixes_result_payload(payload: &[u8]) -> io::Result<(u32, Vec<HeldPrefix>)> {
+    let mut r = PayloadReader::new(payload);
+    let request_id = r.read_u32()?;
+    let (ok, error) = (r.read_bool()?, r.read_bool()?);
+    if !ok || error {
+        return Err(io::Error::other("the child refused ListPrefixes"));
+    }
+    // At least 29 bytes per row: bound the count before `read_list` reserves for it.
+    let count = payload.get(6..10).and_then(|b| b.try_into().ok());
+    if count.is_some_and(|b| u32::from_be_bytes(b) as usize > r.remaining() / 29) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "prefix count exceeds the payload",
+        ));
+    }
+    let (count, mut prefixes) = r.read_list("prefix")?;
+    for _ in 0..count {
+        prefixes.push(HeldPrefix {
+            id: r.read_string()?,
+            hash: r.read_hash()?,
+            broken: r.read_bool()?,
+            memory_mb: r.read_u32()?,
+            hard_memory_mb: r.read_u32()?,
+        });
+    }
+    r.assert_done()?;
+    Ok((request_id, prefixes))
+}
+
 /// Parse the payload bytes of a `Drain` frame: `u32 requestId` only.
 pub fn parse_drain_payload(payload: &[u8]) -> io::Result<u32> {
     let mut r = PayloadReader::new(payload);
@@ -2162,6 +2204,26 @@ mod tests {
             parse_rust_to_ts_message_type(0x0D).unwrap(),
             RustToTsMessageType::ListPrefixesResult
         );
+    }
+
+    #[test]
+    fn parse_list_prefixes_result_payload_rejects_a_refusal_and_bad_lengths() {
+        // Request 3, one prefix `p`.
+        let mut payload = vec![0, 0, 0, 3, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'p'];
+        payload.extend([7; 16]);
+        payload.extend([1, 0, 0, 0, 64, 0, 0, 0, 87]);
+        let (request_id, prefixes) = parse_list_prefixes_result_payload(&payload).unwrap();
+        assert_eq!((request_id, prefixes.len()), (3, 1));
+        assert!(prefixes[0].broken);
+        for end in 0..payload.len() {
+            assert!(parse_list_prefixes_result_payload(&payload[..end]).is_err());
+        }
+        payload.push(0);
+        assert!(parse_list_prefixes_result_payload(&payload).is_err());
+        payload.pop();
+        payload[9] = 2;
+        assert!(parse_list_prefixes_result_payload(&payload).is_err());
+        assert!(parse_list_prefixes_result_payload(&[0, 0, 0, 3, 0, 1]).is_err());
     }
 
     #[test]

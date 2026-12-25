@@ -3361,8 +3361,8 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 
 `iso4-pool` is a library without V8 for a future supervisor of several
 `iso4-v8` children; no supervisor process ships yet. What it holds today
-are the pool directory helpers, the slot that keeps one child running and
-the memory decider. Each child pushes
+are the pool directory helpers, the slot that keeps one child running
+(across a restart of the supervisor) and the memory decider. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, and the
@@ -3392,13 +3392,41 @@ child from a busy one; the text is for people only. The push has its own thread 
   every end the next child starts, under a new id, after 250 ms, doubling
   to 30 s; it never gives up, and a child that was ready for 10 minutes
   starts the wait over. Dropping the slot kills its child and returns once
-  it is reaped. A supervisor that is itself killed leaves the child running.
+  it is reaped.
+- **A restart adopts the live child.** A supervisor that is itself killed
+  leaves its child running, and nothing ends that child until the next
+  supervisor starts on the same directory. A slot first connects to the
+  children it finds there, newest first, and adopts the first one that
+  completes the handshake under its own version and answers `ListPrefixes`;
+  it reports the prefixes with the adoption. Then it kills the others as
+  surplus. This rule holds only while the pool has one slot. If it can
+  adopt none, it kills them (another version, no answer in 10 s) and
+  starts a new child. None of these ends counts toward the wait. The
+  directory of a child whose socket refuses for 1 s is removed, and so is one
+  still without a socket 10 s after its start, going by its crash file (it
+  stays if it holds an unexpected file). A child too stuck to accept a
+  connection has no known pid, so it is logged and left running.
+- **An adopted child is known by its pid and start time.** The pid comes from
+  the socket (`SO_PEERCRED`, on macOS `LOCAL_PEERPID`), the start time from
+  the process record, and both are compared again just before every kill. A
+  process that cannot be confirmed this way (another pid namespace, say) is
+  neither adopted nor killed: it is logged and its directory stays. The exit
+  status of an adopted child is unknown.
+- **One supervisor owns the directory: the one with the highest incarnation.**
+  A slot checks the recorded number, under its lock, before it starts a
+  child and before it kills one and removes its directory. If the number is
+  higher than its own it does neither: it reports that it was taken over and
+  ends. If the number is lower or unreadable it does neither as well, and
+  logs it. So an old supervisor that wakes up late cannot harm the adopted
+  child. A slot does not reconnect: while it is the newest, a lost
+  connection ends the child.
 - **An end is reported once the process is reaped and its directory
   removed:** the cause, the wait before the next start, whether a run is to
   blame (no for a child that never was ready or was stopped, otherwise
   unknown), and the first 1,024 bytes of its `crash` file, or that it is
   empty or missing. Those bytes are untrusted: code that escaped the sandbox
-  can write to the file. Nothing is decided from them. A directory that
+  can write to the file. Nothing is decided from them. A process that could
+  not be ended is only logged, and its directory stays. A directory that
   cannot be removed is logged and left.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
   bytes it could evict, its largest per-isolate cap) and one reading of the
