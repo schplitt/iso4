@@ -1466,6 +1466,8 @@ pub struct StatsPush {
     pub instances: u32,
     /// Its runs in flight.
     pub running: u32,
+    /// How long none has been in flight; 0 while one is.
+    pub idle_ms: u32,
     /// Its loop threads in a turn now.
     pub turns: Vec<TurnAge>,
     /// Free text for people, at most [`STATUS_MAX_BYTES`]; decide nothing from it.
@@ -1476,7 +1478,7 @@ pub struct StatsPush {
 pub const STATUS_MAX_BYTES: usize = 256;
 
 /// The bytes of a `StatsPush` before its turns.
-const STATS_PUSH_FIXED: usize = 3 * 8 + 2 * 4;
+const STATS_PUSH_FIXED: usize = 3 * 8 + 3 * 4;
 
 /// Encode a `StatsPush` payload.
 ///
@@ -1487,6 +1489,7 @@ const STATS_PUSH_FIXED: usize = 3 * 8 + 2 * 4;
 /// u64   maxCapBytes
 /// u32   instances
 /// u32   running
+/// u32   idleMs
 /// u32   turnCount, then per turn: u32 ageMs, u32 wallCapMs
 /// String status
 /// ```
@@ -1499,6 +1502,7 @@ pub fn encode_stats_push_payload(push: &StatsPush) -> Vec<u8> {
     out.extend_from_slice(&push.max_cap_bytes.to_be_bytes());
     out.extend_from_slice(&push.instances.to_be_bytes());
     out.extend_from_slice(&push.running.to_be_bytes());
+    out.extend_from_slice(&push.idle_ms.to_be_bytes());
     out.extend_from_slice(&(push.turns.len() as u32).to_be_bytes());
     for turn in &push.turns {
         out.extend_from_slice(&turn.age_ms.to_be_bytes());
@@ -1526,6 +1530,7 @@ pub fn parse_stats_push_payload(payload: &[u8]) -> io::Result<StatsPush> {
     let max_cap_bytes = r.read_u64()?;
     let instances = r.read_u32()?;
     let running = r.read_u32()?;
+    let idle_ms = r.read_u32()?;
     let (count, mut turns) = r.read_list("turn")?;
     for _ in 0..count {
         let age_ms = r.read_u32()?;
@@ -1551,6 +1556,7 @@ pub fn parse_stats_push_payload(payload: &[u8]) -> io::Result<StatsPush> {
         max_cap_bytes,
         instances,
         running,
+        idle_ms,
         turns,
         status,
     })
@@ -3298,6 +3304,7 @@ mod tests {
             max_cap_bytes: 128 * 1024 * 1024,
             instances: 7,
             running: u32::MAX,
+            idle_ms: 90_000,
             turns: vec![
                 TurnAge {
                     age_ms: 12,
@@ -3314,6 +3321,7 @@ mod tests {
         assert_eq!(parse_stats_push_payload(&payload).unwrap(), push);
         assert_eq!(payload[8..16], (1u64 << 33).to_be_bytes());
         assert_eq!(payload[24..28], 7u32.to_be_bytes());
+        assert_eq!(payload[32..36], 90_000u32.to_be_bytes());
         let idle = StatsPush::default();
         assert_eq!(
             parse_stats_push_payload(&encode_stats_push_payload(&idle)).unwrap(),

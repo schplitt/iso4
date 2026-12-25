@@ -1554,7 +1554,7 @@ TS → Rust byte: `0x13`.
 | `0x06` | `StatsResult`      | The registry snapshot answering a `Stats` request      |
 | `0x0C` | `DisposePrefixResult` | A `DisposePrefix` is done: the prefix is dropped    |
 | `0x0D` | `ListPrefixesResult` | The held prefixes (id, hash, state, cap), or a refusal |
-| `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, and the loop threads in a turn with their ages |
+| `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, the idle time, and the loop threads in a turn with their ages |
 | `0x0F` | `DrainResult`      | Answer to `Drain`: drained, busy, or refused                           |
 | `0x10` | `Started`          | A run's code is about to run (§5.2)                    |
 | `0x11` | `Piece`            | One piece of a large run message (§6.4)                |
@@ -3368,8 +3368,10 @@ are the pool directory helpers, the slot that keeps one child running
 decider, which nothing calls yet. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
-largest memory cap of the isolates it holds, their count, its run count, and the
-age and wall cap of every turn running now, and a short status text. The
+largest memory cap of the isolates it holds, their count, its run count, how
+long no run has been in flight (background work after a result is not idle, a
+refused run does not count), the age and wall cap of every turn running now,
+and a short status text. The
 first three are the decider's input; the turns let a supervisor tell a stuck
 child from a busy one; the text is for people only. The push has its own thread and waits on no turn.
 
