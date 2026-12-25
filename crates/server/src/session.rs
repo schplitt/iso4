@@ -541,6 +541,10 @@ fn push_stats(engine: &Engine, conns: &Connections, outbox: &Outbox) -> std::io:
         max_cap_bytes: load.max_cap_bytes,
         instances: count(load.instances),
         running: count(load.running + arriving),
+        idle_ms: match arriving {
+            0 => u32::try_from(load.idle_for.as_millis()).unwrap_or(u32::MAX),
+            _ => 0,
+        },
         turns,
         status: conns.status(load.under_pressure).to_string(),
     });
@@ -3606,11 +3610,15 @@ mod tests {
         let tick = Duration::from_millis(100);
         let start = Instant::now();
         let mut host = pushing_supervisor(engine, tick);
+        let mut idle_floor = 0;
         for _ in 0..4 {
             let push = next_push(&mut host);
+            assert!(push.idle_ms >= idle_floor, "{push:?}");
+            idle_floor = push.idle_ms + 100;
             assert!(push.rss_bytes > 1024 * 1024, "{push:?}");
             let idle = ipc::StatsPush {
                 rss_bytes: push.rss_bytes,
+                idle_ms: push.idle_ms,
                 status: "ok".to_string(),
                 ..Default::default()
             };
@@ -3673,6 +3681,43 @@ mod tests {
             push.max_cap_bytes,
             u64::from(heap.hard_memory_mb) * 1024 * 1024
         );
+    }
+
+    /// Reads up to `until`, then the first push built after it was queued.
+    fn push_after(host: &mut UnixStream, until: ipc::RustToTsMessageType) -> ipc::StatsPush {
+        while ipc::read_rust_to_ts_frame(host)
+            .expect("a frame")
+            .message_type
+            != until
+        {}
+        // The next one may have been built before.
+        next_push(host);
+        next_push(host)
+    }
+
+    #[test]
+    fn background_work_after_the_result_keeps_the_pushed_idle_time_at_zero() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let mut host = pushing_supervisor(engine, Duration::from_millis(20));
+        // Background work that only the Terminate below ends.
+        let code = "export const f = () => { waitUntil(new Promise((r) => setTimeout(r, 25000))); return 1 }";
+        let pre = precompile_payload(1, "p", code);
+        let hash = hash_of(&pre);
+        send(&mut host, ipc::TsToRustMessageType::Precompile, &pre);
+        let run = prefix_run_payload(1, "p", hash);
+        send(&mut host, ipc::TsToRustMessageType::PrefixRun, &run);
+        let push = push_after(&mut host, ipc::RustToTsMessageType::Result);
+        assert_eq!((push.running, push.idle_ms), (1, 0));
+        let push = next_push(&mut host);
+        assert_eq!((push.running, push.idle_ms), (1, 0));
+
+        let before_end = Instant::now();
+        terminate_hard(&mut host, 1);
+        let push = push_after(&mut host, ipc::RustToTsMessageType::RunComplete);
+        assert_eq!(push.running, 0);
+        let bound = before_end.elapsed().as_millis();
+        assert!(u128::from(push.idle_ms) <= bound, "{push:?} after {bound}");
+        assert!(next_push(&mut host).idle_ms >= push.idle_ms + 20);
     }
 
     #[test]
@@ -3895,6 +3940,23 @@ mod tests {
         }
         // No Result for either: the next frame is the answer.
         assert_eq!(drain(&mut host, 2), ipc::DrainStatus::Drained);
+    }
+
+    #[test]
+    fn a_half_run_keeps_the_pushed_idle_time_at_zero() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let mut host = pushing_supervisor(engine, Duration::from_millis(20));
+        next_push(&mut host);
+        host.write_all(&pieces_of(Run, &large_run(1, MIB))[0])
+            .unwrap();
+        assert_eq!(drain(&mut host, 1), ipc::DrainStatus::Busy);
+        // The next push may have been built before.
+        next_push(&mut host);
+        let push = next_push(&mut host);
+        assert_eq!((push.running, push.idle_ms), (1, 0));
+        host.write_all(&empty_piece(1)).unwrap();
+        while next_push(&mut host).running > 0 {}
+        assert!(next_push(&mut host).idle_ms > 0);
     }
 
     #[test]

@@ -257,6 +257,9 @@ pub struct ChildLoad {
     pub instances: usize,
     /// Runs in flight: one-offs and calls on warm instances.
     pub running: usize,
+    /// Time since the last of them ended, or since the registry's creation;
+    /// zero while one is in flight.
+    pub idle_for: Duration,
     /// As `RegistryStats::under_pressure`.
     pub under_pressure: bool,
 }
@@ -471,6 +474,9 @@ struct RegistryInner {
     total: usize,
     /// Running one-off isolates — stats only; they also count in `total`.
     oneoff_running: usize,
+    /// When a run last left the counts, one-off or warm; the registry's
+    /// creation before the first.
+    last_run_end: Instant,
     /// The hard caps of the running one-off isolates, each with its count.
     oneoff_caps: BTreeMap<u64, usize>,
     /// Idle (in_flight == 0, non-dead) instances across all prefixes —
@@ -499,8 +505,13 @@ struct RegistryInner {
 impl RegistryInner {
     /// Fold one completed run into the slot allowance, recomputing after
     /// completions 1, 2, 4, 8, 16, then every [`RECOMPUTE_EVERY`].
-    fn note_slot_sample(&mut self, prefix_id: Option<&str>, wall_ms: f64, cpu_ms: f64) {
-        let now = Instant::now();
+    fn note_slot_sample(
+        &mut self,
+        prefix_id: Option<&str>,
+        wall_ms: f64,
+        cpu_ms: f64,
+        now: Instant,
+    ) {
         match prefix_id {
             Some(id) => {
                 if let Some(entry) = self.prefixes.get_mut(id) {
@@ -601,6 +612,7 @@ impl WarmRegistry {
                 prefixes: HashMap::new(),
                 total: 0,
                 oneoff_running: 0,
+                last_run_end: Instant::now(),
                 oneoff_caps: BTreeMap::new(),
                 idle_total: 0,
                 next_instance_id: 1,
@@ -965,6 +977,8 @@ impl WarmRegistry {
     ) {
         let usage = self.sample_usage();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        inner.last_run_end = now;
         inner.total = inner.total.saturating_sub(1);
         inner.oneoff_running = inner.oneoff_running.saturating_sub(1);
         if let Some(n) = inner.oneoff_caps.get_mut(&run_cap_bytes) {
@@ -974,7 +988,7 @@ impl WarmRegistry {
             }
         }
         if !tainted {
-            inner.note_slot_sample(None, wall_time_ms, cpu_time_ms);
+            inner.note_slot_sample(None, wall_time_ms, cpu_time_ms, now);
         }
         inner.pressure_pass(usage, self.warm_budget_bytes);
     }
@@ -1025,12 +1039,14 @@ impl WarmRegistry {
         let usage = self.sample_usage();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
+        let now = Instant::now();
+        inner.last_run_end = now;
         // A disposed prefix's last runs must not feed a reused id's demand.
         let counts = started && !outcome_tainted && prefix_alive;
         if counts {
-            inner.note_slot_sample(Some(prefix_id), wall_time_ms, cpu_time_ms);
+            inner.note_slot_sample(Some(prefix_id), wall_time_ms, cpu_time_ms, now);
         } else if started && !outcome_tainted {
-            inner.count_release(Instant::now());
+            inner.count_release(now);
         }
         if let Some(entry) = inner.prefixes.get_mut(prefix_id) {
             if let Some(memory_bytes) = memory.filter(|m| counts && *m > 0) {
@@ -1065,7 +1081,7 @@ impl WarmRegistry {
                         inner.total = inner.total.saturating_sub(1);
                     }
                 } else if inst.in_flight == 0 {
-                    inst.handle.last_used = Instant::now();
+                    inst.handle.last_used = now;
                     if let Some(memory_bytes) = memory {
                         inst.handle.memory_bytes = memory_bytes;
                     }
@@ -1128,6 +1144,7 @@ impl WarmRegistry {
             max_cap_bytes: inner.oneoff_caps.keys().next_back().copied().unwrap_or(0),
             instances: inner.total,
             running: inner.oneoff_running,
+            idle_for: Duration::ZERO,
             under_pressure: inner.shedding,
         };
         for inst in inner.prefixes.values().flat_map(|e| &e.instances) {
@@ -1136,6 +1153,9 @@ impl WarmRegistry {
             if inst.in_flight == 0 && !inst.dead {
                 load.idle_bytes += inst.handle.idle_memory_bytes();
             }
+        }
+        if load.running == 0 {
+            load.idle_for = inner.last_run_end.elapsed();
         }
         load
     }
@@ -1492,7 +1512,7 @@ mod tests {
         let mut inner = registry.inner.lock().unwrap();
         let mut recomputed = Vec::new();
         for n in 1..=96 {
-            inner.note_slot_sample(None, 100.0, 1.0);
+            inner.note_slot_sample(None, 100.0, 1.0, Instant::now());
             if inner.releases_since_recompute == 0 {
                 recomputed.push(n);
             }
@@ -2336,9 +2356,15 @@ mod tests {
             max_cap_bytes: 0,
             instances: 0,
             running: 0,
+            idle_for: Duration::ZERO,
             under_pressure: false,
         };
-        assert_eq!(registry.load(), empty);
+        // The idle time moves on its own; its tests are below.
+        let without_idle_time = || ChildLoad {
+            idle_for: Duration::ZERO,
+            ..registry.load()
+        };
+        assert_eq!(without_idle_time(), empty);
 
         // "a" has a busy and an idle instance; of the four one-offs one is uncapped.
         let a1 = att(acquire(&registry, "a", 64 * TEST_MB));
@@ -2358,6 +2384,7 @@ mod tests {
                 max_cap_bytes: 256 * TEST_MB,
                 instances: 6,
                 running: 5,
+                idle_for: Duration::ZERO,
                 under_pressure: false,
             }
         );
@@ -2382,7 +2409,143 @@ mod tests {
         assert_eq!(registry.load().instances, 1);
         assert_eq!(registry.load().max_cap_bytes, 64 * TEST_MB);
         registry.dispose_prefix("a");
-        assert_eq!(registry.load(), empty);
+        assert_eq!(without_idle_time(), empty);
+    }
+
+    // ── The idle time ──────────────────────────────────────────────────────
+
+    /// Lets the clock move, so a bound measured before and after differs.
+    fn tick() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    #[test]
+    fn the_idle_time_grows_from_the_registrys_creation_and_is_zero_during_runs() {
+        let registry = WarmRegistry::new(0, 0);
+        let created = Instant::now();
+        tick();
+        let floor = created.elapsed();
+        let first = registry.load().idle_for;
+        assert!(first >= floor, "{first:?} < {floor:?}");
+        tick();
+        assert!(registry.load().idle_for > first);
+
+        registry.reserve_oneoff(TEST_CAP).unwrap();
+        tick();
+        assert_eq!(registry.load().idle_for, Duration::ZERO);
+        // The one-off ends while two calls share a warm instance.
+        let a = att(acquire(&registry, "p", TEST_CAP));
+        let b = att(acquire(&registry, "p", TEST_CAP));
+        registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
+        tick();
+        assert_eq!(registry.load().idle_for, Duration::ZERO);
+        registry.release("p", a.id, false, 0, 0.0, 0.0, true);
+        tick();
+        assert_eq!(registry.load().idle_for, Duration::ZERO);
+        registry.release("p", b.id, false, 0, 0.0, 0.0, true);
+        tick();
+        assert!(registry.load().idle_for > Duration::ZERO);
+    }
+
+    #[test]
+    fn every_way_a_run_ends_restarts_the_idle_time() {
+        let registry = WarmRegistry::new(0, 0);
+        // Taken after the admission, so a restart there is too early to pass.
+        let before_release = || {
+            tick();
+            Instant::now()
+        };
+        // Nobody reads the load before `run` returns, except in the last case;
+        // the idle time still starts over.
+        let restarts = |what: &str, run: &dyn Fn() -> Instant| {
+            let before = run();
+            let idle = registry.load().idle_for;
+            assert!(idle <= before.elapsed(), "{what}: {idle:?}");
+        };
+        let warm = |tainted: bool, sample, alive: bool| {
+            let a = att(acquire(&registry, "p", TEST_CAP));
+            let before = before_release();
+            registry.release_with("p", a.id, tainted, sample, alive);
+            before
+        };
+        let sample = Some((Some(1_000), 1.0, 1.0));
+        restarts("a one-off", &|| {
+            registry.reserve_oneoff(TEST_CAP).unwrap();
+            let before = before_release();
+            registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
+            before
+        });
+        restarts("a failed one-off", &|| {
+            registry.reserve_oneoff(TEST_CAP).unwrap();
+            let before = before_release();
+            registry.release_oneoff(TEST_CAP, true, 0.0, 0.0);
+            before
+        });
+        restarts("a warm call", &|| warm(false, sample, true));
+        restarts("a call aborted before its start", &|| {
+            warm(false, None, true)
+        });
+        restarts("a tainted call", &|| warm(true, sample, true));
+        restarts("a call of a disposed prefix", &|| {
+            let a = att(acquire(&registry, "p", TEST_CAP));
+            registry.dispose_prefix("p");
+            let before = before_release();
+            assert_eq!(registry.load().idle_for, Duration::ZERO);
+            registry.release_with("p", a.id, false, sample, false);
+            before
+        });
+        assert_eq!(registry.load().instances, 0);
+    }
+
+    #[test]
+    fn refused_runs_and_dropped_idle_instances_do_not_restart_the_idle_time() {
+        let registry = WarmRegistry::new(0, 900 * TEST_MB);
+        registry.set_usage_for_test(10 * TEST_MB);
+        let a = att(acquire(&registry, "p", TEST_CAP));
+        registry.release("p", a.id, false, 0, 0.0, 0.0, true);
+        let ended = Instant::now();
+        let (registry, asks) = checked(registry);
+        let goes_on = |what: &str| {
+            tick();
+            let floor = ended.elapsed();
+            let idle = registry.load().idle_for;
+            assert!(idle >= floor, "{what}: {idle:?} < {floor:?}");
+        };
+
+        *asks.refuse.lock().unwrap() = vec![AskKind::OneOff, AskKind::Spawn, AskKind::Reuse];
+        assert!(registry.reserve_oneoff(TEST_CAP).is_err());
+        goes_on("a one-off the frontend refuses");
+        assert!(matches!(
+            acquire(&registry, "q", TEST_CAP),
+            Acquired::Denied(_)
+        ));
+        goes_on("a call the frontend refuses");
+        assert!(matches!(
+            acquire(&registry, "p", TEST_CAP),
+            Acquired::Denied(_)
+        ));
+        goes_on("a call on an idle instance the frontend refuses");
+        asks.refuse.lock().unwrap().clear();
+
+        for prefix in ["p", "q"] {
+            let no_place = registry.acquire(prefix, 0, caps(TEST_CAP), true, &|| None, &|| false);
+            assert!(matches!(no_place, Acquired::RefusedCpu));
+            goes_on("a call without a place on the core loops");
+        }
+
+        registry.set_usage_for_test(890 * TEST_MB);
+        assert!(registry.reserve_oneoff(TEST_CAP).is_err());
+        goes_on("a one-off over the admission line");
+        assert!(matches!(
+            acquire(&registry, "q", TEST_CAP),
+            Acquired::Refused(_)
+        ));
+        goes_on("a call over the admission line");
+
+        assert_eq!(registry.load().instances, 1);
+        registry.dispose_prefix("p");
+        assert_eq!(registry.load().instances, 0);
+        goes_on("a disposed idle instance");
     }
 
     #[test]
