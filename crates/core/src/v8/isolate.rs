@@ -196,7 +196,7 @@ impl Limits {
 }
 
 /// Termination reason set by the first enforcer to fire — a limit guard, or
-/// a hard abort's mid-turn kill ([`crate::v8::GuardCtl::abort_executing`]).
+/// a hard abort's mid-turn kill ([`crate::v8::guard::GuardCtl::abort_executing`]).
 ///
 /// Stored in a [`ReasonCell`] - first write wins, subsequent writes are
 /// no-ops. Absence of a fired guard is represented naturally by
@@ -1130,13 +1130,15 @@ pub struct PrefixSpec<'a> {
 /// cold-start half of a warm instance; its `WarmBody` turns are the
 /// per-call half. A guard fired during warm-up reports `ERR_WARMUP_LIMIT` (the
 /// caller's limits are not armed, so neither timeout code would be honest);
-/// blowing the heap cap keeps `ERR_MEMORY_LIMIT`.
-pub fn create_instance_core(
+/// blowing the heap cap keeps `ERR_MEMORY_LIMIT`. `announce` is called
+/// before any prefix code runs, maybe twice; its failure ends the cold start.
+pub(super) fn create_instance_core_announced(
     prefix: PrefixSpec<'_>,
     imports: &[ImportBinding],
     hard_memory_mb: u32,
     oom: OomRunLabel,
     brand_key: Option<String>,
+    announce: &mut dyn FnMut() -> Result<(), RunError>,
 ) -> Result<InstanceCore, FailureOutput> {
     init_platform();
     let start = std::time::Instant::now();
@@ -1175,7 +1177,7 @@ pub fn create_instance_core(
         warmup_budget.enter();
         let prefix_module = {
             v8::tc_scope!(let tc, scope);
-            evaluate_prefix_module(tc, prefix, imports)?
+            evaluate_prefix_module(tc, prefix, imports, announce)?
         };
         warmup_budget.leave();
         Ok((v8::Global::new(scope, context), prefix_module))
@@ -1222,6 +1224,19 @@ pub fn create_instance_core(
             start,
         )),
     }
+}
+
+/// [`create_instance_core_announced`] with no host to tell.
+#[cfg(test)]
+pub fn create_instance_core(
+    prefix: PrefixSpec<'_>,
+    imports: &[ImportBinding],
+    hard_memory_mb: u32,
+    oom: OomRunLabel,
+    brand_key: Option<String>,
+) -> Result<InstanceCore, FailureOutput> {
+    let announce = &mut || Ok(());
+    create_instance_core_announced(prefix, imports, hard_memory_mb, oom, brand_key, announce)
 }
 
 /// Seconds an instance must be idle before it settles its heap once (one GC,

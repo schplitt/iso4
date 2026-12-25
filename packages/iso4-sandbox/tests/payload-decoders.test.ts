@@ -569,6 +569,13 @@ describe('decodeRunCompletionPayload — failure', () => {
   })
 })
 
+test('a failure carries the started it is given, and true when nothing is known', () => {
+  const payload = encodeCompletionPayload(0, { ok: false, code: 'ERR_INTERNAL', name: 'Error', message: 'm' })
+  expect(decodeRunCompletionPayload(payload, 'call', undefined, false).result).toMatchObject({ started: false })
+  expect(decodeRunCompletionPayload(payload, 'call', undefined, true).result).toMatchObject({ started: true })
+  expect(decodeRunCompletionPayload(payload).result).toMatchObject({ started: true })
+})
+
 // ── decodeRunCompletionPayload — malformed input ───────────────────────────
 
 describe('decodeRunCompletionPayload — errors', () => {

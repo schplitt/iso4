@@ -1,6 +1,7 @@
 //! One connection's outbound frame queue and its writer thread.
 
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +29,16 @@ const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// accumulates attempts up to [`OUTBOX_STALL_TIMEOUT`].
 const OUTBOX_WRITE_ATTEMPT: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// How long a `Started` waits for another thread's inline write, which takes
+/// microseconds on a healthy socket, before it queues.
+#[cfg(not(test))]
+const INLINE_WAIT: std::time::Duration = std::time::Duration::from_micros(100);
+#[cfg(test)]
+const INLINE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Called by the writer thread once a `Started` it took over is in the socket.
+pub(crate) type OnOut = Box<dyn FnOnce() + Send>;
+
 /// One queued outbound unit.
 enum OutFrame {
     /// A whole frame: envelope fields plus the payload pieces, exactly as
@@ -42,6 +53,13 @@ enum OutFrame {
     /// front, and must reach the socket before anything else — framing
     /// integrity depends on it.
     Remainder(Vec<u8>),
+    /// A run's `Started`, of which `sent` bytes are out already. While none
+    /// is, [`Outbox::withdraw_started`] can take it back.
+    Started {
+        run_id: u32,
+        sent: usize,
+        on_out: OnOut,
+    },
 }
 
 impl OutFrame {
@@ -49,6 +67,7 @@ impl OutFrame {
         match self {
             OutFrame::Frame { head, tail, .. } => head.len() + tail.len(),
             OutFrame::Remainder(bytes) => bytes.len(),
+            OutFrame::Started { .. } => 4,
         }
     }
 }
@@ -73,10 +92,24 @@ struct OutboxState {
     /// framing integrity; queue order still decides frame order (inline is
     /// only taken when the queue is empty, so nothing is bypassed).
     writing: bool,
+    /// The socket token is held on the inline fast path.
+    inline: bool,
     /// Frames taken for writing so far, and those fully written. Frames go
     /// out in the order they were taken.
     accepted: u64,
     written: u64,
+    /// The run whose `Started` the writer thread is writing; `None` once
+    /// withdrawn.
+    writing_started: Option<u32>,
+}
+
+/// A whole `Started` frame.
+fn started_bytes(run_id: u32) -> [u8; 9] {
+    let mut bytes = [0u8; 9];
+    bytes[..4].copy_from_slice(&5u32.to_be_bytes());
+    bytes[4] = RustToTsMessageType::Started as u8;
+    bytes[5..].copy_from_slice(&run_id.to_be_bytes());
+    bytes
 }
 
 struct OutboxShared {
@@ -87,6 +120,8 @@ struct OutboxShared {
     /// silently break them; use `notify_all` everywhere if one is ever
     /// added.
     not_empty: std::sync::Condvar,
+    /// An inline write ended.
+    inline_done: std::sync::Condvar,
     /// For unblocking both socket halves when the outbox dies: the writer
     /// may be parked in `write_all` and the session demux in its read.
     stream: UnixStream,
@@ -173,11 +208,14 @@ impl Outbox {
                 dead: None,
                 producers: 1,
                 writing: false,
+                inline: false,
                 accepted: 0,
                 written: 0,
+                writing_started: None,
             }),
             not_full: std::sync::Condvar::new(),
             not_empty: std::sync::Condvar::new(),
+            inline_done: std::sync::Condvar::new(),
             stream: stream.try_clone()?,
         });
         let writer_inner = Arc::clone(&inner);
@@ -205,6 +243,94 @@ impl Outbox {
     fn written(&self, accepted: u64) -> bool {
         let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         state.dead.is_some() || state.written >= accepted
+    }
+
+    /// Write `run_id`'s `Started`: `true` when it is in the socket already.
+    /// Else it stands in the queue, whatever the queue's size, and the writer
+    /// calls `on_out` once it is out; never when the connection dies first.
+    pub(crate) fn send_started(
+        &self,
+        run_id: u32,
+        on_out: impl FnOnce() -> OnOut,
+    ) -> io::Result<bool> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.inline {
+            state = self
+                .inner
+                .inline_done
+                .wait_timeout_while(state, INLINE_WAIT, |s| s.inline && s.queue.is_empty())
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        if let Some(reason) = &state.dead {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+        }
+        state.accepted += 1;
+        if !state.queue.is_empty() || state.writing {
+            let on_out = on_out();
+            let frame = OutFrame::Started {
+                run_id,
+                sent: 0,
+                on_out,
+            };
+            state.bytes += frame.len();
+            state.queue.push_back(frame);
+            self.inner.not_empty.notify_one();
+            return Ok(false);
+        }
+        state.writing = true;
+        state.inline = true;
+        drop(state);
+        let bytes = started_bytes(run_id);
+        let mut progress = FrameProgress::new(&bytes, &[], &[]);
+        // Never waits for the host: the caller is a core thread.
+        let outcome = progress.write_some(&mut NoWait(&self.inner.stream), None);
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.writing = false;
+        state.inline = false;
+        self.inner.inline_done.notify_all();
+        match outcome {
+            Ok(true) => {
+                state.written += 1;
+                if !state.queue.is_empty() {
+                    self.inner.not_empty.notify_one();
+                }
+                Ok(true)
+            }
+            Ok(false) => {
+                let frame = OutFrame::Started {
+                    run_id,
+                    sent: progress.written,
+                    on_out: on_out(),
+                };
+                state.bytes += frame.len();
+                state.queue.push_front(frame);
+                self.inner.not_empty.notify_one();
+                Ok(false)
+            }
+            Err(e) => {
+                let reason = format!("socket write failed: {e}");
+                self.inner.kill(&mut state, reason.clone());
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, reason))
+            }
+        }
+    }
+
+    /// Take back `run_id`'s `Started` unless part of it is out: the run ends
+    /// without running code. A write attempt under way may still put it out.
+    pub(crate) fn withdraw_started(&self, run_id: u32) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.writing_started == Some(run_id) {
+            state.writing_started = None;
+        }
+        let state = &mut *state;
+        for frame in &mut state.queue {
+            if matches!(frame, OutFrame::Started { run_id: id, sent: 0, .. } if *id == run_id) {
+                state.bytes -= frame.len();
+                // Keeps its place in the count of written frames.
+                *frame = OutFrame::Remainder(Vec::new());
+            }
+        }
     }
 
     /// Enqueue one frame. Fails synchronously with `InvalidInput` when the
@@ -250,6 +376,7 @@ impl Outbox {
             // dominates short calls).
             if state.queue.is_empty() && !state.writing {
                 state.writing = true;
+                state.inline = true;
                 state.accepted += 1;
                 drop(state);
                 let mut envelope = [0u8; 5];
@@ -263,6 +390,8 @@ impl Outbox {
                 let outcome = progress.write_some(&mut &self.inner.stream, Some(deadline));
                 let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.writing = false;
+                state.inline = false;
+                self.inner.inline_done.notify_all();
                 match outcome {
                     Ok(true) => {
                         state.written += 1;
@@ -416,6 +545,29 @@ impl<'a> FrameProgress<'a> {
     }
 }
 
+/// Writes what the socket takes right now, without `SO_SNDTIMEO`'s wait.
+struct NoWait<'a>(&'a UnixStream);
+
+impl Write for NoWait<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // SAFETY: `buf` is valid for reads of `buf.len()` bytes for the whole
+        // call, and the borrowed stream keeps the descriptor open.
+        let sent = unsafe {
+            libc::send(
+                self.0.as_raw_fd(),
+                buf.as_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The connection's writer thread: pop under the socket token, write with
 /// patient bounded attempts, repeat. Only drains what the inline fast path
 /// could not take — an empty queue parks it. Ends when the outbox dies
@@ -436,6 +588,9 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
                     if let Some(frame) = state.queue.pop_front() {
                         state.bytes -= frame.len();
                         state.writing = true;
+                        if let OutFrame::Started { run_id, .. } = &frame {
+                            state.writing_started = Some(*run_id);
+                        }
                         inner.not_full.notify_all();
                         break frame;
                     }
@@ -450,6 +605,7 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
             }
         };
 
+        let started: [u8; 9];
         let mut envelope = [0u8; 5];
         let (envelope_slice, head, tail): (&[u8], &[u8], &[u8]) = match &frame {
             OutFrame::Frame {
@@ -465,14 +621,27 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
             // Mid-frame remainder from a jammed inline write: raw bytes,
             // the envelope already went out.
             OutFrame::Remainder(bytes) => (&[], bytes, &[]),
+            OutFrame::Started { run_id, .. } => {
+                started = started_bytes(*run_id);
+                (&[], &started, &[])
+            }
         };
         let mut progress = FrameProgress::new(envelope_slice, head, tail);
+        if let OutFrame::Started { sent, .. } = &frame {
+            progress.written = *sent;
+        }
         let mut last_progress = std::time::Instant::now();
         let result = loop {
             let before = progress.written;
             match progress.write_some(&mut stream, None) {
                 Ok(true) => break Ok(()),
                 Ok(false) => {
+                    if progress.written == 0 && matches!(frame, OutFrame::Started { .. }) {
+                        let state = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                        if state.writing_started.is_none() {
+                            break Ok(());
+                        }
+                    }
                     let now = std::time::Instant::now();
                     if progress.written > before {
                         last_progress = now;
@@ -488,15 +657,23 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
         };
 
         let mut state = inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.writing = false;
         match result {
             Ok(()) => {
                 state.written += 1;
-                // Wake an inline producer? None ever waits on the token —
-                // they enqueue instead. Nothing to notify beyond capacity.
-                drop(state);
+                let wanted = state.writing_started.take().is_some();
+                // Under the socket token: once the run's `Result` is out, the
+                // host may reuse the run id this looks up.
+                if let (true, OutFrame::Started { on_out, .. }) = (wanted, frame) {
+                    drop(state);
+                    on_out();
+                    state = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                }
+                // No inline producer waits for the writer thread's token:
+                // they enqueue instead.
+                state.writing = false;
             }
             Err(reason) => {
+                state.writing = false;
                 inner.kill(&mut state, reason);
                 return;
             }
@@ -552,6 +729,179 @@ mod tests {
         read_rust_to_ts_frame(&mut host).expect("the second frame");
         sink.flush();
         assert!(sink.written(both));
+    }
+
+    /// An outbox whose unread socket holds up the 4 MB frame before a
+    /// `Started` for run 1, and what says that the `Started` is out.
+    fn started_behind_a_big_frame() -> (UnixStream, Outbox, std::sync::mpsc::Receiver<()>) {
+        let (host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        sink.send_frame(RustToTsMessageType::Log, vec![7u8; 4 << 20], Vec::new())
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = sink
+            .send_started(1, || {
+                Box::new(move || {
+                    tx.send(()).ok();
+                })
+            })
+            .unwrap();
+        assert!(!out, "said to be out behind an unread frame");
+        (host, sink, rx)
+    }
+
+    const SOON: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    fn a_started_is_out_at_once_on_a_free_socket() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        assert!(sink.send_started(7, || unreachable!()).unwrap());
+        let frame = read_rust_to_ts_frame(&mut host).unwrap();
+        assert_eq!(frame.message_type, RustToTsMessageType::Started);
+        assert_eq!(frame.payload, 7u32.to_be_bytes());
+    }
+
+    #[test]
+    fn a_started_behind_a_short_inline_write_still_goes_out_at_once() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        let hold = |held: bool| {
+            let mut state = sink.inner.state.lock().unwrap();
+            state.writing = held;
+            state.inline = held;
+        };
+        hold(true);
+        std::thread::scope(|s| {
+            let started = s.spawn(|| sink.send_started(1, || unreachable!()));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!started.is_finished());
+            hold(false);
+            sink.inner.inline_done.notify_all();
+            assert!(started.join().unwrap().unwrap());
+        });
+        let frame = read_rust_to_ts_frame(&mut host).unwrap();
+        assert_eq!(frame.message_type, RustToTsMessageType::Started);
+    }
+
+    #[test]
+    fn a_started_never_waits_for_a_full_socket() {
+        // Best of several: one scheduling pause must not fail the test.
+        let quickest = (0..5)
+            .map(|_| {
+                let (_host, runtime) = UnixStream::pair().unwrap();
+                let sink = Outbox::spawn(&runtime).unwrap();
+                while NoWait(&runtime).write(&[0]).is_ok() {}
+                let from = std::time::Instant::now();
+                assert!(!sink.send_started(1, || Box::new(|| {})).unwrap());
+                from.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(quickest < OUTBOX_WRITE_ATTEMPT / 2, "{quickest:?}");
+    }
+
+    #[test]
+    fn no_frame_goes_out_before_the_run_is_told_its_started_is_out() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        sink.send_frame(RustToTsMessageType::Log, vec![7u8; 4 << 20], Vec::new())
+            .unwrap();
+        let (telling, told) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        sink.send_started(1, || {
+            Box::new(move || {
+                telling.send(()).ok();
+                released.recv().ok();
+            })
+        })
+        .unwrap();
+        read_rust_to_ts_frame(&mut host).expect("the big frame");
+        read_rust_to_ts_frame(&mut host).expect("the Started");
+        told.recv_timeout(SOON).expect("the writer tells");
+        sink.send_frame(RustToTsMessageType::Result, vec![1], Vec::new())
+            .unwrap();
+        host.set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
+        assert!(read_rust_to_ts_frame(&mut host).is_err());
+        release.send(()).unwrap();
+        host.set_read_timeout(Some(SOON)).unwrap();
+        let frame = read_rust_to_ts_frame(&mut host).expect("the Result");
+        assert_eq!(frame.message_type, RustToTsMessageType::Result);
+    }
+
+    #[test]
+    fn a_queued_started_tells_once_the_host_can_read_it() {
+        let (mut host, sink, out) = started_behind_a_big_frame();
+        assert!(out
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+        read_rust_to_ts_frame(&mut host).expect("the big frame");
+        out.recv_timeout(SOON).expect("told");
+        let frame = read_rust_to_ts_frame(&mut host).expect("the Started");
+        assert_eq!(frame.message_type, RustToTsMessageType::Started);
+        sink.flush();
+    }
+
+    #[test]
+    fn a_withdrawn_started_never_reaches_the_host() {
+        let (mut host, sink, out) = started_behind_a_big_frame();
+        sink.withdraw_started(1);
+        sink.send_frame(RustToTsMessageType::Result, vec![1], Vec::new())
+            .unwrap();
+        read_rust_to_ts_frame(&mut host).expect("the big frame");
+        let next = read_rust_to_ts_frame(&mut host).expect("the frame after");
+        assert_eq!(next.message_type, RustToTsMessageType::Result);
+        sink.flush();
+        assert!(out.recv_timeout(SOON).is_err(), "told of a withdrawn one");
+    }
+
+    #[test]
+    fn a_started_the_writer_already_holds_can_be_withdrawn() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        // Fill the socket itself, so that the Started is next to be written.
+        runtime.set_nonblocking(true).unwrap();
+        let filler = [0, 0, 0, 2, RustToTsMessageType::Log as u8, 0];
+        let mut filled = 0;
+        while (&runtime).write_all(&filler).is_ok() {
+            filled += 1;
+        }
+        runtime.set_nonblocking(false).unwrap();
+        assert!(!sink
+            .send_started(1, || Box::new(|| panic!("told")))
+            .unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        sink.withdraw_started(1);
+        // The write attempt under way ends within `OUTBOX_WRITE_ATTEMPT`.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        sink.send_frame(RustToTsMessageType::Result, vec![1], Vec::new())
+            .unwrap();
+        for _ in 0..filled {
+            let frame = read_rust_to_ts_frame(&mut host).unwrap();
+            assert_eq!(frame.message_type, RustToTsMessageType::Log);
+        }
+        let next = read_rust_to_ts_frame(&mut host).unwrap();
+        assert_eq!(next.message_type, RustToTsMessageType::Result);
+        sink.flush();
+    }
+
+    #[test]
+    fn a_started_on_a_dead_connection_fails_and_a_queued_one_is_never_told() {
+        let (host, sink, out) = started_behind_a_big_frame();
+        // The writer gives up on the unread socket.
+        sink.flush();
+        assert!(sink.send_started(2, || unreachable!()).is_err());
+        drop(sink);
+        assert_eq!(
+            out.recv_timeout(SOON),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        drop(host);
+        let (host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        drop(host);
+        assert!(sink.send_started(1, || unreachable!()).is_err());
     }
 
     #[test]

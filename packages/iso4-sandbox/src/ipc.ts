@@ -127,6 +127,11 @@ export const RustToTsMessageTypes = {
    * Answer to a `ListPrefixes`. Node never receives it.
    */
   ListPrefixesResult: 0x0D,
+  /**
+   * The next thing the runtime does for this run is execute sandbox code.
+   * Payload: `u32 runId`. A run that ends without one never executed any.
+   */
+  Started: 0x10,
 } as const
 
 export type RustToTsMessageType
@@ -1915,21 +1920,25 @@ export function peekRunCompletionSlotAllowance(buf: Uint8Array): number {
  * @param buf
  * @param resultKind
  * @param droppedCallIds
+ * @param started whether a `Started` frame arrived for the run; a failure carries it
  */
 export function decodeRunCompletionPayload(
   buf: Uint8Array,
   resultKind?: undefined,
   droppedCallIds?: ReadonlySet<number>,
+  started?: boolean,
 ): DecodedRunCompletion
 export function decodeRunCompletionPayload(
   buf: Uint8Array,
   resultKind: 'call',
   droppedCallIds?: ReadonlySet<number>,
+  started?: boolean,
 ): DecodedCallCompletion
 export function decodeRunCompletionPayload(
   buf: Uint8Array,
   resultKind?: 'call',
   droppedCallIds?: ReadonlySet<number>,
+  started = true,
 ): DecodedRunCompletion | DecodedCallCompletion {
   const reader = new PayloadReader(buf)
   const runId = reader.readU32()
@@ -2028,6 +2037,7 @@ export function decodeRunCompletionPayload(
     result: {
       status: 'failed',
       ok: false,
+      started,
       error: { code, name, message, stack, fields, ...reset, ...stage },
       stdout,
       stderr,
@@ -2348,6 +2358,7 @@ export function parseRustToTsMessageType(
     case RustToTsMessageTypes.StreamEnd:
     case RustToTsMessageTypes.DisposePrefixResult:
     case RustToTsMessageTypes.ListPrefixesResult:
+    case RustToTsMessageTypes.Started:
       return byte
     default:
       throw new Error(`unknown Rust->TS message type: ${formatByte(byte)}`)

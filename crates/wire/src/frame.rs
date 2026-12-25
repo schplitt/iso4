@@ -129,6 +129,8 @@ pub enum RustToTsMessageType {
     StatsPush = 0x0E,
     /// Answer to a `Drain`: drained, busy, or refused.
     DrainResult = 0x0F,
+    /// A run's code is about to run. In the socket before any of it does.
+    Started = 0x10,
 }
 
 /// Handshake status reported on a `Hello` frame.
@@ -1093,6 +1095,19 @@ pub fn parse_drain_payload(payload: &[u8]) -> io::Result<u32> {
     Ok(request_id)
 }
 
+/// Encode a `Started` payload: `u32 runId`.
+pub fn encode_started_payload(run_id: u32) -> Vec<u8> {
+    run_id.to_be_bytes().to_vec()
+}
+
+/// Parse a `Started` payload (the caller's side).
+pub fn parse_started_payload(payload: &[u8]) -> io::Result<u32> {
+    let mut r = PayloadReader::new(payload);
+    let run_id = r.read_u32()?;
+    r.assert_done()?;
+    Ok(run_id)
+}
+
 /// The answer a `DrainResult` carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1505,6 +1520,7 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
         0x0D => Ok(RustToTsMessageType::ListPrefixesResult),
         0x0E => Ok(RustToTsMessageType::StatsPush),
         0x0F => Ok(RustToTsMessageType::DrainResult),
+        0x10 => Ok(RustToTsMessageType::Started),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown Rust->TS message type: {byte:#04x}"),
@@ -2963,6 +2979,19 @@ mod tests {
         assert_eq!(
             parse_rust_to_ts_message_type(0x0F).unwrap(),
             RustToTsMessageType::DrainResult
+        );
+    }
+
+    #[test]
+    fn started_payload_round_trips_and_rejects_another_length() {
+        let payload = encode_started_payload(0x0102_0304);
+        assert_eq!(payload, [1, 2, 3, 4]);
+        assert_eq!(parse_started_payload(&payload).unwrap(), 0x0102_0304);
+        assert!(parse_started_payload(&[1, 2, 3]).is_err());
+        assert!(parse_started_payload(&[1, 2, 3, 4, 0]).is_err());
+        assert_eq!(
+            parse_rust_to_ts_message_type(0x10).unwrap(),
+            RustToTsMessageType::Started
         );
     }
 

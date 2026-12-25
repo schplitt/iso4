@@ -380,7 +380,10 @@ export class ConnectionRegistry {
     this.opening++
     let opened: RuntimeIpcClient | undefined
     try {
-      const client = await this.connect()
+      const client = await this.connect().catch((error: unknown) => {
+        // dispose() ends the process, which can fail the connect first.
+        throw this.disposed ? new Error('runtime is disposed', { cause: error }) : error
+      })
       if (this.disposed) {
         client.dispose().catch(() => {})
         throw new Error('runtime is disposed')

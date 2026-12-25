@@ -17,7 +17,8 @@ use crate::v8::exceptions::{
     syntax_error,
 };
 use crate::v8::globals::{
-    eval_script, install_value_globals, ISO4_RUNTIME_MODULE_SRC, ISO4_RUNTIME_SPECIFIER,
+    eval_script, evaluates_code, install_value_globals, ISO4_RUNTIME_MODULE_SRC,
+    ISO4_RUNTIME_SPECIFIER,
 };
 use crate::v8::node::async_hooks::{ASYNC_HOOKS_MODULE_SRC, ASYNC_HOOKS_SPECIFIER};
 use crate::v8::runloop::{build_output_and_maybe_grace, finished, RunFacts, RunState, ScanOutcome};
@@ -199,11 +200,14 @@ const PREFIX_SETTLE_MAX_CHECKPOINTS: usize = 1000;
 ///
 /// Bridge globals are not installed here (bridge stubs are recreated per
 /// call). The returned handle is what a `prefix.call()` resolves its export
-/// path against.
+/// path against. `announce` is called before any of the prefix's code runs,
+/// and none runs when it fails; a prefix that only fails to compile or link
+/// never calls it.
 pub(super) fn evaluate_prefix_module(
     scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     prefix: PrefixSpec<'_>,
     imports: &[ImportBinding],
+    announce: &mut dyn FnMut() -> Result<(), RunError>,
 ) -> Result<v8::Global<v8::Module>, RunError> {
     let PrefixSpec {
         code,
@@ -217,6 +221,9 @@ pub(super) fn evaluate_prefix_module(
     // per call. Their names get throwing placeholders instead,
     // so a prefix that calls one fails with ERR_PREFIX_BRIDGE_CALL rather
     // than an accidental ReferenceError/TypeError.
+    if evaluates_code(globals) {
+        announce()?;
+    }
     install_value_globals(scope, globals)?;
     install_prefix_bridge_placeholders(scope, globals, imports)?;
 
@@ -278,6 +285,7 @@ pub(super) fn evaluate_prefix_module(
         return Err(err);
     }
 
+    announce()?;
     let evaluation = match module.evaluate(scope) {
         Some(v) => v,
         None => {
