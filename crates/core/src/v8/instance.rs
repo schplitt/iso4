@@ -21,23 +21,23 @@ use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog, StubS
 use crate::v8::cores::WarmEvents;
 use crate::v8::guard::{GuardTarget, InstanceGuard};
 use crate::v8::isolate::{
-    elapsed_ms, finish_reading, idle_settle_after, memory_reading, set_soft_line, settle_heap,
-    LogBuffers, ReasonCell, SharedCore, TerminationReason,
+    create_instance_core_announced, elapsed_ms, finish_reading, idle_settle_after, memory_reading,
+    set_soft_line, settle_heap, LogBuffers, ReasonCell, SharedCore, TerminationReason,
 };
 use crate::v8::runloop::{
-    begin_call, boundary_close, boundary_deadline, conclude_grace_wall, counted_wall_ms,
-    earliest_timer, end_turn, enter_turn, grace_wall_instant, handle_loop_event, instance_tainted,
-    leave_turn, next_deadline, queued_failure, stream_idle_turn, wall_before_event, CallPhaseCtx,
-    LoopEvent, RunEntry, RunFacts, RunPhase, RunState, ScanOutcome, Step, TablePtr,
+    announce_start, begin_call, boundary_close, boundary_deadline, conclude_grace_wall,
+    counted_wall_ms, earliest_timer, end_error, end_turn, enter_turn, grace_wall_instant,
+    handle_loop_event, instance_tainted, leave_turn, next_deadline, queued_failure,
+    stream_idle_turn, wall_before_event, CallPhaseCtx, LoopEvent, NotAnnounced, RunEntry, RunFacts,
+    RunPhase, RunState, ScanOutcome, Step, TablePtr,
 };
 use crate::v8::runtable::RunCallState;
 use crate::v8::streams::{close_out_streams, close_run_streams, out_idle_deadline};
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
-    alloc_run_token, create_instance_core, CallJob, CallOutcome, CpuBudget, FailureOutput,
-    GraceReport, GraceStatus, InstanceLoad, OomRecord, OomRun, OomRunLabel, OutStreamTable, Output,
-    PendingWork, PrefixSpec, ResetCause, RoutedEvent, RunError, RunEvent, RunIo, RunTable,
-    StreamTable,
+    alloc_run_token, CallJob, CallOutcome, CpuBudget, FailureOutput, GraceReport, GraceStatus,
+    InstanceLoad, OomRecord, OomRun, OomRunLabel, OutStreamTable, Output, PendingWork, PrefixSpec,
+    ResetCause, RoutedEvent, RunError, RunEvent, RunIo, RunTable, StreamTable,
 };
 
 // ── The instance loop ────────────────────────────────────────────────────────
@@ -119,6 +119,11 @@ fn conclude_run(
 pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: CallOutcome) {
     drop(job.place.take());
     let run_id = job.epilogue.map(|e| e.run_id).unwrap_or(0);
+    if !job.announced {
+        if let Some(link) = &link {
+            link.withdraw_started(Addr::Run(run_id));
+        }
+    }
     let msg = link
         .as_ref()
         .map(|_| completion_message(&outcome.result, outcome.memory_bytes, outcome.prefix_failed));
@@ -128,6 +133,18 @@ pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: C
             release(outcome);
         }
     });
+}
+
+/// A call that ended before it touched its instance, which stays good.
+fn unstarted_outcome(failure: FailureOutput) -> CallOutcome {
+    CallOutcome {
+        result: Err(failure),
+        tainted: false,
+        memory_bytes: None,
+        prefix_failed: false,
+        started: false,
+        swept: true,
+    }
 }
 
 /// Answer a job that never started with `failure`.
@@ -500,11 +517,21 @@ pub struct WarmBody {
     events: WarmEvents,
     prefix: Arc<PrefixData>,
     hard_memory_mb: u32,
-    brand_key: Option<String>,
+    brand_key: String,
     load: Arc<InstanceLoad>,
     stage: Stage,
+    /// Jobs whose `Started` waits to leave the process.
+    aside: Vec<Aside>,
     /// An isolate was disposed in a turn that kept the body.
     disposed: bool,
+}
+
+/// A job set aside at [`NotAnnounced::Queued`]: none of its code ran. It
+/// keeps its first-turn place and what arrived for it.
+pub(super) struct Aside {
+    token: u64,
+    job: Box<CallJob>,
+    held: Vec<RoutedEvent>,
 }
 
 enum Stage {
@@ -543,9 +570,10 @@ impl WarmBody {
             events,
             prefix,
             hard_memory_mb,
-            brand_key: Some(brand_key),
+            brand_key,
             load,
             stage: Stage::Unstarted,
+            aside: Vec::new(),
             disposed: false,
         }
     }
@@ -561,20 +589,78 @@ impl WarmBody {
         self.events.head_is_empty()
     }
 
-    /// Answer every job still in the channel that a Terminate or a lost
-    /// connection ended, without starting it.
+    /// The next message for the instance. Those of a job set aside stay with
+    /// it; its end answers it, and [`Inbound::StartedOut`] makes it the next job.
+    fn next_message(&mut self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
+        loop {
+            let routed = self.events.try_recv()?;
+            if !matches!(routed.event, RunEvent::Host(_)) {
+                return Ok(routed);
+            }
+            let Some(i) = self.aside.iter().position(|a| a.token == routed.token) else {
+                return Ok(routed);
+            };
+            if let Some(error) = end_error(&routed.event) {
+                let mut a = self.aside.swap_remove(i);
+                let link = a.job.io.link();
+                finish_job(&mut a.job, link, unstarted_outcome(queued_failure(error)));
+            } else if matches!(routed.event, RunEvent::Host(Inbound::StartedOut)) {
+                let Aside {
+                    token,
+                    mut job,
+                    held,
+                } = self.aside.swap_remove(i);
+                job.announced = true;
+                self.events.put_back(held, routed.at);
+                return Ok(RoutedEvent {
+                    token,
+                    event: RunEvent::Job(job),
+                    at: routed.at,
+                });
+            } else {
+                self.aside[i].held.push(routed);
+            }
+        }
+    }
+
+    /// Answer every job set aside: its instance is over.
+    fn refuse_aside(&mut self) {
+        if self.aside.is_empty() {
+            return;
+        }
+        let (failure, prefix_failed) = match &self.stage {
+            Stage::Failed {
+                failure,
+                prefix_failed,
+            } => (failure.clone(), *prefix_failed),
+            Stage::Serving(serving) => {
+                let core = &serving.core;
+                let error = reset_error(&core.reason, core.last_culprit_run_id);
+                (queued_failure(error), false)
+            }
+            Stage::Unstarted => {
+                let error = RunError::Internal("warm instance ended before the call".to_string());
+                (queued_failure(error), false)
+            }
+        };
+        for mut a in self.aside.drain(..) {
+            refuse_job(&mut a.job, failure.clone(), prefix_failed);
+        }
+    }
+
+    /// Answer every job still in the channel or set aside that a Terminate
+    /// or a lost connection ended, without starting it.
     pub(super) fn sweep_ended(&mut self) {
+        for i in (0..self.aside.len()).rev() {
+            if let Some(error) = self.events.take_end(self.aside[i].token) {
+                let mut a = self.aside.swap_remove(i);
+                let link = a.job.io.link();
+                finish_job(&mut a.job, link, unstarted_outcome(queued_failure(error)));
+            }
+        }
         for (mut job, error) in self.events.take_ended() {
             let link = job.io.link();
-            let outcome = CallOutcome {
-                result: Err(queued_failure(error)),
-                tainted: false,
-                memory_bytes: None,
-                prefix_failed: false,
-                started: false,
-                swept: true,
-            };
-            finish_job(&mut job, link, outcome);
+            finish_job(&mut job, link, unstarted_outcome(queued_failure(error)));
         }
         // A parked run is answered now too; its end message stays for the
         // turn that concludes it without a second answer.
@@ -619,6 +705,14 @@ impl WarmBody {
     /// One turn: take one message, or serve a due deadline or the idle
     /// settle. `Park` carries the next time-based wake.
     pub(super) fn turn(&mut self) -> Step {
+        let step = self.take_turn();
+        if matches!(step, Step::Done) || matches!(self.stage, Stage::Failed { .. }) {
+            self.refuse_aside();
+        }
+        step
+    }
+
+    fn take_turn(&mut self) -> Step {
         match &mut self.stage {
             Stage::Unstarted => self.start(),
             Stage::Failed {
@@ -640,11 +734,20 @@ impl WarmBody {
                 }
             }
             Stage::Serving(serving) => {
-                if serving.live.is_empty() && serving.retired {
+                if serving.live.is_empty() && serving.retired && self.aside.is_empty() {
                     return Step::Done;
                 }
-                let received = self.events.try_recv();
-                serving.turn(received, &self.events, &self.prefix, &self.load)
+                let received = self.next_message();
+                let Stage::Serving(serving) = &mut self.stage else {
+                    unreachable!("matched above");
+                };
+                serving.turn(
+                    received,
+                    &self.events,
+                    &self.prefix,
+                    &self.load,
+                    &mut self.aside,
+                )
             }
         }
     }
@@ -652,7 +755,7 @@ impl WarmBody {
     /// The first job creates the isolate on this thread, shares it and
     /// starts the job. A creation failure is that call's result.
     fn start(&mut self) -> Step {
-        let (token, mut first_job, at) = match self.events.try_recv() {
+        let (token, mut first_job, at) = match self.next_message() {
             Ok(RoutedEvent {
                 token,
                 event: RunEvent::Job(job),
@@ -663,15 +766,23 @@ impl WarmBody {
                 event: RunEvent::Retire,
                 ..
             }) => return Step::Done,
-            Ok(_) => {
-                debug_assert!(false, "instance event before its first job");
-                return Step::Park(None);
-            }
+            // Late: its call was answered without starting the instance.
+            Ok(_) => return Step::Park(None),
             Err(crossbeam_channel::TryRecvError::Empty) => return Step::Park(None),
             Err(crossbeam_channel::TryRecvError::Disconnected) => return Step::Done,
         };
-        drop(first_job.place.take());
         let mut disposed = false;
+        let link = first_job.io.link();
+        let epilogue = first_job.epilogue;
+        let mut not_announced = None;
+        let mut announce = || {
+            announce_start(link.as_deref(), epilogue, &mut first_job.announced)
+                .map(|()| drop(first_job.place.take()))
+                .map_err(|e| {
+                    not_announced = Some(e);
+                    RunError::Internal("no prefix code ran".to_string())
+                })
+        };
         let prefix = &self.prefix;
         let spec = PrefixSpec {
             code: &prefix.code,
@@ -679,18 +790,19 @@ impl WarmBody {
             globals: &prefix.globals,
             code_cache: prefix.code_cache.get().map(|c| &c[..]),
         };
-        let created = create_instance_core(
+        let created = create_instance_core_announced(
             spec,
             &prefix.declared_imports,
             self.hard_memory_mb,
             OomRunLabel {
                 prefix_id: Some(prefix.id),
-                run: OomRun::ColdStart(first_job.epilogue.map(|e| e.run_id).unwrap_or(0)),
+                run: OomRun::ColdStart(epilogue.map(|e| e.run_id).unwrap_or(0)),
             },
             // Host-type descriptors deserialized in the instance — call args,
             // bridge responses, the cold-start replay of stored data globals —
             // rehydrate only when stamped with this key.
-            self.brand_key.take(),
+            Some(self.brand_key.clone()),
+            &mut announce,
         )
         .map_err(|f| {
             // Only the prefix's own, repeatable failures mark it broken;
@@ -718,7 +830,24 @@ impl WarmBody {
                 (f, false)
             })
         });
-        self.disposed = disposed;
+        self.disposed = disposed || not_announced.is_some();
+        // No prefix code ran: the instance stays unstarted for the next call.
+        match not_announced {
+            Some(NotAnnounced::HostGone(error)) => {
+                let outcome = unstarted_outcome(queued_failure(error));
+                finish_job(&mut first_job, link, outcome);
+                return Step::Park(None);
+            }
+            Some(NotAnnounced::Queued) => {
+                self.aside.push(Aside {
+                    token,
+                    job: first_job,
+                    held: Vec::new(),
+                });
+                return Step::Park(None);
+            }
+            None => {}
+        }
         self.load.clear_starting();
         let core = match created {
             Ok(core) => core,
@@ -744,7 +873,13 @@ impl WarmBody {
             event: RunEvent::Job(first_job),
             at,
         };
-        let step = serving.turn(Ok(routed), &self.events, &self.prefix, &self.load);
+        let step = serving.turn(
+            Ok(routed),
+            &self.events,
+            &self.prefix,
+            &self.load,
+            &mut self.aside,
+        );
         self.stage = Stage::Serving(serving);
         step
     }
@@ -760,6 +895,7 @@ impl Serving {
         events: &WarmEvents,
         prefix: &PrefixData,
         load: &InstanceLoad,
+        aside: &mut Vec<Aside>,
     ) -> Step {
         let busy = received.is_ok() || !self.live.is_empty();
         if received.is_ok() {
@@ -793,7 +929,7 @@ impl Serving {
             t.oom.set_run(OomRun::None);
             let done = serve_message(
                 &mut t, live, deadlines, events, prefix, load, received, retired, settled,
-                *idle_from,
+                *idle_from, aside,
             );
             // After the replies: the cache then holds the code the calls compiled.
             // Reading the memory can set the reason after `done` was decided.
@@ -821,7 +957,7 @@ impl Serving {
         if busy {
             self.idle_from = std::time::Instant::now();
         }
-        if done || (self.live.is_empty() && self.retired) {
+        if done || (self.live.is_empty() && self.retired && aside.is_empty()) {
             return Step::Done;
         }
         // Nothing pending and the last run's garbage still held: wake once
@@ -865,6 +1001,7 @@ fn serve_message(
     retired: &mut bool,
     settled: &mut bool,
     idle_from: std::time::Instant,
+    aside: &mut Vec<Aside>,
 ) -> bool {
     match received {
         Err(crossbeam_channel::TryRecvError::Empty) if live.is_empty() => {
@@ -917,9 +1054,9 @@ fn serve_message(
             *retired = true;
         }
         Ok(RoutedEvent {
+            token,
             event: RunEvent::Job(msg),
             at,
-            ..
         }) => {
             // Deadlines/timers due before this job arrived fire first —
             // overdue work beats admitting new runs.
@@ -931,6 +1068,13 @@ fn serve_message(
                     live,
                     deadlines,
                     msg,
+                    |job| {
+                        aside.push(Aside {
+                            token,
+                            job,
+                            held: Vec::new(),
+                        })
+                    },
                 )
             {
                 taint_sweep(t, live, events);
@@ -1044,7 +1188,7 @@ fn serve_message(
 /// Start one job on the instance. Returns whether the instance came out of
 /// the dispatch tainted (mid-JS interruption during the start turn). A job
 /// that suspends is pushed onto `live` with its boundary deadline (if any)
-/// queued on `deadlines`.
+/// queued on `deadlines`; one whose `Started` has to wait goes to `set_aside`.
 fn dispatch_job(
     t: &mut Turn<'_>,
     prefix_globals: &[types::HostGlobalDef],
@@ -1052,11 +1196,25 @@ fn dispatch_job(
     live: &mut Vec<LiveRun>,
     deadlines: &mut DeadlineHeap,
     mut job: Box<CallJob>,
+    set_aside: impl FnOnce(Box<CallJob>),
 ) -> bool {
+    let link = job.io.link();
+    match announce_start(link.as_deref(), job.epilogue, &mut job.announced) {
+        Ok(()) => {}
+        Err(NotAnnounced::Queued) => {
+            set_aside(job);
+            return false;
+        }
+        Err(NotAnnounced::HostGone(error)) => {
+            let outcome = unstarted_outcome(queued_failure(error));
+            finish_job(&mut job, link, outcome);
+            return false;
+        }
+    }
     // Its wait for a first turn ends here.
     drop(job.place.take());
     if let Some(slot) = &job.ctl_slot {
-        slot.set(t.guard.ctl()).ok();
+        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(t.guard.ctl());
     }
     note_turn_owner(t, &job);
 
@@ -1150,6 +1308,7 @@ fn dispatch_job(
                 out_streams: out_streams_ptr,
                 timers: timers_ptr,
                 epilogue: job.epilogue,
+                announced: job.announced,
                 cancel_handle: &cancel_handle,
             };
             Ok(begin_call(
@@ -1175,6 +1334,8 @@ fn dispatch_job(
                     epilogue: job.epilogue,
                     source: None,
                     link: job.io.link(),
+                    announced: job.announced,
+                    set_aside: false,
                     cpu_budget,
                     bridge_log,
                     bridge_error: Arc::new(OnceLock::new()),
@@ -1234,21 +1395,11 @@ fn dispatch_job(
 /// id, and queued jobs that never started are failed loudly.
 /// The caller returns afterwards; the instance dies with it.
 fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
-    let cause = match t.reason.get() {
-        Some(TerminationReason::Cpu) => ResetCause::Cpu,
-        Some(TerminationReason::Memory) => ResetCause::Memory,
-        Some(TerminationReason::Wall) => ResetCause::Wall,
-        Some(TerminationReason::Import(_)) => ResetCause::Unsupported,
-        Some(TerminationReason::Abort) | None => ResetCause::Abort,
-    };
     // The culprit was concluded by the caller before the sweep, so it is
     // the one run NOT in `live`; its wire id is in `last_culprit_run_id`.
-    let culprit_run_id = *t.last_culprit_run_id;
+    let error = || reset_error(t.reason, *t.last_culprit_run_id);
     for l in live.drain(..) {
-        let f = l.rs.fail(RunError::InstanceReset {
-            cause,
-            culprit_run_id,
-        });
+        let f = l.rs.fail(error());
         conclude_run(t.isolate, t.run_table, l, Err(f), true);
     }
     // Jobs already queued but never started: answer them instead of letting
@@ -1258,12 +1409,23 @@ fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
         let RunEvent::Job(mut job) = routed.event else {
             continue;
         };
-        let error = RunError::InstanceReset {
-            cause,
-            culprit_run_id,
-        };
-        let f = failure(error, &LogBuffers::default(), std::time::Instant::now());
+        let f = failure(error(), &LogBuffers::default(), std::time::Instant::now());
         refuse_job(&mut job, f, false);
+    }
+}
+
+/// What a dying instance answers the runs that did not end it with.
+fn reset_error(reason: &ReasonCell, culprit_run_id: u32) -> RunError {
+    let cause = match reason.get() {
+        Some(TerminationReason::Cpu) => ResetCause::Cpu,
+        Some(TerminationReason::Memory) => ResetCause::Memory,
+        Some(TerminationReason::Wall) => ResetCause::Wall,
+        Some(TerminationReason::Import(_)) => ResetCause::Unsupported,
+        Some(TerminationReason::Abort) | None => ResetCause::Abort,
+    };
+    RunError::InstanceReset {
+        cause,
+        culprit_run_id,
     }
 }
 
@@ -1280,6 +1442,7 @@ mod tests {
     use super::*;
     use crate::link::NoopObserver;
     use crate::testval::{self, TestValue};
+    use crate::v8::create_instance_core;
     use crate::v8::Limits;
 
     #[test]
@@ -1330,7 +1493,7 @@ mod tests {
         let (_sender, receiver) = crossbeam_channel::unbounded();
         let events = WarmEvents::new(receiver);
         let load = InstanceLoad::new();
-        let mut turn = |event| serving.turn(Ok(event), &events, &prefix, &load);
+        let mut turn = |event| serving.turn(Ok(event), &events, &prefix, &load, &mut Vec::new());
         let late = || RunEvent::Host(Inbound::ConnectionLost { detail: None });
 
         // A busy turn with no live or concluded call exercises call_concluded.
@@ -1361,6 +1524,7 @@ mod tests {
                     release: Some(Box::new(move |outcome| {
                         tx.send(outcome).ok();
                     })),
+                    announced: false,
                     ctl_slot: None,
                     place: None,
                 })),

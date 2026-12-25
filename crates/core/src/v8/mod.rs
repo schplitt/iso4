@@ -21,9 +21,11 @@ pub use cores::{
 };
 pub use globals::PendingWork;
 pub(crate) use globals::{install_wait_until, install_web_runtime, wait_until_callback};
-pub use guard::GuardCtl;
+pub use guard::CtlSlot;
 pub(crate) use instance::dead_instance_outcome;
 pub use instance::{completion_message, finish_job, finish_run, send_completion, WarmBody};
+#[cfg(test)]
+pub use isolate::create_instance_core;
 #[cfg(test)]
 pub(crate) use isolate::idle_settle_after;
 #[cfg(test)]
@@ -33,7 +35,7 @@ pub(crate) use isolate::{
     resize_callback, set_cores, set_idle_settle_secs, set_max_waiting, LogBuffers, ReasonCell,
     TerminationReason, WARMUP_CPU_MS, WARMUP_WALL_MS,
 };
-pub use isolate::{create_instance_core, init_platform, CpuBudget, Limits, PrefixSpec};
+pub use isolate::{init_platform, CpuBudget, Limits, PrefixSpec};
 pub(crate) use node::async_hooks::{
     async_context_get_callback, async_context_set_callback, install_async_context,
 };

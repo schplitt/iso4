@@ -99,6 +99,26 @@ impl HostLink for ConnLink {
     fn send(&self, to: Addr, msg: Outbound) -> Result<(), LinkError> {
         let Addr::Run(run_id) = to;
         let (message_type, head, tail) = match msg {
+            Outbound::Started => {
+                let out = self.outbox.send_started(run_id, || {
+                    let runs = Arc::clone(&self.runs);
+                    Box::new(move || {
+                        let handle = runs
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&run_id)
+                            .map(|route| route.handle.clone());
+                        if let Some(handle) = handle {
+                            handle.deliver(Inbound::StartedOut);
+                        }
+                    })
+                });
+                return match out {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(LinkError::Queued),
+                    Err(e) => Err(LinkError::Closed(e.to_string())),
+                };
+            }
             Outbound::BridgeCall {
                 call_id,
                 target,
@@ -156,6 +176,11 @@ impl HostLink for ConnLink {
                     LinkError::Closed(e.to_string())
                 }
             })
+    }
+
+    fn withdraw_started(&self, to: Addr) {
+        let Addr::Run(run_id) = to;
+        self.outbox.withdraw_started(run_id);
     }
 
     /// The run's route goes before its final answer, so the host can reuse
@@ -1680,11 +1705,35 @@ mod tests {
         p
     }
 
+    /// The next frame but `Started`, which has its own tests.
+    fn next_frame(host: &mut UnixStream) -> std::io::Result<ipc::RustToTsFrame> {
+        loop {
+            let frame = ipc::read_rust_to_ts_frame(host)?;
+            if frame.message_type != ipc::RustToTsMessageType::Started {
+                return Ok(frame);
+            }
+        }
+    }
+
+    /// Read the next `n` frames of every kind as (type, run id).
+    fn next_kinds(host: &mut UnixStream, n: usize) -> Vec<(ipc::RustToTsMessageType, u32)> {
+        (0..n)
+            .map(|_| {
+                let frame = ipc::read_rust_to_ts_frame(host).expect("a frame");
+                let run_id = peek_run_id(&frame.payload).expect("a run id");
+                if frame.message_type == ipc::RustToTsMessageType::Started {
+                    assert_eq!(ipc::parse_started_payload(&frame.payload).unwrap(), run_id);
+                }
+                (frame.message_type, run_id)
+            })
+            .collect()
+    }
+
     /// Read frames until a `Result` arrives (skipping none — only
     /// BridgeCall/Result flow here); returns (runId, decoded default export)
     /// for a success payload.
     fn read_success_result(host: &mut UnixStream) -> (u32, TestValue) {
-        let frame = ipc::read_rust_to_ts_frame(host).expect("a Result frame");
+        let frame = next_frame(host).expect("a Result frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         let run_id = u32::from_be_bytes(p[0..4].try_into().unwrap());
@@ -1702,7 +1751,7 @@ mod tests {
 
     /// Read one BridgeCall frame: (runId, callId).
     fn read_bridge_call(host: &mut UnixStream) -> (u32, u32) {
-        let frame = ipc::read_rust_to_ts_frame(host).expect("a BridgeCall frame");
+        let frame = next_frame(host).expect("a BridgeCall frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::BridgeCall);
         (
             u32::from_be_bytes(frame.payload[0..4].try_into().unwrap()),
@@ -1734,7 +1783,7 @@ mod tests {
             &authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec()),
         )
         .unwrap();
-        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        let hello = next_frame(&mut host).expect("a Hello frame");
         assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
         (host, done_rx)
     }
@@ -1744,7 +1793,7 @@ mod tests {
 
     /// Read one Result frame: (runId, ok, payload text).
     fn read_result(host: &mut UnixStream) -> (u32, bool, String) {
-        let frame = ipc::read_rust_to_ts_frame(host).expect("a Result frame");
+        let frame = next_frame(host).expect("a Result frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         (
@@ -1776,10 +1825,10 @@ mod tests {
             &authenticate_as(role, iso4_core::wire::probe().to_vec()),
         )
         .unwrap();
-        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        let hello = next_frame(&mut host).expect("a Hello frame");
         assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
         if role == ipc::PeerRole::Supervisor {
-            let push = ipc::read_rust_to_ts_frame(&mut host).expect("the first StatsPush");
+            let push = next_frame(&mut host).expect("the first StatsPush");
             assert_eq!(push.message_type, ipc::RustToTsMessageType::StatsPush);
         }
         (host, done)
@@ -1840,7 +1889,7 @@ mod tests {
         payload: Vec<u8>,
     ) -> ipc::RustToTsFrame {
         ipc::write_ts_to_rust_frame(host, kind, &payload).unwrap();
-        ipc::read_rust_to_ts_frame(host).expect("an answer")
+        next_frame(host).expect("an answer")
     }
 
     #[test]
@@ -1961,7 +2010,7 @@ mod tests {
             &prefix_run_payload(1, "x", hash_of(&x)),
         )
         .unwrap();
-        let failed = ipc::read_rust_to_ts_frame(&mut host).expect("a Result");
+        let failed = next_frame(&mut host).expect("a Result");
         assert_eq!(failed.message_type, ipc::RustToTsMessageType::Result);
         assert_eq!(failed.payload[8], 0, "the cold start must fail");
 
@@ -2069,7 +2118,7 @@ mod tests {
                 &run_payload_keyed(1, sent, "export default 1", None, None, 10_000),
             )
             .unwrap();
-            let refusal = ipc::read_rust_to_ts_frame(&mut host).expect("a refusal Result");
+            let refusal = next_frame(&mut host).expect("a refusal Result");
             assert_eq!(refusal.message_type, ipc::RustToTsMessageType::Result);
             assert_eq!(&refusal.payload[0..4], &1u32.to_be_bytes());
             assert_eq!(refusal.payload[8], 0, "the run must fail");
@@ -2142,7 +2191,7 @@ mod tests {
         done.recv_timeout(Duration::from_secs(5))
             .expect("a Close frame did not end the session");
         assert!(
-            ipc::read_rust_to_ts_frame(&mut host).is_err(),
+            next_frame(&mut host).is_err(),
             "the runtime closes its end after Close"
         );
     }
@@ -2259,7 +2308,7 @@ mod tests {
         .unwrap();
 
         // Run 1 fails; the connection survives and run 2 completes.
-        let failure = ipc::read_rust_to_ts_frame(&mut host).expect("run 1's failure Result");
+        let failure = next_frame(&mut host).expect("run 1's failure Result");
         assert_eq!(failure.message_type, ipc::RustToTsMessageType::Result);
         assert_eq!(
             u32::from_be_bytes(failure.payload[0..4].try_into().unwrap()),
@@ -2307,6 +2356,255 @@ mod tests {
         let (run_id, ok, text) = read_result(&mut host);
         assert_eq!((run_id, ok), (1, false));
         assert!(text.contains("ERR_CPU_TIMEOUT"), "{text}");
+    }
+
+    #[test]
+    fn started_comes_before_the_result_of_a_run_whose_code_ran_and_only_then() {
+        use ipc::RustToTsMessageType::{Result as Done, Started};
+        iso4_core::testing::init_platform();
+        let (mut host, _done) = open_session();
+        let mut run = |run_id, code: &str, frames| {
+            ipc::write_ts_to_rust_frame(
+                &mut host,
+                ipc::TsToRustMessageType::Run,
+                &run_payload(run_id, code, 10_000),
+            )
+            .unwrap();
+            next_kinds(&mut host, frames)
+        };
+        assert_eq!(run(1, "export default 1", 2), [(Started, 1), (Done, 1)]);
+        assert_eq!(run(2, "throw 1", 2), [(Started, 2), (Done, 2)]);
+        assert_eq!(run(3, "export default (", 1), [(Done, 3)]);
+    }
+
+    #[test]
+    fn a_run_refused_or_aborted_before_its_first_turn_never_says_started() {
+        use ipc::RustToTsMessageType::{BridgeCall, Result as Done, Started};
+        let (mut host, _done) = open_session_on_cores(1, 1);
+        ipc::write_ts_to_rust_frame(
+            &mut host,
+            ipc::TsToRustMessageType::Run,
+            &run_payload_with_cpu(1, HOG, Some(500), 10_000),
+        )
+        .unwrap();
+        assert_eq!(next_kinds(&mut host, 2), [(Started, 1), (BridgeCall, 1)]);
+        for run_id in [2, 3] {
+            ipc::write_ts_to_rust_frame(
+                &mut host,
+                ipc::TsToRustMessageType::Run,
+                &run_payload(run_id, "export default 7", 10_000),
+            )
+            .unwrap();
+        }
+        assert_eq!(next_kinds(&mut host, 1), [(Done, 3)], "refused");
+        terminate_hard(&mut host, 2);
+        assert_eq!(next_kinds(&mut host, 1), [(Done, 2)], "aborted in the line");
+        assert_eq!(next_kinds(&mut host, 1), [(Done, 1)]);
+    }
+
+    /// Two connections to one child with a single core and the prefix `p`:
+    /// `slow`, whose first run answers with 4 MB nobody reads, and `quick`.
+    struct OneSlowHost {
+        slow: UnixStream,
+        quick: UnixStream,
+        supervisor: UnixStream,
+        hash: [u8; 16],
+        engine: Arc<Engine>,
+    }
+
+    fn one_slow_host() -> OneSlowHost {
+        let engine = Arc::new(iso4_core::testing::engine_on_cores(0, 0, 1, 1024));
+        let conns = Arc::new(Connections::default());
+        let open = |role| {
+            let (mut host, runtime) = UnixStream::pair().unwrap();
+            let (engine, conns) = (Arc::clone(&engine), Arc::clone(&conns));
+            std::thread::spawn(move || {
+                handle_client(runtime, engine, facts(None), conns, ONE_PUSH)
+            });
+            let auth = authenticate_as(role, iso4_core::wire::probe().to_vec());
+            send(&mut host, ipc::TsToRustMessageType::Authenticate, &auth);
+            next_frame(&mut host).expect("a Hello frame");
+            host
+        };
+        let mut slow = open(ipc::PeerRole::Node);
+        let mut quick = open(ipc::PeerRole::Node);
+        let mut supervisor = open(ipc::PeerRole::Supervisor);
+        next_frame(&mut supervisor).expect("the first StatsPush");
+        let p = precompile_payload(1, "p", "export function f() { return 1 }");
+        let hash = hash_of(&p);
+        let stored = ask(&mut quick, ipc::TsToRustMessageType::Precompile, p);
+        assert_eq!(
+            stored.message_type,
+            ipc::RustToTsMessageType::PrecompileResult
+        );
+        let big = "export default 'x'.repeat(4 * 1024 * 1024)";
+        send(
+            &mut slow,
+            ipc::TsToRustMessageType::Run,
+            &run_payload(1, big, 10_000),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        OneSlowHost {
+            slow,
+            quick,
+            supervisor,
+            hash,
+            engine,
+        }
+    }
+
+    impl OneSlowHost {
+        /// A one-off and a call to `p` on `quick`; the longer of their times.
+        fn quick_pair(&mut self, run_id: u32) -> Duration {
+            let call = prefix_run_payload(run_id + 1, "p", self.hash);
+            let runs = [
+                (
+                    ipc::TsToRustMessageType::Run,
+                    run_payload(run_id, "export default 1", 10_000),
+                ),
+                (ipc::TsToRustMessageType::PrefixRun, call),
+            ];
+            runs.map(|(kind, payload)| {
+                let start = std::time::Instant::now();
+                send(&mut self.quick, kind, &payload);
+                assert!(read_result(&mut self.quick).1);
+                start.elapsed()
+            })
+            .into_iter()
+            .max()
+            .unwrap()
+        }
+
+        /// A one-off (2) and a call to `p` (3) on `slow`.
+        fn slow_pair(&mut self) {
+            let call = prefix_run_payload(3, "p", self.hash);
+            send(
+                &mut self.slow,
+                ipc::TsToRustMessageType::Run,
+                &run_payload(2, "export default 1", 10_000),
+            );
+            send(&mut self.slow, ipc::TsToRustMessageType::PrefixRun, &call);
+        }
+    }
+
+    #[test]
+    fn a_host_that_stops_reading_delays_only_its_own_runs() {
+        // Warm: the instance of `p` exists; else the slow call cold-starts it.
+        for warm in [true, false] {
+            let mut hosts = one_slow_host();
+            let mut before = Duration::ZERO;
+            if warm {
+                for i in 0..10 {
+                    before = before.max(hosts.quick_pair(100 + 2 * i));
+                }
+            }
+            hosts.slow_pair();
+            // Read a little, so that the connection outlives its stall limit.
+            let mut reader = hosts.slow.try_clone().unwrap();
+            let trickle = std::thread::spawn(move || {
+                let mut read = vec![0u8; 600 * 1024];
+                for part in read.chunks_mut(100 * 1024) {
+                    reader.read_exact(part).unwrap();
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                read
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let end = std::time::Instant::now() + Duration::from_secs(1);
+            let (mut during, mut pairs) = (Duration::ZERO, 0);
+            while std::time::Instant::now() < end {
+                during = during.max(hosts.quick_pair(200 + 2 * pairs));
+                pairs += 1;
+            }
+            assert!(
+                during < before + Duration::from_millis(150),
+                "warm={warm}: up to {during:?} while the other host is slow, {before:?} before"
+            );
+            assert_eq!(
+                hosts.engine.stats().warm_busy,
+                1,
+                "warm={warm}: the slow call waits on the shared instance"
+            );
+            // Its own runs start once it reads on, each announced first.
+            let read = trickle.join().unwrap();
+            let mut rest = std::io::Cursor::new(read).chain(hosts.slow);
+            let mut kinds = Vec::new();
+            while kinds.len() < 4 {
+                let frame = ipc::read_rust_to_ts_frame(&mut rest).expect("a frame");
+                let run_id = peek_run_id(&frame.payload).unwrap();
+                if run_id != 1 {
+                    kinds.push((run_id, frame.message_type));
+                }
+            }
+            for run_id in [2, 3] {
+                let own: Vec<_> = kinds
+                    .iter()
+                    .filter(|k| k.0 == run_id)
+                    .map(|k| k.1)
+                    .collect();
+                assert_eq!(
+                    own,
+                    [
+                        ipc::RustToTsMessageType::Started,
+                        ipc::RustToTsMessageType::Result
+                    ],
+                    "warm={warm}, run {run_id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_aborted_while_its_started_waits_never_says_started() {
+        for hard in [false, true] {
+            let mut hosts = one_slow_host();
+            hosts.slow_pair();
+            std::thread::sleep(Duration::from_millis(200));
+            for run_id in [2u32, 3] {
+                let mut payload = run_id.to_be_bytes().to_vec();
+                payload.push(if hard {
+                    types::TerminateMode::Hard as u8
+                } else {
+                    types::TerminateMode::Soft as u8
+                });
+                send(
+                    &mut hosts.slow,
+                    ipc::TsToRustMessageType::Terminate,
+                    &payload,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let mut results = Vec::new();
+            while results.len() < 3 {
+                let frame = ipc::read_rust_to_ts_frame(&mut hosts.slow).expect("a frame");
+                let run_id = peek_run_id(&frame.payload).unwrap();
+                if frame.message_type == ipc::RustToTsMessageType::Started {
+                    assert_eq!(run_id, 1, "hard={hard}: only the first run started");
+                    continue;
+                }
+                if run_id != 1 {
+                    assert!(String::from_utf8_lossy(&frame.payload).contains("ERR_ABORTED"));
+                }
+                results.push(run_id);
+            }
+            results.sort_unstable();
+            assert_eq!(results, [1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn a_drain_waits_for_a_run_set_aside() {
+        let mut hosts = one_slow_host();
+        hosts.slow_pair();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hosts.engine.stats().oneoff_running, 1);
+        assert_eq!(hosts.engine.stats().warm_busy, 1);
+        assert_eq!(drain(&mut hosts.supervisor, 1), ipc::DrainStatus::Busy);
+        // Both finish once the host reads on; then the drain is answered.
+        for _ in 0..3 {
+            assert!(read_result(&mut hosts.slow).1);
+        }
+        drain_when_idle(&mut hosts.supervisor);
     }
 
     #[test]
@@ -2368,7 +2666,7 @@ mod tests {
             .unwrap();
 
         let started = std::time::Instant::now();
-        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a Result frame");
+        let frame = next_frame(&mut host).expect("a Result frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
@@ -2417,7 +2715,7 @@ mod tests {
             .unwrap();
 
         let started = std::time::Instant::now();
-        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a Result frame");
+        let frame = next_frame(&mut host).expect("a Result frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
@@ -2468,7 +2766,7 @@ mod tests {
             .unwrap();
 
         let started = std::time::Instant::now();
-        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a Result frame");
+        let frame = next_frame(&mut host).expect("a Result frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
@@ -2507,7 +2805,7 @@ mod tests {
             &run_payload(1, "export default 2", 10_000),
         )
         .unwrap();
-        let refusal = ipc::read_rust_to_ts_frame(&mut host).expect("a refusal Result");
+        let refusal = next_frame(&mut host).expect("a refusal Result");
         assert_eq!(refusal.message_type, ipc::RustToTsMessageType::Result);
         assert_eq!(
             u32::from_be_bytes(refusal.payload[0..4].try_into().unwrap()),
@@ -2591,7 +2889,7 @@ mod tests {
         host.write_all(&[0xEE]).unwrap();
         host.flush().unwrap();
 
-        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a failure Result frame");
+        let frame = next_frame(&mut host).expect("a failure Result frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Result);
         let p = &frame.payload;
         assert_eq!(u32::from_be_bytes(p[0..4].try_into().unwrap()), 1);
@@ -2728,7 +3026,7 @@ mod tests {
         let conns = Arc::new(Connections::default());
         let (mut sup, status, _) = supervisor_on(&conns, None);
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
-        ipc::read_rust_to_ts_frame(&mut sup).expect("the first StatsPush");
+        next_frame(&mut sup).expect("the first StatsPush");
         assert_eq!(drain(&mut sup, 1), ipc::DrainStatus::Drained);
 
         let (mut late, done) = spawn_session_on(None, Arc::clone(&conns));
@@ -2739,10 +3037,7 @@ mod tests {
         );
         done.recv_timeout(Duration::from_secs(5))
             .expect("the session ends");
-        assert!(
-            ipc::read_rust_to_ts_frame(&mut late).is_err(),
-            "closed without a Hello"
-        );
+        assert!(next_frame(&mut late).is_err(), "closed without a Hello");
     }
 
     #[test]
@@ -2754,10 +3049,10 @@ mod tests {
             ipc::TsToRustMessageType::Authenticate,
             &authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec()),
         );
-        ipc::read_rust_to_ts_frame(&mut node).expect("a Hello frame");
+        next_frame(&mut node).expect("a Hello frame");
         let (mut sup, status, _) = supervisor_on(&conns, None);
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
-        ipc::read_rust_to_ts_frame(&mut sup).expect("the first StatsPush");
+        next_frame(&mut sup).expect("the first StatsPush");
 
         assert_eq!(drain(&mut sup, 1), ipc::DrainStatus::Drained);
         assert!(conns.is_drained());
@@ -2783,12 +3078,12 @@ mod tests {
             });
             let auth = authenticate_as(role, iso4_core::wire::probe().to_vec());
             send(&mut host, ipc::TsToRustMessageType::Authenticate, &auth);
-            ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+            next_frame(&mut host).expect("a Hello frame");
             host
         };
         let mut node = open(ipc::PeerRole::Node);
         let mut sup = open(ipc::PeerRole::Supervisor);
-        ipc::read_rust_to_ts_frame(&mut sup).expect("the first StatsPush");
+        next_frame(&mut sup).expect("the first StatsPush");
         send(
             &mut node,
             ipc::TsToRustMessageType::Run,
@@ -2834,10 +3129,10 @@ mod tests {
             ipc::TsToRustMessageType::PrefixRun,
             &prefix_run_payload(1, "p", hash),
         );
-        let result = ipc::read_rust_to_ts_frame(&mut host).expect("the early Result");
+        let result = next_frame(&mut host).expect("the early Result");
         assert_eq!(result.message_type, ipc::RustToTsMessageType::Result);
         assert_eq!(drain(&mut host, 1), ipc::DrainStatus::Busy);
-        let complete = ipc::read_rust_to_ts_frame(&mut host).expect("the run's end");
+        let complete = next_frame(&mut host).expect("the run's end");
         assert_eq!(complete.message_type, ipc::RustToTsMessageType::RunComplete);
         drain_when_idle(&mut host);
     }
@@ -3033,13 +3328,13 @@ mod tests {
         )
         .unwrap();
         host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
+        let hello = next_frame(&mut host).expect("a Hello frame");
         assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
         host
     }
 
     fn next_push(host: &mut UnixStream) -> ipc::StatsPush {
-        let frame = ipc::read_rust_to_ts_frame(host).expect("a StatsPush within the timeout");
+        let frame = next_frame(host).expect("a StatsPush within the timeout");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::StatsPush);
         ipc::parse_stats_push_payload(&frame.payload).expect("a valid StatsPush")
     }
@@ -3076,7 +3371,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(Instant::now() < deadline, "no push says draining");
-            let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a frame");
+            let frame = next_frame(&mut host).expect("a frame");
             if frame.message_type == ipc::RustToTsMessageType::StatsPush
                 && ipc::parse_stats_push_payload(&frame.payload)
                     .unwrap()
@@ -3100,7 +3395,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let push = loop {
             assert!(Instant::now() < deadline, "no push shows the idle instance");
-            let frame = ipc::read_rust_to_ts_frame(&mut host).expect("a frame");
+            let frame = next_frame(&mut host).expect("a frame");
             if frame.message_type != ipc::RustToTsMessageType::StatsPush {
                 continue;
             }
@@ -3126,7 +3421,7 @@ mod tests {
         let mut host = ticking_session(ipc::PeerRole::Node, engine, tick);
         host.set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
-        let err = ipc::read_rust_to_ts_frame(&mut host).unwrap_err();
+        let err = next_frame(&mut host).unwrap_err();
         assert!(matches!(
             err.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut

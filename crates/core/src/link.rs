@@ -18,6 +18,11 @@ pub enum Addr {
 /// encodes it and knows who answers.
 #[derive(Debug)]
 pub enum Outbound {
+    /// The run's code is about to run; at most once per run. The link returns
+    /// `Ok` only once the message has left the process, so a crash after it
+    /// cannot lose it, and [`LinkError::Queued`] when it has to wait behind
+    /// others. On any `Err` none of the run's code runs.
+    Started,
     /// A bridge stub was called: the frontend writes its own header plus
     /// `args` in one vectored write, so the serializer's buffer is never
     /// copied.
@@ -46,6 +51,9 @@ pub enum Outbound {
 /// Host → engine, already decoded; the frontend routed it to the run.
 #[derive(Debug)]
 pub enum Inbound {
+    /// From the link itself: the run's queued [`Outbound::Started`] has left
+    /// the process.
+    StartedOut,
     /// The host's answer to a `BridgeCall`: the value blob (`None` = the
     /// handler returned nothing) or the handler's error.
     BridgeResponse {
@@ -80,6 +88,7 @@ pub enum Inbound {
 impl fmt::Display for Inbound {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Inbound::StartedOut => "StartedOut",
             Inbound::BridgeResponse { .. } => "BridgeResponse",
             Inbound::StreamChunk { .. } => "StreamChunk",
             Inbound::StreamEnd { .. } => "StreamEnd",
@@ -99,12 +108,16 @@ pub enum LinkError {
     TooLarge(String),
     /// The host is gone or stopped draining.
     Closed(String),
+    /// Only for [`Outbound::Started`]: it waits behind other messages, and
+    /// [`Inbound::StartedOut`] follows to the run once it is out.
+    Queued,
 }
 
 impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LinkError::TooLarge(detail) | LinkError::Closed(detail) => f.write_str(detail),
+            LinkError::Queued => f.write_str("queued behind other messages"),
         }
     }
 }
@@ -114,6 +127,11 @@ impl fmt::Display for LinkError {
 /// outbox discipline.
 pub trait HostLink: Send + Sync {
     fn send(&self, to: Addr, msg: Outbound) -> Result<(), LinkError>;
+
+    /// The run at `to` ends without running code: take its queued
+    /// [`Outbound::Started`] back if none of it is out. Called before its
+    /// final message.
+    fn withdraw_started(&self, _to: Addr) {}
 
     /// A started run at `to` is over: called once, before its final message.
     /// A frontend drops its routing state for the run here.
@@ -141,13 +159,16 @@ pub struct NoopObserver;
 
 impl Observer for NoopObserver {}
 
-/// A link that queues every message for tests and benches to read.
+/// A link that queues every message but `Started` for tests and benches to read.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) struct ChannelLink(pub(crate) crossbeam_channel::Sender<(Addr, Outbound)>);
 
 #[cfg(any(test, feature = "test-support"))]
 impl HostLink for ChannelLink {
     fn send(&self, to: Addr, msg: Outbound) -> Result<(), LinkError> {
+        if matches!(msg, Outbound::Started) {
+            return Ok(());
+        }
         self.0
             .send((to, msg))
             .map_err(|_| LinkError::Closed("test host gone".to_string()))

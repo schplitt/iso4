@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::blob;
 use crate::errors::{codec_error_to_run_error, failure, reason_error, termination_or};
-use crate::link::{Addr, HostLink, Inbound, Observer, Outbound};
+use crate::link::{Addr, HostLink, Inbound, LinkError, Observer, Outbound};
 use crate::types;
 use crate::types::{HostGlobalDef, ImportBinding};
 #[cfg(test)]
@@ -31,7 +31,7 @@ use crate::v8::exceptions::{
     error_message_from_value, error_name_from_value, exception_fields, exception_message,
     exception_name, exception_stack, runtime_error_from_value, syntax_error,
 };
-use crate::v8::globals::install_value_globals;
+use crate::v8::globals::{evaluates_code, install_value_globals};
 use crate::v8::guard::{GuardTarget, InstanceGuard};
 #[cfg(test)]
 use crate::v8::init_platform;
@@ -52,7 +52,7 @@ use crate::v8::streams::{
 };
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
-    alloc_run_token, CpuBudget, FailureOutput, GuardCtl, Limits, OutStreamTable, PendingWork,
+    alloc_run_token, CpuBudget, CtlSlot, FailureOutput, Limits, OutStreamTable, PendingWork,
     RunError, RunTable, RuntimeErrorData, StreamTable,
 };
 #[cfg(test)]
@@ -220,7 +220,7 @@ pub fn execute_with_io(
     token: u64,
     call_id_counter: Arc<AtomicU32>,
     call: Option<&types::CallSpec>,
-    ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
+    ctl_slot: Option<CtlSlot>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
     brand_key: Option<String>,
@@ -306,7 +306,7 @@ pub(super) fn run_module(
     token: u64,
     call_id_counter: Arc<AtomicU32>,
     call: Option<&types::CallSpec>,
-    ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
+    ctl_slot: Option<CtlSlot>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
     brand_key: Option<String>,
@@ -368,6 +368,8 @@ pub(super) enum Step {
 
 enum Turned {
     Park(Option<std::time::Instant>),
+    /// [`NotAnnounced::Queued`]: none of its code ran and its isolate goes.
+    SetAside,
     Done(Box<Result<Output, FailureOutput>>, u64),
 }
 
@@ -387,7 +389,7 @@ pub struct OneoffRun {
     held: VecDeque<RoutedEvent>,
     token: u64,
     call_ids: Arc<AtomicU32>,
-    ctl: Option<Arc<OnceLock<GuardCtl>>>,
+    ctl: Option<CtlSlot>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
     brand_key: Option<String>,
@@ -395,8 +397,13 @@ pub struct OneoffRun {
     on_done: Option<OnDone>,
     /// Set while an answered run waits for its teardown.
     on_freed: Option<OnFreed>,
-    /// The run's cap, counted as starting until its first turn ends.
+    /// The run's cap, counted as starting until the first turn that keeps
+    /// its isolate ends.
     starting: Option<crate::v8::Starting>,
+    /// See [`CallJob::announced`].
+    announced: bool,
+    /// Waits for [`Inbound::StartedOut`], then has its first turn again.
+    set_aside: bool,
 }
 
 /// A started one-off between turns. Field order is drop order: what points
@@ -451,6 +458,36 @@ pub(super) fn end_error(event: &RunEvent) -> Option<RunError> {
     }
 }
 
+/// Tell the run's host, once, that its code is about to run. Comes before
+/// any customer code of the run, the prefix it cold-starts included; on
+/// `Err` none of that code may run.
+pub(super) fn announce_start(
+    link: Option<&dyn HostLink>,
+    epilogue: Option<EpilogueSpec>,
+    announced: &mut bool,
+) -> Result<(), NotAnnounced> {
+    if *announced {
+        return Ok(());
+    }
+    if let Some(link) = link {
+        let to = Addr::Run(epilogue.map_or(0, |e| e.run_id));
+        link.send(to, Outbound::Started).map_err(|e| match e {
+            LinkError::Queued => NotAnnounced::Queued,
+            e => NotAnnounced::HostGone(RunError::Internal(format!("the host is gone: {e}"))),
+        })?;
+    }
+    *announced = true;
+    Ok(())
+}
+
+/// Why a run's code may not run.
+pub(super) enum NotAnnounced {
+    HostGone(RunError),
+    /// The message waits behind others. The run is set aside, without a
+    /// core or an isolate, and starts over at [`Inbound::StartedOut`].
+    Queued,
+}
+
 /// A failure for a run that never got an isolate: no output, no clocks.
 pub(super) fn queued_failure(error: RunError) -> FailureOutput {
     FailureOutput {
@@ -480,7 +517,7 @@ impl OneoffRun {
         token: u64,
         call_ids: Arc<AtomicU32>,
         call: Option<types::CallSpec>,
-        ctl: Option<Arc<OnceLock<GuardCtl>>>,
+        ctl: Option<CtlSlot>,
         observer: Arc<dyn Observer>,
         epilogue: Option<EpilogueSpec>,
         brand_key: Option<String>,
@@ -511,6 +548,8 @@ impl OneoffRun {
             on_done: Some(on_done),
             on_freed: None,
             starting: None,
+            announced: false,
+            set_aside: false,
         }
     }
 
@@ -531,14 +570,40 @@ impl OneoffRun {
         }
     }
 
+    /// It waits for its `Started` to leave, and still counts as waiting for
+    /// a first turn.
+    pub(super) fn is_set_aside(&self) -> bool {
+        self.set_aside
+    }
+
+    /// When the `Started` of a run set aside left the process.
+    fn started_out(&mut self) -> Option<std::time::Instant> {
+        self.held.extend(self.events.as_ref()?.rx.try_iter());
+        self.held
+            .iter()
+            .find(|routed| matches!(routed.event, RunEvent::Host(Inbound::StartedOut)))
+            .map(|routed| routed.at)
+    }
+
     /// An event waits or the channel closed: parking would sleep through it.
-    pub(super) fn has_news(&self) -> bool {
+    /// A run set aside sleeps on through the other events.
+    pub(super) fn has_news(&mut self) -> bool {
+        if self.set_aside {
+            return self.started_out().is_some()
+                || self
+                    .events
+                    .as_ref()
+                    .is_some_and(|e| e.closed_at().is_some());
+        }
         !self.held.is_empty() || self.events.as_ref().is_some_and(OneoffReceiver::has_news)
     }
 
     /// When what its next turn serves arrived: the first waiting event, the
     /// close, or `deadline` once due; else now.
     pub(super) fn arrival(&mut self, deadline: Option<std::time::Instant>) -> std::time::Instant {
+        if self.set_aside {
+            return self.started_out().unwrap_or_else(std::time::Instant::now);
+        }
         if let Some(events) = &self.events {
             if self.held.is_empty() {
                 self.held.extend(events.rx.try_recv().ok());
@@ -578,12 +643,32 @@ impl OneoffRun {
         } else if let Some(error) = self.ending() {
             return self.end(Err(queued_failure(error)), None);
         } else {
+            if self.set_aside {
+                let Some(out) = self.started_out() else {
+                    let gone = RunError::Internal("the host is gone".to_string());
+                    return self.end(Err(queued_failure(gone)), None);
+                };
+                self.held
+                    .retain(|routed| !matches!(routed.event, RunEvent::Host(Inbound::StartedOut)));
+                // What came while it was set aside waits for a core from now.
+                for routed in &mut self.held {
+                    routed.at = routed.at.max(out);
+                }
+                self.set_aside = false;
+                self.announced = true;
+            }
             let turned = self.first_turn();
-            self.starting = None;
+            if !matches!(turned, Turned::SetAside) {
+                self.starting = None;
+            }
             turned
         };
         match turned {
             Turned::Park(at) => Step::Park(at),
+            Turned::SetAside => {
+                self.set_aside = true;
+                Step::Park(None)
+            }
             Turned::Done(result, memory) => {
                 self.live = None;
                 self.end(*result, Some(memory))
@@ -594,6 +679,11 @@ impl OneoffRun {
     fn end(&mut self, result: Result<Output, FailureOutput>, memory: Option<u64>) -> Step {
         // Before the answer: the host may retry on it.
         self.starting = None;
+        if !self.announced {
+            if let Some(link) = &self.link {
+                link.withdraw_started(Addr::Run(self.epilogue.map_or(0, |e| e.run_id)));
+            }
+        }
         if let Some(done) = self.on_done.take() {
             self.on_freed = done(result, memory, self.live.is_none());
         }
@@ -679,13 +769,13 @@ impl OneoffRun {
         let near_heap = NearHeapData::new(&reason, limits.hard_memory_mb);
         let (mut isolate, alloc_state) =
             new_capped_isolate(limits.hard_memory_mb, &reason, &oom, &near_heap);
-        if let Some(key) = self.brand_key.take() {
-            crate::webcodec::set_brand_key(&mut isolate, key);
+        if let Some(key) = &self.brand_key {
+            crate::webcodec::set_brand_key(&mut isolate, key.clone());
         }
         let cancel_handle = isolate.thread_safe_handle();
         let guard = InstanceGuard::new(cancel_handle.clone(), Arc::clone(&reason), &alloc_state);
         if let Some(slot) = &self.ctl {
-            slot.set(guard.ctl()).ok();
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard.ctl());
         }
 
         // Rule for code that runs on a shared isolate: no v8::Weak, no cppgc.
@@ -793,9 +883,21 @@ impl OneoffRun {
                 out_streams: out_streams_ptr,
                 timers: timers_ptr,
                 epilogue: self.epilogue,
+                announced: self.announced,
                 cancel_handle: &cancel_handle,
             },
         );
+        self.announced = rs.announced;
+        if rs.set_aside {
+            // A hard abort that landed in this turn sent no event.
+            let aborted = reason.get().is_some();
+            let failure = rs.fail(reason_error(&reason));
+            let (result, memory) = conclude_run(&mut locker, &guard, &rs, Err(failure));
+            if aborted {
+                return Turned::Done(Box::new(result), memory);
+            }
+            return Turned::SetAside;
+        }
         let ended = match outcome {
             ScanOutcome::Finished(result) => Some(*result),
             ScanOutcome::Continue => after_turn(
@@ -1170,6 +1272,8 @@ pub(super) struct CallPhaseCtx<'a> {
     pub(super) timers: *const RefCell<TimerTable>,
     /// Per-run identity for the early Result frame; `None` = hold mode.
     pub(super) epilogue: Option<EpilogueSpec>,
+    /// See [`CallJob::announced`].
+    pub(super) announced: bool,
     pub(super) cancel_handle: &'a v8::IsolateHandle,
 }
 
@@ -1208,6 +1312,10 @@ pub(super) struct RunState {
     /// Outbound messages (the early Result at grace start). Bridge stubs
     /// and stream credit carry their own clone via the table entry.
     pub(super) link: Option<Arc<dyn HostLink>>,
+    /// See [`CallJob::announced`].
+    pub(super) announced: bool,
+    /// The start turn stopped at [`NotAnnounced::Queued`].
+    pub(super) set_aside: bool,
     pub(super) cpu_budget: Arc<CpuBudget>,
     pub(super) bridge_log: Arc<Mutex<BridgeCallLog>>,
     pub(super) bridge_error: Arc<OnceLock<RunError>>,
@@ -1268,6 +1376,25 @@ impl RunState {
     pub(super) fn table(&self) -> &RunTable {
         // SAFETY: `table` points at the instance-lifetime RunTable Box.
         unsafe { &*self.table.0 }
+    }
+
+    /// [`announce_start`] for a one-off in its first turn.
+    fn announce_start(&mut self, facts: &RunFacts<'_>) -> Result<(), FailureOutput> {
+        if self.announced {
+            return Ok(());
+        }
+        if facts.reason.get().is_some() {
+            return Err(self.fail(reason_error(facts.reason)));
+        }
+        announce_start(self.link.as_deref(), self.epilogue, &mut self.announced).map_err(
+            |e| match e {
+                NotAnnounced::HostGone(e) => self.fail(e),
+                NotAnnounced::Queued => {
+                    self.set_aside = true;
+                    self.fail(RunError::Internal("set aside".to_string()))
+                }
+            },
+        )
     }
 
     /// Snapshot the run's console buffers for a failure result.
@@ -1603,6 +1730,8 @@ pub(super) fn begin_call(
         epilogue: ctx.epilogue,
         source,
         link,
+        announced: ctx.announced,
+        set_aside: false,
         cpu_budget: Arc::clone(ctx.cpu_budget),
         bridge_log: Arc::clone(ctx.bridge_log),
         bridge_error: Arc::new(OnceLock::new()),
@@ -2007,6 +2136,11 @@ fn start_turn(
     // Install the value globals (string exprs, constants, shim wrappers)
     // natively. A PrefixRun carrying one is refused by the engine, so for it
     // this is a no-op; its value globals were replayed from the prefix defs.
+    if evaluates_code(ctx.globals) {
+        if let Err(f) = rs.announce_start(facts) {
+            return finished(Err(f));
+        }
+    }
     if let Err(e) = install_value_globals(scope, ctx.globals) {
         return finished(Err(rs.fail(termination_or(facts.reason, e))));
     }
@@ -2116,6 +2250,9 @@ fn start_turn(
                 return finished(Err(rs.fail(termination_or(facts.reason, err))));
             }
 
+            if let Err(f) = rs.announce_start(facts) {
+                return finished(Err(f));
+            }
             rs.cpu_budget.enter(); // start measuring active CPU time (compile + scope setup excluded)
             let evaluation = match module.evaluate(scope) {
                 Some(value) => value,
@@ -2322,6 +2459,8 @@ fn frame_turn(
             note_out_activity(rs);
             cancel_out_stream(scope, rs, stream_id, &reason, false);
         }
+        // Only a run set aside waits for it, and that one has no turns.
+        Inbound::StartedOut => {}
         Inbound::ConnectionLost { .. } => {
             unreachable!("connection loss is a SourceClosed event, never a turn")
         }
@@ -2967,11 +3106,14 @@ pub struct CallJob {
     /// finishes, before its completion goes out on the link. Owns the
     /// outcome; direct callers use it to receive the outcome.
     pub release: Option<ReleaseHook>,
+    /// The host was told that this run's code is about to run
+    /// ([`announce_start`]).
+    pub announced: bool,
     /// Filled with the instance guard's cross-thread face once the isolate
     /// exists, so the run's handle can terminate it mid-turn.
-    pub ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
+    pub ctl_slot: Option<CtlSlot>,
     /// The first-turn place the call holds, whether it spawned, joined or
-    /// reused its instance. Released at its first turn or unstarted completion.
+    /// reused its instance. Released when its code starts or it ends without.
     pub place: Option<crate::v8::Ticket>,
 }
 
@@ -3127,6 +3269,7 @@ pub fn run_call_on_core(
                 out_streams: out_streams_ptr,
                 timers: timers_ptr,
                 epilogue: None,
+                announced: false,
                 cancel_handle: &cancel_handle,
             },
         ),

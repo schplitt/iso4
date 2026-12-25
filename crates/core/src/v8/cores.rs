@@ -101,6 +101,8 @@ struct State {
 struct Parked {
     run: Box<OneoffRun>,
     at: Option<Instant>,
+    /// Set aside before its code: it holds a first-turn place.
+    held: bool,
 }
 
 impl State {
@@ -331,8 +333,15 @@ impl Loops {
     /// sees the news when it next parks.
     fn wake(&self, token: u64) {
         let mut st = self.lock();
+        if st
+            .parked
+            .get_mut(&token)
+            .is_some_and(|p| p.held && !p.run.has_news())
+        {
+            return;
+        }
         if let Some(mut p) = st.parked.remove(&token) {
-            st.push(p.run.arrival(p.at), Ready::Oneoff(p.run), false);
+            st.push(p.run.arrival(p.at), Ready::Oneoff(p.run), p.held);
             self.ready.notify_one();
         }
     }
@@ -352,7 +361,11 @@ impl Loops {
                     self.ready.notify_one();
                     return;
                 };
-                (st.parked.remove(&token).expect("found above").run, error)
+                let p = st.parked.remove(&token).expect("found above");
+                if p.held {
+                    st.waiting -= 1;
+                }
+                (p.run, error)
             } else if let Some((key, error)) = st.line.iter_mut().find_map(|(key, e)| {
                 oneoff_of(&mut e.0, token).and_then(|run| run.ending().map(|error| (*key, error)))
             }) {
@@ -387,9 +400,13 @@ impl Loops {
             }
             return;
         }
+        let held = run.is_set_aside();
+        if held {
+            st.waiting += 1;
+        }
         // Under the lock: a send or close after this check finds the run parked.
         if run.has_news() || at.is_some_and(|at| at <= Instant::now()) {
-            st.push(run.arrival(at), Ready::Oneoff(run), false);
+            st.push(run.arrival(at), Ready::Oneoff(run), held);
             self.ready.notify_one();
             return;
         }
@@ -397,7 +414,7 @@ impl Loops {
         if let Some(at) = at {
             self.add_deadline(&mut st, at, token);
         }
-        st.parked.insert(token, Parked { run, at });
+        st.parked.insert(token, Parked { run, at, held });
     }
 
     fn add_deadline(&self, st: &mut State, at: Instant, key: u64) {
@@ -922,6 +939,30 @@ impl WarmEvents {
             head.extend(self.rx.try_recv().ok());
         }
         head.front().map(|r| r.at)
+    }
+
+    /// Hand back messages kept for a job set aside, which starts now: they
+    /// come next, as if they had arrived at `at`.
+    pub(super) fn put_back(&self, held: Vec<RoutedEvent>, at: Instant) {
+        let mut head = self.head.borrow_mut();
+        for mut routed in held.into_iter().rev() {
+            routed.at = routed.at.max(at);
+            head.push_front(routed);
+        }
+    }
+
+    /// The Terminate or lost connection waiting for `token`, taken out with
+    /// all its other messages.
+    pub(super) fn take_end(&self, token: u64) -> Option<RunError> {
+        let mut head = self.head.borrow_mut();
+        head.extend(self.rx.try_iter());
+        let of_token = |r: &RoutedEvent| r.token == token && matches!(r.event, RunEvent::Host(_));
+        let error = head
+            .iter()
+            .filter(|r| of_token(r))
+            .find_map(|r| end_error(&r.event))?;
+        head.retain(|r| !of_token(r));
+        Some(error)
     }
 
     /// For each Terminate or lost connection waiting for a run `live` accepts:
@@ -1798,6 +1839,7 @@ mod tests {
                 let thread = std::thread::current().name().unwrap_or("").to_string();
                 tx.send((outcome, thread, Instant::now())).ok();
             })),
+            announced: false,
             ctl_slot: None,
             place: None,
         };
@@ -3052,5 +3094,236 @@ mod tests {
         );
         let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
         assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+    }
+
+    // ── The Started message ─────────────────────────────────────────────────
+
+    /// Logs what it is sent as `<kind> <run>`; the runs in `gone` have lost their host.
+    struct LogLink {
+        log: Mutex<Vec<String>>,
+        gone: Vec<u32>,
+    }
+
+    impl HostLink for LogLink {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            let Addr::Run(run_id) = to;
+            if self.gone.contains(&run_id) {
+                return Err(crate::link::LinkError::Closed("test host gone".to_string()));
+            }
+            let kind = match msg {
+                Outbound::Started => "started",
+                Outbound::BridgeCall { .. } => "call",
+                Outbound::Result { .. } => "result",
+                _ => "other",
+            };
+            self.log.lock().unwrap().push(format!("{kind} {run_id}"));
+            Ok(())
+        }
+    }
+
+    fn log_link(gone: &[u32]) -> (Arc<LogLink>, Arc<dyn HostLink>) {
+        let link = Arc::new(LogLink {
+            log: Mutex::new(Vec::new()),
+            gone: gone.to_vec(),
+        });
+        (Arc::clone(&link), link)
+    }
+
+    impl LogLink {
+        /// The log once `results` results are in it.
+        fn after(&self, results: usize) -> Vec<String> {
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let log = self.log.lock().unwrap().clone();
+                if log.iter().filter(|l| l.starts_with("result")).count() >= results {
+                    return log;
+                }
+                assert!(Instant::now() < deadline, "no result: {log:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_says_started_once_before_its_first_code() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(
+            &loops,
+            "export function f() { tool(); return 1 }".to_string(),
+            0,
+        );
+        let (log, link) = log_link(&[]);
+        // The first call cold-starts the instance, the second reuses it.
+        for run_id in [1, 2] {
+            let (_, done) = warm_call(&handle, run_id, "f", Vec::new(), &link, limits(5_000));
+            assert_eq!(warm_value(&done.recv_timeout(WAIT).unwrap()), 1.0);
+        }
+        assert_eq!(
+            log.after(2),
+            [
+                "started 1",
+                "call 1",
+                "result 1",
+                "started 2",
+                "call 2",
+                "result 2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cold_start_says_started_only_when_prefix_code_runs() {
+        let loops = loops(1, MAX_WAITING);
+        for (code, want) in [
+            ("throw new Error('x')", &["started 1", "result 1"][..]),
+            ("export function f( {", &["result 1"][..]),
+        ] {
+            let handle = spawn_warm(&loops, code.to_string(), 0);
+            let (log, link) = log_link(&[]);
+            let (_, done) = warm_call(&handle, 1, "f", Vec::new(), &link, limits(5_000));
+            assert!(done.recv_timeout(WAIT).unwrap().0.result.is_err());
+            assert_eq!(log.after(1), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_call_joining_a_failed_cold_start_never_started() {
+        let loops = loops(1, MAX_WAITING);
+        let hog = start_hog(&loops, 300);
+        let handle = spawn_warm(&loops, "throw new Error('x')".to_string(), 0);
+        let (log, link) = log_link(&[]);
+        let calls = [1, 2].map(|id| warm_call(&handle, id, "f", Vec::new(), &link, limits(5_000)));
+        expect_cpu_kill(&hog);
+        for (_, done) in calls {
+            assert!(done.recv_timeout(WAIT).unwrap().0.result.is_err());
+        }
+        assert_eq!(log.after(2), ["started 1", "result 1", "result 2"]);
+    }
+
+    #[test]
+    fn a_cold_start_whose_host_is_gone_runs_nothing_and_leaves_the_instance() {
+        let loops = loops(1, MAX_WAITING);
+        let hog = start_hog(&loops, 300);
+        let handle = spawn_warm(
+            &loops,
+            "let n = 0; export function bump() { return ++n }".to_string(),
+            0,
+        );
+        let (log, link) = log_link(&[1]);
+        let (token, gone) = warm_call(&handle, 1, "bump", Vec::new(), &link, limits(5_000));
+        let (_, next) = warm_call(&handle, 2, "bump", Vec::new(), &link, limits(5_000));
+        expect_cpu_kill(&hog);
+        let gone = gone.recv_timeout(WAIT).expect("the first call ends").0;
+        assert!(gone.result.is_err());
+        assert_eq!((gone.started, gone.tainted), (false, false));
+        assert_eq!(warm_value(&next.recv_timeout(WAIT).unwrap()), 1.0);
+        assert_eq!(log.after(1), ["started 2", "result 2"]);
+        // The lost connection reaches the instance after its call is over.
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::ConnectionLost { detail: None }),
+            ))
+            .expect("the instance takes the late event");
+        let (_, last) = warm_call(&handle, 3, "bump", Vec::new(), &link, limits(5_000));
+        assert_eq!(warm_value(&last.recv_timeout(WAIT).unwrap()), 2.0);
+    }
+
+    #[test]
+    fn a_late_event_for_an_unstarted_instance_is_dropped() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(&loops, "export const f = () => 1".to_string(), 0);
+        let (_, link) = log_link(&[1]);
+        let (token, gone) = warm_call(&handle, 1, "f", Vec::new(), &link, limits(5_000));
+        gone.recv_timeout(WAIT).expect("the first call ends");
+        handle
+            .sender()
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(Inbound::ConnectionLost { detail: None }),
+            ))
+            .expect("the instance takes the late event");
+        let (_, next) = warm_call(&handle, 2, "f", Vec::new(), &link, limits(5_000));
+        assert_eq!(warm_value(&next.recv_timeout(WAIT).unwrap()), 1.0);
+    }
+
+    #[test]
+    fn a_warm_call_whose_host_is_gone_runs_nothing_and_keeps_the_instance() {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(
+            &loops,
+            "let n = 0; export function bump() { return ++n }".to_string(),
+            0,
+        );
+        let (_, link) = log_link(&[2]);
+        let bump = |run_id| {
+            let (_, done) = warm_call(&handle, run_id, "bump", Vec::new(), &link, limits(5_000));
+            done.recv_timeout(WAIT).expect("the call ends")
+        };
+        assert_eq!(warm_value(&bump(1)), 1.0);
+        let gone = bump(2);
+        assert!(gone.0.result.is_err());
+        assert!(!gone.0.tainted);
+        assert_eq!(warm_value(&bump(3)), 2.0, "call 2 bumped nothing");
+    }
+
+    /// A one-off's log on a link of its own.
+    fn oneoff_log(code: &str, globals: Vec<HostGlobalDef>, gone: &[u32]) -> Vec<String> {
+        let loops = loops(1, MAX_WAITING);
+        let (log, link) = log_link(gone);
+        let (_events, receiver) = oneoff_channel();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        loops
+            .reserve()
+            .expect("room for one more run")
+            .submit(OneoffRun::new(
+                code.to_string(),
+                "<iso4>".to_string(),
+                limits(5_000),
+                globals,
+                Vec::new(),
+                RunIo::Channel {
+                    events: receiver,
+                    link,
+                },
+                0,
+                Arc::new(AtomicU32::new(0)),
+                None,
+                None,
+                Arc::new(NoopObserver),
+                None,
+                None,
+                Box::new(move |_, _, _| {
+                    tx.send(()).ok();
+                    None
+                }),
+            ));
+        rx.recv_timeout(WAIT).expect("the run ends");
+        let log = log.log.lock().unwrap().clone();
+        log
+    }
+
+    #[test]
+    fn a_oneoff_says_started_once_and_only_before_code() {
+        let tool = || vec![HostGlobalDef::bridge("tool")];
+        assert_eq!(oneoff_log("tool()", tool(), &[]), ["started 0", "call 0"]);
+        assert!(oneoff_log("export default (", tool(), &[]).is_empty());
+        assert!(oneoff_log("import 'nope'; tool()", tool(), &[]).is_empty());
+        assert!(oneoff_log("tool()", tool(), &[0]).is_empty());
+        // The source of a string global runs before the module compiles.
+        let string = HostGlobalDef::StringExpr {
+            name: "g".to_string(),
+            expr: "1".to_string(),
+            enumerable: true,
+        };
+        assert_eq!(
+            oneoff_log("export default (", vec![string.clone()], &[]),
+            ["started 0"]
+        );
+        assert_eq!(
+            oneoff_log("export default g", vec![string], &[]),
+            ["started 0"]
+        );
     }
 }

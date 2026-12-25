@@ -1652,6 +1652,13 @@ export interface RunSuccess {
 export interface RunFailure {
   status: 'failed'
   ok: false
+  /**
+   * `false` is a promise: no sandbox code ran for this run, so repeating it
+   * is safe. Prefix code counts when this run cold-started the instance.
+   * `true` means code ran, or may have: whenever that is uncertain, such as a
+   * connection lost at the wrong moment, it is `true`.
+   */
+  started: boolean
   error: RunError
   stdout: string[]
   stderr: string[]
@@ -1692,6 +1699,11 @@ export interface RunFailure {
 export interface RunAborted {
   status: 'aborted'
   ok: false
+  /**
+   * See {@link RunFailure.started}. `false` for a signal that had already
+   * fired at entry, and for a run aborted while it waited in the queue.
+   */
+  started: boolean
   error: RunError
   reason?: AbortReason
   stdout: string[]
@@ -1949,15 +1961,37 @@ export type RunErrorCode =
      */
   | 'ERR_PREFIX_UNKNOWN'
     /**
-     * The runtime answered with a `Result` belonging to a different run, or
-     * sent a frame that has no place in the run protocol. Host-detected, never
+     * The runtime answered with a `Result` belonging to a different run, sent
+     * a frame that has no place in the run protocol, or sent bytes the host
+     * cannot read. Host-detected, never
      * reported by the runtime: the two sides lost frame alignment on that
-     * connection, so **this run never executed** — nothing ran, nothing was
-     * observed, and the telemetry fields are zero rather than partial.
+     * connection, so what became of this run is unknown. `started` is `true`
+     * for a run already sent, `false` for one that was not, and the telemetry
+     * fields are zero.
      *
      * The connection is destroyed and replaced before the result is returned,
      * so a retry runs on a fresh one. Seeing this at all is a bug worth
      * reporting; it should be unreachable.
      */
   | 'ERR_PROTOCOL_DESYNC'
+    /**
+     * The sandbox process exited before the run finished, or had already
+     * exited when the run was sent. Host-detected; telemetry is zero.
+     * `started: false` means no sandbox code ran and the run can be repeated.
+     * The process does not come back: {@link Sandbox.alive} is `false`, and
+     * a repeat needs a new `createSandbox()`. Which run ended the process is
+     * not known.
+     */
+  | 'ERR_CHILD_CRASHED'
+    /**
+     * The connection to the sandbox process was lost or could not be opened,
+     * and the process was not seen to exit. That is not proof that it lives.
+     * Causes: another run on the same connection was hard-aborted and got no
+     * answer in time, an answer to a host call could not be sent, this host
+     * stopped reading, or it has no free file handles. The message carries
+     * the cause. Host-detected; telemetry is zero. `started: false` means no
+     * sandbox code ran and the run can be repeated; the next run opens a new
+     * connection.
+     */
+  | 'ERR_CHILD_UNREACHABLE'
   | 'ERR_INTERNAL'
