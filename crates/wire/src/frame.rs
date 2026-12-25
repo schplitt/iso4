@@ -1413,7 +1413,7 @@ pub fn parse_stream_end_payload(payload: &[u8]) -> io::Result<StreamEndPayload> 
 }
 
 /// One loop thread in a turn, as a `StatsPush` carries it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnAge {
     /// How long the turn has run, at send time.
     pub age_ms: u32,
