@@ -50,6 +50,12 @@ Frame readers MUST reject:
 EOF before the first byte of a frame is not a framing error, but a host
 that closes in order sends `Close` first (§6).
 
+`maxFrameLength` is 64 MiB, and 4 KiB for `Authenticate`. A sender keeps the
+frames of most run messages to 65536 bytes and splits a longer message into
+`Piece` frames (§5.14); a reader still accepts a longer whole frame. While
+messages in pieces are under way, the runtime accepts only as long a frame as
+the 64 MiB sum of §5.14 leaves room for.
+
 The wire is versioned by the npm package version (§8). There is no
 compatibility handling: both sides must carry exactly the same version, and
 the handshake hard-fails otherwise.
@@ -78,6 +84,7 @@ the handshake hard-fails otherwise.
 | `0x0E` | `ListPrefixes`   | `ListPrefixesPayload`   | exactly one `ListPrefixesResult`; supervisor role only, a `node` peer gets a refusal and the connection stays (§5.10)                                             |
 | `0x0F` | `Drain`          | `DrainPayload`          | one `DrainResult`, none if the connection ends first; a `node` peer gets `refused` and the connection stays (§5.12)                                               |
 | `0x10` | `Revoke`         | `RevokePayload`         | no reply; supervisor role only, ignored from a `node` peer (§5.12)                                                                                                |
+| `0x12` | `Piece`          | `PiecePayload`          | one piece of a large run message, or the end of one that is dropped (§5.14); no reply. `0x11` is reserved                                                         |
 
 ### 2.2 Rust → TS
 
@@ -99,6 +106,7 @@ the handshake hard-fails otherwise.
 | `0x0E` | `StatsPush`           | `StatsPushPayload`           | Unrequested, supervisor peers only: load and the running turns, right after `Hello` and then every tick (§5.11). |
 | `0x0F` | `DrainResult`         | `DrainResultPayload`         | Answer to `Drain`: drained, busy, or refused (§5.12).                                                            |
 | `0x10` | `Started`             | `u32 runId`                  | The next thing the runtime does for the run is execute sandbox code (§5.13).                                     |
+| `0x11` | `Piece`               | `PiecePayload`               | One piece of a large run message (§5.14).                                                                        |
 
 ---
 
@@ -1042,8 +1050,9 @@ allocation before the check meant to bound it.
 its own memory budget, so `memoryMb × 1 MiB` is the natural and only limit —
 the soft line where there is one, else the hard line, which is the number the
 caller named either way. The session demux enforces it per run when
-routing the frame (the connection read ceiling is the largest in-flight
-allowance); a frame over its run's cap fails that run alone. With no cap at
+routing the frame; a frame over its run's cap fails that run alone. One in
+pieces (§5.14) is checked by its announced total, so it fails the run at its
+first piece and the rest is thrown away. With no cap at
 all the fallback is the global 64 MiB `DEFAULT_MAX_FRAME_LENGTH`. There is no
 separate per-response configuration field — to allow responses larger than
 64 MiB, increase `memoryMb`.
@@ -1368,7 +1377,7 @@ connection. A `node` peer never gets one. Nothing answers it.
 | `idleBytes`   | `u64`           | Memory held by the idle warm instances, in bytes: `idleMemoryBytes` of `StatsPayload`, each measured after its last call (or after the idle settle). Not a share of `rssBytes`: evicting them all may free more or less. |
 | `maxCapBytes` | `u64`           | The largest hard memory line (`hardMemoryMb`) among the `instances`, in bytes. One without a line (0) adds nothing. 0 = none has one.                                                                                    |
 | `instances`   | `u32`           | Isolates the child has admitted and still holds: warm instances, idle or busy, and running one-offs. `oneoffRunning + warmBusy + warmIdle` of `StatsPayload`.                                                            |
-| `running`     | `u32`           | Runs in flight: one-offs and calls on warm instances. `oneoffRunning + warmRuns` of `StatsPayload`.                                                                                                                      |
+| `running`     | `u32`           | Runs in flight: one-offs and calls on warm instances, `oneoffRunning + warmRuns` of `StatsPayload`; plus runs whose `Run` or `PrefixRun` is still arriving in pieces (§5.14).                                            |
 | `turns`       | `List<TurnAge>` | One entry per loop thread in a turn now, any order.                                                                                                                                                                      |
 | `status`      | `String`        | A short text for people: "draining" once the child is drained (§5.12), else "under memory pressure" while `underPressure` of `StatsPayload` is 1, else "ok". At most 256 bytes.                                          |
 
@@ -1380,7 +1389,8 @@ instance stops counting at once, its memory freed shortly after. A one-off
 counts until its isolate is gone: just before its result is sent, or shortly
 after when the result goes out first. A prefix call on an unpooled instance
 (the warm budget was shedding) counts as a one-off, but only until just
-before its answer is sent.
+before its answer is sent. A run that came in pieces can count twice for the
+moment in which it starts.
 
 `TurnAge`:
 
@@ -1392,7 +1402,8 @@ before its answer is sent.
 A thread whose turn is older than its `wallCapMs` plus a margin is stuck.
 The pushes come from their own thread, so they keep arriving while every
 loop thread is busy. A push waits behind the frames already queued on its
-connection, so a peer that reads slowly gets pushes late, several at once,
+connection, but at most behind one piece of each large run message (§5.14),
+so a peer that reads slowly gets pushes late, several at once,
 each with the values of its own tick. As with any other frame, the connection
 ends when it takes no bytes for 5 seconds, or when a push waits too long for
 room in its 16 MiB outbound queue.
@@ -1417,7 +1428,9 @@ and closes the connection.
 | `status`    | `u8`     | `0 = drained`, `1 = busy` (runs were in flight; nothing changed), `2 = refused` (a `node` peer; nothing changed). |
 
 `drained` means no run was in flight in the whole child (one-offs and
-calls on warm instances, background work included). From then on:
+calls on warm instances, background work included) and none was arriving: a
+`Run` or `PrefixRun` in pieces (§5.14) counts from its first piece until the
+run started or the message was dropped. From then on:
 
 - every fresh run (`Run`, `PrefixRun`) on any connection is refused with
   `ERR_CAPACITY_CPU` ("this child is draining and takes no new runs"), an
@@ -1474,15 +1487,18 @@ outlives a crash that follows it. If the frame cannot be written, the run
 executes nothing.
 
 When the frame has to queue behind earlier output of the connection, because
-the host reads slowly, only that run waits. It uses no core, and it keeps
-counting as accepted: it holds its place among the waiting runs, its memory
-and its run id, and a `Drain` answers `busy`. The run's time limits start with
-its code, setup and compiling included. The wait before it has no limit of its
-own while the host keeps reading; a connection on which nothing moves for 5 s
-is closed, as for any other frame. An abort (`Terminate`) ends the wait at once, and so does the end
-of the run's instance. The runtime then takes the queued frame back, so the
-`Result` comes without one. If the frame was already being written, it may
-still go out; the host then reports `started: true`.
+the host reads slowly, only that run waits. It waits for the piece being
+written and the messages queued before it, at most one piece of each large one
+(§5.14), never for a whole large value of another run. It uses no core, and it
+keeps counting as accepted: it holds its place among the waiting runs, its
+memory and its run id, and a `Drain` answers `busy`. The run's time limits
+start with its code, setup and compiling included. The wait before it has no
+limit of its own while the host keeps reading; a connection on which nothing
+moves for 5 s is closed, as for any other frame. An abort (`Terminate`) ends
+the wait at once, and so does the end of the run's instance. The runtime then
+takes the queued frame back, so the `Result` comes without one. If the frame
+was already being written, it may still go out; the host then reports `started:
+true`.
 
 The host reports the frame as `started` on failed and aborted results.
 `started: false` is a promise that no sandbox code ran, so the host says it
@@ -1497,6 +1513,93 @@ only with proof:
 Every other loss is `started: true`: the host closed the connection itself,
 a write failed with frames possibly unread, or the frames stopped making
 sense.
+
+### 5.14 Pieces
+
+One large message would hold the connection until all of it is written. So a
+run message whose frame `length` would exceed 65536 travels as several
+`Piece` frames, and other runs' messages go in between. One of 65536 or less
+is always one ordinary frame.
+
+| Direction | Split When Longer                                                  | Never Split                                             |
+| --------- | ------------------------------------------------------------------ | ------------------------------------------------------- |
+| TS → Rust | `Run`, `PrefixRun`, `BridgeResponse`, `StreamEnd`, `StreamCancel`  | `StreamChunk` (its data has a cap of 65536), all others |
+| Rust → TS | `BridgeCall`, `Result`, `RunComplete`, `StreamEnd`, `StreamCancel` | `StreamChunk`, `ListPrefixesResult`, all others         |
+
+**`Precompile` is not split.** It is no run message; a large one is one frame
+of up to 64 MiB and holds the connection until it is written. It counts in the
+64 MiB sum below, so it starts only when it fits.
+
+`PiecePayload`:
+
+| Field   | Encoding              | Notes                                                                          |
+| ------- | --------------------- | ------------------------------------------------------------------------------ |
+| `runId` | `u32`                 | The run the message belongs to.                                                |
+| `left`  | `u32`                 | Bytes of the message still to come, this piece's included; the total at first. |
+| `data`  | the rest of the frame | The next bytes of the message.                                                 |
+
+The data of all pieces, joined, is the body of the ordinary frame: its type
+byte, then its payload. Every piece but the last carries exactly 65527 bytes,
+which makes its frame `length` 65536; the last carries what is left. Once the
+last piece is there, the message is handled like any other frame.
+
+**Order.** A run has at most one message in pieces per direction. Its later
+messages in that direction wait until that one is out; only `Terminate` goes
+ahead. From the runtime this holds for every run message, `Started` included.
+Messages in pieces of several runs take turns, one piece each, and other runs'
+ordinary messages and control messages go in between.
+
+**The 64 MiB sum.** The totals of all messages begun and not finished, per
+connection and direction, add up to at most 64 MiB. A message that does not
+fit waits, and its run's later messages with it. One the receiver throws
+away counts until its last or empty piece, so both sides compute the same sum.
+
+TS → Rust, a whole frame with a `length` over 65536, in practice a
+`Precompile`, counts too: the host starts it only when its `length` and the
+totals begun add up to at most 64 MiB. The runtime checks this once it has
+read the `length`, before it takes the payload. A `StreamChunk` never counts
+and never waits for room, although a full one has a `length` of 65549. The
+runtime therefore does not count a whole frame of up to 65549 bytes.
+
+**Who goes first.** Once a large message waits for room, no later large one
+starts before it, in either direction. So each gets its turn. Those begun go
+on, and messages of 65536 bytes or less and every `StreamChunk` still go in
+between. A longer whole frame from the runtime, in practice a
+`ListPrefixesResult`, does not count in the sum, so it takes no room from a
+waiting message and may go ahead of it.
+
+**Dropping a message (TS → Rust only).** A piece without data and with
+`left = 0` says that the begun message is dropped. The runtime frees it and
+answers nothing; after a dropped `Run` or `PrefixRun` no `Result` comes. The
+host then sends nothing more for that run id, except a `Terminate`. The
+runtime never sends an empty piece.
+
+**A run that is gone.** The runtime throws away a `BridgeResponse`,
+`StreamEnd` or `StreamCancel` in pieces for a run it does not know, as it
+does with ordinary late frames. When a run ends with half such a message
+there, those bytes are freed at once and the rest is thrown away as it
+arrives. The connection stays.
+
+**A lost connection.** When the socket ends with neither the last nor an empty
+piece sent, every half message is gone with it, and the runs fail as in §6.
+Half a message has no time limit of its own.
+
+**Corrupt pieces** close the connection, on either side:
+
+- a payload shorter than 8 bytes;
+- a first piece whose message type is not split in that direction, or whose
+  total is 65536 or less, or over 64 MiB, or whose `runId` differs from the
+  run id at the start of the message's payload;
+- a first piece that takes the sum above over 64 MiB;
+- for the runtime, a whole frame of more than 65549 bytes that does so;
+- a `left` that does not continue the run's message;
+- more data than `left`, or any other data length than the rules above give;
+- an empty piece for a run with no message begun; for the host, any;
+- an ordinary frame of a run whose message in that direction is begun and not
+  finished, one being thrown away included; only `Terminate` may come.
+
+A receiver holds memory only for bytes that arrived, never for an announced
+total. A `Piece` is taken only after the handshake, from peers of either role.
 
 ---
 
@@ -1528,7 +1631,7 @@ TS (one shared connection)            Rust (one-offs and warm instances
 │◀─── Started (run 1) ──────────────────│  sent before the code runs
 │◀─── Started (run 2) ──────────────────│
 │◀─── BridgeCall (run 2) ───────────────│  sandbox called configured host fn
-│◀─── BridgeCall (run 1) ───────────────│  frames interleave, never mid-frame
+│◀─── BridgeCall (run 1) ───────────────│  frames interleave, never mid-frame (§5.14)
 │──── BridgeResponse (run 1) ──────────▶│  TS handler result/error
 │◀─── Result (run 1) ───────────────────│  run 1 over; run 2 unaffected
 │──── BridgeResponse (run 2) ──────────▶│
@@ -1573,6 +1676,10 @@ the culprit's `Result` is `ERR_ABORTED`, and the mid-JS interruption taints
 the instance — co-resident runs fail with `ERR_INSTANCE_RESET` (cause
 `abort`, the culprit's run id). A hard `Terminate` for a run that is not
 executing degrades to the soft abandon.
+
+The host drops a `Run`, `PrefixRun` or answer it no longer wants to finish
+with an empty piece (§5.14). A run whose own message was not all sent has not
+started, so its abort needs no `Terminate`.
 
 `Precompile` uses the same authenticated connection but is not a run. It
 boots no isolate and evaluates nothing: the runtime stores the **source and

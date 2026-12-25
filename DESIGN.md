@@ -1536,9 +1536,10 @@ direction. Both tables start at `0x01`.
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
 | `0x0F` | `Drain`          | Take no new runs and exit once idle; supervisor role only, answered drained or busy; a Node peer is refused |
 | `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
+| `0x12` | `Piece`          | One piece of a large run message (§6.4); empty: the message is dropped |
 
-`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
-TS → Rust byte: `0x11`.
+`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). `0x11` is
+reserved. Next free TS → Rust byte: `0x13`.
 
 **Rust → TS**
 
@@ -1554,9 +1555,11 @@ TS → Rust byte: `0x11`.
 | `0x0D` | `ListPrefixesResult` | The held prefixes (id, hash, state, cap), or a refusal |
 | `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, and the loop threads in a turn with their ages |
 | `0x0F` | `DrainResult`      | Answer to `Drain`: drained, busy, or refused                           |
+| `0x10` | `Started`          | A run's code is about to run (§5.2)                    |
+| `0x11` | `Piece`            | One piece of a large run message (§6.4)                |
 
 `0x07`–`0x0B` are `RunComplete` and the streaming frames (`docs/protocol.md`
-§2.2). Next free Rust → TS byte: `0x10`.
+§2.2). Next free Rust → TS byte: `0x12`.
 
 There is **no `StdioChunk` frame**: `console.*` output is buffered in the
 runtime and rides inside the `Result` frame, so a run's stdout/stderr arrive
@@ -1595,6 +1598,23 @@ Runtime (TypeScript)
       connection ──UDS──▶  same process,     routed by run id)
       ...opened when all are at the cap; count ≈ foreground concurrency / cap
 ```
+
+A large message does not hold up the other runs on its connection: a run
+message over 64 KiB travels in pieces of at most 64 KiB, and other runs'
+messages go in between (`docs/protocol.md` §5.14). Only its own run's later
+messages wait for it. Messages in pieces take turns, and those under way in
+one direction add up to at most 64 MiB, the size of the largest single
+message, so interleaving does not raise what a connection can make the child
+hold. A large message that waits for room there starts before every later one
+that needs room. The child holds memory only for bytes that arrived. A run
+that is still arriving counts as running: a `Drain` answers `busy`.
+`Precompile` is not split, but a large one counts in the 64 MiB. In the
+child's outbound queue (16 MiB) the oldest message under way in pieces is not
+counted, as a frame being written never was, so a small message beside one
+large value does not wait for room. Large messages enter that queue in the
+order they came, the first one also while small ones wait in it. The values
+under way, a large whole frame being written and the queue add up to at most
+128 MiB, `Started` messages of a few bytes aside.
 
 When `prefix.call()` or `sandbox.run()` is called:
 
@@ -2538,7 +2558,8 @@ run-tagged frame into an engine message before routing it. The engine
 never sees a frame or a socket: everything it sends (bridge calls, stream
 traffic, the run's result) goes through the `HostLink` trait, whose
 server-side impl is one serialized writer per connection, so concurrent
-runs never interleave mid-frame; console lines are also copied to an
+runs interleave between frames (a large message is several, §6.4), never
+inside one; console lines are also copied to an
 `Observer` as they happen (a no-op in the server today). Session dispatch
 never parks — when a run finishes, its release hook gives the instance
 back to the registry and then its completion goes out on the link. An
@@ -3042,6 +3063,12 @@ culprit's run id). A hard abort of a queued or suspended run degrades to
 the same clean abandon as soft, so firing it is never worse than a soft
 abort. Escalation policy belongs to the caller: fire `signal`, wait as long
 as you like, then fire `hardAbortSignal`.
+
+**Abort while a large message is on its way** (§6.4). If the run's own `Run` or
+`PrefixRun` is not all sent, the client drops it with an empty piece instead
+of a `Terminate`: the runtime forgets it and answers nothing, and the caller
+gets `aborted` with `started: false` at once. If a large answer for the run is
+under way, the `Terminate` goes out first and the empty piece after it.
 
 **Remap and reuse**: the `ERR_ABORTED` result flows back through the
 router; `index.ts` sees a fired signal + the code and remaps it to

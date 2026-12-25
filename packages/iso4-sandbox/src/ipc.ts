@@ -35,6 +35,17 @@ export const VERSION: string = packageVersion
 
 export const DEFAULT_MAX_FRAME_LENGTH: number = 64 * 1024 * 1024
 
+/**
+ * The longest `length` field (type + payload) a run message is sent whole
+ * with; a longer one travels as `Piece` frames, themselves no longer than this.
+ */
+export const PIECE_MAX_FRAME: number = 64 * 1024
+/**
+ * Message bytes in every piece but the last: the frame minus its type byte,
+ * run id and `left`.
+ */
+export const PIECE_DATA_BYTES: number = PIECE_MAX_FRAME - 9
+
 export const TsToRustMessageTypes = {
   Authenticate: 0x01,
   Run: 0x02,
@@ -75,6 +86,11 @@ export const TsToRustMessageTypes = {
    * Ask for the stored prefixes; supervisor role only. Node never sends it.
    */
   ListPrefixes: 0x0E,
+  /**
+   * One piece of a longer run message. Payload: `u32 runId, u32 left`, then
+   * data. Without data it drops the message.
+   */
+  Piece: 0x12,
 } as const
 
 export type TsToRustMessageType
@@ -132,6 +148,11 @@ export const RustToTsMessageTypes = {
    * Payload: `u32 runId`. A run that ends without one never executed any.
    */
   Started: 0x10,
+  /**
+   * One piece of a longer run message. Payload: `u32 runId, u32 left`, then
+   * data. {@link FrameReader} joins them, so the frame router never sees one.
+   */
+  Piece: 0x11,
 } as const
 
 export type RustToTsMessageType
@@ -224,6 +245,39 @@ export interface HelloPayload {
   message: string
 }
 
+/**
+ * The runtime's messages that travel in pieces when they are long.
+ */
+const PIECED_RUST_TO_TS: ReadonlySet<number> = new Set([
+  RustToTsMessageTypes.BridgeCall,
+  RustToTsMessageTypes.Result,
+  RustToTsMessageTypes.RunComplete,
+  RustToTsMessageTypes.StreamEnd,
+  RustToTsMessageTypes.StreamCancel,
+])
+
+/**
+ * Every message of the runtime that belongs to a run; each leads with the run id.
+ */
+const RUN_MESSAGES: ReadonlySet<number> = new Set([
+  ...PIECED_RUST_TO_TS,
+  RustToTsMessageTypes.Started,
+  RustToTsMessageTypes.StreamPull,
+  RustToTsMessageTypes.StreamChunk,
+])
+
+/**
+ * A message whose pieces are still arriving.
+ */
+interface PiecedMessage {
+  total: number
+  left: number
+  /**
+   * Views of the socket's chunks, joined once the last piece is there.
+   */
+  parts: Buffer[]
+}
+
 interface PendingRead {
   resolve: (frame: Frame) => void
   reject: (error: Error) => void
@@ -254,6 +308,19 @@ export class FrameReader {
   private buffered = 0
   private readonly pendingReads: PendingRead[] = []
   private closedError: Error | null = null
+  /**
+   * Messages arriving in pieces, by run id, and the sum of their totals.
+   */
+  private readonly pieced = new Map<number, PiecedMessage>()
+  private piecedTotal = 0
+  /**
+   * Whole frames that were buffered when the reader closed, not yet read.
+   */
+  private readonly rest: Frame[] = []
+  /**
+   * A connection's first frame is the handshake: even a `Piece` is handed out as it is.
+   */
+  private atFirstFrame = true
 
   push(chunk: Uint8Array): void {
     if (this.closedError !== null) {
@@ -285,7 +352,8 @@ export class FrameReader {
     }
 
     if (this.closedError !== null) {
-      return Promise.reject(this.closedError)
+      const next = this.rest.shift()
+      return next === undefined ? Promise.reject(this.closedError) : Promise.resolve(next)
     }
 
     return new Promise((resolve, reject) => {
@@ -328,6 +396,18 @@ export class FrameReader {
     while (this.pendingReads.length > 0) {
       this.pendingReads.shift()?.reject(error)
     }
+
+    // No more bytes come: keep the whole frames for later reads, free the rest.
+    try {
+      for (let frame = this.tryReadFrame(); frame !== null; frame = this.tryReadFrame())
+        this.rest.push(frame)
+    } catch (unreadable) {
+      this.closedError = unreadable as Error
+    }
+    this.chunks = []
+    this.buffered = 0
+    this.pieced.clear()
+    this.piecedTotal = 0
   }
 
   private flushPendingReads(): void {
@@ -342,6 +422,29 @@ export class FrameReader {
   }
 
   private tryReadFrame(): Frame | null {
+    for (;;) {
+      const length = this.wholeFrameLength()
+      if (length === null) {
+        return null
+      }
+      if (this.atFirstFrame || this.peekType() !== RustToTsMessageTypes.Piece) {
+        this.atFirstFrame = false
+        const frame = decodeFrame(this.take(4 + length))
+        if (this.pieced.size > 0)
+          this.assertInOrder(frame)
+        return frame
+      }
+      const message = this.takePiece(length - 1)
+      if (message !== null) {
+        return message
+      }
+    }
+  }
+
+  /**
+   * The `length` of the frame at the head of the buffer, once all of it is there.
+   */
+  private wholeFrameLength(): number | null {
     if (this.buffered < 4) {
       return null
     }
@@ -359,11 +462,116 @@ export class FrameReader {
       this.close(error)
       throw error
     }
-    if (this.buffered < 4 + length) {
+    return this.buffered < 4 + length ? null : length
+  }
+
+  /**
+   * Take the `Piece` frame at the head of the buffer. Returns the message it
+   * completes, if it does.
+   * @param payloadLength
+   */
+  private takePiece(payloadLength: number): Frame | null {
+    if (payloadLength < 8) {
+      throw this.corruptPiece(`piece payload is ${payloadLength} bytes, expected at least 8`)
+    }
+    const head = this.take(13)
+    const runId = head.readUInt32BE(5)
+    const left = head.readUInt32BE(9)
+    let size = payloadLength - 8
+    let message = this.pieced.get(runId)
+    if (message !== undefined && left !== message.left) {
+      throw this.corruptPiece(`piece for run ${runId} says ${left} bytes are left, expected ${message.left}`)
+    }
+    if (size === 0 || size !== Math.min(left, PIECE_DATA_BYTES)) {
+      throw this.corruptPiece(`piece for run ${runId} carries ${size} bytes with ${left} left`)
+    }
+    if (message === undefined) {
+      if (left <= PIECE_MAX_FRAME || left > DEFAULT_MAX_FRAME_LENGTH) {
+        throw this.corruptPiece(`message of ${left} bytes cannot travel in pieces`)
+      }
+      if (this.piecedTotal + left > DEFAULT_MAX_FRAME_LENGTH) {
+        throw this.corruptPiece(`messages in pieces exceed ${DEFAULT_MAX_FRAME_LENGTH} bytes together`)
+      }
+      const front = this.take(5)
+      if (!PIECED_RUST_TO_TS.has(front[0]!)) {
+        throw this.corruptPiece(`message type ${formatByte(front[0]!)} cannot travel in pieces`)
+      }
+      if (front.readUInt32BE(1) !== runId) {
+        throw this.corruptPiece(`piece for run ${runId} carries a message of run ${front.readUInt32BE(1)}`)
+      }
+      message = { total: left, left: left - 5, parts: [front] }
+      size -= 5
+      this.pieced.set(runId, message)
+      this.piecedTotal += left
+    }
+    this.takeViews(size, message.parts)
+    message.left -= size
+    if (message.left > 0) {
       return null
     }
+    this.pieced.delete(runId)
+    this.piecedTotal -= message.total
+    const body = Buffer.concat(message.parts, message.total)
+    return { messageType: body[0]!, payload: body.subarray(1) }
+  }
 
-    return decodeFrame(this.take(4 + length))
+  /**
+   * A run's next message may only come once its message in pieces is complete.
+   * @param frame
+   */
+  private assertInOrder(frame: Frame): void {
+    const { messageType, payload } = frame
+    if (!RUN_MESSAGES.has(messageType) || payload.byteLength < 4)
+      return
+    const runId = Buffer.from(payload.buffer, payload.byteOffset, 4).readUInt32BE(0)
+    if (this.pieced.has(runId))
+      throw this.corruptPiece(`message type ${formatByte(messageType)} for run ${runId} came between the pieces of another`)
+  }
+
+  /**
+   * Close the reader over a bad piece. Nothing behind it may be read.
+   * @param detail
+   */
+  private corruptPiece(detail: string): Error {
+    const error = new Error(detail)
+    this.chunks = []
+    this.buffered = 0
+    this.close(error)
+    return error
+  }
+
+  /**
+   * The type byte of the frame at the head of the buffer, which is all there.
+   */
+  private peekType(): number {
+    let at = 4
+    for (const chunk of this.chunks) {
+      if (at < chunk.byteLength) {
+        return chunk[at]!
+      }
+      at -= chunk.byteLength
+    }
+    throw new Error('frame is missing message type')
+  }
+
+  /**
+   * Remove the first `n` buffered bytes and add them to `into` without copying.
+   * @param n
+   * @param into
+   */
+  private takeViews(n: number, into: Buffer[]): void {
+    this.buffered -= n
+    while (n > 0) {
+      const chunk = this.chunks[0]!
+      if (chunk.byteLength > n) {
+        into.push(chunk.subarray(0, n))
+        this.chunks[0] = chunk.subarray(n)
+        return
+      }
+      into.push(chunk)
+      this.chunks.shift()
+      n -= chunk.byteLength
+    }
   }
 
   /**
@@ -432,6 +640,35 @@ export class FrameReader {
   }
 }
 
+export function assertFrameLength(length: number, maxFrameLength: number = DEFAULT_MAX_FRAME_LENGTH): void {
+  if (length > maxFrameLength) {
+    throw new Error(
+      `frame length ${length} exceeds max frame length ${maxFrameLength}`,
+    )
+  }
+}
+
+/**
+ * Everything of a `Piece` frame that comes before its data.
+ * @param messageType the direction's `Piece` byte
+ * @param runId
+ * @param left message bytes still to come, this piece's data included
+ * @param dataLength this piece's data
+ */
+export function encodePieceHead(
+  messageType: typeof TsToRustMessageTypes.Piece | typeof RustToTsMessageTypes.Piece,
+  runId: number,
+  left: number,
+  dataLength: number,
+): Buffer {
+  const head = Buffer.allocUnsafe(13)
+  head.writeUInt32BE(9 + dataLength, 0)
+  head[4] = messageType
+  head.writeUInt32BE(runId, 5)
+  head.writeUInt32BE(left, 9)
+  return head
+}
+
 export function encodeFrame(
   messageType: number,
   payload: Uint8Array,
@@ -442,11 +679,7 @@ export function encodeFrame(
   }
 
   const length = payload.byteLength + 1
-  if (length > maxFrameLength) {
-    throw new Error(
-      `frame length ${length} exceeds max frame length ${maxFrameLength}`,
-    )
-  }
+  assertFrameLength(length, maxFrameLength)
 
   const frame = Buffer.allocUnsafe(4 + length)
   frame.writeUInt32BE(length, 0)
@@ -2335,6 +2568,7 @@ export function parseTsToRustMessageType(
     case TsToRustMessageTypes.StreamCancel:
     case TsToRustMessageTypes.Close:
     case TsToRustMessageTypes.ListPrefixes:
+    case TsToRustMessageTypes.Piece:
       return byte
     default:
       throw new Error(`unknown TS->Rust message type: ${formatByte(byte)}`)
@@ -2359,6 +2593,7 @@ export function parseRustToTsMessageType(
     case RustToTsMessageTypes.DisposePrefixResult:
     case RustToTsMessageTypes.ListPrefixesResult:
     case RustToTsMessageTypes.Started:
+    case RustToTsMessageTypes.Piece:
       return byte
     default:
       throw new Error(`unknown Rust->TS message type: ${formatByte(byte)}`)
