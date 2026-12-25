@@ -448,8 +448,17 @@ describe('payload encoders', () => {
       globals: [{ kind: 'string', name: 'answer', expr: '42' }],
       imports: [{ specifier: 'lib:x', source: 'export const x = 1' }],
     })
-    expect(payload.toString('hex')).toBe('000000019c0151069957142d7b202a45e999faaa000000017000000000106578706f72742064656661756c7420310100000004612e6a73010000004000000000010100000006616e737765720100000002343200000001000000056c69623a7800000000126578706f727420636f6e73742078203d2031')
+    expect(payload.toString('hex')).toBe('000000019c0151069957142d7b202a45e999faaa000000017000000000106578706f72742064656661756c7420310100000004612e6a73010000004000000000010100000006616e737765720100000002343200000001000000056c69623a7800000000126578706f727420636f6e73742078203d203100')
     expect(hash.toString('hex')).toBe('9c0151069957142d7b202a45e999faaa')
+  })
+
+  test('environment is encoded separately from the prefix hash', () => {
+    const base = { requestId: 1, id: 'p', code: 'export default 1' }
+    const empty = encodePrecompilePayload({ ...base, env: {} })
+    const populated = encodePrecompilePayload({ ...base, env: { A: 'one', B: 'two' } })
+    expect(empty.hash.equals(populated.hash)).toBe(true)
+    expect(empty.payload.subarray(-5)).toEqual(Buffer.from([1, 0, 0, 0, 0]))
+    expect(populated.payload.subarray(-29)).toEqual(Buffer.from('01000000020000000141000000036f6e6500000001420000000374776f', 'hex'))
   })
 
   test('the code hash covers the bundle, not the request id, the prefix id or the heap block', () => {
@@ -478,7 +487,7 @@ describe('payload encoders', () => {
     expect(path).toBe('handler')
     const argsLength = readU32BE(buf, pathEnd)
     expect(deserializeValue(buf.subarray(pathEnd + 4, pathEnd + 4 + argsLength))).toEqual([1, 'a'])
-    expect(pathEnd + 4 + argsLength).toBe(buf.byteLength)
+    expect(pathEnd + 4 + argsLength + 1).toBe(buf.byteLength)
   })
 
   test('encodeRunPayload without a call ends with an absent-call byte', () => {
@@ -502,7 +511,7 @@ describe('payload encoders', () => {
     expect(path).toBe('default.fetch')
     const argsLength = readU32BE(buf, end)
     expect(deserializeValue(buf.subarray(end + 4, end + 4 + argsLength))).toEqual([1, 'a'])
-    expect(end + 4 + argsLength).toBe(buf.byteLength)
+    expect(end + 4 + argsLength + 1).toBe(buf.byteLength)
   })
 
   test('encodeDisposePrefixPayload encodes the requestId, then the prefixId string', () => {
@@ -538,7 +547,7 @@ describe('payload encoders', () => {
     const { value: source, end: e2 } = readString(buf, e1 + 1)
     expect(source).toBe('export const add = (a, b) => a + b')
     expect(buf[e2]).toBe(0) // call: absent
-    expect(e2 + 1).toBe(buf.byteLength)
+    expect(e2 + 2).toBe(buf.byteLength)
   })
 
   test('encodeRunPayload lays out a host-module tree as tagged nodes', () => {
@@ -585,7 +594,7 @@ describe('payload encoders', () => {
     expect(c1).toBe('inner')
     expect(buf[e5]).toBe(0) // node tag: function
     expect(buf[e5 + 1]).toBe(0) // call: absent
-    expect(e5 + 2).toBe(buf.byteLength)
+    expect(e5 + 3).toBe(buf.byteLength)
   })
 
   test('encodeRunPayload with multiple imports preserves order', () => {
@@ -611,7 +620,7 @@ describe('payload encoders', () => {
     const { value: src2, end: e4 } = readString(buf, e3 + 1)
     expect(src2).toBe('export const b = 2')
     expect(buf[e4]).toBe(0) // call: absent
-    expect(e4 + 1).toBe(buf.byteLength)
+    expect(e4 + 2).toBe(buf.byteLength)
   })
 
   test('encodePrecompilePayload carries import declarations; encodePrefixRunPayload carries rebind locations', () => {
@@ -634,7 +643,7 @@ describe('payload encoders', () => {
       return b
     }
     const str = (v: string): Buffer => Buffer.concat([u32be(Buffer.byteLength(v)), Buffer.from(v)])
-    const tail = Buffer.concat([u32be(1), str('tools:search'), u32be(2), str('a.b'), str('inner'), str('f'), u32be(argsBlob.byteLength), argsBlob])
+    const tail = Buffer.concat([u32be(1), str('tools:search'), u32be(2), str('a.b'), str('inner'), str('f'), u32be(argsBlob.byteLength), argsBlob, Buffer.from([0])])
     expect(pref.subarray(pref.byteLength - tail.byteLength).equals(tail)).toBe(true)
   })
 

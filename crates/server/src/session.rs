@@ -609,6 +609,7 @@ pub fn handle_client(
                             payload.heap,
                             payload.globals,
                             payload.imports,
+                            payload.env.unwrap_or_default(),
                             payload.hash,
                         )
                         .err()
@@ -1401,6 +1402,7 @@ mod tests {
                    // imports: none
         p.extend_from_slice(&0u32.to_be_bytes());
         p.push(0); // call absent
+        p.push(0); // env absent
         p
     }
 
@@ -1564,6 +1566,7 @@ mod tests {
             }
         }
         v.extend_from_slice(&shape_fields);
+        v.push(0); // env absent
         v
     }
 
@@ -1669,6 +1672,7 @@ mod tests {
         let args = testval::to_blob(&TestValue::Array(Vec::new()));
         p.extend_from_slice(&(args.len() as u32).to_be_bytes());
         p.extend_from_slice(&args);
+        p.push(0); // env absent
         p
     }
 

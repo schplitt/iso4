@@ -7,9 +7,9 @@ use std::io::{self, Read, Write};
 use sha2::{Digest, Sha256};
 
 use iso4_types::{
-    resolve_heap_lines, BandPolicy, CallSpec, HeapLimits, HostGlobalDef, HostModuleNode,
-    ImportBinding, ImportModule, ImportRebind, PrefixRunRequest, RunLimits, RunRequest,
-    TerminateMode, DEFAULT_CPU_TIME_MS, DEFAULT_GRACE_MS, DEFAULT_MAX_BRIDGE_CALLS,
+    resolve_heap_lines, BandPolicy, CallSpec, EnvEntries, HeapLimits, HostGlobalDef,
+    HostModuleNode, ImportBinding, ImportModule, ImportRebind, PrefixRunRequest, RunLimits,
+    RunRequest, TerminateMode, DEFAULT_CPU_TIME_MS, DEFAULT_GRACE_MS, DEFAULT_MAX_BRIDGE_CALLS,
     DEFAULT_MAX_BRIDGE_CALL_BYTES, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STDERR_BYTES,
     DEFAULT_MAX_STDOUT_BYTES, DEFAULT_MEMORY_MB, DEFAULT_WALL_TIME_MS, DESCRIPTOR_TOKEN_LEN,
     MAX_HOST_MODULE_DEPTH, STREAM_CHUNK_MAX_BYTES,
@@ -571,8 +571,13 @@ impl<'a> PayloadReader<'a> {
     /// path, so a count this machine cannot honour ends one connection with a
     /// log line instead.
     fn read_list<T>(&mut self, what: &str) -> io::Result<(usize, Vec<T>)> {
+        self.read_list_of(what, 1)
+    }
+
+    /// [`Self::read_list`] for entries of at least `min_bytes` each.
+    fn read_list_of<T>(&mut self, what: &str, min_bytes: usize) -> io::Result<(usize, Vec<T>)> {
         let count = self.read_u32()? as usize;
-        if count > self.remaining() {
+        if count > self.remaining() / min_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -632,6 +637,18 @@ impl<'a> PayloadReader<'a> {
         Ok(bytes
             .try_into()
             .expect("read_bytes returns exactly 16 bytes"))
+    }
+
+    fn read_optional_env(&mut self) -> io::Result<Option<EnvEntries>> {
+        if !self.read_bool()? {
+            return Ok(None);
+        }
+        // Two length prefixes per entry.
+        let (count, mut entries) = self.read_list_of("environment", 8)?;
+        for _ in 0..count {
+            entries.push((self.read_string()?, self.read_string()?));
+        }
+        Ok(Some(entries))
     }
 
     fn read_optional_string(&mut self) -> io::Result<Option<String>> {
@@ -928,6 +945,7 @@ pub fn parse_run_payload(payload: &[u8]) -> io::Result<(Option<String>, RunReque
     let globals = r.read_global_defs()?;
     let imports = r.read_import_bindings()?;
     let call = r.read_optional_call()?;
+    let env = r.read_optional_env()?;
     r.assert_done()?;
     Ok((
         key,
@@ -940,6 +958,7 @@ pub fn parse_run_payload(payload: &[u8]) -> io::Result<(Option<String>, RunReque
             globals,
             imports,
             call,
+            env,
         },
     ))
 }
@@ -978,6 +997,8 @@ pub struct PrecompilePayload {
     pub heap: HeapLimits,
     pub globals: Vec<HostGlobalDef>,
     pub imports: Vec<ImportBinding>,
+    /// `process.env` for the prefix; not covered by `hash`. Absent = empty.
+    pub env: Option<EnvEntries>,
 }
 
 /// Parse the payload bytes of a `Precompile` frame per `docs/protocol.md` §5.2.
@@ -1005,8 +1026,14 @@ pub fn parse_precompile_payload(payload: &[u8]) -> io::Result<PrecompilePayload>
     let shape_start = r.offset;
     let globals = r.read_global_defs()?;
     let imports = r.read_import_bindings()?;
+    let shape_end = r.offset;
+    let env = r.read_optional_env()?;
     r.assert_done()?;
-    if prefix_hash(&payload[code_start..code_end], &payload[shape_start..]) != hash {
+    if prefix_hash(
+        &payload[code_start..code_end],
+        &payload[shape_start..shape_end],
+    ) != hash
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "code hash does not match the payload",
@@ -1022,6 +1049,7 @@ pub fn parse_precompile_payload(payload: &[u8]) -> io::Result<PrecompilePayload>
         heap,
         globals,
         imports,
+        env,
     })
 }
 
@@ -1035,6 +1063,7 @@ pub fn parse_prefix_run_payload(payload: &[u8]) -> io::Result<PrefixRunRequest> 
     let globals = r.read_global_defs()?;
     let import_rebinds = r.read_import_rebinds()?;
     let call = r.read_call()?;
+    let env = r.read_optional_env()?;
     r.assert_done()?;
     Ok(PrefixRunRequest {
         run_id,
@@ -1044,6 +1073,7 @@ pub fn parse_prefix_run_payload(payload: &[u8]) -> io::Result<PrefixRunRequest> 
         globals,
         import_rebinds,
         call,
+        env,
     })
 }
 
@@ -1281,6 +1311,53 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Existing payload fixtures stop before the optional environment field.
+    fn parse_run_payload(bytes: &[u8]) -> io::Result<(Option<String>, RunRequest)> {
+        let mut bytes = bytes.to_vec();
+        bytes.push(0);
+        super::parse_run_payload(&bytes)
+    }
+
+    fn parse_precompile_payload(bytes: &[u8]) -> io::Result<PrecompilePayload> {
+        let mut bytes = bytes.to_vec();
+        bytes.push(0);
+        super::parse_precompile_payload(&bytes)
+    }
+
+    fn parse_prefix_run_payload(bytes: &[u8]) -> io::Result<PrefixRunRequest> {
+        let mut bytes = bytes.to_vec();
+        bytes.push(0);
+        super::parse_prefix_run_payload(&bytes)
+    }
+
+    #[test]
+    fn environment_field_is_decoded_and_not_hashed() {
+        let mut bytes = from_hex(PRECOMPILE_VECTOR);
+        bytes.push(1);
+        push_u32(&mut bytes, 2);
+        push_string(&mut bytes, "A");
+        push_string(&mut bytes, "one");
+        push_string(&mut bytes, "B");
+        push_string(&mut bytes, "two");
+        let parsed = super::parse_precompile_payload(&bytes).unwrap();
+        assert_eq!(
+            parsed.env.unwrap(),
+            [("A".into(), "one".into()), ("B".into(), "two".into())]
+        );
+        bytes.pop();
+        assert!(super::parse_precompile_payload(&bytes).is_err());
+        let mut invalid = from_hex(PRECOMPILE_VECTOR);
+        invalid.push(2);
+        assert!(super::parse_precompile_payload(&invalid).is_err());
+        // Two entries need 16 bytes; 15 are refused on the count alone.
+        let mut short = from_hex(PRECOMPILE_VECTOR);
+        short.push(1);
+        push_u32(&mut short, 2);
+        short.extend([0; 15]);
+        let error = super::parse_precompile_payload(&short).unwrap_err();
+        assert!(error.to_string().contains("environment count 2"), "{error}");
+    }
 
     #[test]
     fn frame_roundtrip_preserves_type_and_payload() {

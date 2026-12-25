@@ -101,6 +101,8 @@ pub enum RunError {
     WallTimeout,
     /// V8 heap + ArrayBuffer exceeded `limits.memoryMb`.
     MemoryLimit,
+    /// Sandbox code called `process.exit(code)`, which ends the run.
+    ProcessExit(i32),
     /// Configured host global/import handler threw or rejected and the
     /// sandbox did not catch it. Carries the handler error's `name`,
     /// `message`, and own-enumerable `fields` (never the host stack).
@@ -115,7 +117,7 @@ pub enum RunError {
     /// A PrefixRun rebind targets a declared location that is frozen with
     /// the prefix: a source module or a data leaf.
     FrozenBinding(String),
-    /// A `Precompile` named a held prefix id with other code or other heap limits.
+    /// A `Precompile` named a held prefix id with other code, heap limits or env.
     PrefixIdTaken(String),
     /// Prefix top-level evaluation stayed pending after draining the
     /// microtask queue — it awaits something that can never resolve while a
@@ -186,6 +188,7 @@ impl RunError {
             RunError::CpuTimeout => "ERR_CPU_TIMEOUT",
             RunError::WallTimeout => "ERR_WALL_TIMEOUT",
             RunError::MemoryLimit => "ERR_MEMORY_LIMIT",
+            RunError::ProcessExit(_) => "ERR_PROCESS_EXIT",
             RunError::HostBridge(_) => "ERR_HOST_BRIDGE",
             RunError::UndeclaredBinding(_) => "ERR_UNDECLARED_BINDING",
             RunError::ReservedName(_) => "ERR_RESERVED_NAME",
@@ -241,6 +244,9 @@ impl RunError {
             RunError::CpuTimeout => "CPU time limit exceeded".to_string(),
             RunError::WallTimeout => "Wall time limit exceeded".to_string(),
             RunError::MemoryLimit => "Memory limit exceeded".to_string(),
+            RunError::ProcessExit(code) => {
+                format!("process.exit({code}) was called; the run was terminated")
+            }
             RunError::FunctionArgumentNotSupported => {
                 "function arguments are not supported across the bridge boundary".to_string()
             }
@@ -264,6 +270,7 @@ impl RunError {
                     ResetCause::Abort => "mid-execution abort",
                     ResetCause::Internal => "internal failure",
                     ResetCause::Unsupported => "unsupported operation",
+                    ResetCause::Exit => "process.exit call",
                 },
             ),
             RunError::WarmupLimit => format!(
@@ -315,6 +322,7 @@ pub(crate) fn reason_error(reason: &ReasonCell) -> RunError {
         Some(TerminationReason::Cpu) => RunError::CpuTimeout,
         Some(TerminationReason::Memory) => RunError::MemoryLimit,
         Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+        Some(TerminationReason::Exit(code)) => RunError::ProcessExit(code),
         Some(TerminationReason::Abort) | None => RunError::Aborted,
     }
 }
@@ -333,6 +341,7 @@ pub(crate) fn termination_or(reason: &ReasonCell, fallback: RunError) -> RunErro
         Some(TerminationReason::Memory) => RunError::MemoryLimit,
         Some(TerminationReason::Abort) => RunError::Aborted,
         Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+        Some(TerminationReason::Exit(code)) => RunError::ProcessExit(code),
         None => fallback,
     }
 }

@@ -20,6 +20,7 @@ use crate::v8::globals::{
     eval_script, install_value_globals, ISO4_RUNTIME_MODULE_SRC, ISO4_RUNTIME_SPECIFIER,
 };
 use crate::v8::node::async_hooks::{ASYNC_HOOKS_MODULE_SRC, ASYNC_HOOKS_SPECIFIER};
+use crate::v8::node::process::{PROCESS_MODULE_SRC, PROCESS_SPECIFIER};
 use crate::v8::runloop::{build_output_and_maybe_grace, finished, RunFacts, RunState, ScanOutcome};
 use crate::v8::{PrefixSpec, RunError, RuntimeErrorData};
 
@@ -210,6 +211,7 @@ pub(super) fn evaluate_prefix_module(
         filename,
         globals,
         code_cache,
+        env: _,
     } = prefix;
     // Install the value globals (string exprs, constants, shim wrappers)
     // before evaluating the prefix, so prefix code sees them. Bridge stubs
@@ -490,6 +492,10 @@ pub(super) fn module_resolver_callback<'a>(
         None if specifier_str == ASYNC_HOOKS_SPECIFIER => ImportBinding {
             specifier: specifier_str.clone(),
             module: ImportModule::Source(ASYNC_HOOKS_MODULE_SRC.to_string()),
+        },
+        None if specifier_str == PROCESS_SPECIFIER => ImportBinding {
+            specifier: specifier_str.clone(),
+            module: ImportModule::Source(PROCESS_MODULE_SRC.to_string()),
         },
         None if specifier_str == ISO4_RUNTIME_SPECIFIER => ImportBinding {
             specifier: specifier_str.clone(),
@@ -1586,6 +1592,7 @@ mod tests {
                 code: prefix_src,
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             Limits::default(),
@@ -1627,6 +1634,7 @@ mod tests {
                 code: prefix_src,
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             Limits::default(),

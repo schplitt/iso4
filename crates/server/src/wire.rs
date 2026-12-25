@@ -135,6 +135,7 @@ fn reset_cause_byte(cause: iso4_core::ResetCause) -> u8 {
         iso4_core::ResetCause::Internal => 3,
         iso4_core::ResetCause::Wall => 4,
         iso4_core::ResetCause::Unsupported => 5,
+        iso4_core::ResetCause::Exit => 6,
     }
 }
 

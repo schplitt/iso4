@@ -1181,6 +1181,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         })
     }
@@ -1211,6 +1212,7 @@ mod tests {
                 export_path: "bump".to_string(),
                 args_blob: testval::to_blob(&TestValue::Array(Vec::new())),
             },
+            env: None,
             epilogue: None,
             release: None,
             ctl_slot: None,
@@ -1538,6 +1540,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 128);
@@ -1584,6 +1587,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 48);
@@ -1627,6 +1631,7 @@ mod tests {
                 globals: Vec::new(),
                 declared_globals: Vec::new(),
                 declared_imports: Vec::new(),
+                env: Vec::new(),
                 code_cache: Default::default(),
             });
             let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
@@ -2287,6 +2292,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let churn_job = || {
@@ -2552,6 +2558,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         })
     }
@@ -2570,6 +2577,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         })
     }
@@ -2602,6 +2610,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         })
     }
@@ -2687,6 +2696,7 @@ mod tests {
                 export_path: export_path.to_string(),
                 args_blob: testval::to_blob(&TestValue::Array(args)),
             },
+            env: None,
             epilogue: Some(sandbox::EpilogueSpec {
                 run_id,
                 report_memory: false,
@@ -3896,6 +3906,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let dead = spawn_test(throwing, 0).expect("spawn instance");
@@ -3928,6 +3939,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let handle = spawn_test(heavy, 32).expect("spawn instance");
@@ -3955,6 +3967,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let dead = spawn_test(looping, 0).expect("spawn instance");

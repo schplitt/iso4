@@ -538,6 +538,7 @@ export class RuntimeIpcClient {
       signal?: AbortSignal
       hardAbortSignal?: AbortSignal
       call?: CallPayload
+      env?: Record<string, string>
       streams?: StreamSourceRegistry
     },
   ): Promise<RawRunResult> {
@@ -558,6 +559,7 @@ export class RuntimeIpcClient {
           globals: options?.globals,
           imports: options?.imports,
           call: options?.call,
+          env: options?.env,
         }),
       ),
       makeDispatcher(options?.dispatch ?? {}, options?.importDispatch),
@@ -579,6 +581,7 @@ export class RuntimeIpcClient {
       signal?: AbortSignal
       hardAbortSignal?: AbortSignal
       call: CallPayload
+      env?: Record<string, string>
       streams?: StreamSourceRegistry
     },
   ): Promise<RawRunResult> {
@@ -597,6 +600,7 @@ export class RuntimeIpcClient {
           globals: options.globals,
           importRebinds: options.importRebinds,
           call: options.call,
+          env: options.env,
           runId,
         }),
       ),
@@ -805,6 +809,7 @@ export class RuntimeIpcClient {
       heap?: WireHeapLimits
       globals?: readonly GlobalDefPayload[]
       imports?: readonly ImportBindingPayload[]
+      env?: Record<string, string>
     },
   ): Promise<{ reply: Uint8Array, hash: Buffer }> {
     if (this.disposed)
@@ -819,6 +824,7 @@ export class RuntimeIpcClient {
       heap: options.heap,
       globals: options.globals,
       imports: options.imports,
+      env: options.env,
     })
     const frame = encodeTsToRustFrame(TsToRustMessageTypes.Precompile, payload)
     const { reply } = await this.idRequest(requestId, frame, RustToTsMessageTypes.PrecompileResult)

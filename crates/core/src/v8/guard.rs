@@ -380,6 +380,7 @@ mod tests {
             code: "export const ready = true",
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE, None)
@@ -655,6 +656,7 @@ mod tests {
                 Arc::new(AtomicU32::new(0)),
                 call.as_ref(),
                 None,
+                None,
                 Arc::new(crate::link::NoopObserver),
                 None,
                 None,
@@ -748,6 +750,7 @@ mod tests {
                 code: "export function spin() { for (;;) {} }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],

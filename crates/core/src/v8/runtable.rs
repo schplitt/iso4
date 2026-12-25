@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::link::{Addr, Observer};
+use crate::types::EnvEntries;
 use crate::v8::bridge::GlobalCallbackData;
 use crate::v8::isolate::LogBuffers;
 use crate::v8::streams::{OutStreamTable, StreamTable};
@@ -139,6 +140,10 @@ pub(super) struct RunCallState {
     /// refcount bump instead of cloning the whole binding (two Strings and a
     /// fistful of Arcs).
     pub(super) stubs: RefCell<HashMap<String, std::rc::Rc<GlobalCallbackData>>>,
+    /// This run's `process.env` entries; `None` uses the table's `setup_env`.
+    pub(super) env: Option<EnvEntries>,
+    /// The run's `process.env` object, built on first read.
+    pub(super) env_object: RefCell<Option<v8::Global<v8::Value>>>,
     /// The side channel console lines are copied to as they happen.
     pub(super) observer: Arc<dyn Observer>,
     /// This run's address on observer messages.
@@ -149,6 +154,7 @@ impl RunCallState {
     pub(super) fn new(
         max_stdout_bytes: u32,
         max_stderr_bytes: u32,
+        env: Option<EnvEntries>,
         observer: Arc<dyn Observer>,
         addr: Addr,
     ) -> Box<Self> {
@@ -163,6 +169,8 @@ impl RunCallState {
             out_streams: OutStreamTable::boxed(),
             timers: TimerTable::boxed(),
             stubs: RefCell::new(HashMap::new()),
+            env,
+            env_object: RefCell::new(None),
             observer,
             addr,
         })
@@ -184,17 +192,23 @@ pub struct RunTable {
     /// Console output produced outside any run — prefix warm-up — delivered
     /// on the cold-start call.
     pub(super) setup_logs: RefCell<LogBuffers>,
+    /// The prefix's `process.env` entries; empty for a one-off.
+    pub(super) setup_env: EnvEntries,
+    /// Env copies of leftover code by its token, for the turns of the run in `.0`.
+    pub(super) stale_env: RefCell<(u64, HashMap<u64, v8::Global<v8::Value>>)>,
     /// A started call has concluded on this instance.
     pub(super) call_concluded: Cell<bool>,
 }
 
 impl RunTable {
-    pub(super) fn boxed() -> Box<Self> {
+    pub(super) fn boxed(setup_env: EnvEntries) -> Box<Self> {
         Box::new(Self {
             runs: RefCell::new(HashMap::new()),
             current_token: Cell::new(0),
             timers_touched: RefCell::new(BTreeSet::new()),
             setup_logs: RefCell::new(LogBuffers::default()),
+            setup_env,
+            stale_env: RefCell::default(),
             call_concluded: Cell::new(false),
         })
     }

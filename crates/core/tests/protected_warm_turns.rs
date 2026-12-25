@@ -76,6 +76,7 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
                 heap,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 [0; 16],
             )
             .expect("stored");
@@ -88,6 +89,7 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
             for _ in 0..4 {
                 run_id += 1;
                 let req = types::PrefixRunRequest {
+                    env: None,
                     run_id,
                     prefix_id: id.to_string(),
                     hash: [0; 16],

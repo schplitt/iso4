@@ -527,6 +527,7 @@ fn bench_engine(c: &mut Criterion) {
     let mut run_id: u32 = 0;
     let prefix_run = |prefix_id: &str, run_id: u32, globals: Vec<HostGlobalDef>| {
         let req = PrefixRunRequest {
+            env: None,
             run_id,
             prefix_id: prefix_id.to_string(),
             hash: [0; 16],
@@ -553,6 +554,7 @@ fn bench_engine(c: &mut Criterion) {
         b.iter(|| {
             run_id += 1;
             let req = RunRequest {
+                env: None,
                 run_id,
                 code: oneoff_code.clone(),
                 filename: None,
@@ -581,6 +583,7 @@ fn bench_engine(c: &mut Criterion) {
             HeapLimits::default(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             [0; 16],
         )
         .expect("stored");
@@ -606,6 +609,7 @@ fn bench_engine(c: &mut Criterion) {
             None,
             HeapLimits::default(),
             vec![HostGlobalDef::bridge("tool")],
+            Vec::new(),
             Vec::new(),
             [0; 16],
         )
@@ -681,11 +685,13 @@ fn bench_engine(c: &mut Criterion) {
                 HeapLimits::default(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 [0; 16],
             )
             .expect("stored");
         let cold_run = |run_id: u32| {
             let req = PrefixRunRequest {
+                env: None,
                 run_id,
                 prefix_id: prefix_id.clone(),
                 hash: [0; 16],

@@ -37,6 +37,7 @@ pub use isolate::{create_instance_core, init_platform, CpuBudget, Limits, Prefix
 pub(crate) use node::async_hooks::{
     async_context_get_callback, async_context_set_callback, install_async_context,
 };
+pub(crate) use node::process::{install_process, process_env_callback, process_exit_callback};
 pub(crate) use oom_label::{
     fatal_hook, fatal_memory_error_cb, oom_error_cb, set_fatal_hook, v8_fatal_error_cb,
 };

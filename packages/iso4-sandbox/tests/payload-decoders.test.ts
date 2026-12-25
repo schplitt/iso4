@@ -685,10 +685,10 @@ describe('decodeRunCompletionPayload — instance reset', () => {
     expect(result.error.culpritRunId).toBe(41)
   })
 
-  test('every wire cause byte maps to its name (wall is byte 4, unsupported 5)', () => {
+  test('every wire cause byte maps to its name (wall is byte 4, unsupported 5, exit 6)', () => {
     // Mirrors wire.rs `reset_cause_byte`: cpu=0 memory=1 abort=2 internal=3
-    // wall=4 unsupported=5 — NOT the Rust enum's declaration order.
-    const causes = ['cpu', 'memory', 'abort', 'internal', 'wall', 'unsupported'] as const
+    // wall=4 unsupported=5 exit=6 — NOT the Rust enum's declaration order.
+    const causes = ['cpu', 'memory', 'abort', 'internal', 'wall', 'unsupported', 'exit'] as const
     causes.forEach((expected, byte) => {
       const { result } = decodeRunCompletionPayload(
         encodeCompletionPayload(1, {
