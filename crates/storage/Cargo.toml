@@ -12,8 +12,8 @@ path = "src/lib.rs"
 bench = false
 
 [features]
-# Lets a test watch, fail and halve every change this crate makes on disk; the
-# log starts over after far fewer pages
+# Lets a test watch, fail and halve every change this crate makes on disk, and
+# make everything happen after far fewer pages
 faults = []
 
 [dependencies]

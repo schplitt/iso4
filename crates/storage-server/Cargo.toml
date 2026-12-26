@@ -1,0 +1,37 @@
+[package]
+name = "iso4-storage-server"
+version = "0.0.0"
+edition = "2021"
+description = "The iso4 storage program: holds the files of databases and answers sandbox processes. No V8, no SQLite"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_storage_server"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "iso4-storage-server"
+path = "src/main.rs"
+bench = false
+test = false
+
+[dependencies]
+iso4-storage = { path = "../storage" }
+iso4-storage-link = { path = "../storage-link" }
+
+# Peer credentials and the limit of open files
+libc = "0.2"
+
+[[bench]]
+name = "border"
+harness = false
+
+[dev-dependencies]
+iso4-sqlite = { path = "../sqlite" }
+iso4-storage = { path = "../storage", features = ["faults"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+
+[lints]
+workspace = true

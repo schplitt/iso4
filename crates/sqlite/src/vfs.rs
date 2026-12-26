@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iso4_storage::{Error, Page, Save, Session, PAGE_SIZE};
+use iso4_storage::{Error, OpenStore, Page, Save, PAGE_SIZE};
 use rusqlite::ffi;
 
 pub const NAME: &CStr = c"iso4";
@@ -97,7 +97,7 @@ struct Handle {
 /// The open database: the stored pages and, on top, what SQLite wrote since
 /// the last save.
 pub struct File {
-    session: Session,
+    session: Box<dyn OpenStore>,
     /// The last save and the size it left, in pages.
     last: u64,
     stored: u32,
@@ -114,7 +114,7 @@ const _: () = {
 };
 
 impl File {
-    pub fn new(session: Session, failure: Arc<OnceLock<Error>>) -> Self {
+    pub fn new(session: Box<dyn OpenStore>, failure: Arc<OnceLock<Error>>) -> Self {
         Self {
             last: session.last(),
             stored: session.size(),

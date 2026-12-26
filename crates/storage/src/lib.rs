@@ -22,6 +22,10 @@
 //! `pages` up to date from `log`. Every few megabytes `pages` is flushed and
 //! `log` starts over.
 //!
+//! A large save reaches the log in pieces while it arrives, see [`Incoming`].
+//! The start of its record is written last, and without it the pieces mean
+//! nothing. No save is ever in memory as a whole.
+//!
 //! After a failed write or flush a store answers [`Error::Broken`] until it is
 //! opened again. Nothing confirmed is lost, also when the disk is full:
 //!
@@ -36,14 +40,56 @@ mod error;
 pub mod faults;
 mod format;
 mod id;
+mod save;
 mod storage;
 mod store;
 
-pub use error::{Error, Refusal};
+pub use error::{Error, LinkError, Refusal};
 pub use id::{ParseIdError, StoreId, WorkerId};
+pub use save::{Incoming, Save, SaveHead};
 pub use storage::{Session, Storage};
-pub use store::Save;
 
 pub const PAGE_SIZE: usize = 4096;
 
 pub type Page = [u8; PAGE_SIZE];
+
+/// A store opened by one owner, here or in another process.
+pub trait OpenStore: Send {
+    fn store(&self) -> StoreId;
+    fn owner(&self) -> u64;
+    /// The number of the last save this side knows.
+    fn last(&self) -> u64;
+    /// The size of the database after that save, in pages.
+    fn size(&self) -> u32;
+    fn read(&self, page: u32, out: &mut Page) -> Result<(), Error>;
+    /// Returns the number of this save once it is flushed to disk. After
+    /// [`Error::Io`] or [`LinkError::Unconfirmed`] it may exist all the same;
+    /// [`LinkError::Unconfirmed`] says what opening the store again can tell.
+    fn save(&mut self, save: &Save<'_>) -> Result<u64, Error>;
+}
+
+impl OpenStore for Session {
+    fn store(&self) -> StoreId {
+        self.store()
+    }
+
+    fn owner(&self) -> u64 {
+        self.owner()
+    }
+
+    fn last(&self) -> u64 {
+        self.last()
+    }
+
+    fn size(&self) -> u32 {
+        self.size()
+    }
+
+    fn read(&self, page: u32, out: &mut Page) -> Result<(), Error> {
+        self.read(page, out)
+    }
+
+    fn save(&mut self, save: &Save<'_>) -> Result<u64, Error> {
+        self.save(save)
+    }
+}

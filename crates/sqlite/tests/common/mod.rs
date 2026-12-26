@@ -9,13 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use iso4_sqlite::Database;
-use iso4_storage::{Storage, StoreId, WorkerId};
+use iso4_storage::{StoreId, WorkerId};
+
+use crate::side::{self, Storage};
 
 /// An empty directory, removed again unless the test fails.
 pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(name: &str) -> Self {
+        // Before any test of a database opens storage.
+        iso4_storage::faults::use_small_sizes();
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -50,7 +54,11 @@ pub fn claim_and_open(
 }
 
 pub fn count(db: &Database, sql: &str) -> i64 {
-    db.connection.query_row(sql, [], |r| r.get(0)).unwrap()
+    db.run(|c| c.query_row(sql, [], |r| r.get(0))).unwrap()
+}
+
+pub fn exec(db: &Database, sql: &str) -> rusqlite::Result<()> {
+    db.run(|c| c.execute_batch(sql))
 }
 
 /// SplitMix64.
@@ -86,8 +94,7 @@ pub struct Rows {
 
 impl Rows {
     pub fn create(self, db: &Database) -> rusqlite::Result<()> {
-        db.connection
-            .execute_batch("CREATE TABLE t (n INTEGER PRIMARY KEY, data BLOB)")
+        exec(db, "CREATE TABLE t (n INTEGER PRIMARY KEY, data BLOB)")
     }
 
     fn data(self, n: i64, last: i64) -> Vec<u8> {
@@ -106,37 +113,36 @@ impl Rows {
 
     /// Calls `before` right before the commit.
     pub fn insert_and(self, db: &Database, n: i64, before: impl FnOnce()) -> rusqlite::Result<()> {
-        let tx = db.connection.unchecked_transaction()?;
-        tx.execute("INSERT INTO t VALUES (?1, ?2)", (n, self.data(n, n)))?;
-        tx.execute(
-            "UPDATE t SET data = x'' WHERE n % 3 = 0 AND n + 4 = ?1",
-            [n],
-        )?;
-        before();
-        tx.commit()
+        db.run(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute("INSERT INTO t VALUES (?1, ?2)", (n, self.data(n, n)))?;
+            tx.execute(
+                "UPDATE t SET data = x'' WHERE n % 3 = 0 AND n + 4 = ?1",
+                [n],
+            )?;
+            before();
+            tx.commit()
+        })
     }
 
     /// The number of the last row, after checking every row and SQLite's own
     /// check. `None` without the table.
     pub fn check(self, db: &Database) -> Option<i64> {
         let ok: String = db
-            .connection
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .run(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0)))
             .unwrap();
         assert_eq!(ok, "ok");
         if count(db, "SELECT count(*) FROM sqlite_schema") == 0 {
             return None;
         }
         let last = count(db, "SELECT ifnull(max(n), 0) FROM t");
-        let mut rows = db
-            .connection
-            .prepare("SELECT n, data FROM t ORDER BY n")
+        let rows: Vec<(i64, Vec<u8>)> = db
+            .run(|c| {
+                c.prepare("SELECT n, data FROM t ORDER BY n")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
             .unwrap();
-        let rows: Vec<(i64, Vec<u8>)> = rows
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
         assert_eq!(rows.len() as i64, last, "a row is missing");
         for (i, (n, data)) in rows.iter().enumerate() {
             assert_eq!(*n, i as i64 + 1);
@@ -161,7 +167,7 @@ pub struct Known {
 
 type Told<'a> = &'a mut dyn FnMut(Known);
 
-/// Enough for the log to start over during a save (with the feature `faults`),
+/// Enough for the log to start over during a save (with the small sizes),
 /// and few enough page writes to fail each one.
 const ROWS: Rows = Rows { big: 20_000 };
 const LAST_ROW: i64 = 11;
@@ -189,11 +195,14 @@ pub fn life(storage: &Storage, known: &mut Known, told: Told<'_>) -> Result<(), 
             told(*known);
         }
         for n in rows {
+            if n == LAST_ROW {
+                side::unfinished_save(storage, worker, store, owner).map_err(text)?;
+            }
             ROWS.insert(&db, n).map_err(text)?;
             known.row = Some(n);
             told(*known);
         }
-        db.connection.execute_batch("VACUUM").map_err(text)?;
+        exec(&db, "VACUUM").map_err(text)?;
     }
     known.deleting = true;
     told(*known);

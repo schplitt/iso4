@@ -9,9 +9,9 @@ mod vfs;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use iso4_storage::Session;
+use iso4_storage::OpenStore;
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{ffi, Connection, OpenFlags};
 
 #[derive(Debug)]
 pub enum Error {
@@ -31,22 +31,18 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// An open database.
-///
-/// A statement with `RETURNING` that is not stepped to its end can look
-/// successful although its save failed. Step it to the end, or check
-/// [`Database::failure`] once the statement is reset or dropped.
 #[derive(Debug)]
 pub struct Database {
-    pub connection: Connection,
+    connection: Connection,
     failure: Arc<OnceLock<iso4_storage::Error>>,
 }
 
 impl Database {
     /// Opens the database of `session`. From the first call on SQLite has no
     /// other file layer in this process.
-    pub fn open(session: Session) -> Result<Self, Error> {
+    pub fn open(session: impl OpenStore + 'static) -> Result<Self, Error> {
         let failure = Arc::new(OnceLock::new());
-        let file = vfs::File::new(session, Arc::clone(&failure));
+        let file = vfs::File::new(Box::new(session), Arc::clone(&failure));
         let opened = vfs::with_file(file, || {
             Connection::open_with_flags_and_vfs(
                 "main",
@@ -68,8 +64,32 @@ impl Database {
         }
     }
 
+    /// Runs SQL. Fails whenever storage has failed, also if SQLite reports
+    /// nothing: a statement with `RETURNING` that is not read to its end saves
+    /// when it is dropped, and nobody sees the error of that.
+    ///
+    /// If [`Database::failure`] is set after an error, the commit may exist all
+    /// the same.
+    pub fn run<T>(
+        &self,
+        sql: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let done = sql(&self.connection)?;
+        if self.failure.get().is_some() {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_IOERR),
+                Some("storage failed".into()),
+            ));
+        }
+        Ok(done)
+    }
+
     /// The storage failure that ended this database, if one did: SQLite only
     /// reports an I/O error. Every later read from storage and save fails too.
+    ///
+    /// After `Io` or `Unconfirmed` the last commit may exist or not; see
+    /// [`iso4_storage::LinkError::Unconfirmed`] for what opening the store again
+    /// can tell.
     pub fn failure(&self) -> Option<&iso4_storage::Error> {
         self.failure.get()
     }

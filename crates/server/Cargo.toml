@@ -30,5 +30,10 @@ seccompiler = "=0.5.0"
 [dev-dependencies]
 iso4-core = { path = "../core", features = ["test-support"] }
 
+# A database inside the locked process
+iso4-sqlite = { path = "../sqlite" }
+iso4-storage-link = { path = "../storage-link" }
+iso4-storage-server = { path = "../storage-server" }
+
 [lints]
 workspace = true
