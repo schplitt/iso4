@@ -4052,7 +4052,8 @@ mod tests {
             );
             // One byte more is refused before its payload comes.
             host.write_all(&200_001u32.to_be_bytes()).unwrap();
-            host.write_all(&[precompile as u8]).unwrap();
+            // The session may have closed at the length already.
+            let _ = host.write_all(&[precompile as u8]);
             done.recv_timeout(Duration::from_secs(5))
                 .expect("the session ends");
         }
@@ -4073,8 +4074,8 @@ mod tests {
         // Nothing longer is.
         host.write_all(&(STREAM_CHUNK_MAX_FRAME + 1).to_be_bytes())
             .unwrap();
-        host.write_all(&[ipc::TsToRustMessageType::Precompile as u8])
-            .unwrap();
+        // The session may have closed at the length already.
+        let _ = host.write_all(&[ipc::TsToRustMessageType::Precompile as u8]);
         done.recv_timeout(Duration::from_secs(5))
             .expect("the session ends");
     }
