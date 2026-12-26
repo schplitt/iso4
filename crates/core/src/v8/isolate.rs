@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
 use crate::database::Database;
+use crate::database::Interrupt;
 use crate::errors::failure;
 use crate::types;
 use crate::types::{HostGlobalDef, ImportBinding};
@@ -227,6 +228,8 @@ pub(crate) struct ReasonCell {
     /// A fatal bridge violation terminated without a reason; no JS check may
     /// ever consume that terminate, so the taint verdict reads this instead.
     pub(super) bare_terminate: AtomicBool,
+    /// Called with every reason: ends what runs outside of V8.
+    on_end: Mutex<Option<Interrupt>>,
 }
 
 impl ReasonCell {
@@ -234,13 +237,24 @@ impl ReasonCell {
         Self {
             reason: Mutex::new(None),
             bare_terminate: AtomicBool::new(false),
+            on_end: Mutex::new(None),
         }
+    }
+
+    /// Until it is taken away again with `None`, `interrupt` is called whenever
+    /// the run gets a reason to end, on the thread that gives it.
+    pub(super) fn on_end(&self, interrupt: Option<Interrupt>) {
+        *self.on_end.lock().unwrap_or_else(|p| p.into_inner()) = interrupt;
     }
 
     /// First write wins; later writes are no-ops, matching `OnceLock::set`.
     pub(super) fn set(&self, reason: TerminationReason) {
         let mut slot = self.reason.lock().unwrap_or_else(|p| p.into_inner());
         slot.get_or_insert(reason);
+        drop(slot);
+        if let Some(interrupt) = &*self.on_end.lock().unwrap_or_else(|p| p.into_inner()) {
+            interrupt();
+        }
     }
 
     pub(crate) fn get(&self) -> Option<TerminationReason> {
