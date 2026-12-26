@@ -11,6 +11,11 @@ name = "iso4_pool"
 path = "src/lib.rs"
 bench = false
 
+[[bin]]
+name = "iso4-supervisor"
+path = "src/main.rs"
+bench = false
+
 [dependencies]
 iso4-types = { path = "../types" }
 iso4-wire = { path = "../wire" }

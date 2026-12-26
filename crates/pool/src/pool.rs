@@ -245,6 +245,11 @@ impl Pool {
         pool
     }
 
+    /// Its number among the supervisors that owned the pool directory.
+    pub fn incarnation(&self) -> u64 {
+        self.shared.incarnation
+    }
+
     /// Makes sure this key has a child or gets one. While its child is ready
     /// this counts as use: no idle end begins within the idle time after it.
     /// While its child ends, or an earlier one is looked for, the wake is noted

@@ -23,7 +23,7 @@ static LOG: Mutex<Log> = Mutex::new(Log {
 
 /// Logs a line, or drops it: never waits for stderr. What still waits when the
 /// process ends is lost.
-pub(crate) fn log(line: fmt::Arguments<'_>) {
+pub fn log(line: fmt::Arguments<'_>) {
     let mut log = LOG.lock().unwrap_or_else(|p| p.into_inner());
     let dropped = match log.dropped {
         0 => String::new(),
