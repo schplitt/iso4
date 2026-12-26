@@ -484,16 +484,25 @@ mod tests {
     const NEIGHBOUR: &str = "ISO4_TEST_HARDENING_NEIGHBOUR";
     const TEST: &str = "a_sandboxed_child_reads_no_files_and_keeps_its_threads";
 
-    /// A child's directory as the pool makes it, and what its key file holds.
-    fn child_dir(layout: &Layout, id: ChildId, key: &str) -> (std::path::PathBuf, Vec<u8>) {
+    /// The files of a child that nothing but the pool may touch.
+    fn files(layout: &Layout, id: ChildId) -> [std::path::PathBuf; 3] {
+        [layout.key(id), layout.process(id), layout.lock(id)]
+    }
+
+    /// A child's directory as the pool makes it, and what [`files`] hold.
+    fn child_dir(layout: &Layout, id: ChildId, key: &str) -> (std::path::PathBuf, [Vec<u8>; 3]) {
         let dir = layout.create_child_dir(id).expect("child dir");
         let mut held = (key.len() as u32).to_be_bytes().to_vec();
         held.extend(key.as_bytes());
         held.resize(4 + MAX_KEY_BYTES, 0);
-        let mut options = std::fs::File::options();
-        let file = options.write(true).create_new(true).mode(0o400);
-        let mut file = file.open(layout.key(id)).expect("key file");
-        file.write_all(&held).expect("key file");
+        let process = vec![b'0' + id.n as u8; 56];
+        let held = [held, process, vec![]];
+        for (path, held) in files(layout, id).iter().zip(&held) {
+            let mut options = std::fs::File::options();
+            let file = options.write(true).create_new(true).mode(0o400);
+            let mut file = file.open(path).expect("read-only file");
+            file.write_all(held).expect("read-only file");
+        }
         std::fs::File::create(layout.crash(id)).expect("crash file");
         (dir, held)
     }
@@ -507,9 +516,9 @@ mod tests {
         let layout = Layout::new(&pool);
         let mut incarnation = layout.next_incarnation().expect("incarnation");
         let id = incarnation.next_child().expect("child id");
-        let (dir, key) = child_dir(&layout, id, "k");
+        let (dir, own) = child_dir(&layout, id, "k");
         let their_id = incarnation.next_child().expect("child id");
-        let (neighbour, their_key) = child_dir(&layout, their_id, "another, longer key");
+        let (neighbour, their) = child_dir(&layout, their_id, "another, longer key");
         let theirs = std::os::unix::net::UnixListener::bind(layout.socket(their_id))
             .expect("neighbour socket");
         theirs.set_nonblocking(true).expect("nonblocking");
@@ -525,19 +534,23 @@ mod tests {
         } else {
             command.env_remove(super::OFF_SWITCH);
         }
-        let out = command.output();
+        let lock = std::fs::File::open(layout.lock(id)).expect("lock file");
+        lock.try_lock().expect("a free lock");
+        let out = command.stdin(lock).output();
         let crash = std::fs::read_to_string(layout.crash(id)).unwrap_or_default();
         let reached = theirs.accept().map(|_| ()).map_err(|e| e.kind());
-        let keys = [id, their_id].map(|id| {
-            let mode = std::fs::metadata(layout.key(id)).map(|m| m.permissions().mode() & 0o777);
-            (std::fs::read(layout.key(id)).ok(), mode.ok())
+        let files = [id, their_id].map(|id| {
+            files(&layout, id).map(|path| {
+                let mode = std::fs::metadata(&path).map(|m| m.permissions().mode() & 0o777);
+                (std::fs::read(&path).ok(), mode.ok())
+            })
         });
         // Before the asserts: a failed one leaves nothing behind.
         std::fs::remove_dir_all(&pool).ok();
         let out = out.expect("child runs");
         assert_eq!(reached, Err(std::io::ErrorKind::WouldBlock), "{mode}");
-        let written = [key, their_key].map(|key| (Some(key), Some(0o400)));
-        assert_eq!(keys, written, "{mode}");
+        let written = [own, their].map(|held| held.map(|held| (Some(held), Some(0o400))));
+        assert_eq!(files, written, "{mode}");
         (
             out.status,
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -727,7 +740,10 @@ mod tests {
             let c_path = |path: std::path::PathBuf| {
                 std::ffi::CString::new(path.into_os_string().into_encoded_bytes()).expect("path")
             };
-            let (own_key, own_crash) = (c_path(dir.join("key")), c_path(dir.join("crash")));
+            let own_crash = c_path(dir.join("crash"));
+            // The modes that try a file name it: `key_write`, `lock_write`.
+            let (file, attempt) = mode.split_once('_').unwrap_or_default();
+            let own_file = c_path(dir.join(file));
             // SAFETY: zeroed address, filled below.
             let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
             address.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -825,15 +841,17 @@ mod tests {
                         println!("self exe readlink {:?}", own.map_err(|e| e.raw_os_error()));
                         for (what, dir) in [("own", &dir), ("their", &theirs)] {
                             let list = std::fs::read_dir(dir).map(|_| ());
-                            let key = c_path(dir.join("key"));
-                            let mut stat: libc::stat = std::mem::zeroed();
-                            println!(
-                                "{what} dir list {:?} key read {:?} stat {} size {}",
-                                list.map_err(|e| e.raw_os_error()),
-                                open_err(dir.join("key").to_str().expect("utf-8")),
-                                libc::stat(key.as_ptr(), &mut stat),
-                                stat.st_size,
-                            );
+                            println!("{what} dir list {:?}", list.map_err(|e| e.raw_os_error()));
+                            for file in ["key", "process", "lock"] {
+                                let path = c_path(dir.join(file));
+                                let mut stat: libc::stat = std::mem::zeroed();
+                                println!(
+                                    "{what} {file} read {:?} stat {} size {}",
+                                    open_err(dir.join(file).to_str().expect("utf-8")),
+                                    libc::stat(path.as_ptr(), &mut stat),
+                                    stat.st_size,
+                                );
+                            }
                         }
                         println!("rss meter kept {}", engine.stats().rss_bytes > 0);
                         0
@@ -848,23 +866,8 @@ mod tests {
                         libc::connect(unconnected, (&raw const address).cast(), address_len) as i64
                     }
                     "kill" => libc::kill(parent, 0) as i64,
-                    "key_write" => libc::open(own_key.as_ptr(), libc::O_WRONLY) as i64,
-                    "key_truncate" => {
-                        libc::open(own_key.as_ptr(), libc::O_RDONLY | libc::O_TRUNC) as i64
-                    }
-                    "key_delete" => {
-                        libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, own_key.as_ptr(), 0)
-                    }
-                    "key_replace" => libc::syscall(
-                        libc::SYS_renameat,
-                        libc::AT_FDCWD,
-                        own_crash.as_ptr(),
-                        libc::AT_FDCWD,
-                        own_key.as_ptr(),
-                    ),
-                    "key_chmod" => {
-                        libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, own_key.as_ptr(), 0o777)
-                    }
+                    // Its stdin is its lock.
+                    "flock" => libc::flock(0, libc::LOCK_UN) as i64,
                     // A SIGSYS the filter did not send.
                     "sigsys" => libc::syscall(libc::SYS_tgkill, pid, libc::gettid(), libc::SIGSYS),
                     "execve" => {
@@ -915,6 +918,23 @@ mod tests {
                             4,
                         ) as i64
                     }
+                    _ if attempt == "write" => libc::open(own_file.as_ptr(), libc::O_WRONLY) as i64,
+                    _ if attempt == "truncate" => {
+                        libc::open(own_file.as_ptr(), libc::O_RDONLY | libc::O_TRUNC) as i64
+                    }
+                    _ if attempt == "delete" => {
+                        libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, own_file.as_ptr(), 0)
+                    }
+                    _ if attempt == "replace" => libc::syscall(
+                        libc::SYS_renameat,
+                        libc::AT_FDCWD,
+                        own_crash.as_ptr(),
+                        libc::AT_FDCWD,
+                        own_file.as_ptr(),
+                    ),
+                    _ if attempt == "chmod" => {
+                        libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, own_file.as_ptr(), 0o777)
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -959,14 +979,20 @@ mod tests {
             ),
             "self exe readlink Ok(())".to_string(),
             // Sizes show; names and contents do not.
+            format!("own dir list Err(Some({}))", libc::EACCES),
+            format!("own key read Err(Some({})) stat 0 size 204", libc::EACCES),
             format!(
-                "own dir list Err(Some({0})) key read Err(Some({0})) stat 0 size 204",
+                "own process read Err(Some({})) stat 0 size 56",
                 libc::EACCES
             ),
+            format!("own lock read Err(Some({})) stat 0 size 0", libc::EACCES),
+            format!("their dir list Err(Some({}))", libc::EACCES),
+            format!("their key read Err(Some({})) stat 0 size 204", libc::EACCES),
             format!(
-                "their dir list Err(Some({0})) key read Err(Some({0})) stat 0 size 204",
+                "their process read Err(Some({})) stat 0 size 56",
                 libc::EACCES
             ),
+            format!("their lock read Err(Some({})) stat 0 size 0", libc::EACCES),
         ] {
             assert!(stdout.contains(&line), "missing {line:?}\n{report}");
         }
@@ -1017,6 +1043,17 @@ mod tests {
             ("key_delete", libc::SYS_unlinkat),
             ("key_replace", libc::SYS_renameat),
             ("key_chmod", libc::SYS_fchmodat),
+            ("process_write", libc::SYS_openat),
+            ("process_truncate", libc::SYS_openat),
+            ("process_delete", libc::SYS_unlinkat),
+            ("process_replace", libc::SYS_renameat),
+            ("process_chmod", libc::SYS_fchmodat),
+            ("flock", libc::SYS_flock),
+            ("lock_write", libc::SYS_openat),
+            ("lock_truncate", libc::SYS_openat),
+            ("lock_delete", libc::SYS_unlinkat),
+            ("lock_replace", libc::SYS_renameat),
+            ("lock_chmod", libc::SYS_fchmodat),
         ] {
             let (status, stdout, stderr, crash) = run_child(mode);
             let report = format!(

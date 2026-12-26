@@ -1,17 +1,21 @@
 //! The pool directory: `incarnation` (and its `.lock`) at the top, one
-//! directory per child holding its `key`, `sock` and `crash` files.
+//! directory per child holding its `key`, `lock`, `process`, `sock` and `crash` files.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use iso4_wire::frame::MAX_KEY_BYTES;
 
+use crate::log::log;
+use crate::peer::{Peer, Place, BOOT_BYTES};
+
 /// Every key file has this size: a locked child can see the size of any file,
 /// so it must not tell keys apart.
 const KEY_FILE_BYTES: usize = 4 + MAX_KEY_BYTES;
+const PROCESS_FILE_BYTES: usize = 4 + 8 + 8 + BOOT_BYTES;
 
 /// A child's id: never reused within a pool directory, because each
 /// [`Layout::next_incarnation`] takes a new incarnation.
@@ -24,7 +28,7 @@ pub struct ChildId {
 impl ChildId {
     /// The id as `--id` and `Hello` carry it: the incarnation in the upper 32
     /// bits, `n` in the lower.
-    pub fn to_wire(self) -> io::Result<u64> {
+    pub(crate) fn to_wire(self) -> io::Result<u64> {
         match (u32::try_from(self.incarnation), u32::try_from(self.n)) {
             (Ok(incarnation), Ok(n)) => Ok(u64::from(incarnation) << 32 | u64::from(n)),
             _ => Err(io::Error::new(
@@ -95,15 +99,35 @@ impl Layout {
         self.child_dir(id).join("key")
     }
 
+    /// Which process the child is, as [`encode_process`] lays it out.
+    pub fn process(&self, id: ChildId) -> PathBuf {
+        process_in(&self.child_dir(id))
+    }
+
+    /// Empty; the child holds its lock as long as it lives.
+    pub fn lock(&self, id: ChildId) -> PathBuf {
+        lock_in(&self.child_dir(id))
+    }
+
+    /// Creates the child's lock file, which must not exist yet, and takes its
+    /// lock: for the child, which gets the open file.
+    pub(crate) fn take_lock(&self, id: ChildId) -> io::Result<File> {
+        let path = self.lock(id);
+        write_new(&path, &[])?;
+        // Opened anew: the child's descriptor must not be writable.
+        let lock = open_file(&path)?;
+        lock.try_lock()?;
+        Ok(lock)
+    }
+
     /// Writes the child's key file, which must not exist yet.
     pub(crate) fn write_key(&self, id: ChildId, key: &str) -> io::Result<()> {
-        let bytes = encode_key(key)?;
-        File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(self.key(id))?
-            .write_all(&bytes)
+        write_new(&self.key(id), &encode_key(key)?)
+    }
+
+    /// Writes the child's process file, which must not exist yet.
+    pub(crate) fn write_process(&self, id: ChildId, peer: &Peer, at: &Place) -> io::Result<()> {
+        write_new(&self.process(id), &encode_process(peer, at))
     }
 
     /// The key in the child's key file; an error unless the file is exactly as
@@ -128,18 +152,6 @@ impl Layout {
         Ok(dir)
     }
 
-    /// Takes the socket's name: a child that has not bound yet no longer can.
-    /// `AlreadyExists` if it has.
-    pub(crate) fn block_socket(&self, id: ChildId) -> io::Result<()> {
-        File::create_new(self.socket(id)).map(drop)
-    }
-
-    /// Where a child's directory goes before its removal; [`Layout::children`]
-    /// does not list it.
-    pub(crate) fn dead_dir(&self, id: ChildId) -> PathBuf {
-        self.root.join(format!("{id}.dead"))
-    }
-
     /// The pool directory itself was deleted.
     pub(crate) fn is_gone(&self) -> bool {
         matches!(self.root.try_exists(), Ok(false))
@@ -150,12 +162,13 @@ impl Layout {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let name = entry?.file_name();
-            let Some((incarnation, n)) = name.to_str().and_then(|s| s.split_once('.')) else {
+            let Some(name) = name.to_str() else { continue };
+            let Some((incarnation, n)) = name.split_once('.') else {
                 continue;
             };
             if let (Ok(incarnation), Ok(n)) = (incarnation.parse(), n.parse()) {
                 let id = ChildId { incarnation, n };
-                if name.to_str() == Some(&id.to_string()) {
+                if name == id.to_string() {
                     ids.push(id);
                 }
             }
@@ -164,11 +177,15 @@ impl Layout {
         Ok(ids)
     }
 
-    /// The recorded incarnation (0 when none is), and the lock that keeps it
-    /// from changing.
-    pub(crate) fn lock(&self) -> io::Result<(File, u64)> {
+    /// The recorded incarnation (0 when none is), and a lock that keeps it from
+    /// changing. Many can hold it at once: a kill under it takes up to 5 s.
+    pub(crate) fn lock_shared(&self) -> io::Result<(File, u64)> {
+        self.recorded(File::lock_shared)
+    }
+
+    fn recorded(&self, lock_with: fn(&File) -> io::Result<()>) -> io::Result<(File, u64)> {
         let lock = File::create(self.root.join("incarnation.lock"))?;
-        lock.lock()?;
+        lock_with(&lock)?;
         let path = self.root.join("incarnation");
         let last = match fs::read_to_string(&path) {
             Ok(text) => text.trim_end_matches('\n').parse::<u64>().map_err(|e| {
@@ -184,18 +201,29 @@ impl Layout {
     }
 
     /// Takes the next incarnation (1 when none is recorded) and records it
-    /// durably before returning.
+    /// durably before returning; if only the sync of the directory fails, that
+    /// is logged.
     pub fn next_incarnation(&self) -> io::Result<Incarnation> {
-        let (_lock, last) = self.lock()?;
+        self.next_incarnation_after(Ok)
+    }
+
+    /// Takes the next incarnation once `prepare` succeeded with it. If that
+    /// fails nothing is recorded, so the directory stays with its supervisor.
+    pub(crate) fn next_incarnation_after<T>(
+        &self,
+        prepare: impl FnOnce(Incarnation) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let (_lock, last) = self.recorded(File::lock)?;
         let path = self.root.join("incarnation");
         let number = last
             .checked_add(1)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "incarnation overflow"))?;
-        write_atomic(&path, format!("{number}\n").as_bytes())?;
-        Ok(Incarnation {
+        let prepared = prepare(Incarnation {
             number,
             last_child: 0,
-        })
+        })?;
+        write_atomic(&path, format!("{number}\n").as_bytes())?;
+        Ok(prepared)
     }
 }
 
@@ -212,6 +240,77 @@ pub(crate) fn check_key(key: &str) -> io::Result<()> {
         return Ok(());
     };
     Err(io::Error::new(io::ErrorKind::InvalidInput, problem))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(path)?
+        .write_all(bytes)
+}
+
+fn process_in(dir: &Path) -> PathBuf {
+    dir.join("process")
+}
+
+fn lock_in(dir: &Path) -> PathBuf {
+    dir.join("lock")
+}
+
+/// Whether a process holds the lock of this child directory: that of the child,
+/// from before its start until it is gone. Without the file no child was started.
+pub(crate) fn is_locked(dir: &Path) -> io::Result<bool> {
+    let lock = match open_file(&lock_in(dir)) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match lock.try_lock() {
+        // Not left to the close: a process just being started may have a copy.
+        Ok(()) => lock.unlock().map(|()| false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// The process noted in this child directory; an error unless the file is
+/// exactly as [`Layout::write_process`] writes it.
+pub(crate) fn read_process(dir: &Path) -> io::Result<(Peer, Place)> {
+    let mut bytes = Vec::new();
+    open_file(&process_in(dir))?
+        .take(PROCESS_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    decode_process(&bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the process file is not a whole one",
+        )
+    })
+}
+
+/// Big-endian: `u32` pid, `u64` start time, `u64` pid namespace; the boot id.
+fn encode_process(peer: &Peer, at: &Place) -> Vec<u8> {
+    let mut bytes = peer.pid().to_be_bytes().to_vec();
+    bytes.extend_from_slice(&peer.start().to_be_bytes());
+    bytes.extend_from_slice(&at.namespace.to_be_bytes());
+    bytes.extend_from_slice(&at.boot);
+    bytes
+}
+
+fn decode_process(bytes: &[u8]) -> Option<(Peer, Place)> {
+    let (pid, rest) = bytes.split_first_chunk()?;
+    let (start, rest) = rest.split_first_chunk()?;
+    let (namespace, boot) = rest.split_first_chunk()?;
+    let boot: [u8; BOOT_BYTES] = boot.try_into().ok()?;
+    let text = |b: &u8| b.is_ascii_hexdigit() || *b == b'-';
+    if boot != [0; BOOT_BYTES] && !boot.iter().all(text) {
+        return None;
+    }
+    let peer = Peer::from_parts(u32::from_be_bytes(*pid), u64::from_be_bytes(*start))?;
+    let namespace = u64::from_be_bytes(*namespace);
+    Some((peer, Place { boot, namespace }))
 }
 
 /// `u32` big-endian length, the key, zeros up to [`KEY_FILE_BYTES`].
@@ -232,20 +331,33 @@ fn decode_key(bytes: &[u8]) -> Option<String> {
 }
 
 /// Opens a file in a child's directory, where anything could have been put:
-/// no link is followed and nothing blocks.
+/// no link is followed and nothing blocks. `InvalidData` if it is no plain file.
 pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+    let not_a_file = || io::Error::new(io::ErrorKind::InvalidData, "not a file");
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+        .open(path)
+        .map_err(|e| match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => not_a_file(),
+            _ => e,
+        })?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a file"));
+        return Err(not_a_file());
     }
     Ok(file)
 }
 
+/// Whether reading a key or process file failed because there is none that is
+/// plain and whole. Any other error may pass.
+pub(crate) fn is_absent(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory | InvalidData)
+}
+
 /// Writes a temporary file and renames it over `path`, both synced, so a
-/// crash leaves the old contents or the new, never a torn file.
+/// crash leaves the old contents or the new, never a torn file. After an error
+/// the old contents are still there.
 fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -257,8 +369,15 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     let mut file = File::create(&tmp)?;
     file.write_all(contents)?;
     file.sync_all()?;
+    // Before the rename: after it only the sync can fail.
+    let dir = File::open(dir)?;
     fs::rename(&tmp, path)?;
-    File::open(dir)?.sync_all()
+    // The new contents are in force already: only a crash of the machine could
+    // still undo them.
+    if let Err(e) = dir.sync_all() {
+        log(format_args!("cannot sync after {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -302,6 +421,8 @@ pub(crate) mod tests {
         assert_eq!(layout.socket(id), Path::new("/pool/3.7/sock"));
         assert_eq!(layout.crash(id), Path::new("/pool/3.7/crash"));
         assert_eq!(layout.key(id), Path::new("/pool/3.7/key"));
+        assert_eq!(layout.process(id), Path::new("/pool/3.7/process"));
+        assert_eq!(layout.lock(id), Path::new("/pool/3.7/lock"));
     }
 
     #[test]
@@ -408,7 +529,6 @@ pub(crate) mod tests {
             "2.x",
             "2",
             "1.1.1",
-            "1.1.dead",
             "incarnation",
         ] {
             fs::create_dir(tmp.0.join(name)).unwrap();
@@ -460,29 +580,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_bind_after_the_socket_name_is_taken_fails() {
-        use std::os::unix::net::UnixListener;
-        let (_tmp, layout, id) = child_dir("latebind");
-        layout.block_socket(id).unwrap();
-        let bind = || UnixListener::bind(layout.socket(id)).map(drop);
-        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::AddrInUse);
-        fs::rename(layout.child_dir(id), layout.dead_dir(id)).unwrap();
-        assert_eq!(bind().unwrap_err().kind(), io::ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn a_child_that_bound_first_keeps_its_directory_and_key_file() {
-        use std::os::unix::net::{UnixListener, UnixStream};
-        let (_tmp, layout, id) = child_dir("boundfirst");
-        layout.write_key(id, "ab").unwrap();
-        let _listener = UnixListener::bind(layout.socket(id)).unwrap();
-        let err = layout.block_socket(id).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(layout.read_key(id).unwrap(), "ab");
-        UnixStream::connect(layout.socket(id)).unwrap();
-    }
-
-    #[test]
     fn a_key_that_does_not_fit_is_refused_and_leaves_no_file() {
         let (_tmp, layout, id) = child_dir("badkey");
         let long = "k".repeat(MAX_KEY_BYTES + 1);
@@ -526,22 +623,99 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_a_plain_file_is_read_as_a_key() {
-        let (tmp, layout, id) = child_dir("keylink");
-        assert_eq!(
-            layout.read_key(id).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        let target = tmp.0.join("target");
-        fs::write(&target, encode_key("ab").unwrap()).unwrap();
-        std::os::unix::fs::symlink(&target, layout.key(id)).unwrap();
-        assert!(layout.read_key(id).is_err());
+    fn a_process_file_reads_back_and_only_a_whole_one_is_read() {
+        let here = Place::here().unwrap();
+        let peer = Peer::from_parts(77, 1 << 40).unwrap();
+        let (_tmp, layout, id) = child_dir("process");
+        let dir = layout.child_dir(id);
+        let missing = read_process(&dir).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        layout.write_process(id, &peer, &here).unwrap();
+        assert_eq!(read_process(&dir).unwrap(), (peer.clone(), here.clone()));
+        let meta = fs::metadata(layout.process(id)).unwrap();
+        assert_eq!(meta.len(), PROCESS_FILE_BYTES as u64);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+        let again = layout.write_process(id, &peer, &here).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
 
-        // A pipe without a writer would block a plain open.
-        fs::remove_file(layout.key(id)).unwrap();
-        let path = std::ffi::CString::new(layout.key(id).to_str().unwrap()).unwrap();
-        // SAFETY: `path` is a valid C string for the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        assert!(layout.read_key(id).is_err());
+        let whole = encode_process(&peer, &here);
+        let with = |at: usize, byte: u8| {
+            let mut bytes = whole.clone();
+            bytes[at] = byte;
+            bytes
+        };
+        for (what, bytes) in [
+            ("empty file", vec![]),
+            ("torn", whole[..PROCESS_FILE_BYTES - 1].to_vec()),
+            ("too large", [&whole[..], b"0"].concat()),
+            ("no pid", with(3, 0)),
+            ("a pid out of range", with(0, 0xFF)),
+            ("no boot id", with(PROCESS_FILE_BYTES - 1, b' ')),
+        ] {
+            fs::remove_file(layout.process(id)).unwrap();
+            fs::write(layout.process(id), bytes).unwrap();
+            let err = read_process(&dir).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_file_is_read_as_a_key_process_or_lock() {
+        let here = Place::here().unwrap();
+        let peer = Peer::from_parts(77, 1).unwrap();
+        type Read = fn(&Layout, ChildId) -> io::Result<()>;
+        let cases: [(&str, Vec<u8>, Read); 3] = [
+            ("key", encode_key("ab").unwrap(), |l, id| {
+                l.read_key(id).map(drop)
+            }),
+            ("process", encode_process(&peer, &here), |l, id| {
+                read_process(&l.child_dir(id)).map(drop)
+            }),
+            ("lock", vec![], |l, id| {
+                is_locked(&l.child_dir(id)).map(drop)
+            }),
+        ];
+        for (name, whole, read) in cases {
+            let (tmp, layout, id) = child_dir("links");
+            let path = layout.child_dir(id).join(name);
+            let kind = || read(&layout, id).map_err(|e| e.kind());
+            if name != "lock" {
+                assert_eq!(kind(), Err(io::ErrorKind::NotFound), "{name}");
+            }
+            fs::write(&path, &whole).unwrap();
+            assert_eq!(kind(), Ok(()), "{name}");
+
+            fs::remove_file(&path).unwrap();
+            let target = tmp.0.join("target");
+            fs::write(&target, whole).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert_eq!(kind(), Err(io::ErrorKind::InvalidData), "{name}");
+
+            // A pipe without a writer would block a plain open.
+            fs::remove_file(&path).unwrap();
+            let pipe = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: `pipe` is a valid C string for the call.
+            assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+            assert_eq!(kind(), Err(io::ErrorKind::InvalidData), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_lock_is_held_until_its_holder_lets_go() {
+        let (_tmp, layout, id) = child_dir("lock");
+        let dir = layout.child_dir(id);
+        assert!(!is_locked(&dir).unwrap(), "no file");
+        let mut held = layout.take_lock(id).unwrap();
+        assert!(is_locked(&dir).unwrap());
+        // The child could fill a writable file.
+        assert!(held.write(b"x").is_err());
+        let meta = fs::metadata(layout.lock(id)).unwrap();
+        assert_eq!((meta.len(), meta.permissions().mode() & 0o777), (0, 0o400));
+        let again = layout.take_lock(id).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        held.unlock().unwrap();
+        assert!(!is_locked(&dir).unwrap());
+        // Looking does not take it.
+        assert!(!is_locked(&dir).unwrap());
     }
 }
