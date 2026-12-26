@@ -1379,10 +1379,11 @@ connection. A `node` peer never gets one. Nothing answers it.
 | `maxCapBytes` | `u64`           | The largest hard memory line (`hardMemoryMb`) among the `instances`, in bytes. One without a line (0) adds nothing. 0 = none has one.                                                                                    |
 | `instances`   | `u32`           | Isolates the child has admitted and still holds: warm instances, idle or busy, and running one-offs. `oneoffRunning + warmBusy + warmIdle` of `StatsPayload`.                                                            |
 | `running`     | `u32`           | Runs in flight: one-offs and calls on warm instances, `oneoffRunning + warmRuns` of `StatsPayload`; plus runs whose `Run` or `PrefixRun` is still arriving in pieces (§5.14).                                            |
+| `idleMs`      | `u32`           | How long no run has been in flight, in ms, saturating: since the last one ended, or since the runtime started when none has run yet. 0 while `running` is not 0.                                                         |
 | `turns`       | `List<TurnAge>` | One entry per loop thread in a turn now, any order.                                                                                                                                                                      |
 | `status`      | `String`        | A short text for people: "draining" once the child is drained (§5.12), else "under memory pressure" while `underPressure` of `StatsPayload` is 1, else "ok". At most 256 bytes.                                          |
 
-The values are read when the push is built: the four after `rssBytes`
+The values are read when the push is built: the five after `rssBytes`
 together, `rssBytes` and `turns` just before and after them. They follow
 the child's bookkeeping, not V8's: an admitted run counts while it still
 waits for a core and its isolate does not exist yet, and a dropped idle
@@ -1392,6 +1393,13 @@ after when the result goes out first. A prefix call on an unpooled instance
 (the warm budget was shedding) counts as a one-off, but only until just
 before its answer is sent. A run that came in pieces can count twice for the
 moment in which it starts.
+
+`idleMs` restarts with every run that ends, also one that started and ended
+between two pushes. Background work after a result (`waitUntil`) is not
+idle: the run is in flight until that work ends. A refused run does not
+count: it never was in flight. One admitted and then aborted before its
+first turn was, and restarts it. While a run arrives in pieces `idleMs` is 0;
+one dropped before all of it came does not restart it.
 
 `TurnAge`:
 
