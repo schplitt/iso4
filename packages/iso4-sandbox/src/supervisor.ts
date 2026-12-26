@@ -6,6 +6,8 @@
 import type { ChildProcess } from 'node:child_process'
 import type { Socket } from 'node:net'
 import { spawn } from 'node:child_process'
+import { existsSync, rmSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -26,6 +28,13 @@ const START_WAIT_MS = 10_000
  * Killing a process and reaping it may take the program 5 s.
  */
 const LEAVE_WAIT_MS = 10_000
+
+/**
+ * A dead supervisor is replaced at once; the tries after one that failed wait
+ * this long, doubling up to the maximum.
+ */
+const RETRY_FIRST_MS = 250
+const RETRY_MAX_MS = 30_000
 
 export interface SupervisorOptions {
   /**
@@ -175,13 +184,22 @@ export class Supervisor {
    * @param onEvent what it reports, in order
    */
   static async start(options: SupervisorOptions, onEvent: (event: SupervisorEvent) => void): Promise<Supervisor> {
-    const version = await launch(options)
-    if (version !== VERSION) {
-      // It runs already, and ends once a connection to it is closed.
-      await openControl(options).then((socket) => new Supervisor(socket, () => {}).leave(), () => {})
-      throw versionMismatch(version)
+    for (let again = false; ; again = true) {
+      const version = await launch(options)
+      const opening = openControl(options)
+      if (version !== VERSION) {
+        // It runs already, and ends once a connection to it is closed.
+        await opening.then((socket) => new Supervisor(socket, () => {}).leave(), () => {})
+        throw versionMismatch(version)
+      }
+      try {
+        return new Supervisor(await opening, onEvent)
+      } catch (error) {
+        // It died just now and left its process: the next one takes it over.
+        if (again)
+          throw error
+      }
     }
-    return new Supervisor(await openControl(options), onEvent)
   }
 
   /**
@@ -199,5 +217,116 @@ export class Supervisor {
     ])
     clearTimeout(timer)
     this.socket.destroy()
+  }
+}
+
+/**
+ * Keeps one supervisor on the pool directory for as long as the sandbox lives.
+ * A supervisor that dies leaves the process running; the next one takes the
+ * process over.
+ */
+export class Supervision {
+  private readonly options: SupervisorOptions
+  private readonly onEvent: (event: SupervisorEvent) => void
+  private readonly onFailure: (error: Error) => void
+  private supervisor: Supervisor | undefined
+  private replacing: Promise<void> | undefined
+  private nextWaitMs = 0
+  private failing = false
+  private stopped = false
+  private endWait: (() => void) | undefined
+  /**
+   * The next supervisor would remove it. The process ends by itself: it
+   * watches this one.
+   */
+  private readonly removeDir = (): void => {
+    try {
+      rmSync(this.options.dir, { recursive: true, force: true })
+    } catch {
+      // Nothing more can be done during an exit.
+    }
+  }
+
+  /**
+   * @param options
+   * @param onEvent what the supervisors report, in order. A new one repeats what is
+   * @param onFailure a dead supervisor could not be replaced; it goes on trying
+   */
+  constructor(options: SupervisorOptions, onEvent: (event: SupervisorEvent) => void, onFailure: (error: Error) => void) {
+    this.options = options
+    this.onEvent = onEvent
+    this.onFailure = onFailure
+  }
+
+  /**
+   * A dead supervisor is being replaced, and no try has failed yet: what
+   * became of the process will be known soon.
+   */
+  get catchingUp(): boolean {
+    return this.replacing !== undefined && !this.failing
+  }
+
+  /**
+   * Start one and connect to it.
+   */
+  async start(): Promise<void> {
+    const supervisor = await Supervisor.start(this.options, (event) => {
+      if (event.type === 'ready')
+        this.nextWaitMs = 0
+      this.onEvent(event)
+    })
+    this.supervisor = supervisor
+    this.failing = false
+    supervisor.closed.then(() => {
+      this.supervisor = undefined
+      if (!this.stopped)
+        this.replacing ??= this.replace()
+    })
+  }
+
+  private async replace(): Promise<void> {
+    process.once('exit', this.removeDir)
+    do {
+      if (this.nextWaitMs > 0 && !this.stopped) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.nextWaitMs)
+          this.endWait = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+        })
+      }
+      this.nextWaitMs = Math.min(this.nextWaitMs * 2 || RETRY_FIRST_MS, RETRY_MAX_MS)
+      try {
+        await this.start()
+      } catch (error) {
+        this.failing = true
+        this.onFailure(error as Error)
+      }
+    } while (this.supervisor === undefined && !this.stopped)
+    process.removeListener('exit', this.removeDir)
+    this.replacing = undefined
+  }
+
+  /**
+   * End the process, the supervisor and their directory.
+   * @param kill ends the process without a supervisor
+   */
+  async stop(kill: () => void): Promise<void> {
+    this.stopped = true
+    this.endWait?.()
+    await this.replacing
+    for (let tries = 0; tries < 2; tries++) {
+      if (this.supervisor === undefined)
+        await this.start().catch(() => {})
+      await this.supervisor?.leave()
+      // The supervisor removes it once the process is gone, right before it ends.
+      if (!existsSync(this.options.dir))
+        return
+      if (this.supervisor !== undefined)
+        break
+    }
+    kill()
+    await rm(this.options.dir, { recursive: true, force: true }).catch(() => {})
   }
 }

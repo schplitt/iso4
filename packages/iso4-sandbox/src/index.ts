@@ -18,7 +18,7 @@ import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedErr
 
 import { QueueFullError, RunPool } from './pool'
 import { RuntimeProcess, endText } from './runtime-process'
-import { Supervisor, unreachable } from './supervisor'
+import { Supervision, unreachable } from './supervisor'
 import {
   PayloadDecodeError,
   VERSION,
@@ -183,31 +183,36 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   // From here to the `return`, this function is the only owner of the
   // supervisor and its process: a caller that gets an exception has nothing to
   // call `dispose()` on.
-  let supervisor: Supervisor | undefined
-  try {
-    let runtime: RuntimeProcess | undefined
-    let onGone: (() => void) | undefined
-    const first = Promise.withResolvers<SupervisorEvent>()
+  let runtime: RuntimeProcess | undefined
+  let onGone: (() => void) | undefined
+  const first = Promise.withResolvers<SupervisorEvent>()
+  const supervision = new Supervision({
+    path: supervisorPath,
+    binaryPath,
+    dir,
     // The process needs two capacity facts: the warm budget (the shedding
     // mark it holds its own RSS against) and the host reserve its admission
     // line subtracts from the container limit, so both lines share one base.
     // Concurrency is bounded by this host's slot pool;
     // there is no instance-count cap (celld's stance — their resident
     // ceiling defaults to unlimited).
-    supervisor = await Supervisor.start({
-      path: supervisorPath,
-      binaryPath,
-      dir,
-      warmBudgetBytes,
-      hostReserveBytes: hostReserveMb * 1024 * 1024,
-    }, (event) => {
-      first.resolve(event)
-      if (event.type === 'gone' && runtime !== undefined && !runtime.exited) {
-        runtime.ended(event)
-        onGone?.()
-      }
-    })
-    supervisor.closed.then(() => first.resolve({ type: 'unavailable', text: 'the supervisor ended' }))
+    warmBudgetBytes,
+    hostReserveBytes: hostReserveMb * 1024 * 1024,
+  }, (event) => {
+    first.resolve(event)
+    // A later id is proof that every earlier process is gone.
+    if (event.type === 'unavailable' || runtime === undefined || runtime.exited || (event.type === 'ready' && event.id === runtime.id))
+      return
+    runtime.ended(event.type === 'gone' && event.id === runtime.id ? endText(event) : 'its end was not seen')
+    onGone?.()
+  }, (error) => first.resolve({ type: 'unavailable', text: error.message }))
+  try {
+    await supervision.start()
+  } catch (error) {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    throw error
+  }
+  try {
     const ready = await first.promise
     if (ready.type !== 'ready')
       throw startError(ready)
@@ -230,7 +235,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
           ? (allowance) => pool.setSlotLimit(allowance)
           : undefined,
       })
-    runtime = new RuntimeProcess(ready, connect)
+    runtime = new RuntimeProcess(ready, connect, supervision)
     pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, runtime.connections)
 
     // Dedicated control connection for `stats()`: it never enters the
@@ -244,15 +249,13 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
         : error
     })
 
-    const sandbox = new SandboxImpl(runtime, pool, statsClient, supervisor, dir, brandKey, options?.memoryMb)
+    const sandbox = new SandboxImpl(runtime, pool, statsClient, supervision, brandKey, options?.memoryMb)
     onGone = () => sandbox.lost()
     if (runtime.exited)
       sandbox.lost()
     return sandbox
   } catch (error) {
-    await supervisor?.leave()
-    // The supervisor removes it too, if it ran.
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    await supervision.stop(async () => {})
     throw error
   }
 }
@@ -788,11 +791,7 @@ class SandboxImpl implements Sandbox {
    * Keeps the process and ends it with this host: on `dispose()`, on an exit
    * without one, and when the host is killed.
    */
-  private readonly supervisor: Supervisor
-  /**
-   * The pool directory, which holds the process's socket.
-   */
-  private readonly dir: string
+  private readonly supervision: Supervision
   /**
    * Session brand key for host-type descriptors (see `web-codec.ts`) —
    * derived from the sandbox's random descriptor token, stamped onto every
@@ -818,16 +817,14 @@ class SandboxImpl implements Sandbox {
     runtime: RuntimeProcess,
     pool: RunPool,
     statsClient: RuntimeIpcClient,
-    supervisor: Supervisor,
-    dir: string,
+    supervision: Supervision,
     brandKey: string,
     memoryMb?: number | MemoryLimit,
   ) {
     this.runtime = runtime
     this.pool = pool
     this.statsClient = statsClient
-    this.supervisor = supervisor
-    this.dir = dir
+    this.supervision = supervision
     this.brandKey = brandKey
     this.memoryMb = memoryMb
   }
@@ -837,7 +834,7 @@ class SandboxImpl implements Sandbox {
    */
   lost(): void {
     this._alive = false
-    this.end ??= this.leave()
+    this.end ??= this.supervision.stop(async () => {})
   }
 
   get alive(): boolean {
@@ -1116,20 +1113,12 @@ class SandboxImpl implements Sandbox {
       this.end = (async () => {
         this.runtime.endWaits()
         this.pool.dispose()
-        await this.runtime.dispose(this.statsClient)
-        await this.leave()
+        await this.runtime.connections.dispose()
+        await this.supervision.stop(() => this.runtime.kill())
+        await this.statsClient.dispose()
       })()
     }
     return this.end ?? Promise.resolve()
-  }
-
-  /**
-   * Have the supervisor end the process and itself.
-   */
-  private async leave(): Promise<void> {
-    await this.supervisor.leave()
-    // It removes the directory too, unless it was killed before.
-    await rm(this.dir, { recursive: true, force: true }).catch(() => {})
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

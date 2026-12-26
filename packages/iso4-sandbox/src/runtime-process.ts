@@ -3,11 +3,15 @@
  * connections, and how it ended.
  */
 
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { constants } from 'node:os'
-import type { RuntimeIpcClient } from './client'
+import { join } from 'node:path'
+import process from 'node:process'
 import type { SupervisorEvent } from './ipc'
 import { ConnectionRegistry } from './pool'
 import type { ConnectFn } from './pool'
+import type { Supervision } from './supervisor'
 
 /**
  * How long the runs of a lost connection wait for the process's exit: a
@@ -15,7 +19,13 @@ import type { ConnectFn } from './pool'
  */
 const EXIT_WAIT_MS = 500
 
+/**
+ * The same while the supervisor is being replaced: the next one says it.
+ */
+const CATCH_UP_WAIT_MS = 5_000
+
 export class RuntimeProcess {
+  readonly id: bigint
   readonly pid: number
   readonly socketPath: string
   /**
@@ -29,8 +39,11 @@ export class RuntimeProcess {
   private readonly pending = new Set<() => void>()
   private over = false
   private end: string | undefined
+  private readonly supervision: Supervision
 
-  constructor(ready: Extract<SupervisorEvent, { type: 'ready' }>, connect: ConnectFn) {
+  constructor(ready: Extract<SupervisorEvent, { type: 'ready' }>, connect: ConnectFn, supervision: Supervision) {
+    this.id = ready.id
+    this.supervision = supervision
     this.pid = ready.pid
     this.socketPath = ready.socketPath
     this.connections = new ConnectionRegistry(connect)
@@ -38,10 +51,10 @@ export class RuntimeProcess {
 
   /**
    * The supervisor saw that it is gone.
-   * @param gone
+   * @param how for messages
    */
-  ended(gone: Extract<SupervisorEvent, { type: 'gone' }>): void {
-    this.end = endText(gone)
+  ended(how: string): void {
+    this.end = how
     this.endWaits()
   }
 
@@ -60,7 +73,8 @@ export class RuntimeProcess {
   }
 
   /**
-   * {@link exited}, after giving the exit {@link EXIT_WAIT_MS} to be reported.
+   * {@link exited}, after giving the exit {@link EXIT_WAIT_MS} to be reported,
+   * or {@link CATCH_UP_WAIT_MS}.
    * @param connection identifies the lost connection
    */
   async exitedAfterLoss(connection: object): Promise<boolean> {
@@ -75,7 +89,7 @@ export class RuntimeProcess {
           this.pending.delete(settle)
           resolve()
         }
-        timer = setTimeout(settle, EXIT_WAIT_MS)
+        timer = setTimeout(settle, this.supervision.catchingUp ? CATCH_UP_WAIT_MS : EXIT_WAIT_MS)
         this.pending.add(settle)
       })
       this.waits.set(connection, wait)
@@ -94,13 +108,40 @@ export class RuntimeProcess {
   }
 
   /**
-   * Close its connections; the supervisor ends the process.
-   * @param statsClient the connection outside the registry
+   * End it without a supervisor. Its number alone could be another process's
+   * by now, so the start time has to match the one the supervisor noted.
    */
-  async dispose(statsClient: RuntimeIpcClient): Promise<void> {
-    await this.connections.dispose()
-    await statsClient.dispose()
+  kill(): void {
+    try {
+      // `crates/pool/src/layout.rs`: the pid, then the start time.
+      const noted = readFileSync(join(this.socketPath, '../process'))
+      if (noted.readUInt32BE(0) === this.pid && startsAt(this.pid, noted.readBigUInt64BE(4)))
+        process.kill(this.pid, 'SIGKILL')
+    } catch {
+      // It is gone, or cannot be told apart from another.
+    }
   }
+}
+
+/**
+ * Whether the process with this number is the one that started then.
+ * @param pid
+ * @param start as `crates/pool/src/peer.rs` reads it
+ */
+function startsAt(pid: number, start: bigint): boolean {
+  if (process.platform === 'linux') {
+    // The name before it may hold spaces and parentheses.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'latin1')
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] === String(start)
+  }
+  // macOS: microseconds since 1970, and `ps` knows the second. A number comes
+  // back only after all others were used, which takes far longer.
+  const text = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], {
+    encoding: 'utf8',
+    env: { LC_ALL: 'C', TZ: 'UTC' },
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  return Date.parse(`${text.trim()} UTC`) / 1000 === Number(start / 1_000_000n)
 }
 
 /**
