@@ -20,6 +20,17 @@ impl TempDir {
     pub fn new(name: &str) -> Self {
         // Before any test of a database opens storage.
         iso4_storage::faults::use_small_sizes();
+        Self::create(name)
+    }
+
+    /// For tests that are not about the pieces of a save: with the small sizes, a
+    /// value of 2 MB takes more than 100 flushes. All tests of a file use the same.
+    pub fn with_real_sizes(name: &str) -> Self {
+        side::use_real_sizes();
+        Self::create(name)
+    }
+
+    fn create(name: &str) -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
