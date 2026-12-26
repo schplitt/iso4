@@ -6,7 +6,7 @@
 import type { SpawnOptions } from 'node:child_process'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readdirSync, readlinkSync } from 'node:fs'
-import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,7 +14,8 @@ import process from 'node:process'
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest'
 import * as binary from '../src/binary.js'
 import { createSandbox } from '../src/index.js'
-import { processOf, socketPathOf } from './internals.js'
+import type { Sandbox } from '../src/index.js'
+import { paused, processOf, socketPathOf } from './internals.js'
 
 vi.mock('../src/binary.js', { spy: true })
 vi.mock('node:child_process', { spy: true })
@@ -59,9 +60,18 @@ function runs(pid: number): boolean {
 function supervisorPid(socketPath: string): number {
   const pool = join(socketPath, '../..')
   const lines = execFileSync('ps', ['-axww', '-o', 'pid=,args='], { encoding: 'utf8' }).split('\n')
-  const line = lines.find((entry) => entry.includes('iso4-supervisor --dir ') && entry.includes(pool))
+  const line = lines.find((entry) => entry.includes(` --dir ${pool} `))
   expect(line).toBeDefined()
   return Number.parseInt(line!, 10)
+}
+
+/**
+ * A dead process that is not the supervisor's own child keeps its pid until
+ * the system has collected it.
+ * @param pid
+ */
+async function isGone(pid: number): Promise<void> {
+  await vi.waitFor(() => expect(runs(pid)).toBe(false), { timeout: 2_000, interval: 5 })
 }
 
 describe('an install that does not work', () => {
@@ -115,6 +125,34 @@ describe('an install that does not work', () => {
     await expect(withSupervisor(await program('other-version-dies', 'echo 0.0.0; echo ready'))).rejects.toMatchObject({
       code: 'ERR_VERSION_MISMATCH',
     })
+  })
+
+  test('a program that dies right after its start: the next one takes its process over', async () => {
+    const link = join(dir, 'dies-link')
+    await symlink(binary.resolveSupervisorBinary(), link)
+    // The first start is killed once its process listens, before the host hears `ready`.
+    const path = await program('dies-at-once', [
+      `if [ -e '${link}.out' ]; then exec '${link}' "$@"; fi`,
+      `mkfifo '${link}.out'`,
+      `while read -r line; do`,
+      `  if [ "$line" = ready ]; then`,
+      `    until [ -e "$2/1.1/sock" ] && [ -s "$2/1.1/process" ]; do sleep 0.02; done`,
+      `    cp "$2/1.1/process" '${link}.process'`,
+      `    pkill -9 -f '${link} --dir'`,
+      `  fi`,
+      `  echo "$line"`,
+      `done < '${link}.out' &`,
+      `exec '${link}' "$@" > '${link}.out'`,
+    ].join('\n'))
+    const sandbox = await withSupervisor(path) as Sandbox
+    const { pid } = processOf(sandbox)
+    if (!TRACED)
+      expect((await readFile(`${link}.process`)).readUInt32BE(0)).toBe(pid)
+    expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
+    const pool = join(socketPathOf(sandbox), '../..')
+    await sandbox.dispose()
+    expect(existsSync(pool)).toBe(false)
+    await isGone(pid)
   })
 
   test('a program that ends without a word', async () => {
@@ -193,6 +231,126 @@ describe('what the programs inherit', () => {
   })
 })
 
+describe('a supervisor that dies', () => {
+  /**
+   * A program that can be taken away: only a link to the real one.
+   */
+  async function removable(): Promise<string> {
+    const path = join(dir, `link-${crypto.randomUUID()}`)
+    await symlink(binary.resolveSupervisorBinary(), path)
+    vi.mocked(binary.resolveSupervisorBinary).mockReturnValue(path)
+    return path
+  }
+
+  async function newSupervisor(socketPath: string, old: number): Promise<number> {
+    return vi.waitFor(() => {
+      const pid = supervisorPid(socketPath)
+      expect(pid).not.toBe(old)
+      return pid
+    }, { timeout: 5_000, interval: 10 })
+  }
+
+  test('running and new calls go on, and the next one takes the process over', async () => {
+    const sandbox = await createSandbox()
+    const { pid } = processOf(sandbox)
+    const prefix = await sandbox.prepare({ id: 'p', code: 'let n = 0; export const count = () => ++n' })
+    expect(await prefix.call({ export: 'count' })).toMatchObject({ value: 1 })
+    let open!: () => void
+    const held = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const running = sandbox.run({ code: 'await hold(); export default 1', globals: { hold: () => held } })
+    let supervisor = supervisorPid(socketPathOf(sandbox))
+    for (let round = 0; round < 3; round++) {
+      process.kill(supervisor, 'SIGKILL')
+      expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
+      supervisor = await newSupervisor(socketPathOf(sandbox), supervisor)
+    }
+    open()
+    expect((await running).ok).toBe(true)
+    expect(await prefix.call({ export: 'count' })).toMatchObject({ value: 2 })
+    expect(sandbox.alive).toBe(true)
+    if (!TRACED)
+      expect(processOf(sandbox).pid).toBe(pid)
+    // It got the process for real: it ends it.
+    const pool = join(socketPathOf(sandbox), '../..')
+    await sandbox.dispose()
+    expect(existsSync(pool)).toBe(false)
+    await isGone(pid)
+  })
+
+  test('dispose() right after it ends the process', async () => {
+    const sandbox = await createSandbox()
+    const { pid } = processOf(sandbox)
+    const pool = join(socketPathOf(sandbox), '../..')
+    process.kill(supervisorPid(socketPathOf(sandbox)), 'SIGKILL')
+    await sandbox.dispose()
+    expect(existsSync(pool)).toBe(false)
+    await isGone(pid)
+  })
+
+  test('without a new one calls go on, and dispose() ends the process itself', async () => {
+    const link = await removable()
+    const sandbox = await createSandbox()
+    const { pid } = processOf(sandbox)
+    const pool = join(socketPathOf(sandbox), '../..')
+    const supervisor = supervisorPid(socketPathOf(sandbox))
+    await rm(link)
+    process.kill(supervisor, 'SIGKILL')
+    // Time for a try or two.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 400)
+    })
+    expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
+    expect(process.listenerCount('exit')).toBeGreaterThan(0)
+    await sandbox.dispose()
+    expect(existsSync(pool)).toBe(false)
+    await isGone(pid)
+  })
+
+  test('dispose() then ends a process that answers nothing too, but none that only has its number', async () => {
+    const link = await removable()
+    const sandboxes = [await createSandbox(), await createSandbox()]
+    const [stopped, other] = sandboxes.map(processOf)
+    const noted = join(socketPathOf(sandboxes[1]!), '../process')
+    const supervisors = sandboxes.map((sandbox) => supervisorPid(socketPathOf(sandbox)))
+    await rm(link)
+    for (const supervisor of supervisors)
+      process.kill(supervisor, 'SIGKILL')
+    await paused(stopped!)
+    // As if the number had gone to a process that started at another time.
+    const bytes = await readFile(noted)
+    bytes.writeBigUInt64BE(bytes.readBigUInt64BE(4) + 7_000_000n, 4)
+    await chmod(noted, 0o600)
+    await writeFile(noted, bytes)
+    await Promise.all(sandboxes.map((sandbox) => sandbox.dispose()))
+    await isGone(stopped!.pid)
+    expect(runs(other!.pid)).toBe(true)
+    other!.kill('SIGKILL')
+    await isGone(other!.pid)
+  })
+
+  test('one that can be started again later takes the process over then', async () => {
+    const link = await removable()
+    const real = await readlink(link)
+    const sandbox = await createSandbox()
+    const { pid } = processOf(sandbox)
+    const supervisor = supervisorPid(socketPathOf(sandbox))
+    await rm(link)
+    process.kill(supervisor, 'SIGKILL')
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100)
+    })
+    await symlink(real, link)
+    await newSupervisor(socketPathOf(sandbox), supervisor)
+    if (!TRACED)
+      expect(processOf(sandbox).pid).toBe(pid)
+    expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
+    await sandbox.dispose()
+    await isGone(pid)
+  })
+})
+
 describe('a host that ends', () => {
   interface Left {
     pid: number
@@ -252,7 +410,7 @@ describe('a host that ends', () => {
     const { left, closed } = await host(`
       await sandbox.dispose()
       const { existsSync } = await import('node:fs')
-      if (existsSync(sandbox.dir)) process.exitCode = 9
+      if (existsSync(sandbox.runtime.socketPath.slice(0, -'/1.1/sock'.length))) process.exitCode = 9
     `)
     expect(await closed).toBe(0)
     await nothingLeft(left)
@@ -271,6 +429,19 @@ describe('a host that ends', () => {
     const { left, kill, said, closed } = await host('await sandbox.run({ code: "await started(); while (true) {}", limits: { cpuTimeMs: 60000, wallTimeMs: 60000 }, globals: { started: () => console.log("started") } })')
     await said
     kill()
+    await closed
+    await nothingLeft(left)
+  })
+
+  test('process.exit() while no supervisor can be started', async () => {
+    const { left, closed } = await host(`
+      const { default: cp } = await import('node:child_process')
+      setTimeout(() => {
+        sandbox.supervision.options.path = '/nowhere'
+        process.kill(Number(cp.execFileSync('pgrep', ['-f', 'iso4-supervisor --dir ' + sandbox.supervision.options.dir])), 'SIGKILL')
+        setTimeout(() => process.exit(0), 300)
+      }, 500)
+    `)
     await closed
     await nothingLeft(left)
   })
@@ -320,7 +491,7 @@ describe('a host that ends', () => {
         const result = await sandbox.run({ code: 'export default 1' })
         if (!result.ok) throw new Error(result.error.message)
         await sandbox.dispose()
-        if (existsSync(sandbox.dir)) throw new Error('the directory is left')
+        if (existsSync(sandbox.runtime.socketPath.slice(0, -'/1.1/sock'.length))) throw new Error('the directory is left')
       }
       await new Promise((resolve) => setTimeout(resolve, 100))
       console.log(readdirSync('/proc').filter((name) => Number(name) > 0).join())
