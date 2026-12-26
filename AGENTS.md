@@ -112,7 +112,7 @@ iso4/                              ← workspace root
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
         outbox.rs                  ← the connection's outbound frame queue and writer thread
-        databases.rs               ← the databases of the process: SQLite on the storage program, one connection each, the line for it
+        databases.rs               ← the databases of the process: SQLite on the storage program, one connection each, the line for it, the threads that wait for saves
         wire.rs                    ← encoders for what the engine sends back (results, stats, prefix lists)
     wire/                          ← iso4-wire (lib, no V8, no sockets): the child's frame codec
       src/

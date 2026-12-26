@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::database::{
-    Copies, Interrupt, Place, Query, QueryCounters, QueryError, QueryLimits, QueryRows,
-    RowsRefused, RunEnd, SqlValue, Statement,
+    Interrupt, Place, Query, QueryCounters, QueryError, QueryLimits, QueryRows, RowsRefused,
+    RunEnd, SqlValue, Statement,
 };
-use crate::errors::{DbOutcomeUnknown, RunError};
+use crate::errors::{DbOutcomeUnknown, FailureOutput, RunError};
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
 use crate::v8::globals::{data_global_value, define_global};
 use crate::v8::isolate::TerminationReason;
@@ -180,44 +180,112 @@ impl RunEnd for ReasonCell {
 #[derive(Default)]
 pub(super) struct Queries {
     /// In the order of the calls, which the line keeps.
-    open: VecDeque<Waiting>,
+    open: VecDeque<Open>,
     /// How many of `open` the run waits for, once its code has ended.
     awaited: Option<usize>,
     /// The same for the end of the run, if that was counted while the result still
     /// waits.
     awaited_at_end: Option<usize>,
+    /// How many of `open`, from the first on, a report has named as unknown. The
+    /// end does not wait for them.
+    named: usize,
+}
+
+struct Open {
+    /// `None` while the query runs, and once it may not go on any more: the run
+    /// is at a limit or aborted, which ends it in a moment. Until then the call
+    /// stays open, so that this is always how the run ends.
+    place: Option<Box<dyn Place>>,
+    /// Since when it can go on.
+    ready_at: Option<Instant>,
+    resolver: v8::Global<v8::PromiseResolver>,
+    started_ms: f64,
+    step: Step,
+}
+
+enum Step {
+    /// In the line. Everything customer code gave is kept in the isolate, so that
+    /// it counts as its memory.
+    Waiting {
+        sql: v8::Global<v8::String>,
+        /// From [`keep_params`]; nobody else has it.
+        params: v8::Global<v8::Array>,
+    },
+    Running,
+    /// The save is on its way. The result is there, but customer code has not
+    /// seen it. `None` if it could not be made.
+    Saving(Option<QueryResult>),
+}
+
+/// `durationMs` is still missing.
+struct QueryResult {
+    result: v8::Global<v8::Object>,
+    meta: v8::Global<v8::Object>,
 }
 
 impl Queries {
-    /// The first one in the line.
+    /// The one that goes on first.
     fn first(&self) -> Option<usize> {
         self.open.iter().position(|query| query.place.is_some())
     }
 
-    /// Since when it can go on.
-    fn ready(&self) -> Option<Instant> {
-        self.open.get(self.first()?)?.ready_at
+    fn ready(&self) -> Option<(usize, Instant)> {
+        let first = self.first()?;
+        Some((first, self.open.get(first)?.ready_at?))
     }
 
-    /// Takes it out, if it can go on.
-    fn take_ready(&mut self) -> Option<Waiting> {
-        self.ready()?;
-        let at = self.first()?;
+    /// Whether one can go on since `at`, which nobody has noted yet.
+    fn look(&mut self, at: Instant) -> bool {
+        let first = self.first().and_then(|first| self.open.get_mut(first));
+        let new = first.filter(|query| {
+            query.ready_at.is_none() && query.place.as_ref().is_some_and(|place| place.ready())
+        });
+        new.is_some_and(|query| {
+            query.ready_at = Some(at);
+            true
+        })
+    }
+
+    /// It is done.
+    fn remove(&mut self, at: usize) {
+        self.open.remove(at);
         for awaited in [&mut self.awaited, &mut self.awaited_at_end] {
             *awaited = awaited.map(|awaited| awaited - usize::from(at < awaited));
         }
-        self.open.remove(at)
+        self.named -= usize::from(at < self.named);
     }
+}
 
-    /// The run is at a limit or aborted, which ends it in a moment. Until then
-    /// the call stays open, so that this is always how the run ends.
-    fn keep_open(&mut self, asked: Asked) {
-        self.awaited = self.awaited.map(|awaited| awaited + 1);
-        self.open.push_front(Waiting {
-            place: None,
-            ready_at: None,
-            asked,
-        });
+/// What nobody knows about a save of the run if it ends now.
+pub(super) fn unknown_save(rs: &RunState) -> Option<DbOutcomeUnknown> {
+    let table = rs.table();
+    table.database.as_ref()?;
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    let state = unsafe { table.state_ptr(rs.token).as_ref() }?;
+    let queries = state.queries.borrow();
+    queries.open.iter().find_map(|query| match &query.place {
+        Some(place) if matches!(query.step, Step::Saving(_)) => {
+            if !place.ready() {
+                return Some(DbOutcomeUnknown::OwnAtItsEnd);
+            }
+            matches!(place.saved(), Err(QueryError::OutcomeUnknown))
+                .then_some(DbOutcomeUnknown::Own)
+        }
+        _ => None,
+    })
+}
+
+/// The failure of a run that a limit, an abort or something else outside its
+/// code ended. With an unknown save, that is what its caller has to know.
+pub(super) fn name_unknown_save(rs: &RunState, failure: &mut FailureOutput) {
+    if matches!(
+        failure.error,
+        RunError::RuntimeError(_) | RunError::HostBridge(_)
+    ) {
+        return;
+    }
+    if let Some(why) = unknown_save(rs) {
+        failure.error = RunError::DbOutcomeUnknown(why);
     }
 }
 
@@ -234,7 +302,7 @@ pub(super) fn end_waits(rs: &RunState) -> bool {
     };
     let mut queries = state.queries.borrow_mut();
     let open = queries.open.len();
-    let waits = *queries.awaited.get_or_insert(open) > 0;
+    let waits = *queries.awaited.get_or_insert(open) > queries.named;
     if !waits {
         // Work after the result ends another time.
         queries.awaited = None;
@@ -268,13 +336,16 @@ pub(super) fn take_count_for_the_end(rs: &RunState) {
     }
 }
 
-/// The time for the work after the result is over, but a body still streams: the
-/// queries in the line leave it. The isolate must be locked.
+/// The time for the work after the result is over, but a body still streams: only
+/// a save that is on its way stays, and the end of the run does not wait for that.
+/// The isolate must be locked.
 pub(super) fn drop_unsent(rs: &RunState) {
     // SAFETY: the pointer is null or valid for the rest of the turn.
     if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
         let mut queries = state.queries.borrow_mut();
-        queries.open.clear();
+        let saving = |query: &Open| matches!(query.step, Step::Saving(_));
+        queries.open.retain(saving);
+        queries.named = queries.open.len();
         queries.awaited = None;
     }
 }
@@ -288,25 +359,6 @@ pub(super) fn code_ended(rs: &RunState) -> bool {
             .is_some_and(|state| state.queries.borrow().awaited.is_some())
 }
 
-/// A query that is not first in the line. Everything customer code gave is kept
-/// in the isolate, so that it counts as its memory.
-struct Waiting {
-    /// `None` once the query may not run any more; the run ends then.
-    place: Option<Box<dyn Place>>,
-    /// Since when it is its turn.
-    ready_at: Option<Instant>,
-    asked: Asked,
-}
-
-/// What a query needs until it is done.
-struct Asked {
-    resolver: v8::Global<v8::PromiseResolver>,
-    sql: v8::Global<v8::String>,
-    /// An array nobody else has.
-    params: v8::Global<v8::Array>,
-    started_ms: f64,
-}
-
 /// Since when a query of the run can go on, if one can.
 pub(super) fn ready_query(rs: &RunState) -> Option<Instant> {
     let table = rs.table();
@@ -314,10 +366,10 @@ pub(super) fn ready_query(rs: &RunState) -> Option<Instant> {
     // SAFETY: the pointer is null or valid for the rest of the turn.
     let state = unsafe { table.state_ptr(rs.token).as_ref() }?;
     let ready = state.queries.borrow().ready();
-    ready
+    ready.map(|(_, at)| at)
 }
 
-/// Notes whose turn it has become. Their runs then count as touched, like one
+/// Notes which queries can go on. Their runs then count as touched, like one
 /// whose timers changed.
 pub(super) fn note_ready_queries(table: &RunTable) {
     if table.database.is_none() {
@@ -328,14 +380,8 @@ pub(super) fn note_ready_queries(table: &RunTable) {
         let Some(state) = runs.get(&token) else {
             continue;
         };
-        let mut queries = state.queries.borrow_mut();
-        let first = queries.first();
-        if let Some(query) = first.and_then(|at| queries.open.get_mut(at)) {
-            let ready = query.place.as_ref().is_some_and(|place| place.ready());
-            if ready && query.ready_at.is_none() {
-                query.ready_at = Some(at);
-                table.timers_touched.borrow_mut().insert(token);
-            }
+        if state.queries.borrow_mut().look(at) {
+            table.timers_touched.borrow_mut().insert(token);
         }
     }
 }
@@ -352,7 +398,7 @@ pub(super) fn leave_line(rs: &RunState) {
     }
 }
 
-/// One turn for the run's query whose turn with the database it is.
+/// One turn for the run's query that can go on.
 pub(super) fn query_turn(
     isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
@@ -377,36 +423,68 @@ pub(super) fn query_turn(
     finish_turn(scope, facts, rs, in_grace)
 }
 
-/// Runs the query that is ready.
+/// Does the next step of the query that is ready.
 fn query_on(scope: &mut v8::PinScope, table: &RunTable, token: u64) {
     // SAFETY: the pointer is null or valid for the rest of the turn.
     let Some(state) = (unsafe { table.state_ptr(token).as_ref() }) else {
         return;
     };
-    let Some(copies) = table.copies.borrow().clone() else {
+    let mut queries = state.queries.borrow_mut();
+    let Some((at, _)) = queries.ready() else {
         return;
     };
-    let ready = state.queries.borrow_mut().take_ready();
-    let Some(Waiting {
-        place: Some(place),
-        asked,
-        ..
-    }) = ready
-    else {
+    let Some(query) = queries.open.get_mut(at) else {
         return;
     };
-    let kept = v8::Local::new(scope, &asked.params);
-    let mut params = Vec::new();
-    for i in 0..kept.length().saturating_sub(1) {
-        let param = kept
-            .get_index(scope, i)
-            .and_then(|value| check_param(value).ok());
-        let Some(param) = param else {
-            return;
-        };
-        params.push(param.copy(scope));
+    query.ready_at = None;
+    let step = std::mem::replace(&mut query.step, Step::Running);
+    match step {
+        Step::Waiting { sql, params } => {
+            drop(queries);
+            let sql = v8::Local::new(scope, sql);
+            let kept = v8::Local::new(scope, params);
+            let mut params = Vec::new();
+            for i in 0..kept.length().saturating_sub(1) {
+                let param = kept
+                    .get_index(scope, i)
+                    .and_then(|value| check_param(value).ok());
+                let Some(param) = param else {
+                    return;
+                };
+                params.push(param);
+            }
+            run_query(scope, table, state, at, sql, &params);
+        }
+        Step::Saving(result) => {
+            let saved = query.place.take().map(|place| place.saved());
+            let (resolver, started_ms) = (query.resolver.clone(), query.started_ms);
+            queries.remove(at);
+            drop(queries);
+            let resolver = v8::Local::new(scope, resolver);
+            match saved {
+                Some(Ok(())) => resolve(scope, resolver, result, started_ms),
+                Some(Err(QueryError::Failed {
+                    message,
+                    sqlite_code,
+                    ..
+                })) => {
+                    let error = db_error(scope, ERR_QUERY, &message, sqlite_code);
+                    resolver.reject(scope, error);
+                }
+                // All copies end, and this run knows why.
+                Some(Err(_)) => {
+                    if let Some(reason) = scope.get_slot::<Arc<ReasonCell>>() {
+                        reason.replace(TerminationReason::Database(DbOutcomeUnknown::Own));
+                        scope.terminate_execution();
+                    }
+                }
+                None => {}
+            }
+        }
+        Step::Running => return,
     }
-    run_query(scope, table, state, place, &copies, &params, asked);
+    // Its wake can have come before this one was done.
+    state.queries.borrow_mut().look(Instant::now());
 }
 
 /// `env.db.query(sql, params?)`.
@@ -418,8 +496,7 @@ fn query_callback<'s>(
     let Some(table) = slot_table(scope) else {
         return;
     };
-    let (Some(database), Some(copies)) = (table.database.as_ref(), table.copies.borrow().clone())
-    else {
+    let Some(database) = &table.database else {
         return;
     };
     let (token, state) = attributed_token_and_state(scope, table);
@@ -458,53 +535,63 @@ fn query_callback<'s>(
     let place = Arc::clone(database).line_up(Arc::new(move || ready.tell(token)));
     let started_ms = crate::webtypes::wall_now_ms();
     let first = place.ready();
-    let kept = if first {
-        Some(v8::Array::new(scope, 0))
+    let step = if first {
+        Step::Running
     } else {
-        keep_params(scope, &params)
+        let Some(kept) = keep_params(scope, &params) else {
+            drop(place);
+            let error = db_error(scope, ERR_QUERY, NO_MEMORY, None);
+            resolver.reject(scope, error);
+            return;
+        };
+        Step::Waiting {
+            sql: v8::Global::new(scope, sql),
+            params: v8::Global::new(scope, kept),
+        }
     };
-    let Some(kept) = kept else {
-        drop(place);
-        let error = db_error(scope, ERR_QUERY, NO_MEMORY, None);
-        resolver.reject(scope, error);
-        return;
-    };
-    let asked = Asked {
-        resolver: v8::Global::new(scope, resolver),
-        sql: v8::Global::new(scope, sql),
-        params: v8::Global::new(scope, kept),
-        started_ms,
-    };
-    if first {
-        let params: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
-        run_query(scope, table, state, place, &copies, &params, asked);
-    } else {
-        state.queries.borrow_mut().open.push_back(Waiting {
+    let at = {
+        let mut queries = state.queries.borrow_mut();
+        queries.open.push_back(Open {
             place: Some(place),
             ready_at: None,
-            asked,
+            resolver: v8::Global::new(scope, resolver),
+            started_ms,
+            step,
         });
+        queries.open.len() - 1
+    };
+    if first {
+        run_query(scope, table, state, at, sql, &params);
     }
 }
 
-/// Runs a query whose turn it is, and settles its promise.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the instance's state, borrowed piecewise"
-)]
+/// Runs the open query number `at`, whose turn it is. Without a save it is done
+/// then.
 fn run_query(
     scope: &mut v8::PinScope,
     table: &RunTable,
     state: &RunCallState,
-    mut place: Box<dyn Place>,
-    copies: &Copies,
-    params: &[Copied],
-    asked: Asked,
+    at: usize,
+    sql: v8::Local<v8::String>,
+    params: &[Param<'_>],
 ) {
-    let Some(reason) = scope.get_slot::<Arc<ReasonCell>>().cloned() else {
+    let (place, resolver, started_ms) = {
+        let mut queries = state.queries.borrow_mut();
+        let Some(query) = queries.open.get_mut(at) else {
+            return;
+        };
+        let resolver = v8::Local::new(scope, &query.resolver);
+        (query.place.take(), resolver, query.started_ms)
+    };
+    let (Some(mut place), Some(copies), Some(reason)) = (
+        place,
+        table.copies.borrow().clone(),
+        scope.get_slot::<Arc<ReasonCell>>().cloned(),
+    ) else {
         return;
     };
-    let sql = v8::Local::new(scope, &asked.sql).to_rust_string_lossy(scope);
+    let sql = sql.to_rust_string_lossy(scope);
+    let params: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
     let params: Vec<SqlValue<'_>> = params.iter().map(Copied::borrow).collect();
     let deadline = table
         .wait_deadline
@@ -519,7 +606,7 @@ fn run_query(
             as i64,
         deadline,
         run: &*reason,
-        copies,
+        copies: &copies,
         last_rowid: &state.last_rowid,
     };
     let mut rows = Rows {
@@ -534,8 +621,10 @@ fn run_query(
         },
     };
     let done = place.query(&query, &mut rows);
-    // From here on the database is free, and customer code may run.
-    drop(place);
+    let saving = done.as_ref().is_ok_and(|ran| ran.saving);
+    let place = saving.then_some(place);
+    // From here on the database is free, or a save closes it for everybody, and
+    // customer code may run.
     let Rows {
         scope,
         names,
@@ -543,40 +632,31 @@ fn run_query(
         refused,
         size,
     } = rows;
-    let resolver = v8::Local::new(scope, &asked.resolver);
-    // The milliseconds that `Date.now()` counts, not some from here on: a query
-    // is no finer clock than others.
-    let duration_ms = (crate::webtypes::wall_now_ms() - asked.started_ms).max(0.0);
     let error = match done {
-        Ok(counters) => {
+        Ok(ran) => {
             // One statement, so one entry.
-            let counters = counters.first().copied().unwrap_or_default();
-            if let Some(result) = result_object(scope, &names, &rows, counters, duration_ms) {
-                resolver.resolve(scope, result.into());
+            let counters = ran.counters.first().copied().unwrap_or_default();
+            let result = result_object(scope, &names, &rows, counters);
+            let mut queries = state.queries.borrow_mut();
+            if ran.saving {
+                if let Some(query) = queries.open.get_mut(at) {
+                    query.place = place;
+                    query.step = Step::Saving(result);
+                }
+                return;
             }
+            queries.remove(at);
+            drop(queries);
+            resolve(scope, resolver, result, started_ms);
             return;
         }
-        Err(QueryError::Failed { .. }) if reason.over() || Instant::now() >= deadline => {
-            state.queries.borrow_mut().keep_open(asked);
-            return;
-        }
+        Err(QueryError::Failed { .. }) if reason.over() || Instant::now() >= deadline => return,
         Err(QueryError::Failed {
             message,
             sqlite_code,
             ..
         }) => db_error(scope, ERR_QUERY, &message, sqlite_code),
         Err(QueryError::Blocked(why)) => db_error(scope, ERR_BLOCKED, &why, None),
-        Err(QueryError::OutcomeUnknown { run_over }) => {
-            let why = if run_over {
-                DbOutcomeUnknown::OwnAtItsEnd
-            } else {
-                DbOutcomeUnknown::Own
-            };
-            // Ending all copies told this one it was another run's.
-            reason.replace(TerminationReason::Database(why));
-            scope.terminate_execution();
-            return;
-        }
         Err(QueryError::Refused) => match refused {
             Some(Unfit::Integer(column)) => {
                 let name = names
@@ -601,8 +681,29 @@ fn run_query(
             // The termination takes over once this callback returns.
             Some(Unfit::RunEnds) | None => return,
         },
+        // Nothing was sent yet.
+        Err(QueryError::OutcomeUnknown) => return,
     };
+    state.queries.borrow_mut().remove(at);
     resolver.reject(scope, error);
+}
+
+fn resolve(
+    scope: &mut v8::PinScope,
+    resolver: v8::Local<v8::PromiseResolver>,
+    result: Option<QueryResult>,
+    started_ms: f64,
+) {
+    // The milliseconds that `Date.now()` counts, not some from here on: a query
+    // is no finer clock than others.
+    let duration_ms = (crate::webtypes::wall_now_ms() - started_ms).max(0.0);
+    if let Some(QueryResult { result, meta }) = result {
+        let meta = v8::Local::new(scope, meta);
+        if put_number(scope, meta, "durationMs", duration_ms).is_some() {
+            let result = v8::Local::new(scope, result);
+            resolver.resolve(scope, result.into());
+        }
+    }
 }
 
 /// Refused like a call to the host: the prefix fails if it does not catch it.
@@ -1021,14 +1122,13 @@ fn safe_integer<'s>(scope: &mut v8::PinScope<'s, '_>, n: i64) -> Option<v8::Loca
         .then(|| v8::Number::new(scope, n as f64).into())
 }
 
-/// `{ columns, raw, rows, meta }`. `rows` is built when it is first read.
+/// `{ columns, raw, rows, meta }` without `durationMs`. `rows` is built when it is first read.
 fn result_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     names: &[v8::Local<'s, v8::String>],
     rows: &[v8::Local<'s, v8::Value>],
     counters: QueryCounters,
-    duration_ms: f64,
-) -> Option<v8::Local<'s, v8::Object>> {
+) -> Option<QueryResult> {
     let names: Vec<v8::Local<v8::Value>> = names.iter().map(|name| (*name).into()).collect();
     let columns: v8::Local<v8::Value> = v8::Array::new_with_elements(scope, &names).into();
     let raw: v8::Local<v8::Value> = v8::Array::new_with_elements(scope, rows).into();
@@ -1046,7 +1146,6 @@ fn result_object<'s>(
     }
     put_number(scope, meta, "rowsRead", counters.rows_read as f64)?;
     put_number(scope, meta, "rowsWritten", counters.rows_written as f64)?;
-    put_number(scope, meta, "durationMs", duration_ms)?;
 
     let result = v8::Object::new(scope);
     put(scope, result, "columns", columns)?;
@@ -1063,7 +1162,10 @@ fn result_object<'s>(
         v8::SideEffectType::HasSideEffect,
     )?;
     put(scope, result, "meta", meta.into())?;
-    Some(result)
+    Some(QueryResult {
+        result: v8::Global::new(scope, result),
+        meta: v8::Global::new(scope, meta),
+    })
 }
 
 /// Builds `rows` from `raw`: one object per row, the last of equal names wins.
@@ -1170,7 +1272,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::database::{Database, Wake};
+    use crate::database::{Copies, Database, Ran, Wake};
     use crate::testval::{to_blob, TestValue as WireValue};
     use crate::v8::testsupport::{call_spec, grace_limits, value_of};
     use crate::v8::{
@@ -1205,8 +1307,15 @@ mod tests {
             &mut self,
             query: &Query<'_>,
             rows: &mut dyn QueryRows,
-        ) -> Result<Vec<QueryCounters>, QueryError> {
-            self.0.query(query, rows)
+        ) -> Result<Ran, QueryError> {
+            Ok(Ran {
+                counters: self.0.query(query, rows)?,
+                saving: false,
+            })
+        }
+
+        fn saved(&self) -> Result<(), QueryError> {
+            unreachable!("nothing is saved")
         }
     }
 
@@ -1231,9 +1340,6 @@ mod tests {
                     _ => format!("{param:?}"),
                 }));
             let answer = (self.answer)(query, rows);
-            if matches!(answer, Err(QueryError::OutcomeUnknown { .. })) {
-                std::mem::take(&mut *self.copies.lock().unwrap()).end();
-            }
             self.held.store(false, Ordering::SeqCst);
             answer
         }

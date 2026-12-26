@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -148,7 +148,7 @@ pub(super) struct RunCallState {
     /// This run's address on observer messages.
     pub(super) addr: Addr,
     /// The last row the run inserted into its database.
-    pub(super) last_rowid: Cell<i64>,
+    pub(super) last_rowid: Arc<AtomicI64>,
     /// Its queries that are not done.
     pub(super) queries: RefCell<Queries>,
 }
@@ -173,7 +173,7 @@ impl RunCallState {
             stubs: RefCell::new(HashMap::new()),
             observer,
             addr,
-            last_rowid: Cell::new(0),
+            last_rowid: Arc::default(),
             queries: RefCell::default(),
         })
     }

@@ -1,9 +1,8 @@
 //! What `env.db` needs from a database. The engine knows no SQL: a frontend
 //! hands an implementation to [`crate::Engine::prepare`].
 
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -48,8 +47,8 @@ pub struct Query<'a> {
     /// with the database any more.
     pub copies: &'a Copies,
     /// What SQL's `last_insert_rowid()` gives: the last row this run inserted, 0
-    /// without one. The database writes back what it is after the query.
-    pub last_rowid: &'a Cell<i64>,
+    /// without one. The database writes back what it is once the query is done.
+    pub last_rowid: &'a Arc<AtomicI64>,
 }
 
 /// Ends what a database does right now. Called on any thread, also when nothing
@@ -106,12 +105,19 @@ pub enum QueryError {
     Blocked(String),
     /// The [`QueryRows`] refused a value. Nothing of the query is saved.
     Refused,
-    /// What the query was to save may be there or not. The database has ended
-    /// the [`Copies`].
-    OutcomeUnknown {
-        /// The run was over while it waited for the answer.
-        run_over: bool,
-    },
+    /// Only from [`Place::saved`]: what the query was to save may be there or not.
+    /// The database ends the [`Copies`].
+    OutcomeUnknown,
+}
+
+/// What a query gives before its save.
+#[derive(Debug, Default)]
+pub struct Ran {
+    /// Of each statement.
+    pub counters: Vec<QueryCounters>,
+    /// The save is on its way. The place is [`Place::ready`] again once it is
+    /// known what became of it.
+    pub saving: bool,
 }
 
 /// Called on any thread; must be quick.
@@ -119,8 +125,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// One database, shared by every copy of the code that uses it.
 pub trait Database: Send + Sync {
-    /// Takes the next place in the line. If it is not this one's turn at once,
-    /// `wake` is called when it is.
+    /// Takes the next place in the line. `wake` is called each time the place
+    /// becomes [`Place::ready`] later.
     fn line_up(self: Arc<Self>, wake: Wake) -> Box<dyn Place>;
     /// What the caller checks before it copies parameters.
     fn limits(&self) -> QueryLimits;
@@ -129,18 +135,16 @@ pub trait Database: Send + Sync {
 }
 
 /// A place in the line for a database, for one [`Query`]. Dropped, it is free,
-/// and with it the database if it was this one's turn.
+/// and with it the database if it was this one's turn. A save that is on its way
+/// goes on, and nobody gets the database before its end.
 pub trait Place: Send {
-    /// Whether it is this one's turn. It stays that until the place is dropped.
+    /// Whether it is this one's turn. It stays that until the query runs.
     fn ready(&self) -> bool;
     /// Runs the statements on the calling thread, which is the one that runs
-    /// customer code. Gives the counters of each. Only once it is
-    /// [`Place::ready`].
-    fn query(
-        &mut self,
-        query: &Query<'_>,
-        rows: &mut dyn QueryRows,
-    ) -> Result<Vec<QueryCounters>, QueryError>;
+    /// customer code. Once, and only if [`Place::ready`]. It waits for no save.
+    fn query(&mut self, query: &Query<'_>, rows: &mut dyn QueryRows) -> Result<Ran, QueryError>;
+    /// After [`Ran::saving`] and once [`Place::ready`]: what became of the save.
+    fn saved(&self) -> Result<(), QueryError>;
 }
 
 type End = Arc<dyn Fn() + Send + Sync>;

@@ -1,27 +1,37 @@
 //! The databases of this process: SQLite here, the files in the storage
 //! program. One connection per database, which all copies of the code using it
-//! share. They stand in line for it; none of them holds a thread for that.
+//! share. They stand in line for it; none of them holds a thread for that, nor
+//! for a save, which waits on a thread of its own.
 //!
 //! What customer code gets to read says nothing about ids, paths or owner
 //! numbers, and neither do the log lines.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use iso4_core::{
     Copies, Database, DatabaseBinding, Place, Query, QueryCounters, QueryError, QueryLimits,
-    QueryRows, RowsRefused, RunEnd, RunError, SqlValue, Statement, Wake,
+    QueryRows, Ran, RowsRefused, RunEnd, RunError, SqlValue, Statement, Wake,
 };
 use iso4_sqlite::{InterruptHandle, ValueRef};
 use iso4_storage::{Error, LinkError, Refusal, StoreId, WorkerId};
 use iso4_storage_link::{Deadline, Endpoint};
 use iso4_types::DatabaseId;
 
-/// How long storage may still answer once the run is over. An aborted run must
-/// not make a save unknown that is about to be confirmed.
+/// How long storage may still answer once the run is over: a page that arrives
+/// right after keeps the connection.
 const LAST_ANSWER: Duration = Duration::from_millis(100);
+
+/// A save waits for its answer without a limit, or until its connection ends.
+/// The runs that wait for it have limits.
+const NO_LIMIT: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// How long a thread without a save stays.
+const IDLE: Duration = Duration::from_secs(2);
 
 /// Without an endpoint, no prefix can have a database.
 #[derive(Default)]
@@ -29,6 +39,7 @@ pub struct Databases {
     endpoint: Option<Arc<Endpoint>>,
     /// The prefixes keep them open.
     open: Mutex<HashMap<DatabaseId, Weak<Stored>>>,
+    savers: Arc<Savers>,
 }
 
 impl Databases {
@@ -38,6 +49,7 @@ impl Databases {
         Ok(Self {
             endpoint: Some(Arc::new(Endpoint::bind(path)?)),
             open: Mutex::default(),
+            savers: Arc::default(),
         })
     }
 
@@ -58,6 +70,7 @@ impl Databases {
                 endpoint: Arc::clone(endpoint),
                 id,
                 line: Mutex::default(),
+                savers: Arc::clone(&self.savers),
             });
             open.insert(id, Arc::downgrade(&database));
             database
@@ -70,13 +83,14 @@ struct Stored {
     endpoint: Arc<Endpoint>,
     id: DatabaseId,
     line: Mutex<Line>,
+    savers: Arc<Savers>,
 }
 
 #[derive(Default)]
 struct Line {
     next: u64,
     waiting: VecDeque<(u64, Wake)>,
-    /// Whose turn it is.
+    /// Whose turn it is, or whose save is on its way.
     turn: Option<u64>,
     /// There while nobody uses it, once it is open.
     connection: Option<Connection>,
@@ -94,38 +108,31 @@ struct Connection {
 struct InLine {
     stored: Arc<Stored>,
     me: u64,
+    wake: Wake,
+    /// Its save is on its way and passes the turn on.
+    saving: Option<Arc<Answer>>,
 }
+
+/// What became of a save, once it is known.
+type Answer = OnceLock<Result<(), QueryError>>;
 
 impl Drop for InLine {
     fn drop(&mut self) {
-        let next = {
-            let mut line = self.stored.line();
-            if line.turn == Some(self.me) {
-                // First come, first served.
-                let next = line.waiting.pop_front();
-                line.turn = next.as_ref().map(|(other, _)| *other);
-                next
-            } else {
-                line.waiting.retain(|(other, _)| *other != self.me);
-                None
-            }
-        };
-        if let Some((_, wake)) = next {
-            wake();
+        if self.saving.is_none() {
+            self.stored.leave(self.me);
         }
     }
 }
 
 impl Place for InLine {
     fn ready(&self) -> bool {
-        self.stored.line().turn == Some(self.me)
+        match &self.saving {
+            Some(answer) => answer.get().is_some(),
+            None => self.stored.line().turn == Some(self.me),
+        }
     }
 
-    fn query(
-        &mut self,
-        query: &Query<'_>,
-        rows: &mut dyn QueryRows,
-    ) -> Result<Vec<QueryCounters>, QueryError> {
+    fn query(&mut self, query: &Query<'_>, rows: &mut dyn QueryRows) -> Result<Ran, QueryError> {
         let [statement] = query.statements else {
             return Err(failed(format!(
                 "internal error: a query has one statement, got {}",
@@ -136,15 +143,155 @@ impl Place for InLine {
         if query.run.over() || query.copies.over() || Instant::now() >= query.deadline {
             return Err(failed("the run ended before its turn".into()));
         }
-        self.stored
-            .run(query, statement, rows)
-            .map(|counters| vec![counters])
+        let last_rowid = Cell::new(query.last_rowid.load(Ordering::Relaxed));
+        let (connection, counters) = self.stored.run(query, statement, &last_rowid, rows)?;
+        let saving = connection.database.is_unsaved();
+        if saving {
+            let answer = Arc::default();
+            self.stored.savers.hand(Saving {
+                stored: Arc::clone(&self.stored),
+                me: self.me,
+                wake: Arc::clone(&self.wake),
+                connection,
+                last_rowid: (Arc::clone(query.last_rowid), last_rowid.get()),
+                answer: Arc::clone(&answer),
+            })?;
+            self.saving = Some(answer);
+        } else {
+            query.last_rowid.store(last_rowid.get(), Ordering::Relaxed);
+            self.stored.line().connection = Some(connection);
+        }
+        Ok(Ran {
+            counters: vec![counters],
+            saving,
+        })
+    }
+
+    fn saved(&self) -> Result<(), QueryError> {
+        let answer = self.saving.as_ref().and_then(|answer| answer.get());
+        answer.cloned().unwrap_or(Ok(()))
+    }
+}
+
+/// A save on its way, with the database it closes for everybody.
+struct Saving {
+    stored: Arc<Stored>,
+    me: u64,
+    wake: Wake,
+    connection: Connection,
+    /// What the run's last row is once it is saved.
+    last_rowid: (Arc<AtomicI64>, i64),
+    answer: Arc<Answer>,
+}
+
+impl Saving {
+    fn save(self) {
+        self.connection.deadline.set(Instant::now() + NO_LIMIT);
+        let database = &self.connection.database;
+        let saved = database.save();
+        let unknown = database.outcome_unknown();
+        let answer = saved.map_err(|_| {
+            let why = database.failure().map_or("SQLite failed", why);
+            if unknown {
+                iso4_core::log!("[iso4-v8] nobody knows whether a save is there: {why}");
+                return QueryError::OutcomeUnknown;
+            }
+            not_saved(why)
+        });
+        if answer.is_ok() {
+            let (of_run, last) = &self.last_rowid;
+            of_run.store(*last, Ordering::Relaxed);
+            self.stored.line().connection = Some(self.connection);
+        }
+        // First, so that the run that saved knows it when the copies end.
+        let _ = self.answer.set(answer);
+        if unknown {
+            // Before the turn ends, so that none of them gets another one.
+            let copies = std::mem::take(&mut self.stored.line().copies);
+            copies.end();
+        }
+        self.stored.leave(self.me);
+        (self.wake)();
+    }
+}
+
+/// The threads that wait for saves: one for each save on its way. A database has
+/// one at a time, and the storage program opens 64 databases per process.
+#[derive(Default)]
+struct Savers {
+    state: Mutex<SaversState>,
+    work: Condvar,
+}
+
+#[derive(Default)]
+struct SaversState {
+    waiting: VecDeque<Saving>,
+    idle: usize,
+}
+
+impl Savers {
+    /// On a thread that is idle, or on a new one. Without one, nothing was sent.
+    fn hand(self: &Arc<Self>, save: Saving) -> Result<(), QueryError> {
+        {
+            let mut state = self.state();
+            if state.idle > state.waiting.len() {
+                state.waiting.push_back(save);
+                self.work.notify_one();
+                return Ok(());
+            }
+        }
+        let savers = Arc::clone(self);
+        let started = std::thread::Builder::new()
+            .name("db-save".to_string())
+            .spawn(move || savers.work(save));
+        // The save is gone with its connection, and SQLite's cache with it.
+        started
+            .map(|_| ())
+            .map_err(|_| not_saved("no thread could be started for the save"))
+    }
+
+    fn state(&self) -> MutexGuard<'_, SaversState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn work(&self, first: Saving) {
+        let mut next = Some(first);
+        while let Some(save) = next {
+            save.save();
+            let mut state = self.state();
+            state.idle += 1;
+            let (mut state, _) = self
+                .work
+                .wait_timeout_while(state, IDLE, |state| state.waiting.is_empty())
+                .unwrap_or_else(PoisonError::into_inner);
+            state.idle -= 1;
+            next = state.waiting.pop_front();
+        }
     }
 }
 
 impl Stored {
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves the line. If it was this one's turn, it is the next one's.
+    fn leave(&self, me: u64) {
+        let next = {
+            let mut line = self.line();
+            if line.turn == Some(me) {
+                // First come, first served.
+                let next = line.waiting.pop_front();
+                line.turn = next.as_ref().map(|(other, _)| *other);
+                next
+            } else {
+                line.waiting.retain(|(other, _)| *other != me);
+                None
+            }
+        };
+        if let Some((_, wake)) = next {
+            wake();
+        }
     }
 
     fn open(&self, deadline: Deadline) -> Result<Connection, iso4_sqlite::Error> {
@@ -163,13 +310,14 @@ impl Stored {
         })
     }
 
-    /// For the one whose turn it is.
+    /// For the one whose turn it is. What it changes still has to be saved.
     fn run(
         &self,
         query: &Query<'_>,
         statement: &Statement<'_>,
+        last_rowid: &Cell<i64>,
         rows: &mut dyn QueryRows,
-    ) -> Result<QueryCounters, QueryError> {
+    ) -> Result<(Connection, QueryCounters), QueryError> {
         let held = self.line().connection.take();
         let deadline = match &held {
             Some(connection) => connection.deadline.clone(),
@@ -195,11 +343,11 @@ impl Stored {
         let params: Vec<ValueRef<'_>> = statement.params.iter().map(to_sqlite).collect();
         let done = {
             let _running = EndWithRun::new(query, &deadline, Some(database.interrupter()));
-            database.query(
+            database.query_unsaved(
                 &iso4_sqlite::Run {
                     now_ms: query.now_ms,
                     stop: &|| query.run.over() || Instant::now() >= query.deadline,
-                    last_rowid: query.last_rowid,
+                    last_rowid,
                 },
                 statement.sql,
                 &params,
@@ -209,37 +357,35 @@ impl Stored {
         // Whatever SQLite says, this connection is of no more use. Without it,
         // the next query opens the database again.
         if let Some(e) = database.failure() {
-            let why = why(e);
-            if database.outcome_unknown() {
-                iso4_core::log!("[iso4-v8] nobody knows whether a save is there: {why}");
-                let run_over = query.run.over() || Instant::now() >= query.deadline;
-                // Before this turn ends, so that none of them gets another one.
-                std::mem::take(&mut self.line().copies).end();
-                return Err(QueryError::OutcomeUnknown { run_over });
+            return Err(not_saved(why(e)));
+        }
+        let done = done
+            .map(|counters| QueryCounters {
+                changes: counters.changes,
+                last_insert_rowid: counters.last_insert_rowid,
+                rows_read: counters.rows_read,
+                rows_written: counters.rows_written,
+            })
+            .map_err(|e| match e {
+                iso4_sqlite::QueryError::Blocked(why) => QueryError::Blocked(why),
+                iso4_sqlite::QueryError::Refused => QueryError::Refused,
+                iso4_sqlite::QueryError::Failed { message, code } => QueryError::Failed {
+                    message,
+                    sqlite_code: code,
+                    statement: Some(0),
+                },
+            });
+        let stuck = database.is_stuck();
+        match done {
+            Ok(_) if stuck => Err(not_saved("SQLite did not end the statement")),
+            Ok(counters) => Ok((connection, counters)),
+            Err(e) => {
+                if !stuck {
+                    self.line().connection = Some(connection);
+                }
+                Err(e)
             }
-            iso4_core::log!("[iso4-v8] a database failed during a query: {why}");
-            return Err(failed(format!(
-                "the database failed during the query: {why}; nothing of the statement is saved"
-            )));
         }
-        if !database.is_stuck() {
-            self.line().connection = Some(connection);
-        }
-        done.map(|counters| QueryCounters {
-            changes: counters.changes,
-            last_insert_rowid: counters.last_insert_rowid,
-            rows_read: counters.rows_read,
-            rows_written: counters.rows_written,
-        })
-        .map_err(|e| match e {
-            iso4_sqlite::QueryError::Blocked(why) => QueryError::Blocked(why),
-            iso4_sqlite::QueryError::Refused => QueryError::Refused,
-            iso4_sqlite::QueryError::Failed { message, code } => QueryError::Failed {
-                message,
-                sqlite_code: code,
-                statement: Some(0),
-            },
-        })
     }
 }
 
@@ -280,11 +426,16 @@ impl Database for Stored {
             line.next += 1;
             match line.turn {
                 None => line.turn = Some(me),
-                Some(_) => line.waiting.push_back((me, wake)),
+                Some(_) => line.waiting.push_back((me, Arc::clone(&wake))),
             }
             me
         };
-        Box::new(InLine { stored: self, me })
+        Box::new(InLine {
+            stored: self,
+            me,
+            wake,
+            saving: None,
+        })
     }
 
     fn limits(&self) -> QueryLimits {
@@ -308,6 +459,14 @@ fn failed(message: String) -> QueryError {
         sqlite_code: None,
         statement: None,
     }
+}
+
+/// The database failed, and it is certain that nothing is there.
+fn not_saved(why: &str) -> QueryError {
+    iso4_core::log!("[iso4-v8] a database failed during a query: {why}");
+    failed(format!(
+        "the database failed during the query: {why}; nothing of the statement is saved"
+    ))
 }
 
 /// The text of the error itself can name ids, owner numbers and paths.
@@ -388,6 +547,7 @@ mod tests {
                 owner: 1,
             },
             line: Mutex::default(),
+            savers: Arc::default(),
         }));
         let _ = std::fs::remove_file(&path);
     }
@@ -418,7 +578,7 @@ mod tests {
             assert_eq!(first_wakes.try_recv(), Err(TryRecvError::Disconnected));
             for wakes in [second_wakes, third_wakes, last_wakes] {
                 assert_eq!(wakes.try_recv(), Ok(()));
-                assert_eq!(wakes.try_recv(), Err(TryRecvError::Disconnected));
+                assert!(wakes.try_recv().is_err());
             }
         });
     }
@@ -481,7 +641,7 @@ mod tests {
                     deadline: start + Duration::from_secs(20),
                     run: &Over,
                     copies: &Copies::default(),
-                    last_rowid: &std::cell::Cell::new(0),
+                    last_rowid: &Arc::default(),
                 },
                 &mut NoRows,
             );

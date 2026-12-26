@@ -1951,10 +1951,13 @@ export type RunErrorCode =
   | 'ERR_PREFIX_UNKNOWN'
     /**
      * A save to the program's database was sent and nobody knows whether it is
-     * there. Every run on every running copy of the program ends with this
-     * error, because the copies may remember what is not in the database;
-     * background work reports it in its `error`. Nothing is repeated; the next
-     * call starts a fresh copy and reads what is really there. The message says
+     * there, because storage was lost or reported a disk error. Every run on
+     * every running copy that uses the database ends with this error, because
+     * the copies may remember what is not in the database; background work
+     * reports it in its `error`. Nothing is repeated; the next call starts a
+     * fresh copy and reads what is really there. A run that a limit, an abort
+     * or a reset of its copy ends before its own save is answered gets this
+     * error too; its open save alone ends no other run. The message says
      * whether it was a save of this run.
      */
   | 'ERR_DB_OUTCOME_UNKNOWN'

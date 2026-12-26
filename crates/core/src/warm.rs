@@ -3274,9 +3274,13 @@ mod tests {
             &mut self,
             _: &crate::database::Query<'_>,
             _: &mut dyn crate::database::QueryRows,
-        ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
+        ) -> Result<crate::database::Ran, crate::database::QueryError> {
             self.0.ran.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![crate::database::QueryCounters::default()])
+            Ok(crate::database::Ran::default())
+        }
+
+        fn saved(&self) -> Result<(), crate::database::QueryError> {
+            Ok(())
         }
     }
 
@@ -4805,9 +4809,13 @@ mod tests {
             &mut self,
             _: &crate::database::Query<'_>,
             _: &mut dyn crate::database::QueryRows,
-        ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
+        ) -> Result<crate::database::Ran, crate::database::QueryError> {
             self.0.end_untold();
-            Ok(vec![crate::database::QueryCounters::default()])
+            Ok(crate::database::Ran::default())
+        }
+
+        fn saved(&self) -> Result<(), crate::database::QueryError> {
+            unreachable!("nothing is saved")
         }
     }
 
