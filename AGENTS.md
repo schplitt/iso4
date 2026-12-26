@@ -112,6 +112,7 @@ iso4/                              ← workspace root
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
         outbox.rs                  ← the connection's outbound frame queue and writer thread
+        databases.rs               ← the databases of the process: SQLite on the storage program, one connection each, the line for it
         wire.rs                    ← encoders for what the engine sends back (results, stats, prefix lists)
     wire/                          ← iso4-wire (lib, no V8, no sockets): the child's frame codec
       src/
@@ -157,8 +158,9 @@ iso4/                              ← workspace root
 
 Nine crates. `server` → `core` → `types`; `server` → `wire` → `types`;
 `storage-server` → `storage-link` → `storage`; `sqlite` → `storage`; `pool`
-stands apart. Only `core` and `server` link V8. Nothing uses the database
-crates yet, except tests.
+stands apart. `server` also depends on `sqlite` and `storage-link`, for
+`env.db`. Only `core` and `server` link V8. Databases are internal: only the
+flag `--storage-socket` turns them on, and no package passes it.
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,

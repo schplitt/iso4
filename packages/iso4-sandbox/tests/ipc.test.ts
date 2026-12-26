@@ -426,8 +426,10 @@ describe('payload encoders', () => {
     const runBuf = encodeRunPayload({ runId: 0, code: 'x' })
     const { payload: preBuf, hash } = encodePrecompilePayload({ requestId: 12, id: 'p', code: 'x' })
     // Same leading-id and key layout as Run, plus the hash (16) and the id
-    // (4 + 1), minus the run limits (8) and the trailing optional-call byte.
-    expect(preBuf.byteLength).toBe(runBuf.byteLength + 16 + 5 - 8 - 1)
+    // (4 + 1), minus the run limits (8). An absent database ends it where the
+    // absent call ends Run.
+    expect(preBuf.byteLength).toBe(runBuf.byteLength + 16 + 5 - 8)
+    expect(preBuf.at(-1)).toBe(0)
     expect(readU32BE(preBuf, 0)).toBe(12)
     expect(hash.byteLength).toBe(16)
     expect(preBuf.subarray(4, 20).equals(hash)).toBe(true)
@@ -448,7 +450,7 @@ describe('payload encoders', () => {
       globals: [{ kind: 'string', name: 'answer', expr: '42' }],
       imports: [{ specifier: 'lib:x', source: 'export const x = 1' }],
     })
-    expect(payload.toString('hex')).toBe('000000019c0151069957142d7b202a45e999faaa000000017000000000106578706f72742064656661756c7420310100000004612e6a73010000004000000000010100000006616e737765720100000002343200000001000000056c69623a7800000000126578706f727420636f6e73742078203d2031')
+    expect(payload.toString('hex')).toBe('000000019c0151069957142d7b202a45e999faaa000000017000000000106578706f72742064656661756c7420310100000004612e6a73010000004000000000010100000006616e737765720100000002343200000001000000056c69623a7800000000126578706f727420636f6e73742078203d203100')
     expect(hash.toString('hex')).toBe('9c0151069957142d7b202a45e999faaa')
   })
 
