@@ -114,7 +114,7 @@ fn queries(runs: usize) {
     host.json(
         "p",
         "await env.db.query('CREATE TABLE big (x)'); \
-         await env.db.query('INSERT INTO big VALUES (zeroblob(5000000))'); return 1",
+         await env.db.query('INSERT INTO big VALUES (zeroblob(1700000)), (zeroblob(1700000)), (zeroblob(1700000))'); return 1",
     );
     let many = time_runs(&mut host, "p", &loop_of(20, save), runs.div_ceil(10));
     report("the same, once 5 MB were saved", many, 20);

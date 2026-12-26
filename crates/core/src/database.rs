@@ -29,6 +29,19 @@ pub struct Query<'a> {
     pub now_ms: i64,
     /// Waiting for anything ends here, with an error.
     pub deadline: Instant,
+    pub run: &'a dyn RunEnd,
+}
+
+/// Ends what a database does right now. Called on any thread, also when nothing
+/// runs; must be quick.
+pub type Interrupt = Box<dyn Fn() + Send>;
+
+/// Tells when the run that asks is over: at a limit, or aborted. The database
+/// then ends the query with an error and saves nothing of it.
+pub trait RunEnd {
+    fn over(&self) -> bool;
+    /// Has `interrupt` called when that happens, until `None` replaces it.
+    fn on_end(&self, interrupt: Option<Interrupt>);
 }
 
 /// Takes the rows of a query. It is called while the database is held, so an

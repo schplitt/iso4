@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::database::{
-    Query, QueryCounters, QueryError, QueryRows, RowsRefused, SqlValue, Statement,
+    Interrupt, Query, QueryCounters, QueryError, QueryRows, RowsRefused, RunEnd, SqlValue,
+    Statement,
 };
 use crate::errors::RunError;
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
@@ -122,6 +123,16 @@ pub(super) fn install_env_db(
     Ok(())
 }
 
+impl RunEnd for ReasonCell {
+    fn over(&self) -> bool {
+        self.get().is_some()
+    }
+
+    fn on_end(&self, interrupt: Option<Interrupt>) {
+        self.on_end(interrupt);
+    }
+}
+
 /// `env.db.query(sql, params?)`.
 fn query_callback(
     scope: &mut v8::PinScope,
@@ -164,6 +175,9 @@ fn query_callback(
         .wait_deadline
         .get()
         .unwrap_or_else(|| started + Duration::from_millis(u64::from(DEFAULT_WALL_TIME_MS)));
+    let Some(reason) = scope.get_slot::<Arc<ReasonCell>>().cloned() else {
+        return;
+    };
     let query = Query {
         statements: &[Statement {
             sql: &sql,
@@ -172,6 +186,7 @@ fn query_callback(
         now_ms: crate::webtypes::frozen_now_ms(scope).unwrap_or_else(crate::webtypes::wall_now_ms)
             as i64,
         deadline,
+        run: &*reason,
     };
     let mut rows = Rows {
         scope,
@@ -198,9 +213,9 @@ fn query_callback(
             }
             return;
         }
-        // The run is at its wall limit, which ends it in a moment. Until then
-        // the call stays open, so that the run always ends as a timeout.
-        Err(QueryError::Failed { .. }) if Instant::now() >= deadline => return,
+        // The run is at a limit or aborted, which ends it in a moment. Until
+        // then the call stays open, so that this is always how the run ends.
+        Err(QueryError::Failed { .. }) if reason.over() || Instant::now() >= deadline => return,
         Err(QueryError::Failed {
             message,
             sqlite_code,
