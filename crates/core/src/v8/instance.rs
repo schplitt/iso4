@@ -73,9 +73,10 @@ fn conclude_run(
     isolate: &mut v8::Isolate,
     run_table: &RunTable,
     mut live: LiveRun,
-    mut result: Result<Output, FailureOutput>,
+    result: Result<Output, FailureOutput>,
     tainted: bool,
 ) {
+    let mut result = live.rs.keep_sent_result(result);
     let cpu_time_ms = live.rs.cpu_budget.elapsed_ms_precise();
     let wall_time_ms = counted_wall_ms(&live.rs);
     let records = live
@@ -847,9 +848,9 @@ impl Serving {
 /// is LATE (its run concluded), never early.
 ///
 /// On the taint path — a turn interrupted mid-JS — the turn owner fails with
-/// its classified error and every other in-flight run fails with
-/// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id. The instance dies with it.
+/// its classified error if it was still working on its result, and every other
+/// run without a result yet fails with `ERR_INSTANCE_RESET` carrying the cause
+/// class and the culprit's wire run id. The instance dies with it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the turn's state, borrowed piecewise"
@@ -1232,9 +1233,10 @@ fn dispatch_job(
     tainted_now
 }
 
-/// The taint path: every other in-flight run on the instance fails with
-/// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id, and queued jobs that never started are failed loudly.
+/// The taint path: every other run on the instance without a result yet fails
+/// with `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
+/// id, and queued jobs that never started are failed loudly. A run whose
+/// Result is already out keeps it; only its background work ends.
 /// The caller returns afterwards; the instance dies with it.
 fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
     let cause = match t.reason.get() {

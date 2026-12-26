@@ -4,8 +4,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-#[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,19 +72,14 @@ impl StreamTable {
 /// error on abandonment.
 pub(super) const OUT_STREAM_IDLE_MS: u64 = 10_000;
 
-/// Test hook: a nonzero override shrinks the idle allowance so the
-/// deadline path is testable without 10 s waits.
+/// Test hook: the run with this wire id has an idle allowance of 300 ms.
 #[cfg(test)]
-pub(crate) static OUT_IDLE_OVERRIDE_MS: AtomicU64 = AtomicU64::new(0);
+pub(crate) const SHORT_IDLE_RUN: u32 = 900_001;
+/// Test hook: the run with this wire id has an idle allowance of an hour.
+#[cfg(test)]
+pub(crate) const LONG_IDLE_RUN: u32 = 900_002;
 
 fn out_stream_idle_ms() -> u64 {
-    #[cfg(test)]
-    {
-        let v = OUT_IDLE_OVERRIDE_MS.load(Ordering::Relaxed);
-        if v > 0 {
-            return v;
-        }
-    }
     OUT_STREAM_IDLE_MS
 }
 
@@ -266,6 +259,12 @@ pub(super) fn out_idle_deadline(rs: &RunState) -> Option<std::time::Instant> {
     let table = unsafe { &*rs.out_streams.0 };
     let slot = table.slot.borrow();
     let st = slot.as_ref()?;
+    #[cfg(test)]
+    let out_stream_idle_ms = || match st.run_id {
+        SHORT_IDLE_RUN => 300,
+        LONG_IDLE_RUN => 3_600_000,
+        _ => out_stream_idle_ms(),
+    };
     if st.streams.values().any(|s| !s.done) {
         Some(st.last_activity + Duration::from_millis(out_stream_idle_ms()))
     } else {

@@ -278,8 +278,10 @@ depending on whether the isolate is reused.
 above it when two runs in a row finish takes no new runs and drops once the
 runs it is already serving complete. Nothing fails. The terminating line sits a
 headroom band above it (`round(sqrt(8 × memoryMb))` MB, so 128 → 160); crossing
-_that_ at the end of a step kills the run and fails its co-residents. The band is what lets a grown instance be replaced instead of
-killing a run at the number — an optimization for reuse.
+_that_ at the end of a step resets the instance: a run still working on its
+result fails, and a result already out stays. The band is what lets a grown
+instance be replaced instead of killing a run at the number — an optimization
+for reuse.
 
 ```ts
 await sandbox.prepare({ id: 'big', code, memoryMb: { soft: 96, hard: 256 } }) // exact lines

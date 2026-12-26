@@ -51,8 +51,6 @@ pub use runloop::{
 };
 pub(crate) use runtable::RunTableSlot;
 pub use runtable::{alloc_run_token, InstanceLoad, RunTable};
-#[cfg(test)]
-pub(crate) use streams::OUT_IDLE_OVERRIDE_MS;
 pub use streams::{
     is_stream_body, make_body_stream, register_hydrated_stream, register_out_stream,
     OutStreamTable, StreamTable,
@@ -60,6 +58,8 @@ pub use streams::{
 pub(crate) use streams::{
     stamp_stream_body_callback, stream_cancel_callback, stream_read_callback,
 };
+#[cfg(test)]
+pub(crate) use streams::{LONG_IDLE_RUN, SHORT_IDLE_RUN};
 pub(crate) use timers::{clear_timeout_callback, install_timers, set_timeout_callback};
 
 mod bridge;

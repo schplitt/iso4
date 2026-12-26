@@ -117,8 +117,9 @@ pub struct Output {
 pub enum GraceStatus {
     /// Every registered promise settled (fulfilled) within the budget.
     Settled,
-    /// The grace budget (wall at a turn boundary, or the CPU guard mid-turn)
-    /// or a host `Terminate` cut the work short.
+    /// The grace budget (wall at a turn boundary, or the CPU guard mid-turn),
+    /// another error of the run, a host `Terminate` or a reset of the shared
+    /// instance cut the work short.
     Truncated,
     /// At least one registered promise rejected; the rest were driven to
     /// completion. A normal outcome — the code finished via its error path.
@@ -142,7 +143,7 @@ pub struct GraceReport {
     /// Bridge calls attempted during grace.
     pub bridge_calls: Vec<types::BridgeCallRecord>,
     /// `name`/`message` of the first rejection when `status == Failed`, or of
-    /// the fatal error that ended a truncated phase, when one exists.
+    /// the fatal error that ended a truncated phase, when one is recorded.
     pub error: Option<(String, String)>,
     /// Whether the early Result was sent by the run flow. Always true on
     /// the session paths; false only in direct-API use without a link or
@@ -350,10 +351,20 @@ pub(super) fn run_module(
 
 /// Called once when a one-off is answered: the result, the memory read before
 /// teardown (`None` when it never got an isolate or was answered without a
-/// turn), and whether its isolate is gone already. When not, the returned
+/// turn), and how it ended. When its isolate is not gone yet, the returned
 /// [`OnFreed`] runs once it is.
-pub type OnDone =
-    Box<dyn FnOnce(Result<Output, FailureOutput>, Option<u64>, bool) -> Option<OnFreed> + Send>;
+pub type OnDone = Box<
+    dyn FnOnce(Result<Output, FailureOutput>, Option<u64>, OneoffEnd) -> Option<OnFreed> + Send,
+>;
+
+/// How a one-off ended, beside its result.
+pub struct OneoffEnd {
+    /// An error ended it, also one that a sent Result keeps out of the result.
+    /// Not set when its own limit, an abort or `import()` cut its background work.
+    pub failed: bool,
+    /// Its isolate is gone already.
+    pub torn_down: bool,
+}
 
 /// Runs once an answered one-off's isolate is torn down.
 pub type OnFreed = Box<dyn FnOnce() + Send>;
@@ -368,7 +379,12 @@ pub(super) enum Step {
 
 enum Turned {
     Park(Option<std::time::Instant>),
-    Done(Box<Result<Output, FailureOutput>>, u64),
+    Done {
+        result: Box<Result<Output, FailureOutput>>,
+        memory: u64,
+        /// See [`OneoffEnd::failed`].
+        failed: bool,
+    },
 }
 
 /// A one-off run as the core loops hold it: its request until the first
@@ -576,7 +592,7 @@ impl OneoffRun {
         let turned = if self.live.is_some() {
             self.next_turn()
         } else if let Some(error) = self.ending() {
-            return self.end(Err(queued_failure(error)), None);
+            return self.end(Err(queued_failure(error)), None, true);
         } else {
             let turned = self.first_turn();
             self.starting = None;
@@ -584,18 +600,28 @@ impl OneoffRun {
         };
         match turned {
             Turned::Park(at) => Step::Park(at),
-            Turned::Done(result, memory) => {
+            Turned::Done {
+                result,
+                memory,
+                failed,
+            } => {
                 self.live = None;
-                self.end(*result, Some(memory))
+                self.end(*result, Some(memory), failed)
             }
         }
     }
 
-    fn end(&mut self, result: Result<Output, FailureOutput>, memory: Option<u64>) -> Step {
+    fn end(
+        &mut self,
+        result: Result<Output, FailureOutput>,
+        memory: Option<u64>,
+        failed: bool,
+    ) -> Step {
         // Before the answer: the host may retry on it.
         self.starting = None;
         if let Some(done) = self.on_done.take() {
-            self.on_freed = done(result, memory, self.live.is_none());
+            let torn_down = self.live.is_none();
+            self.on_freed = done(result, memory, OneoffEnd { failed, torn_down });
         }
         Step::Done
     }
@@ -640,7 +666,7 @@ impl OneoffRun {
                 live.turn.rs.fail_parked(error, at, first_held)
             }
         };
-        self.end(Err(failure), None);
+        self.end(Err(failure), None, true);
         self.live.is_some()
     }
 
@@ -703,15 +729,16 @@ impl OneoffRun {
             Err(e) => {
                 let detail = format!("could not share the run's isolate: {e}");
                 drop(e.into_isolate());
-                return Turned::Done(
-                    Box::new(Err(failure(
+                return Turned::Done {
+                    result: Box::new(Err(failure(
                         RunError::Internal(detail),
                         // SAFETY: the local `run_table` still holds the entry this points into.
                         &unsafe { &*logs_ptr }.borrow(),
                         start,
                     ))),
-                    0,
-                );
+                    memory: 0,
+                    failed: true,
+                };
             }
         };
         let mut locker = shared.lock();
@@ -755,7 +782,11 @@ impl OneoffRun {
                     start,
                     (Err(failed), None),
                 );
-                return Turned::Done(Box::new(result), memory);
+                return Turned::Done {
+                    result: Box::new(result),
+                    memory,
+                    failed: true,
+                };
             }
         };
 
@@ -812,8 +843,7 @@ impl OneoffRun {
             ),
         };
         if let Some(result) = ended {
-            let (result, memory) = conclude_run(&mut locker, &guard, &rs, result);
-            return Turned::Done(Box::new(result), memory);
+            return conclude_run(&mut locker, &guard, &mut rs, result);
         }
         let at = next_deadline(&rs);
         drop(locker);
@@ -858,10 +888,7 @@ impl OneoffRun {
             self.events.as_ref(),
         );
         match outcome.or_else(|| after_turn(&facts, rs)) {
-            Some(result) => {
-                let (result, memory) = conclude_run(&mut locker, &live.guard, rs, result);
-                Turned::Done(Box::new(result), memory)
-            }
+            Some(result) => conclude_run(&mut locker, &live.guard, rs, result),
             None => Turned::Park(next_deadline(rs)),
         }
     }
@@ -989,10 +1016,12 @@ fn after_turn(facts: &RunFacts<'_>, rs: &mut RunState) -> Option<Result<Output, 
 fn conclude_run(
     isolate: &mut v8::Isolate,
     guard: &InstanceGuard,
-    rs: &RunState,
+    rs: &mut RunState,
     result: Result<Output, FailureOutput>,
-) -> (Result<Output, FailureOutput>, u64) {
-    conclude(
+) -> Turned {
+    let failed = result.is_err();
+    let result = rs.keep_sent_result(result);
+    let (result, memory) = conclude(
         isolate,
         guard,
         rs.streams.0,
@@ -1001,7 +1030,12 @@ fn conclude_run(
         &rs.bridge_log,
         rs.start,
         stamp_wall(rs, result),
-    )
+    );
+    Turned::Done {
+        result: Box::new(result),
+        memory,
+        failed,
+    }
 }
 
 /// End a one-off under its isolate's lock: guard down, streams closed, the
@@ -1284,6 +1318,29 @@ impl RunState {
     pub(super) fn fail(&self, error: RunError) -> FailureOutput {
         // SAFETY: `logs` points into the run's live table entry.
         failure(error, &unsafe { &*self.logs.0 }.borrow(), self.start)
+    }
+
+    /// A run whose Result was sent never gets a second one: an error only ends
+    /// its background work, which reports it. An error replaces a result that
+    /// was held back; an `Ok` is left as it is. Runs answered without a turn
+    /// are not in grace and skip this.
+    pub(super) fn keep_sent_result(
+        &mut self,
+        result: Result<Output, FailureOutput>,
+    ) -> Result<Output, FailureOutput> {
+        let RunPhase::Grace(g) = &mut self.phase else {
+            return result;
+        };
+        match result {
+            Err(f) if g.early_result_sent => {
+                if g.grace_status.is_none() {
+                    let name = f.error.name().to_string();
+                    g.error = Some(capped_grace_error(name, f.error.message()));
+                }
+                Ok(finish_post_phase(self))
+            }
+            result => result,
+        }
     }
 
     /// The failure a parked run ends with when a Terminate or a lost
@@ -2851,10 +2908,14 @@ pub(super) fn finish_post_phase(rs: &mut RunState) -> Output {
 /// early Result) onto the run's held Output. Pure bookkeeping — no JS runs,
 /// so boundary events (deadline, socket death) call it without a scope.
 fn finish_grace(rs: &mut RunState, status: GraceStatus) -> Output {
-    let grace_live = live_segment(rs);
+    let mut grace_live = live_segment(rs);
     let RunPhase::Grace(g) = &mut rs.phase else {
         unreachable!("finish_grace outside grace");
     };
+    // A neighbor's turn can hold a parked run past its waitUntil budget.
+    if let (None, None, Some(cap)) = (rs.turn_entered, g.grace_status, g.wall_cap) {
+        grace_live = grace_live.min(cap.saturating_sub(g.counted));
+    }
     // Grace-only telemetry: records appended after the early snapshot, and
     // the console lines written since the buffers were handed over.
     let all_records = rs
@@ -5645,6 +5706,55 @@ mod tests {
             }
             other => panic!("expected a BridgeCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_reset_reports_a_parked_wait_only_up_to_the_grace_budget() {
+        crate::v8::init_platform();
+        std::thread::spawn(|| {
+            let (mut run, _host, _done) = hand_run("waitUntil(myTool()); export default 1");
+            run.limits.grace_ms = 600_000;
+            assert!(matches!(run.turn(), Step::Park(_)));
+            let hour = Duration::from_secs(3_600);
+            let now = std::time::Instant::now();
+            let rs = &mut run.live.as_mut().expect("parked").turn.rs;
+            // The report of a run that counted 400 ms before it parked.
+            let mut report = |status, parked_at, turn_entered| {
+                let RunPhase::Grace(g) = &mut rs.phase else {
+                    panic!("the run is not in grace");
+                };
+                g.early_result_sent = true;
+                g.grace_start = now - hour;
+                g.counted = Duration::from_millis(400);
+                g.grace_status = status;
+                rs.parked_at = parked_at;
+                rs.turn_entered = turn_entered;
+                let reset = rs.fail(RunError::InstanceReset {
+                    cause: crate::v8::ResetCause::Cpu,
+                    culprit_run_id: 7,
+                });
+                let kept = rs.keep_sent_result(Err(reset));
+                let out = kept.unwrap_or_else(|f| panic!("{:?}", f.error));
+                out.background.expect("a grace report")
+            };
+
+            let over = report(None, now - hour, None);
+            assert_eq!(over.wall_time_ms, 600_000.0, "the budget, no more");
+            assert!(over.duration_ms >= 3_600_000.0, "{}", over.duration_ms);
+            // Parked at an instant still to come, it has waited for exactly 0 ms.
+            let under = report(None, now + hour, None);
+            assert_eq!(under.wall_time_ms, 400.0, "below the budget");
+            // The budget no longer binds once the work is decided, nor a turn.
+            let decided = report(Some(GraceStatus::Settled), now - hour, None);
+            assert!(decided.wall_time_ms >= 3_600_400.0, "decided");
+            let in_turn = report(None, now, Some(now - hour));
+            assert!(in_turn.wall_time_ms >= 3_600_400.0, "in a turn");
+
+            assert!(run.answer(RunError::Aborted), "its isolate is left");
+            assert!(matches!(run.turn(), Step::Done));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

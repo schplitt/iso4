@@ -811,12 +811,14 @@ An explicit `hardMemoryMb` is always taken as given; a soft line that could
 never fire first (at or above the hard line, or on a one-off) is dropped.
 
 Both lines measure one number, objects plus buffers (`used_heap_size +
-external_memory`, the `memoryBytes` figure). Crossing the **hard** line fails
-the run with `ERR_MEMORY_LIMIT`, taints the instance and fails its co-residents
-with `ERR_INSTANCE_RESET` — on a one-off at the cap the caller asked for, with
-no band. Within one turn an isolate can go past the line (the heap limit and
-the buffer budget act separately, and V8 lets an allocation in flight
-finish); it is caught at the latest when the turn ends.
+external_memory`, the `memoryBytes` figure). Crossing the **hard** line (on a
+one-off the cap the caller asked for, with no band) taints the instance: the
+run gets `ERR_MEMORY_LIMIT` if it was still working on its result, and its
+co-residents without a result yet get `ERR_INSTANCE_RESET`. A run whose Result
+is already out keeps it; only its background work ends (`RunComplete`). Within
+one turn an isolate can go past the line (the heap limit and the buffer budget
+act separately, and V8 lets an allocation in flight finish); it is caught at
+the latest when the turn ends.
 Crossing the **soft** line fails
 nothing: a warm instance found above it at two consecutive run completions
 (`policy::SOFT_LINE_STRIKES`) is marked dead in the registry — no new joins,
@@ -1228,21 +1230,23 @@ Sent exactly once, as the final frame of a run whose `Result` carried
 nonzero `backgroundFlags` — after the post-Result phase (the `waitUntil`
 grace work AND any outbound streams) ends. Grace telemetry only: the run's
 own numbers already shipped on the `Result`; outbound-stream pull CPU is
-included in this frame's `cpuTimeMs` (it is post-Result execution).
+included in this frame's `cpuTimeMs` (it is post-Result execution). `status`
+describes the `waitUntil` work alone: once that has settled, cutting an open
+stream does not change it.
 
 `RunCompletePayload`:
 
-| Field         | Encoding                                | Notes                                                                                                             |
-| ------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `runId`       | `u32`                                   | The run being completed; checked by the host like the Result's.                                                   |
-| `status`      | `u8`                                    | `0 = settled` (all work finished), `1 = truncated` (budget or host abort), `2 = failed` (a registered rejection). |
-| `durationMs`  | `f64`                                   | Complete grace wall time (after the Result shipped).                                                              |
-| `wallTimeMs`  | `f64`                                   | The grace phase's own logic time — same rule as the run's `wallTimeMs`.                                           |
-| `cpuTimeMs`   | `f64`                                   | CPU burned during grace — metered separately from the run's.                                                      |
-| `stdout`      | `List<String>`                          | Console lines written during grace.                                                                               |
-| `stderr`      | `List<String>`                          |                                                                                                                   |
-| `bridgeCalls` | `List<BridgeCallRecord>`                | Bridge calls **attempted** during grace (a call attempted pre-settle ships on the Result's records).              |
-| `error`       | `Optional<String name, String message>` | The first rejection (`status = 2`), or the fatal error ending a truncated phase, when one exists.                 |
+| Field         | Encoding                                | Notes                                                                                                                               |
+| ------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `runId`       | `u32`                                   | The run being completed; checked by the host like the Result's.                                                                     |
+| `status`      | `u8`                                    | `0 = settled` (all `waitUntil` work finished), `1 = truncated` (limit, error, abort, reset), `2 = failed` (a registered rejection). |
+| `durationMs`  | `f64`                                   | Complete grace wall time (after the Result shipped).                                                                                |
+| `wallTimeMs`  | `f64`                                   | The grace phase's own logic time — same rule as the run's `wallTimeMs`.                                                             |
+| `cpuTimeMs`   | `f64`                                   | CPU burned during grace — metered separately from the run's.                                                                        |
+| `stdout`      | `List<String>`                          | Console lines written during grace.                                                                                                 |
+| `stderr`      | `List<String>`                          |                                                                                                                                     |
+| `bridgeCalls` | `List<BridgeCallRecord>`                | Bridge calls **attempted** during grace (a call attempted pre-settle ships on the Result's records).                                |
+| `error`       | `Optional<String name, String message>` | The first rejection (`status = 2`), or the fatal error ending a truncated phase, when one is recorded.                              |
 
 Between the `Result` and the `RunComplete` the connection still belongs to
 the run: grace-time `BridgeCall`/`BridgeResponse` traffic flows exactly as
@@ -1402,10 +1406,11 @@ continuations are simply never driven again and its `Result` carries
 `ERR_ABORTED` with the real telemetry collected so far. **Hard** (`1`, the
 opt-in escalation) additionally terminates the run's turn if it is
 executing at that moment: the kill records its reason before interrupting,
-the culprit's `Result` is `ERR_ABORTED`, and the mid-JS interruption taints
-the instance — co-resident runs fail with `ERR_INSTANCE_RESET` (cause
-`abort`, the culprit's run id). A hard `Terminate` for a run that is not
-executing degrades to the soft abandon.
+a culprit still working on its result gets `ERR_ABORTED`, and the mid-JS
+interruption taints the instance — co-resident runs without a result yet fail
+with `ERR_INSTANCE_RESET` (cause `abort`, the culprit's run id). A run whose
+Result is already out keeps it; only its background work ends (`RunComplete`).
+A hard `Terminate` for a run that is not executing degrades to the soft abandon.
 
 `Precompile` uses the same authenticated connection but is not a run. It
 boots no isolate and evaluates nothing: the runtime stores the **source and
@@ -1484,7 +1489,7 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_PREFIX_ID_TAKEN`                 | `Precompile` named an id the runtime holds with another `hash` (`prefix id "<id>" is held with other code`) or other heap lines (`... is held with other memory limits (held: memoryMb 64, asked: memoryMb 128)`, naming `hardMemoryMb` too when it differs). Sent on `PrecompileResult`; the held prefix stays. The host throws it from `prepare()`.                                                                                                                                                                                                                                                                                                                                            |
 | `ERR_PREFIX_UNKNOWN`                  | `PrefixRun` named a prefix id the runtime does not hold with this `hash`: never prepared there, disposed, or prepared with other code. Nothing ran, telemetry is zero. A failed result, not a setup error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `ERR_PREFIX_BROKEN`                   | The prefix is broken: an earlier cold start failed with one of the prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), the runtime dropped the source and kept the failure, and this `PrefixRun` was refused without booting an isolate. Carries that failure as `cause`. The run that paid for the cold start got the failure itself, with `stage = 1`. Load-dependent cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`) never break a prefix. Cleared by `DisposePrefix`, or by a `Precompile` of the held id with the same `hash` and heap lines, which rebuilds it as a fresh prefix. |
-| `ERR_INSTANCE_RESET`                  | The run was an innocent victim: a co-resident run on the same shared instance was interrupted mid-execution (a CPU/memory/wall guard fired, a forced abort landed on running code, or it called dynamic `import()`, cause `unsupported`), so the instance could no longer be trusted and every run in flight on it failed. Carries `ResetInfo` (§5.6): the cause class and the culprit's wire run id (`0` when the instance retired while idle, with no run to blame). Telemetry fields are this run's real partial values. Never retried automatically — the victim may have had side effects.                                                                                                  |
+| `ERR_INSTANCE_RESET`                  | The run was an innocent victim: a co-resident run on the same shared instance was interrupted mid-execution (a CPU/memory/wall guard fired, a forced abort landed on running code, or it called dynamic `import()`, cause `unsupported`), so the instance could no longer be trusted and each other run on it without a result yet failed. A run whose Result is already out keeps it; only its background work ends. Carries `ResetInfo` (§5.6): the cause class and the culprit's wire run id (`0` when the instance retired while idle, with no run to blame). Telemetry fields are this run's real partial values. Never retried automatically — the victim may have had side effects.       |
 | `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, or a frame with no place in the run protocol, so the two sides lost frame alignment. The displaced run never reached an isolate: telemetry is zero rather than partial, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                                                                                                               |
 | `ERR_CAPACITY_MEMORY`                 | The memory admission refused the run: it needed a NEW isolate and the runtime process's RSS plus the run's own hard line (band included) would cross the admission line (90% of container limit − host reserve) — or the run is uncapped (`memoryMb: 0`) while usage is at/above the budget. Nothing ran, telemetry is zero; retry when memory frees. Also refused: joining a warm instance that already serves runs while usage is at/above the budget. Reuse of an idle warm instance is never refused for memory.                                                                                                                                                                             |
 | `ERR_CAPACITY_CPU`                    | The cores are full: the oldest waiting turn has waited over 20 ms, or the waiting cap (`--max-waiting`, 1,024 by default) of fresh runs already wait for their first turn on a core (DESIGN.md §6.4). The message says which. A fresh run (a one-off, a new instance, or a prefix run that joins or reuses one) is refused; replies, timers and aborts of admitted runs never are. Refused before anything ran; telemetry is zero; retry when load falls.                                                                                                                                                                                                                                        |

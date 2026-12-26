@@ -23,12 +23,13 @@
  * Both lines measure one number: objects plus buffers together (the V8 heap
  * plus external `ArrayBuffer` memory, as in `memoryBytes`).
  *
- * - `hard` **fails**: a run holding more than it when one of its steps ends
- *   (after a collection) fails with `ERR_MEMORY_LIMIT`, the instance is
- *   reset, and its co-resident runs fail with `ERR_INSTANCE_RESET`. A run
- *   whose objects alone are far over it (1.5 times) fails at once, without
- *   a collection. Within one step a run can go past the line (objects and
- *   buffers are guarded separately mid-step, and an allocation in flight
+ * - `hard` **fails**: when a run holds more than it at the end of one of its
+ *   steps (after a collection), the instance is reset. The run fails with
+ *   `ERR_MEMORY_LIMIT` if it was still working on its result, and its
+ *   co-resident runs without a result yet fail with `ERR_INSTANCE_RESET`. A
+ *   run whose objects alone are far over it (1.5 times) is stopped at once,
+ *   without a collection. Within one step a run can go past the line (objects
+ *   and buffers are guarded separately mid-step, and an allocation in flight
  *   may finish); it is caught at the latest when the step ends. This is the
  *   ceiling the container reserves against its admission line.
  * - `soft` **retires**: a warm instance whose memory sits above it at two
@@ -1235,7 +1236,8 @@ export interface PrefixCallOptions<
    * HARD abort — the opt-in escalation. Firing this interrupts the run
    * wherever it is: executing JS is terminated immediately, and when that
    * lands mid-execution the shared instance is discarded and co-resident
-   * runs fail with `ERR_INSTANCE_RESET` (cause `abort`). On a run that is
+   * runs without a result yet fail with `ERR_INSTANCE_RESET` (cause
+   * `abort`). On a run that is
    * queued or suspended it degrades to the same clean abandon as `signal`,
    * so firing it is never worse than a soft abort. Typical use: fire
    * `signal` first, then this after your own patience runs out.
@@ -1299,7 +1301,8 @@ export interface RunOptions {
    * HARD abort — the opt-in escalation. Firing this interrupts the run
    * wherever it is: executing JS is terminated immediately, and when that
    * lands mid-execution the shared instance is discarded and co-resident
-   * runs fail with `ERR_INSTANCE_RESET` (cause `abort`). On a run that is
+   * runs without a result yet fail with `ERR_INSTANCE_RESET` (cause
+   * `abort`). On a run that is
    * queued or suspended it degrades to the same clean abandon as `signal`,
    * so firing it is never worse than a soft abort. Typical use: fire
    * `signal` first, then this after your own patience runs out.
@@ -1512,7 +1515,8 @@ export interface BridgeCallEntryBase {
 export interface WaitUntilResult {
   /**
    * `settled`: every registered promise finished within the grace budget.
-   * `truncated`: the budget (or a host abort) cut the work short.
+   * `truncated`: the budget, another limit or error of the run, a host
+   * abort, or another run that ended the instance, cut the work short.
    * `failed`: at least one registered promise rejected — a normal outcome,
    * the code finished via its error path; the rest were still driven.
    */
@@ -1542,7 +1546,7 @@ export interface WaitUntilResult {
   bridgeCalls: BridgeCallEntry[]
   /**
    * The first rejection when `status === 'failed'`, or the fatal error that
-   * ended a truncated phase, when one exists.
+   * ended a truncated phase, when one is recorded.
    */
   error?: { name: string, message: string }
 }
@@ -1888,8 +1892,8 @@ export type RunErrorCode =
      * This run was an innocent victim: a co-resident run on the same shared
      * instance was interrupted mid-execution (CPU/memory guard, a forced
      * abort, or a dynamic `import()`, reported as cause `unsupported`), so the
-     * instance could no longer be trusted and every run in flight on it
-     * failed. Carries `resetCause` and `culpritRunId`; the
+     * instance could no longer be trusted and every other run on it without a
+     * result yet failed. Carries `resetCause` and `culpritRunId`; the
      * telemetry fields are this run's real partial values. Never retried
      * automatically — the victim may have had side effects.
      */
