@@ -3626,7 +3626,8 @@ of this is in `core/src/v8/database.rs`.
 The result is `{ columns, raw, rows, meta }`. `raw` holds an array per row, `rows` an
 object per row and is built when it is first read. `meta` holds `changes`,
 `lastInsertRowid` (0 if the statement itself inserted nothing), `rowsRead`,
-`rowsWritten` and `durationMs`. All copies share one connection, but SQL's own
+`rowsWritten` and `durationMs`, which counts the milliseconds of `Date.now()` that begin
+during the query, so that it is no finer clock. All copies share one connection, but SQL's own
 `last_insert_rowid()` gives the last row the same run inserted, 0 without one.
 `rowsRead` is a lower bound: SQLite counts the steps of full scans, not rows it
 finds through an index and then drops.
