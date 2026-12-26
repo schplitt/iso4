@@ -740,8 +740,9 @@ export interface SandboxOptions {
   hostReserveMb?: number
 
   /**
-   * Override the path to the Rust V8 binary.
-   * Default: auto-detect from \@iso4/v8-* platform packages.
+   * Override the path to the Rust V8 binary, `iso4-v8`.
+   * Default: auto-detect from \@iso4/v8-* platform packages. The program that
+   * starts and watches it, `iso4-supervisor`, always comes from there.
    */
   binaryPath?: string
 }

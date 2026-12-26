@@ -587,6 +587,10 @@ Thrown errors keep their identity across the bridge, in both directions:
 ## Architecture
 
 V8 runs in a separate Rust subprocess communicating over a Unix domain socket.
+A second small program, `iso4-supervisor`, starts and watches it: the process
+ends with your host, also when the host is killed, and a process that is stuck
+for some seconds is ended. That can hit one long native call that no limit
+interrupts, a search through a huge string for example.
 A slot pool admits as many runs at once as the runtime currently grants (the
 rest queue FIFO — an `AbortSignal`, e.g. `AbortSignal.timeout()`, bounds the
 wait);

@@ -89,10 +89,12 @@ async function killed(sandbox: Sandbox): Promise<void> {
  * process stays alive.
  * @param sandbox
  * @param handler
+ * @param greets whether it completes the handshake
  */
 async function reroute(
   sandbox: Sandbox,
   handler: (socket: Socket, reader: FrameReader) => Promise<void>,
+  greets = true,
 ): Promise<{ restore: () => void, close: () => void }> {
   const connections = connectionsOf(sandbox)
   const real = connections.connect
@@ -105,6 +107,8 @@ async function reroute(
     socket.on('data', (chunk) => reader.push(chunk));
     (async () => {
       await reader.readFrame() // Authenticate
+      if (!greets)
+        return
       socket.write(encodeRustToTsFrame(
         RustToTsMessageTypes.Hello,
         encodeHelloPayload({ status: HelloStatus.Ok, version: VERSION, childId: 1n, kind: 0, probe: serializationProbe(), message: '' }),
@@ -702,7 +706,8 @@ describe('a connection lost while the process lives', () => {
 
   test('an unanswered greeting is ERR_CHILD_UNREACHABLE for a run and throws from prepare()', async () => {
     await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
-      await paused(processOf(sb))
+      // The supervisor ends a stopped process before the greeting runs out.
+      const stand = await reroute(sb, async () => {}, false)
       const [run, prepared] = await Promise.allSettled([
         sb.run({ code: 'export default 1' }),
         sb.prepare({ id: 'p', code: 'export default 1' }),
@@ -716,6 +721,8 @@ describe('a connection lost while the process lives', () => {
         },
       })
       expect(prepared.status).toBe('rejected')
+      expect(processOf(sb).running()).toBe(true)
+      stand.close()
     })
   }, 30_000)
 

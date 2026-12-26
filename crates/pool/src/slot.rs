@@ -46,7 +46,7 @@ const READ_POLL: Duration = Duration::from_millis(50);
 /// a ready one starts over because this process stood still: three tries.
 const RESTARTS: u32 = 2;
 
-/// The host variables a child gets, `CHILD_ENV` in `iso4-sandbox/src/index.ts`:
+/// The host variables a child gets, `CHILD_ENV` in `iso4-sandbox/src/supervisor.ts`:
 /// change both.
 fn is_child_env(name: &str) -> bool {
     matches!(name, "TZ" | "LANG" | "RUST_BACKTRACE")
