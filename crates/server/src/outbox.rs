@@ -811,6 +811,10 @@ struct NoWait<'a>(&'a UnixStream);
 
 impl Write for NoWait<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        #[cfg(target_os = "macos")]
+        if !takes_a_low_water_mark(self.0)? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         // SAFETY: `buf` is valid for reads of `buf.len()` bytes for the whole
         // call, and the borrowed stream keeps the descriptor open.
         let sent = unsafe {
@@ -826,6 +830,23 @@ impl Write for NoWait<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// macOS ignores `MSG_DONTWAIT` on a full socket. Ready there means an error or
+/// room for `SO_SNDLOWAT` bytes (2048): with one writer, `send` waits for neither.
+#[cfg(target_os = "macos")]
+fn takes_a_low_water_mark(stream: &UnixStream) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `fd` is one writable `pollfd`, as the count says, and the
+    // borrowed stream keeps the descriptor open.
+    match unsafe { libc::poll(&mut fd, 1, 0) } {
+        -1 => Err(io::Error::last_os_error()),
+        ready => Ok(ready > 0),
     }
 }
 
@@ -1091,6 +1112,13 @@ mod tests {
         assert_eq!(frame.message_type, RustToTsMessageType::Started);
     }
 
+    /// Leaves no room at all in the socket.
+    fn fill(mut stream: &UnixStream) {
+        stream.set_nonblocking(true).unwrap();
+        while stream.write(&[0]).is_ok() {}
+        stream.set_nonblocking(false).unwrap();
+    }
+
     #[test]
     fn a_started_never_waits_for_a_full_socket() {
         // Best of several: one scheduling pause must not fail the test.
@@ -1098,7 +1126,7 @@ mod tests {
             .map(|_| {
                 let (_host, runtime) = UnixStream::pair().unwrap();
                 let sink = Outbox::spawn(&runtime).unwrap();
-                while NoWait(&runtime).write(&[0]).is_ok() {}
+                fill(&runtime);
                 let from = std::time::Instant::now();
                 assert!(!sink.send_started(1, || Box::new(|| {})).unwrap());
                 from.elapsed()
@@ -1106,6 +1134,32 @@ mod tests {
             .min()
             .unwrap();
         assert!(quickest < OUTBOX_WRITE_ATTEMPT / 2, "{quickest:?}");
+    }
+
+    #[test]
+    fn a_draining_socket_takes_a_whole_started_without_a_wait() {
+        let quickest = (0..5)
+            .map(|_| {
+                let (mut host, runtime) = UnixStream::pair().unwrap();
+                host.set_read_timeout(Some(SOON)).unwrap();
+                runtime.set_write_timeout(Some(SOON)).unwrap();
+                fill(&runtime);
+                let mut slowest = std::time::Duration::ZERO;
+                loop {
+                    let from = std::time::Instant::now();
+                    let wrote = NoWait(&runtime).write(&started_bytes(1));
+                    slowest = slowest.max(from.elapsed());
+                    match wrote {
+                        Ok(wrote) => break assert_eq!(wrote, started_bytes(1).len()),
+                        Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                    }
+                    io::Read::read(&mut host, &mut [0; 100]).unwrap();
+                }
+                slowest
+            })
+            .min()
+            .unwrap();
+        assert!(quickest < SOON / 2, "{quickest:?}");
     }
 
     #[test]
