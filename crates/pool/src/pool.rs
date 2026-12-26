@@ -1,0 +1,665 @@
+//! One child per key: started on demand, ended when idle. What every key's
+//! thread shares.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::layout::{check_key, is_absent, ChildId, Incarnation, Layout};
+use crate::log::log;
+use crate::peer::Place;
+use crate::slot::{ChildEvent, Keeper, Old};
+
+const BACKOFF_FIRST: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// A child ready for this long starts the backoff over, and so does this long
+/// without a failure after the last wait.
+const QUIET_PERIOD: Duration = Duration::from_secs(10 * 60);
+/// So many keys without a child have their last failure remembered.
+const MAX_FAILURES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolLimits {
+    /// How many keys may have a child at once. Above it a new key is refused.
+    pub max_children: usize,
+    /// A child starts no isolate whose cap would take its own resident memory
+    /// over this. Every child gets the whole number: together they may hold
+    /// `max_children` times as much, and nothing here prevents that.
+    pub fixed_ceiling_bytes: u64,
+}
+
+/// What tests shorten.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct PoolTimes {
+    /// A child without a run for this long is ended.
+    pub idle: Duration,
+    /// From the spawn to the `Hello`, or from the connect to the prefix list.
+    pub handshake: Duration,
+    /// The wait after the first failure.
+    pub first_wait: Duration,
+    /// After a look at a blocked key, wakes are refused for this long.
+    pub look_again: Duration,
+}
+
+impl Default for PoolTimes {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(120),
+            handshake: Duration::from_secs(10),
+            first_wait: BACKOFF_FIRST,
+            look_again: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolEvent {
+    pub key: String,
+    pub event: ChildEvent,
+}
+
+/// Why a [`Pool::wake`] starts nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeError {
+    /// Empty, over [`iso4_wire::frame::MAX_KEY_BYTES`] or with a zero byte.
+    BadKey(String),
+    /// [`PoolLimits::max_children`] other keys have a child.
+    Full,
+    /// An old process of this key may still run and could not be ended, so no
+    /// other starts. Sent for 5 s after the last look; a later wake looks again,
+    /// unless the system gives the pool no thread for that.
+    Blocked,
+    /// The system gives the pool no thread for this key, for this reason.
+    NoThread(String),
+    /// A supervisor with a higher incarnation owns the pool directory.
+    TakenOver,
+}
+
+impl fmt::Display for WakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadKey(problem) => f.write_str(problem),
+            Self::Full => f.write_str("the pool has its maximum of children"),
+            Self::Blocked => {
+                f.write_str("an old process of this key may still run, so no other starts")
+            }
+            Self::NoThread(e) => write!(f, "no thread for this key: {e}"),
+            Self::TakenOver => f.write_str("a newer supervisor took the pool over"),
+        }
+    }
+}
+
+impl std::error::Error for WakeError {}
+
+/// Keeps at most one child per key. This process must not ignore SIGCHLD or
+/// wait for children it did not start. The drop kills all children at once,
+/// reaps them and removes their directories before it returns; what blocks a key
+/// is tried once more and left if that fails. Dropping only
+/// the receiver of the events stops nothing. Once another supervisor took the
+/// directory over, the drop leaves the children alone.
+pub struct Pool {
+    shared: Arc<Shared>,
+}
+
+impl Pool {
+    /// Takes the next incarnation of the pool directory and adopts the children
+    /// that earlier ones left there, also more than `max_children`. It waits for
+    /// none of them: the events tell. `binary` is the path of `iso4-v8`.
+    pub fn start(
+        layout: Layout,
+        binary: PathBuf,
+        limits: PoolLimits,
+        events: Sender<PoolEvent>,
+    ) -> io::Result<Self> {
+        Self::start_with(layout, binary, limits, events, PoolTimes::default())
+    }
+
+    #[doc(hidden)]
+    pub fn start_with(
+        layout: Layout,
+        binary: PathBuf,
+        limits: PoolLimits,
+        events: Sender<PoolEvent>,
+        times: PoolTimes,
+    ) -> io::Result<Self> {
+        let directory = layout.clone();
+        let prepared = directory.next_incarnation_after(|incarnation| {
+            Self::prepare(incarnation, layout, binary, limits, events, times)
+        })?;
+        Ok(Self::begin(prepared))
+    }
+
+    /// Every step of the start that can fail. It only reads the directory,
+    /// which may still be another supervisor's.
+    pub(crate) fn prepare(
+        incarnation: Incarnation,
+        layout: Layout,
+        binary: PathBuf,
+        limits: PoolLimits,
+        events: Sender<PoolEvent>,
+        times: PoolTimes,
+    ) -> io::Result<Prepared> {
+        let number = incarnation.number();
+        // An incarnation too high for the wire would fail every spawn.
+        let first = ChildId {
+            incarnation: number,
+            n: 1,
+        };
+        first.to_wire()?;
+        let mut keys: HashMap<String, Vec<ChildId>> = HashMap::new();
+        let mut keyless = Vec::new();
+        let earlier = |id: &ChildId| id.incarnation < number;
+        for id in layout.children()?.into_iter().filter(earlier) {
+            match layout.read_key(id) {
+                Ok(key) => keys.entry(key).or_default().push(id),
+                Err(e) if is_absent(&e) => keyless.push(id),
+                // It may pass, and the child be a healthy one.
+                Err(e) => {
+                    let text = format!("cannot read the key of child {id}: {e}");
+                    return Err(io::Error::new(e.kind(), text));
+                }
+            }
+        }
+        let shared = Shared::new(incarnation, layout, binary, limits, events, times)?;
+        // All before the first thread: a child found counts from the start.
+        for (key, earlier) in keys {
+            let entry = Entry {
+                phase: Phase::Adopting,
+                old: earlier.into_iter().map(Old::new).collect(),
+                ..shared.new_entry()
+            };
+            shared.state().keys.insert(key, entry);
+        }
+        Ok(Prepared { shared, keyless })
+    }
+
+    /// Starts the threads of a pool that owns its directory.
+    pub(crate) fn begin(Prepared { shared, keyless }: Prepared) -> Self {
+        let found: Vec<String> = shared.state().keys.keys().cloned().collect();
+        let pool = Self {
+            shared: Arc::new(shared),
+        };
+        for key in found {
+            let mut state = pool.shared.state();
+            let State { keys, workers, .. } = &mut *state;
+            let Err(e) = pool.start_thread(workers, &key) else {
+                continue;
+            };
+            let entry = keys.get_mut(&key);
+            // Not looked at, so the next wake does.
+            let first = entry.and_then(|entry| {
+                entry.phase = Phase::Blocked;
+                entry.old.first().map(Old::id)
+            });
+            drop(state);
+            log(format_args!("cannot look at an earlier child yet: {e}"));
+            if let Some(id) = first {
+                let event = ChildEvent::Blocked { id };
+                let _ = pool.shared.events.send(PoolEvent { key, event });
+            }
+        }
+        if !keyless.is_empty() {
+            let shared = Arc::clone(&pool.shared);
+            let clean = move |stop| Keeper::new(shared, String::new(), stop).clean(keyless);
+            let started = start_worker(&mut pool.shared.state().workers, clean);
+            if let Err(e) = started {
+                log(format_args!("directories without a key are left: {e}"));
+            }
+        }
+        pool
+    }
+
+    /// Makes sure this key has a child or gets one. While its child is ready
+    /// this counts as use: no idle end begins within the idle time after it.
+    /// While its child ends, or an earlier one is looked for, the wake is noted
+    /// and the next child starts once the old one is gone. After a failure the
+    /// next one starts no sooner than [`ChildGone::retry_in`] says. A wake is
+    /// used up by the start it caused: if [`ChildEvent::Gone`] or
+    /// [`ChildEvent::Blocked`] comes instead of [`ChildEvent::Ready`], wake again.
+    pub fn wake(&self, key: &str) -> Result<(), WakeError> {
+        check_key(key).map_err(|e| WakeError::BadKey(e.to_string()))?;
+        let mut state = self.shared.state();
+        if state.taken_over {
+            return Err(WakeError::TakenOver);
+        }
+        let state = &mut *state;
+        // A phase that needs a thread is set only once there is one.
+        match state.keys.get_mut(key) {
+            Some(entry) if entry.phase == Phase::Blocked => {
+                let looked = entry.looked.map(|at| at.elapsed());
+                if looked.is_some_and(|ago| ago < self.shared.times.look_again) {
+                    return Err(WakeError::Blocked);
+                }
+                if let Err(e) = self.start_thread(&mut state.workers, key) {
+                    log(format_args!("an old process is not looked at again: {e}"));
+                    return Err(WakeError::Blocked);
+                }
+                entry.phase = Phase::Adopting;
+                entry.wake();
+            }
+            Some(entry) if entry.phase != Phase::Absent => entry.wake(),
+            _ => {
+                let children = state.keys.values().filter(|e| e.phase != Phase::Absent);
+                if children.count() >= self.shared.limits.max_children {
+                    return Err(WakeError::Full);
+                }
+                state.forget_old_failures();
+                self.start_thread(&mut state.workers, key)
+                    .map_err(|e| WakeError::NoThread(e.to_string()))?;
+                let new = self.shared.new_entry();
+                state.keys.entry(key.to_string()).or_insert(new).phase = Phase::Starting;
+            }
+        }
+        Ok(())
+    }
+
+    /// Under the state's lock, so the thread sees the phase set after this.
+    fn start_thread(&self, workers: &mut Vec<Worker>, key: &str) -> io::Result<()> {
+        let (shared, key) = (Arc::clone(&self.shared), key.to_string());
+        start_worker(workers, move |stop| Keeper::new(shared, key, stop).run())
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // One last try to end what blocks a key; its thread is stopped below.
+        let blocked = self.shared.blocked_keys();
+        for key in blocked {
+            let started = self.start_thread(&mut self.shared.state().workers, &key);
+            if let Err(e) = started {
+                log(format_args!("an old process is not looked at again: {e}"));
+            }
+        }
+        let workers = std::mem::take(&mut self.shared.state().workers);
+        // All are told before the first is waited for.
+        let threads: Vec<_> = workers.into_iter().map(|w| w.thread).collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A pool without its threads yet.
+pub(crate) struct Prepared {
+    shared: Shared,
+    /// The children found without a readable key.
+    keyless: Vec<ChildId>,
+}
+
+/// What the threads of all keys use.
+pub(crate) struct Shared {
+    pub(crate) layout: Layout,
+    pub(crate) incarnation: u64,
+    pub(crate) binary: PathBuf,
+    /// Each child's `--cores`.
+    pub(crate) cores: usize,
+    pub(crate) limits: PoolLimits,
+    pub(crate) times: PoolTimes,
+    pub(crate) events: Sender<PoolEvent>,
+    /// Written next to the pid of each child.
+    pub(crate) place: Place,
+    /// Open from the start: a handshake must not fail for want of a descriptor.
+    pub(crate) random: File,
+    /// Held over the start of a thread, but never over I/O, the start of a
+    /// process or a wait.
+    state: Mutex<State>,
+}
+
+struct State {
+    incarnation: Incarnation,
+    taken_over: bool,
+    keys: HashMap<String, Entry>,
+    workers: Vec<Worker>,
+}
+
+struct Worker {
+    /// Dropped to stop the thread.
+    _stop: Sender<Infallible>,
+    thread: JoinHandle<()>,
+}
+
+/// A key with a child, or one that failed lately.
+struct Entry {
+    phase: Phase,
+    /// A child is wanted once this one is gone.
+    woken: bool,
+    /// The last wake that this child serves, or when it last left a `Drain`
+    /// unanswered: no idle end begins within the idle time after it.
+    used: Option<Instant>,
+    backoff: Backoff,
+    /// Processes that may still run and are not this key's child: those of
+    /// earlier incarnations, and those that could not be ended.
+    old: Vec<Old>,
+    /// When the last look left them there.
+    looked: Option<Instant>,
+}
+
+/// Every phase but `Absent` and `Blocked` has a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// No child.
+    Absent,
+    /// The old processes are looked at.
+    Adopting,
+    /// One of them may still run: no child starts. It counts as a child.
+    Blocked,
+    /// From the wake, through the wait after a failure, to ready.
+    Starting,
+    Ready,
+    /// Asked to drain, or over and not yet reaped.
+    Ending,
+}
+
+impl Entry {
+    fn wake(&mut self) {
+        match self.phase {
+            Phase::Ready => self.used = Some(Instant::now()),
+            Phase::Adopting | Phase::Ending => self.woken = true,
+            Phase::Starting | Phase::Absent | Phase::Blocked => {}
+        }
+    }
+}
+
+impl State {
+    /// Drops the keys that have no child and did not fail lately, then those
+    /// that failed first if there are more than [`MAX_FAILURES`].
+    fn forget_old_failures(&mut self) {
+        self.keys
+            .retain(|_, entry| entry.phase != Phase::Absent || entry.backoff.is_running());
+        let absent = |entry: &Entry| entry.phase == Phase::Absent;
+        while self.keys.values().filter(|entry| absent(entry)).count() > MAX_FAILURES {
+            let failed = self.keys.iter().filter(|(_, entry)| absent(entry));
+            let oldest = failed.min_by_key(|(_, entry)| entry.backoff.failed);
+            let Some(key) = oldest.map(|(key, _)| key.clone()) else {
+                return;
+            };
+            self.keys.remove(&key);
+        }
+    }
+}
+
+impl Shared {
+    pub(crate) fn new(
+        incarnation: Incarnation,
+        layout: Layout,
+        binary: PathBuf,
+        limits: PoolLimits,
+        events: Sender<PoolEvent>,
+        times: PoolTimes,
+    ) -> io::Result<Self> {
+        // Counts the container's CPU quota and the affinity mask on Linux.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Ok(Self {
+            layout,
+            incarnation: incarnation.number(),
+            binary,
+            cores: child_cores(threads),
+            limits,
+            times,
+            events,
+            place: Place::here()?,
+            random: File::open("/dev/urandom")?,
+            state: Mutex::new(State {
+                incarnation,
+                taken_over: false,
+                keys: HashMap::new(),
+                workers: Vec::new(),
+            }),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn new_entry(&self) -> Entry {
+        Entry {
+            phase: Phase::Absent,
+            woken: false,
+            used: None,
+            backoff: Backoff::new(self.times.first_wait),
+            old: Vec::new(),
+            looked: None,
+        }
+    }
+
+    fn with<T>(&self, key: &str, f: impl FnOnce(&mut Entry) -> T) -> T {
+        let new = self.new_entry();
+        f(self.state().keys.entry(key.to_string()).or_insert(new))
+    }
+
+    pub(crate) fn next_child(&self) -> io::Result<ChildId> {
+        self.state().incarnation.next_child()
+    }
+
+    pub(crate) fn take_old(&self, key: &str) -> Vec<Old> {
+        self.with(key, |entry| std::mem::take(&mut entry.old))
+    }
+
+    /// A look left `old` there: no child starts, and a wake noted is used up.
+    pub(crate) fn block(&self, key: &str, old: Vec<Old>) {
+        self.with(key, |entry| {
+            entry.phase = Phase::Blocked;
+            entry.old = old;
+            entry.looked = Some(Instant::now());
+            entry.woken = false;
+        });
+    }
+
+    /// What is left of the wait after the last failure.
+    pub(crate) fn wait_left(&self, key: &str) -> Duration {
+        self.with(key, |entry| entry.backoff.left())
+    }
+
+    /// The child is ready; `started` if a wake started it.
+    pub(crate) fn ready(&self, key: &str, started: bool) {
+        self.with(key, |entry| {
+            entry.phase = Phase::Ready;
+            entry.used = (started || entry.woken).then(Instant::now);
+            entry.woken = false;
+        });
+    }
+
+    /// Begins an idle end, unless a wake came within the idle time.
+    pub(crate) fn begin_idle_end(&self, key: &str) -> bool {
+        self.with(key, |entry| {
+            let idle = entry.used.is_none_or(|u| u.elapsed() >= self.times.idle);
+            if idle {
+                entry.phase = Phase::Ending;
+            }
+            idle
+        })
+    }
+
+    /// The child stays after all; a wake noted meanwhile counts as use, and so
+    /// does it if the child left the `Drain` unanswered.
+    pub(crate) fn cancel_idle_end(&self, key: &str, unanswered: bool) {
+        self.with(key, |entry| {
+            entry.phase = Phase::Ready;
+            if std::mem::take(&mut entry.woken) || unanswered {
+                entry.used = Some(Instant::now());
+            }
+        });
+    }
+
+    pub(crate) fn ending(&self, key: &str) {
+        self.with(key, |entry| entry.phase = Phase::Ending);
+    }
+
+    /// Notes a failure; returns the wait before the next start.
+    pub(crate) fn failed(&self, key: &str, ready_for: Option<Duration>) -> Duration {
+        self.with(key, |entry| entry.backoff.wait_after(ready_for))
+    }
+
+    /// The child is gone: true if a wake was noted, and the caller goes on.
+    /// Otherwise the key has no thread from here on, unless it is not `free` of
+    /// old processes: then the caller blocks it.
+    pub(crate) fn start_again(&self, key: &str, free: bool) -> bool {
+        let again = self.with(key, |entry| {
+            entry.phase = match (entry.woken, free) {
+                (true, true) => Phase::Starting,
+                (true, false) => Phase::Adopting,
+                (false, true) => Phase::Absent,
+                (false, false) => return false,
+            };
+            // During a look the wake stays noted.
+            std::mem::replace(&mut entry.woken, entry.phase == Phase::Adopting)
+        });
+        if !again {
+            self.state().forget_old_failures();
+        }
+        again
+    }
+
+    /// No child can be started: the key has none and no thread from here on.
+    pub(crate) fn give_up(&self, key: &str) {
+        self.with(key, |entry| {
+            entry.phase = Phase::Absent;
+            entry.woken = false;
+        });
+    }
+
+    /// None once another supervisor has the directory: they are its own now.
+    fn blocked_keys(&self) -> Vec<String> {
+        let state = self.state();
+        let blocked = |entry: &Entry| entry.phase == Phase::Blocked && !state.taken_over;
+        let keys = state.keys.iter().filter(|(_, entry)| blocked(entry));
+        keys.map(|(key, _)| key.clone()).collect()
+    }
+
+    pub(crate) fn taken_over(&self) {
+        self.state().taken_over = true;
+    }
+}
+
+fn start_worker(
+    workers: &mut Vec<Worker>,
+    work: impl FnOnce(Receiver<Infallible>) + Send + 'static,
+) -> io::Result<()> {
+    let (stop, stopped) = channel();
+    let thread = std::thread::Builder::new()
+        .name("iso4-child".to_string())
+        .spawn(move || work(stopped))?;
+    workers.retain(|w| !w.thread.is_finished());
+    workers.push(Worker {
+        _stop: stop,
+        thread,
+    });
+    Ok(())
+}
+
+/// One thread stays for the host.
+fn child_cores(threads: usize) -> usize {
+    threads.saturating_sub(1).max(1)
+}
+
+#[derive(Debug)]
+struct Backoff {
+    next: Duration,
+    /// When the last failure was, and the wait after it.
+    failed: Option<(Instant, Duration)>,
+}
+
+impl Backoff {
+    fn new(first: Duration) -> Self {
+        Self {
+            next: first,
+            failed: None,
+        }
+    }
+
+    /// The wait after a child that was ready for `ready_for`, if it ever was.
+    fn wait_after(&mut self, ready_for: Option<Duration>) -> Duration {
+        if ready_for.is_some_and(|d| d >= QUIET_PERIOD) {
+            self.next = BACKOFF_FIRST;
+        }
+        let wait = self.next;
+        self.next = (wait * 2).min(BACKOFF_MAX);
+        self.failed = Some((Instant::now(), wait));
+        wait
+    }
+
+    fn left(&self) -> Duration {
+        self.failed
+            .map(|(at, wait)| wait.saturating_sub(at.elapsed()))
+            .unwrap_or_default()
+    }
+
+    /// False once the last failure no longer counts.
+    fn is_running(&self) -> bool {
+        self.failed
+            .is_some_and(|(at, wait)| at.elapsed() < wait + QUIET_PERIOD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_doubles_to_its_cap_and_starts_over_after_a_quiet_period() {
+        let mut backoff = Backoff::new(BACKOFF_FIRST);
+        let waits: Vec<u128> = (0..10)
+            .map(|_| backoff.wait_after(None).as_millis())
+            .collect();
+        assert_eq!(
+            waits,
+            [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]
+        );
+        let short = QUIET_PERIOD - Duration::from_millis(1);
+        assert_eq!(backoff.wait_after(Some(short)), BACKOFF_MAX);
+        assert_eq!(backoff.wait_after(Some(QUIET_PERIOD)), BACKOFF_FIRST);
+        assert_eq!(backoff.wait_after(None), BACKOFF_FIRST * 2);
+    }
+
+    #[test]
+    fn a_child_leaves_one_thread_free_if_there_is_more_than_one() {
+        assert_eq!([1, 2, 3, 8].map(child_cores), [1, 1, 2, 7]);
+    }
+
+    #[test]
+    fn the_oldest_failure_is_forgotten_above_the_bound() {
+        let dir = crate::layout::tests::TempDir::new("failures");
+        let layout = Layout::new(&dir.0);
+        let incarnation = layout.next_incarnation().unwrap();
+        let limits = PoolLimits {
+            max_children: 1,
+            fixed_ceiling_bytes: 0,
+        };
+        let (binary, times) = (PathBuf::new(), PoolTimes::default());
+        let shared = Shared::new(incarnation, layout, binary, limits, channel().0, times).unwrap();
+        // This one has a child: it is not among them.
+        shared.ready("ready", true);
+        let start = Instant::now();
+        for n in 0..MAX_FAILURES + 2 {
+            let key = n.to_string();
+            shared.failed(&key, None);
+            // Two readings of the clock can be equal.
+            let at = start + Duration::from_millis(n as u64);
+            shared.with(&key, |entry| {
+                entry.backoff.failed = Some((at, BACKOFF_FIRST));
+            });
+            assert!(!shared.start_again(&key, true));
+            assert_eq!(
+                shared.state().keys.len(),
+                1 + (n + 1).min(MAX_FAILURES),
+                "{n}"
+            );
+        }
+        let state = shared.state();
+        let known = |n: usize| state.keys.contains_key(&n.to_string());
+        assert_eq!(
+            [0, 1, 2, MAX_FAILURES + 1].map(known),
+            [false, false, true, true]
+        );
+        assert!(state.keys.contains_key("ready"));
+    }
+}
