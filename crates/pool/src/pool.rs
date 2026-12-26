@@ -19,8 +19,8 @@ use crate::slot::{ChildEvent, Keeper, Old};
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
-/// A child ready for this long starts the backoff over, and so does this long
-/// without a failure after the last wait.
+/// A child ready for this long starts the wait after a crash over, and so does
+/// this long without a failure after the last wait.
 const QUIET_PERIOD: Duration = Duration::from_secs(10 * 60);
 /// So many keys without a child have their last failure remembered.
 const MAX_FAILURES: usize = 1024;
@@ -376,7 +376,10 @@ struct Entry {
     /// The last wake that this child serves, or when it last left a `Drain`
     /// unanswered: no idle end begins within the idle time after it.
     used: Option<Instant>,
-    backoff: Backoff,
+    /// Counts the starts that failed in a row.
+    starts: Backoff,
+    /// Counts the children that ended after they were ready.
+    crashes: Backoff,
     /// Processes that may still run and are not this key's child: those of
     /// earlier incarnations, and those that could not be ended.
     old: Vec<Old>,
@@ -408,6 +411,19 @@ impl Entry {
             Phase::Starting | Phase::Absent | Phase::Blocked => {}
         }
     }
+
+    fn failed_lately(&self) -> bool {
+        self.starts.is_running() || self.crashes.is_running()
+    }
+
+    fn last_failure(&self) -> Option<Instant> {
+        let at = |backoff: &Backoff| backoff.failed.map(|(at, _)| at);
+        at(&self.starts).max(at(&self.crashes))
+    }
+
+    fn wait_left(&self) -> Duration {
+        self.starts.left().max(self.crashes.left())
+    }
 }
 
 impl State {
@@ -422,11 +438,11 @@ impl State {
     /// that failed first if there are more than [`MAX_FAILURES`].
     fn forget_old_failures(&mut self) {
         self.keys
-            .retain(|_, entry| entry.phase != Phase::Absent || entry.backoff.is_running());
+            .retain(|_, entry| entry.phase != Phase::Absent || entry.failed_lately());
         let absent = |entry: &Entry| entry.phase == Phase::Absent;
         while self.keys.values().filter(|entry| absent(entry)).count() > MAX_FAILURES {
             let failed = self.keys.iter().filter(|(_, entry)| absent(entry));
-            let oldest = failed.min_by_key(|(_, entry)| entry.backoff.failed);
+            let oldest = failed.min_by_key(|(_, entry)| entry.last_failure());
             let Some(key) = oldest.map(|(key, _)| key.clone()) else {
                 return;
             };
@@ -475,7 +491,8 @@ impl Shared {
             phase: Phase::Absent,
             woken: false,
             used: None,
-            backoff: Backoff::new(self.times.first_wait),
+            starts: Backoff::new(self.times.first_wait),
+            crashes: Backoff::new(self.times.first_wait),
             old: Vec::new(),
             looked: None,
         }
@@ -506,7 +523,7 @@ impl Shared {
 
     /// What is left of the wait after the last failure.
     pub(crate) fn wait_left(&self, key: &str) -> Duration {
-        self.with(key, |entry| entry.backoff.left())
+        self.with(key, |entry| entry.wait_left())
     }
 
     /// The child is ready; `started` if a wake started it.
@@ -514,6 +531,7 @@ impl Shared {
         self.with(key, |entry| {
             entry.phase = Phase::Ready;
             entry.used = (started || entry.woken).then(Instant::now);
+            entry.starts = Backoff::new(self.times.first_wait);
             entry.woken = false;
         });
     }
@@ -546,7 +564,10 @@ impl Shared {
 
     /// Notes a failure; returns the wait before the next start.
     pub(crate) fn failed(&self, key: &str, ready_for: Option<Duration>) -> Duration {
-        self.with(key, |entry| entry.backoff.wait_after(ready_for))
+        self.with(key, |entry| match ready_for {
+            Some(_) => entry.crashes.wait_after(ready_for),
+            None => entry.starts.wait_after(None).max(entry.crashes.left()),
+        })
     }
 
     /// The child is gone: true if a wake was noted, and the caller goes on.
@@ -661,6 +682,35 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_works_starts_only_the_wait_of_failed_starts_over() {
+        let dir = crate::layout::tests::TempDir::new("waits");
+        let layout = Layout::new(&dir.0);
+        let incarnation = layout.next_incarnation().unwrap();
+        let limits = PoolLimits {
+            max_children: 1,
+            fixed_ceiling_bytes: 0,
+        };
+        let (binary, times) = (PathBuf::new(), PoolTimes::default());
+        let shared = Shared::new(incarnation, layout, binary, limits, channel().0, times).unwrap();
+        let failed = |ready_for| shared.failed("key", ready_for);
+        let crashed = Some(Duration::ZERO);
+        assert_eq!(
+            [None, None, None].map(failed),
+            [1, 2, 4].map(|n| BACKOFF_FIRST * n)
+        );
+        shared.ready("key", true);
+        assert_eq!(
+            [crashed, crashed].map(failed),
+            [BACKOFF_FIRST, BACKOFF_FIRST * 2]
+        );
+        // What is left of the wait after the crash still counts.
+        assert!(failed(None) > BACKOFF_FIRST);
+        shared.ready("key", true);
+        assert_eq!(failed(crashed), BACKOFF_FIRST * 4);
+        assert!(shared.wait_left("key") > BACKOFF_FIRST * 3);
+    }
+
+    #[test]
     fn a_child_leaves_one_thread_free_if_there_is_more_than_one() {
         assert_eq!([1, 2, 3, 8].map(child_cores), [1, 1, 2, 7]);
     }
@@ -685,7 +735,7 @@ mod tests {
             // Two readings of the clock can be equal.
             let at = start + Duration::from_millis(n as u64);
             shared.with(&key, |entry| {
-                entry.backoff.failed = Some((at, BACKOFF_FIRST));
+                entry.starts.failed = Some((at, BACKOFF_FIRST));
             });
             assert!(!shared.start_again(&key));
             assert_eq!(
