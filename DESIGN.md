@@ -1387,11 +1387,21 @@ has left the process. A completed result has no such field.
 
 **When the process or its connection is lost**, the run fails too:
 
-- `ERR_CHILD_CRASHED`: the host saw the process exit. `alive` is `false`; a
-  repeat needs a new sandbox.
+- `ERR_CHILD_CRASHED`: the supervisor (§17) saw the process exit.
 - `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
-  no exit was seen within 500 ms (no wait when the host itself closed a
-  connection that still worked). The next run opens a new connection.
+  no exit was seen within 500 ms (5 s while a dead supervisor is being
+  replaced, no wait when the host itself closed a connection that still
+  worked). Also: no process can be started; then calls fail at once with the
+  reason in the message, until a try of the supervisor works.
+
+The sandbox outlives its process; `alive` is `true` until `dispose()`. Only
+what was sent to the process fails. A run that still waits in the host, for a
+slot, a connection or the next process, goes to the next one; an abort or a
+`dispose()` ends the wait. A sent run is never repeated, not even one that is
+proven not started: that is the caller's choice. The host keeps the bytes of
+every `Precompile` whose prefix it holds and sends them again on the first call
+in a new process (§11.3). A prefix that broke stays broken there. What an
+explicit `maxConcurrentRuns` does not pin starts over with the new process.
 
 The result is _always_ an object; `status` (or the `ok` alias) discriminates.
 The rule for throwing: only for mistakes the developer can fix in their own
@@ -1399,7 +1409,7 @@ code. Everything that depends on the state of the runtime is a result.
 `run()` and `prefix.call()` throw for `sandbox.dispose()` while a run is
 going, and for **setup errors**: options that are invalid before anything
 runs. `createSandbox()`, `prepare()` and `readExports()` have no failed
-result, so they also throw when the process is gone. Setup errors reject `sandbox.run()` and
+result, so they throw an `Error` with those codes. Setup errors reject `sandbox.run()` and
 `prefix.call()` exactly as they reject `prepare()` — a plain `Error` whose
 `code` is a `SetupErrorCode` (`ERR_RESERVED_NAME`, `ERR_UNDECLARED_BINDING`,
 `ERR_FROZEN_BINDING`, `ERR_INVALID_REBIND`, `ERR_PREFIX_DISPOSED`,
@@ -2228,8 +2238,9 @@ calls that already returned. A
 later `dispose({ mode: 'abort' })` on a gracefully disposed handle still
 aborts what runs. Node only; the wire is unchanged. A `prepare()`
 of an id whose dispose is still unanswered waits for that answer first.
-When the connection ends before the answer, the dispose is sent once more,
-only while the sandbox is still alive; a `Precompile` that still meets the old prefix is
+When the connection ends before the answer, the dispose is sent once more, if
+the same process still runs; with the process the prefix is gone too. A
+process that never got the prefix gets no dispose. A `Precompile` that still meets the old prefix is
 answered by the held-id rules.
 Warm instances carry the prefix's alias, so a run of a reused id never
 joins an instance that evaluated the old code. Other
@@ -3412,6 +3423,8 @@ on no turn.
   start that failed in 250 ms, doubling to 30 s. Calls go on meanwhile and the
   next supervisor takes the child over; a new child has to wait for it, and
   after 10 s without one so do runs that need a new isolate (the lease below).
+  If the pool directory is gone, because nobody connected in time, the next one
+  gets a new directory and starts a new child.
   If none can be started when the host is done, the host kills the child
   itself, and only if the process with its pid still has the start time that
   the child's `process` file names. A host that exits without a

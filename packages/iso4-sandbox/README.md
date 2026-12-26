@@ -507,13 +507,21 @@ if (result.status === 'failed' && !result.started)
 
 A sandbox process that dies is a failed result too, not a thrown error:
 
-- `ERR_CHILD_CRASHED`: the process exited. `sandbox.alive` is `false`, so
-  repeat the run on a new sandbox.
+- `ERR_CHILD_CRASHED`: the process exited while the run was in it.
 - `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
-  the process was not seen to exit. The next run opens a new connection.
+  the process was not seen to exit; or no process can be started right now.
+  If the system has no memory left for one, it is `ERR_CAPACITY_MEMORY`.
 
-`createSandbox()`, `prepare()` and `readExports()` still throw when the
-process is gone, and a run throws when you call `sandbox.dispose()` while it
+The sandbox goes on: a new process starts by itself, `sandbox.alive` stays
+`true`, and runs that were still waiting use the new one. Prepared code is sent
+again on its next call and starts fresh, so what it kept in memory is gone.
+iso4 never repeats a run that may have started; `started: false` tells you that you can.
+After several crashes in a row the next process waits a little, up to 30 s, and
+calls wait with it; an `AbortSignal` ends the wait. A process that cannot be
+started at all fails calls at once instead, until a later try works.
+
+`createSandbox()`, `prepare()` and `readExports()` throw an `Error` with these
+codes instead, and a run throws when you call `sandbox.dispose()` while it
 is going.
 
 Invalid options throw as well, the same way they do from `prepare()`.
@@ -589,8 +597,8 @@ Thrown errors keep their identity across the bridge, in both directions:
 V8 runs in a separate Rust subprocess communicating over a Unix domain socket.
 A second small program, `iso4-supervisor`, starts and watches it: the process
 ends with your host, also when the host is killed, and a process that is stuck
-for some seconds is ended. That can hit one long native call that no limit
-interrupts, a search through a huge string for example.
+for some seconds is ended and replaced. That can hit one long native call that
+no limit interrupts, a search through a huge string for example.
 A slot pool admits as many runs at once as the runtime currently grants (the
 rest queue FIFO — an `AbortSignal`, e.g. `AbortSignal.timeout()`, bounds the
 wait);

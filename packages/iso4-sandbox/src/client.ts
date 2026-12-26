@@ -1,4 +1,4 @@
-import type { Buffer } from 'node:buffer'
+import { Buffer } from 'node:buffer'
 import { createConnection } from 'node:net'
 import type { Socket } from 'node:net'
 import {
@@ -928,7 +928,7 @@ export class RuntimeIpcClient {
       globals?: readonly GlobalDefPayload[]
       imports?: readonly ImportBindingPayload[]
     },
-  ): Promise<{ reply: Uint8Array, hash: Buffer }> {
+  ): Promise<{ reply: Uint8Array, hash: Buffer, payload: Buffer }> {
     if (this.disposed)
       throw new Error('runtime IPC client is disposed')
 
@@ -944,7 +944,22 @@ export class RuntimeIpcClient {
     })
     const frame = encodeTsToRustFrame(TsToRustMessageTypes.Precompile, payload)
     const { reply } = await this.idRequest(requestId, frame, RustToTsMessageTypes.PrecompileResult)
-    return { reply: await reply, hash }
+    return { reply: await reply, hash, payload }
+  }
+
+  /**
+   * Send a prefix once more, byte for byte, to a process that does not have it.
+   * @param payload what {@link precompile} returned
+   */
+  async precompileAgain(payload: Buffer): Promise<Uint8Array> {
+    if (this.disposed)
+      throw new Error('runtime IPC client is disposed')
+
+    const requestId = this.nextRequestIdValue()
+    const again = Buffer.from(payload)
+    again.writeUInt32BE(requestId)
+    const frame = encodeTsToRustFrame(TsToRustMessageTypes.Precompile, again)
+    return (await this.idRequest(requestId, frame, RustToTsMessageTypes.PrecompileResult)).reply
   }
 
   /**
