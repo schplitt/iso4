@@ -12,17 +12,19 @@
   },
   "exports": {
     ".": "./index.js",
-    "./bin/iso4-v8": "./bin/iso4-v8"
+    "./bin/iso4-v8": "./bin/iso4-v8",
+    "./bin/iso4-supervisor": "./bin/iso4-supervisor"
   },
   "bin": {
     "iso4-v8": "./bin/iso4-v8"
   },
   "files": [
+    "bin/iso4-supervisor",
     "bin/iso4-v8",
     "index.js"
   ],
   "scripts": {
-    "prepack": "chmod +x bin/iso4-v8 || true"
+    "prepack": "chmod +x bin/iso4-v8 bin/iso4-supervisor || true"
   },
   "engines": {
     "node": ">=24.0.0"

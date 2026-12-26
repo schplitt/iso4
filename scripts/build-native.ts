@@ -19,7 +19,7 @@ if (targetArgIndex !== -1 && !target) {
 const platformPackage = currentPlatformPackage()
 const manifestPath = join(repoRoot, 'crates', 'Cargo.toml')
 
-const cargoArgs = ['build', '--manifest-path', manifestPath, '--package', 'iso4-server']
+const cargoArgs = ['build', '--manifest-path', manifestPath, '--package', 'iso4-server', '--package', 'iso4-pool']
 if (release)
   cargoArgs.push('--release')
 if (target)
@@ -45,35 +45,36 @@ const profile = release ? 'release' : 'debug'
 const targetDir = target
   ? join(repoRoot, 'crates', 'target', target, profile)
   : join(repoRoot, 'crates', 'target', profile)
-const sourceBinary = join(targetDir, 'iso4-v8')
-
-if (!existsSync(sourceBinary)) {
-  throw new Error(`cargo build completed but binary was not found at ${sourceBinary}`)
-}
-
 const destinationDir = join(repoRoot, 'packages', platformPackage, 'bin')
-const destinationBinary = join(destinationDir, 'iso4-v8')
-
 mkdirSync(destinationDir, { recursive: true })
-copyFileSync(sourceBinary, destinationBinary)
-chmodSync(destinationBinary, 0o755)
 
-console.log(`[iso4] copied ${sourceBinary}`)
-console.log(`[iso4]     -> ${destinationBinary}`)
-
-// On macOS, ad-hoc re-sign after copying. The copy invalidates the original
-// code signature (macOS tracks the signature against the file content + path).
-// Without this the binary is killed immediately on launch with
-// SIGKILL / EXC_BAD_ACCESS "Code Signature Invalid".
-if (process.platform === 'darwin') {
-  const codesign = spawnSync('codesign', ['--sign', '-', '--force', destinationBinary], {
-    cwd: repoRoot,
-    stdio: 'inherit',
-  })
-  if (codesign.status !== 0) {
-    throw new Error(`codesign failed with status ${codesign.status}`)
+for (const program of ['iso4-v8', 'iso4-supervisor']) {
+  const source = join(targetDir, program)
+  if (!existsSync(source)) {
+    throw new Error(`cargo build completed but binary was not found at ${source}`)
   }
-  console.log(`[iso4] ad-hoc signed ${destinationBinary}`)
+
+  const destination = join(destinationDir, program)
+  copyFileSync(source, destination)
+  chmodSync(destination, 0o755)
+
+  console.log(`[iso4] copied ${source}`)
+  console.log(`[iso4]     -> ${destination}`)
+
+  // On macOS, ad-hoc re-sign after copying. The copy invalidates the original
+  // code signature (macOS tracks the signature against the file content + path).
+  // Without this the binary is killed immediately on launch with
+  // SIGKILL / EXC_BAD_ACCESS "Code Signature Invalid".
+  if (process.platform === 'darwin') {
+    const codesign = spawnSync('codesign', ['--sign', '-', '--force', destination], {
+      cwd: repoRoot,
+      stdio: 'inherit',
+    })
+    if (codesign.status !== 0) {
+      throw new Error(`codesign failed with status ${codesign.status}`)
+    }
+    console.log(`[iso4] ad-hoc signed ${destination}`)
+  }
 }
 
 function currentPlatformPackage(): string {
