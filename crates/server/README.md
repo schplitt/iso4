@@ -95,9 +95,9 @@ and exits 1.
 
 ## No pid file
 
-The binary writes no pid file. The planned supervisor (not built yet) will
-find a child's pid through its socket: the kernel's peer credentials for
-the listener.
+The binary writes no pid file. `iso4-pool` finds the pid of a child it did
+not start through the child's socket: the kernel's peer credentials for the
+listener.
 
 ## The crash file
 
