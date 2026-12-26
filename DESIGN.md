@@ -3362,7 +3362,8 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 `iso4-pool` is a library without V8 for a future supervisor of several
 `iso4-v8` children; no supervisor process ships yet. What it holds today
 are the pool directory helpers, the slot that keeps one child running
-(across a restart of the supervisor) and the memory decider. Each child pushes
+(across a restart of the supervisor), the hang detector and the memory
+decider. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, and the
@@ -3419,7 +3420,24 @@ child from a busy one; the text is for people only. The push has its own thread 
   ends. If the number is lower or unreadable it does neither as well, and
   logs it. So an old supervisor that wakes up late cannot harm the adopted
   child. A slot does not reconnect: while it is the newest, a lost
-  connection ends the child.
+  connection ends the child, and so does a frame that cannot be read.
+- **A stuck child is ended and replaced.** There is no ping: the child's
+  `StatsPush`es are its sign of life, from the moment it is ready or
+  adopted. It is stuck after 5 s without one, or once a push shows a turn
+  more than 2 s over its wall cap. It gets SIGABRT, so its crash file names
+  the signal, and SIGKILL if it is still there 2 s later; a next child
+  starts as after any other end. An idle child has no turn and keeps
+  pushing, and so does a draining one.
+- **A pause is not a hang.** Silence counts only while the supervisor itself
+  runs. After more than 1 s between two pushes, and after a start or an adoption, an
+  old turn counts only once pushes came for 2 s more, since its age includes
+  the pause; further gaps do not start those 2 s over while the turn stays
+  old.
+- **Two healthy turns can still count as stuck,** and their child is ended:
+  one long native call (a search in a huge string, say), which no limit
+  interrupts, once it is 2 s over the wall cap; and background work, which
+  has a CPU limit but no wall deadline, on a machine so busy that the turn
+  passes its reported cap before it has used that CPU time.
 - **An end is reported once the process is reaped and its directory
   removed:** the cause, the wait before the next start, whether a run is to
   blame (no for a child that never was ready or was stopped, otherwise

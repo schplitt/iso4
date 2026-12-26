@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// How long a killed process may take to disappear.
-const KILL_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(crate) struct Peer {
@@ -60,12 +60,17 @@ impl Peer {
         }
     }
 
-    /// Kills the process if the pid is still its own; true once it is gone.
-    pub(crate) fn kill(&self) -> bool {
+    /// Sends `signal` if the pid is still the process's own.
+    pub(crate) fn signal(&self, signal: i32) {
         if imp::record(self.pid) == Record::Start(self.start) {
             // SAFETY: plain syscall; the pid was just seen with its start time.
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            unsafe { libc::kill(self.pid, signal) };
         }
+    }
+
+    /// Kills the process if the pid is still its own; true once it is gone.
+    pub(crate) fn kill(&self) -> bool {
+        self.signal(libc::SIGKILL);
         let deadline = Instant::now() + KILL_WAIT;
         while !self.is_gone() {
             if Instant::now() >= deadline {
@@ -260,6 +265,7 @@ mod tests {
             pid,
             start: start - 1,
         };
+        earlier.signal(libc::SIGABRT);
         assert!(earlier.kill(), "the earlier process is gone");
         // Its own exit, not a signal's. `wait` closes stdin.
         assert_eq!(child.wait().unwrap().code(), Some(7));

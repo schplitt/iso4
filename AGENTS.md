@@ -121,6 +121,7 @@ iso4/                              ← workspace root
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
         slot.rs                    ← one child kept running: adoption or spawn, supervisor handshake, exit, respawn with backoff
+        hang.rs                    ← sans IO: tells a stuck child from a busy one by its stats pushes
         peer.rs                    ← a process known by its socket: peer pid, start time, kill
 ```
 
