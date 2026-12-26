@@ -1,6 +1,7 @@
 //! The child of one key on its thread: adoption or spawn, supervisor handshake,
 //! idle end, exit.
 
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::fs::File;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use iso4_types::DESCRIPTOR_TOKEN_LEN;
 use iso4_wire::frame;
 
-use crate::hang::{Hang, HangDetector, TICK};
+use crate::hang::{Hang, HangDetector, PAUSE, TICK};
 use crate::layout::{is_absent, is_locked, open_file, read_process, ChildId};
 use crate::log::log;
 use crate::peer::{self, Noted, Peer};
@@ -41,6 +42,9 @@ const DRAIN_REQUEST: u32 = 1;
 const DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// The longest a read goes on before stop and exit are looked at.
 const READ_POLL: Duration = Duration::from_millis(50);
+/// How often one look at a key, the handshake with a new child or the way back to
+/// a ready one starts over because this process stood still: three tries.
+const RESTARTS: u32 = 2;
 
 /// The host variables a child gets, `CHILD_ENV` in `iso4-sandbox/src/index.ts`:
 /// change both.
@@ -72,8 +76,9 @@ pub enum ChildEvent {
     /// logged). Also sent for a child that never was ready and for what an
     /// earlier supervisor left.
     Gone(ChildGone),
-    /// The process of this child may still run and could not be ended. The key
-    /// gets no other; a wake noted meanwhile is used up. Sent after each look
+    /// Old processes of this key may still run, and at least one could not be
+    /// ended; this child is the oldest of them. None is served and the key gets no
+    /// other; a wake noted meanwhile is used up. Sent after each look
     /// that found it still there, not for each wake: those in between get
     /// [`WakeError::Blocked`](crate::WakeError::Blocked). Before any look it is
     /// sent only if the start of the pool got no thread for one.
@@ -125,8 +130,9 @@ pub enum GoneCause {
     /// Its status is unknown: an earlier supervisor started it, or something
     /// else in this process reaped it.
     ReapedElsewhere,
-    /// No valid `Hello` in time; killed. The text may be the child's own:
-    /// escape it before showing it.
+    /// No valid `Hello` or first answer in time, also when a ready child was
+    /// connected anew; killed. The text may be the child's own: escape it before
+    /// showing it.
     Handshake(String),
     /// The connection closed or broke after `Ready` but the process stayed;
     /// killed.
@@ -138,7 +144,7 @@ pub enum GoneCause {
     Idle,
     /// The pool was dropped; killed.
     Stopped,
-    /// Found next to the child that was adopted at the start; killed.
+    /// Found next to another one that could be adopted; killed.
     Surplus,
 }
 
@@ -228,6 +234,16 @@ impl Running {
         }
     }
 
+    /// Whether both name one process; an ended child is none any more.
+    fn is_same(&self, other: &Self) -> io::Result<bool> {
+        let peer = |running: &Self| match &running.process {
+            Process::Own(child) => Peer::of_child(child.id()),
+            Process::Adopted(peer) => Ok(Some(peer.clone())),
+        };
+        let own = peer(self)?;
+        Ok(own.is_some() && own == peer(other)?)
+    }
+
     /// Leaves the process and its directory alone when this value is dropped.
     fn leave(&mut self) {
         self.dir.keep = true;
@@ -249,8 +265,8 @@ impl Running {
         }
     }
 
-    /// False if the process is still there after `wait`.
-    fn kill(&mut self, wait: Duration) -> bool {
+    /// False if the process is still there after `wait`; `look` is called meanwhile.
+    fn kill(&mut self, wait: Duration, look: impl Fn()) -> bool {
         // Never after the child is reaped: the pid may be another process's.
         if self.over().is_some() {
             return true;
@@ -267,6 +283,7 @@ impl Running {
             if Instant::now() >= deadline {
                 return false;
             }
+            look();
             std::thread::sleep(CONNECT_POLL);
         }
         true
@@ -275,7 +292,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.dir.keep && !self.kill(KILL_WAIT) {
+        if !self.dir.keep && !self.kill(KILL_WAIT, || {}) {
             self.dir.keep = true;
         }
     }
@@ -311,7 +328,8 @@ enum Claim {
 
 /// What [`Keeper::reach`] found in an earlier supervisor's child directory.
 enum Found {
-    Live(Running, UnixStream),
+    /// With the standstills before the connection was opened.
+    Live(Running, UnixStream, u32),
     /// The process is gone or never was; the directory is removed.
     Dead(CrashFile),
     /// It takes no connection, as it showed itself each time it was asked, but
@@ -361,6 +379,9 @@ enum Failed {
     Child(GoneCause),
     /// An error of this side, which shows nothing about the child.
     Own(io::Error),
+    /// No answer in time or a closed connection, but this process stood still
+    /// meanwhile, so the child may be well. Counts once no restart is left.
+    Paused(GoneCause),
 }
 
 impl From<GoneCause> for Failed {
@@ -369,9 +390,67 @@ impl From<GoneCause> for Failed {
     }
 }
 
+/// Notices that this process stood still: its thread looks at least every
+/// [`READ_POLL`] while it waits for a child.
+struct Clock {
+    looked: Cell<Instant>,
+    standstills: Cell<u32>,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            looked: Cell::new(now()),
+            standstills: Cell::new(0),
+        }
+    }
+
+    fn look(&self) -> Instant {
+        let now = now();
+        // The bound leaves room for a busy machine.
+        if now.saturating_duration_since(self.looked.replace(now)) > PAUSE {
+            self.standstills.set(self.standstills.get().wrapping_add(1));
+        }
+        now
+    }
+
+    /// The standstills up to now, for [`Clock::stood_still_since`].
+    fn standstills(&self) -> u32 {
+        self.look();
+        self.standstills.get()
+    }
+
+    fn stood_still_since(&self, standstills: u32) -> bool {
+        self.standstills() != standstills
+    }
+}
+
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+#[cfg(test)]
+use tests::now;
+
+/// The time a child gets for the handshake.
+struct Patience {
+    end: Instant,
+    /// The standstills before the connection was opened.
+    since: u32,
+}
+
+/// Uses up one restart; false if none is left.
+fn start_over(restarts: &mut u32) -> bool {
+    let left = restarts.checked_sub(1);
+    *restarts = left.unwrap_or(0);
+    left.is_some()
+}
+
 /// A ready child: its supervisor connection, and its prefixes if adopted.
 struct Connected {
     stream: UnixStream,
+    /// The standstills before it was opened.
+    since: u32,
     prefixes: Option<Vec<frame::HeldPrefix>>,
 }
 
@@ -393,6 +472,19 @@ struct Watch {
     detector: HangDetector,
     next_grant: Instant,
     drain: Drain,
+    /// The standstills up to which the connection is known to have survived.
+    since: u32,
+}
+
+impl Watch {
+    fn new(now: Instant, since: u32) -> Self {
+        Self {
+            detector: HangDetector::new(now),
+            next_grant: now + TICK,
+            drain: Drain::No,
+            since,
+        }
+    }
 }
 
 /// Another supervisor took over: none of these is this one's any more.
@@ -410,11 +502,17 @@ pub(crate) struct Keeper {
     /// Never logged. Empty on the thread that cleans up.
     key: String,
     stop: Receiver<Infallible>,
+    clock: Clock,
 }
 
 impl Keeper {
     pub(crate) fn new(pool: Arc<Shared>, key: String, stop: Receiver<Infallible>) -> Self {
-        Self { pool, key, stop }
+        Self {
+            pool,
+            key,
+            stop,
+            clock: Clock::new(),
+        }
     }
 
     pub(crate) fn run(self) {
@@ -443,39 +541,47 @@ impl Keeper {
     /// blocked, or after a stop; `None` once another supervisor took over.
     fn keep_running(&self) -> Option<()> {
         let mut old = self.pool.take_old(&self.key);
+        let mut restarts = RESTARTS;
         loop {
             let mut adopted = None;
             if !old.is_empty() {
-                (adopted, old) = self.adopt(old)?;
-                if adopted.is_none() {
-                    if self.stopped_within(Duration::ZERO) {
-                        return Some(());
+                (adopted, old) = self.adopt(old, &mut restarts)?;
+                if !old.is_empty() {
+                    if let Some((mut earlier, mut running, _)) = adopted {
+                        running.leave();
+                        self.note_left(&mut earlier, "another old process of it may still run too");
+                        old.push(earlier);
                     }
-                    if !old.is_empty() {
-                        self.block(old);
-                        return Some(());
-                    }
-                    if !self.goes_on(&mut old) {
-                        return Some(());
-                    }
+                    self.block(old);
+                    return Some(());
+                }
+                let stopped = self.stopped_within(Duration::ZERO);
+                if adopted.is_none() && (stopped || !self.pool.start_again(&self.key)) {
+                    return Some(());
                 }
             }
             let (id, cause, ready_for, running) = match adopted {
-                Some((mut earlier, mut running, connected)) => {
+                Some((earlier, mut running, connected)) => {
                     let id = earlier.id;
                     // Looking at the others may have outlasted the first grant.
-                    let deadline = Instant::now() + self.pool.times.handshake;
-                    let agreed = self.agree(&mut running, connected.stream, deadline);
-                    let (cause, ready_for) = match agreed {
+                    let wait = self.patience(connected.since);
+                    let watched = match self.agree(&mut running, connected.stream, wait) {
                         Ok(connected) => self.watch(id, &mut running, connected),
-                        // Calls reached it under the earlier supervisor.
-                        Err(Failed::Child(cause)) => (cause, Duration::ZERO),
-                        Err(Failed::Own(e)) => {
+                        Err(Failed::Paused(_)) if start_over(&mut restarts) => {
                             running.leave();
-                            self.note_left(&mut earlier, &format!("it cannot be adopted: {e}"));
-                            old.push(earlier);
-                            old.sort_by_key(|old| old.id);
-                            self.block(old);
+                            old = vec![earlier];
+                            continue;
+                        }
+                        // Calls reached it under the earlier supervisor.
+                        Err(Failed::Child(cause) | Failed::Paused(cause)) => {
+                            Ok((cause, Duration::ZERO))
+                        }
+                        Err(Failed::Own(e)) => Err(e),
+                    };
+                    let (cause, ready_for) = match watched {
+                        Ok(over) => over,
+                        Err(e) => {
+                            self.leave_refused(earlier, running, &e);
                             return Some(());
                         }
                     };
@@ -493,8 +599,20 @@ impl Keeper {
                             return Some(());
                         }
                     };
+                    let deadline = Instant::now() + EXIT_GRACE;
+                    let claim = loop {
+                        match self.claim() {
+                            // It may pass: a supervisor may just be starting.
+                            Claim::Unknown(_) if Instant::now() < deadline => {
+                                if self.stopped_within(CONNECT_POLL) {
+                                    return Some(());
+                                }
+                            }
+                            claim => break claim,
+                        }
+                    };
                     // Held over the spawn: a successor finds this child or stops it here.
-                    let spawned = match self.claim() {
+                    let spawned = match claim {
                         Claim::Ours(_lock) => self.spawn(id),
                         Claim::TakenOver => return None,
                         Claim::Unknown(e) => Err(e),
@@ -506,11 +624,13 @@ impl Keeper {
                         }
                         Ok((mut running, Ok(()))) => {
                             let (cause, ready_for) = match self.handshake(id, &mut running) {
-                                Ok(connected) => {
-                                    let (cause, ready_for) =
-                                        self.watch(id, &mut running, connected);
-                                    (cause, Some(ready_for))
-                                }
+                                Ok(connected) => match self.watch(id, &mut running, connected) {
+                                    Ok((cause, ready_for)) => (cause, Some(ready_for)),
+                                    Err(e) => {
+                                        self.leave_refused(Old::new(id), running, &e);
+                                        return Some(());
+                                    }
+                                },
                                 Err(cause) => (cause, None),
                             };
                             (id, cause, ready_for, Some(running))
@@ -542,41 +662,46 @@ impl Keeper {
                 Finish::Left(why) => {
                     let mut left = Old::new(id);
                     self.note_left(&mut left, &format!("{cause}; {why}"));
-                    if !stopped {
-                        left.stuck = running.map(|running| Stuck {
-                            running,
-                            cause,
-                            culprit,
-                        });
-                        old.push(left);
-                        self.block(old);
-                    }
+                    left.stuck = running.map(|running| Stuck {
+                        running,
+                        cause,
+                        culprit,
+                    });
+                    self.block(vec![left]);
                     return Some(());
                 }
             }
-            if stopped || !self.goes_on(&mut old) {
+            if stopped || !self.pool.start_again(&self.key) {
                 return Some(());
             }
         }
     }
 
-    /// The child is gone: true if a wake was noted, and this thread looks at
-    /// `old` again or starts the next child; else its work on the key is over.
-    fn goes_on(&self, old: &mut Vec<Old>) -> bool {
-        let again = self.pool.start_again(&self.key, old.is_empty());
-        if !again && !old.is_empty() {
-            self.block(std::mem::take(old));
-        }
-        again
-    }
-
-    /// Ends the thread's work on a key whose `old` may still run.
-    fn block(&self, old: Vec<Old>) {
+    /// Ends the thread's work on a key whose `old` may still run. Noted also
+    /// during a stop, which then tries once more to end them.
+    fn block(&self, mut old: Vec<Old>) {
+        old.sort_by_key(|old| old.id);
         let first = old.first().map(|old| old.id);
         // Before the event: a wake that follows it is refused, not lost.
         self.pool.block(&self.key, old);
-        if let Some(id) = first {
+        if let Some(id) = first.filter(|_| !self.stopped_within(Duration::ZERO)) {
             self.send(ChildEvent::Blocked { id });
+        }
+    }
+
+    /// An error of this side keeps the pool from this child, and the child from
+    /// its key.
+    fn leave_refused(&self, mut old: Old, mut running: Running, e: &io::Error) {
+        running.leave();
+        self.note_left(&mut old, &format!("it cannot be asked: {e}"));
+        self.block(vec![old]);
+        // The next look knows it by its files only, so its end is collected here.
+        if matches!(running.process, Process::Own(_)) {
+            let _ = std::thread::Builder::new().spawn(move || {
+                if let Process::Own(child) = &mut running.process {
+                    let _ = child.wait();
+                }
+            });
         }
     }
 
@@ -627,8 +752,9 @@ impl Keeper {
     }
 
     /// Keeps the pool directory from changing hands while the value lives.
+    /// Never waits: it is `Unknown` while another supervisor is just starting.
     fn claim(&self) -> Claim {
-        match self.pool.layout.lock_shared() {
+        match self.pool.layout.try_lock_shared() {
             Ok((_, newest)) if newest > self.pool.incarnation => Claim::TakenOver,
             Ok((lock, newest)) if newest == self.pool.incarnation => Claim::Ours(Some(lock)),
             Ok((_, newest)) => Claim::Unknown(io::Error::other(format!(
@@ -644,6 +770,7 @@ impl Keeper {
     fn claim_child(&self, running: &mut Running, wait: Duration) -> Result<Claim, Finish> {
         let deadline = Instant::now() + wait;
         loop {
+            self.clock.look();
             match self.claim() {
                 Claim::TakenOver => return Err(Finish::TakenOver),
                 // Nothing left to kill: no owner is needed.
@@ -683,7 +810,10 @@ impl Keeper {
             Ok(claim) => claim,
             Err(finish) => return finish,
         };
-        if !running.kill(kill_wait) {
+        let look = || {
+            self.clock.look();
+        };
+        if !running.kill(kill_wait, look) {
             return Finish::Left("it did not end or its pid is not readable".to_string());
         }
         let crash = read_crash(running.crash.as_ref());
@@ -697,8 +827,9 @@ impl Keeper {
     /// directories.
     pub(crate) fn clean(self, keyless: Vec<ChildId>) {
         for id in keyless {
-            let end = match self.reach(id) {
-                Found::Live(mut running, _) | Found::Stuck(mut running, _) => {
+            let mut restarts = RESTARTS;
+            let end = match self.reach(id, self.pool.times.handshake, &mut restarts) {
+                Found::Live(mut running, ..) | Found::Stuck(mut running, _) => {
                     match self.end(&mut running, EXIT_GRACE, KILL_WAIT) {
                         Finish::Gone(_) => "its process was ended".to_string(),
                         Finish::Left(why) => format!("it is left: {why}"),
@@ -726,105 +857,188 @@ impl Keeper {
 
     /// Looks at the old processes of this key, oldest first in `old`: adopts the
     /// newest that completes the handshake and ends the others. Returns those
-    /// that may still run as well.
-    fn adopt(&self, old: Vec<Old>) -> Option<(Option<Adopted>, Vec<Old>)> {
+    /// that may still run as well; beside them the adopted one must not serve.
+    fn adopt(&self, mut old: Vec<Old>, restarts: &mut u32) -> Option<(Option<Adopted>, Vec<Old>)> {
         let mut adopted: Option<Adopted> = None;
         let mut left = Vec::new();
         // To be ended, with why.
         let mut others = Vec::new();
-        for mut old in old.into_iter().rev() {
-            let id = old.id;
-            if let Some(mut stuck) = old.stuck.take() {
-                // Signalled before; a short wait, since the key's wake waits too.
-                match self.end(&mut stuck.running, Duration::ZERO, TICK) {
-                    Finish::Gone(crash) => {
-                        self.report(id, stuck.cause, stuck.culprit, None, crash);
-                    }
-                    Finish::Left(_) => {
-                        old.stuck = Some(stuck);
-                        left.push(old);
-                    }
-                    Finish::TakenOver => return leave_all(others, adopted),
-                }
+        // An error of this side ended their handshake; their process is known.
+        let mut refused = Vec::new();
+        // Killed at an earlier look, and still there after it.
+        let mut signalled = Vec::new();
+        let ended = |(_, running, _): &mut Adopted| running.over();
+        while let Some(mut next) = old.pop() {
+            if next.stuck.is_some() {
+                signalled.push(next);
                 continue;
             }
-            let found = self.reach(id);
+            let id = next.id;
+            let found = self.reach(id, self.pool.times.handshake, restarts);
             // It may have ended while this one was looked at.
-            let ended = |(_, running, _): &mut Adopted| running.over();
             if let Some(cause) = adopted.as_mut().and_then(ended) {
                 others.extend(adopted.take().map(|(old, r, _)| (old, r, cause)));
             }
             match found {
-                Found::Live(mut running, stream) if adopted.is_none() => {
-                    match self.take_over(id, &mut running, stream) {
-                        Ok(connected) => adopted = Some((old, running, connected)),
-                        Err(Failed::Child(cause)) => others.push((old, running, cause)),
+                Found::Live(mut running, stream, since) if adopted.is_none() => {
+                    match self.take_over(id, &mut running, stream, self.patience(since)) {
+                        Ok(connected) => adopted = Some((next, running, connected)),
+                        Err(Failed::Paused(_)) if start_over(restarts) => {
+                            running.leave();
+                            old.push(next);
+                        }
+                        Err(Failed::Child(cause) | Failed::Paused(cause)) => {
+                            others.push((next, running, cause));
+                        }
                         Err(Failed::Own(e)) => {
                             running.leave();
-                            self.note_left(&mut old, &format!("it cannot be adopted: {e}"));
-                            left.push(old);
+                            refused.push((next, running, e));
                         }
                     }
                 }
-                Found::Live(running, _) => others.push((old, running, GoneCause::Surplus)),
+                Found::Live(running, ..) => others.push((next, running, GoneCause::Surplus)),
                 Found::Stuck(running, e) => {
                     let cause = GoneCause::Handshake(format!("cannot connect: {e}"));
-                    others.push((old, running, cause));
+                    others.push((next, running, cause));
                 }
                 Found::Dead(crash) => {
                     let cause = GoneCause::ReapedElsewhere;
                     self.report(id, cause, Culprit::Unknown, None, crash);
                 }
                 Found::Unknown(e) => {
-                    self.note_left(&mut old, &format!("it cannot be adopted or ended: {e}"));
-                    left.push(old);
+                    self.note_left(&mut next, &format!("it cannot be adopted or ended: {e}"));
+                    left.push(next);
                 }
                 Found::TakenOver => return leave_all(others, adopted),
             }
         }
         let mut taken_over = false;
-        for (mut old, mut running, cause) in others {
-            let cause = match running.over() {
-                Some(cause) => cause,
-                None if adopted.is_some() => GoneCause::Surplus,
-                None => cause,
+        for (old, running, cause) in others {
+            let cause = if adopted.is_some() {
+                GoneCause::Surplus
+            } else {
+                cause
             };
-            // Calls reached it under the earlier supervisor.
-            let culprit = match cause {
-                GoneCause::Surplus | GoneCause::Stopped => Culprit::False,
-                _ => Culprit::Unknown,
-            };
-            match self.end(&mut running, EXIT_GRACE, KILL_WAIT) {
-                Finish::Gone(crash) => self.report(old.id, cause, culprit, None, crash),
-                Finish::Left(why) => {
-                    self.note_left(&mut old, &format!("{cause}; {why}"));
-                    old.stuck = Some(Stuck {
-                        running,
-                        cause,
-                        culprit,
-                    });
-                    left.push(old);
+            taken_over |= self.end_other(old, running, cause, &mut left).is_none();
+        }
+        for (mut old, running, e) in refused {
+            // The ends before this one took time, and it may be the only one left now.
+            if let Some(cause) = adopted.as_mut().and_then(ended) {
+                if let Some((old, running, _)) = adopted.take() {
+                    taken_over |= self.end_other(old, running, cause, &mut left).is_none();
                 }
-                Finish::TakenOver => taken_over = true,
+            }
+            if adopted.is_some() {
+                let surplus = GoneCause::Surplus;
+                taken_over |= self.end_other(old, running, surplus, &mut left).is_none();
+            } else {
+                self.note_left(&mut old, &format!("it cannot be adopted: {e}"));
+                left.push(old);
             }
         }
         if taken_over {
             return leave_all(Vec::new(), adopted);
         }
-        // Oldest first again.
-        left.sort_by_key(|old| old.id);
-        Some((adopted, left))
+        // All waits come before the last look, so it sees what ended meanwhile. This
+        // one is short, since the key's wake waits too.
+        for mut old in signalled {
+            match self.is_gone(&mut old, Some(TICK)) {
+                Some(true) => {}
+                Some(false) => left.push(old),
+                None => return leave_all(Vec::new(), adopted),
+            }
+        }
+        // Only what is still there now counts. Nothing is signalled again.
+        let mut stays = Vec::new();
+        for mut old in left {
+            match self.is_gone(&mut old, None) {
+                Some(true) => {}
+                Some(false) => stays.push(old),
+                None => return leave_all(Vec::new(), adopted),
+            }
+        }
+        Some((adopted, stays))
+    }
+
+    /// Ends an old process that is not adopted, and adds it to `left` if that
+    /// fails. `None` if another supervisor took over.
+    fn end_other(
+        &self,
+        mut old: Old,
+        mut running: Running,
+        cause: GoneCause,
+        left: &mut Vec<Old>,
+    ) -> Option<()> {
+        let cause = running.over().unwrap_or(cause);
+        // Calls reached it under the earlier supervisor.
+        let culprit = match cause {
+            GoneCause::Surplus | GoneCause::Stopped => Culprit::False,
+            _ => Culprit::Unknown,
+        };
+        match self.end(&mut running, EXIT_GRACE, KILL_WAIT) {
+            Finish::Gone(crash) => self.report(old.id, cause, culprit, None, crash),
+            Finish::Left(why) => {
+                self.note_left(&mut old, &format!("{cause}; {why}"));
+                old.stuck = Some(Stuck {
+                    running,
+                    cause,
+                    culprit,
+                });
+                left.push(old);
+            }
+            Finish::TakenOver => return None,
+        }
+        Some(())
+    }
+
+    /// Whether this process, which could not be adopted or ended before, is gone
+    /// now, and reports it then. With `kill_wait` one known to live is killed
+    /// again and gets that long. `None` if another supervisor took over.
+    fn is_gone(&self, old: &mut Old, kill_wait: Option<Duration>) -> Option<bool> {
+        let (cause, culprit, crash) = match old.stuck.take() {
+            Some(mut stuck) => {
+                if kill_wait.is_none() && stuck.running.over().is_none() {
+                    old.stuck = Some(stuck);
+                    return (!matches!(self.claim(), Claim::TakenOver)).then_some(false);
+                }
+                let kill_wait = kill_wait.unwrap_or_default();
+                match self.end(&mut stuck.running, Duration::ZERO, kill_wait) {
+                    Finish::Gone(crash) => (stuck.cause, stuck.culprit, crash),
+                    Finish::Left(_) => {
+                        old.stuck = Some(stuck);
+                        return Some(false);
+                    }
+                    Finish::TakenOver => return None,
+                }
+            }
+            None => match self.reach(old.id, Duration::ZERO, &mut 0) {
+                Found::Dead(crash) => (GoneCause::ReapedElsewhere, Culprit::Unknown, crash),
+                Found::Live(mut running, ..) | Found::Stuck(mut running, _) => {
+                    running.leave();
+                    return Some(false);
+                }
+                Found::Unknown(_) => return Some(false),
+                Found::TakenOver => return None,
+            },
+        };
+        self.report(old.id, cause, culprit, None, crash);
+        Some(true)
     }
 
     /// Connects to an earlier supervisor's child, or removes what a dead one
     /// left. Any sign of life wins: the lock, the socket or the `process` file.
     /// An error that is not the child's doing is waited out, never held against it.
-    fn reach(&self, id: ChildId) -> Found {
+    /// A wait in which this process stood still starts over while `restarts` allows.
+    fn reach(&self, id: ChildId, wait: Duration, restarts: &mut u32) -> Found {
         let crash = open_file(&self.pool.layout.crash(id)).ok();
         let path = self.pool.layout.child_dir(id);
-        let started = Instant::now();
+        let mut since = self.clock.standstills();
+        let mut end = self.clock.look() + wait;
         let mut always_asked = true;
         loop {
+            let opened = self.clock.standstills();
+            #[cfg(test)]
+            tests::stand_still(&path, "reach");
             let connected = peer::connect(&self.pool.layout.socket(id));
             // Any other error leaves it open whether something listens.
             let nobody_listens = matches!(
@@ -843,7 +1057,7 @@ impl Keeper {
                 },
             };
             let error = match found {
-                Ok((peer, stream)) => return Found::Live(running(peer, crash), stream),
+                Ok((peer, stream)) => return Found::Live(running(peer, crash), stream, opened),
                 Err(e) => e,
             };
             let gone = nobody_listens && matches!((&noted, &locked), (Ok(Noted::Gone), Ok(false)));
@@ -872,10 +1086,13 @@ impl Keeper {
                 error.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
             );
-            if !settled
-                && started.elapsed() < self.pool.times.handshake
-                && !self.stopped_within(CONNECT_POLL)
-            {
+            if !settled && self.clock.look() < end && !self.stopped_within(CONNECT_POLL) {
+                continue;
+            }
+            if !settled && self.clock.stood_still_since(since) && start_over(restarts) {
+                since = self.clock.standstills();
+                end = self.clock.look() + wait;
+                always_asked = true;
                 continue;
             }
             if let Some(e) = no_claim {
@@ -901,16 +1118,74 @@ impl Keeper {
         }
     }
 
-    /// The handshake with an earlier supervisor's child, and what it holds.
+    /// The handshake with a child that listens, and what it holds.
     fn take_over(
         &self,
         id: ChildId,
         running: &mut Running,
         stream: UnixStream,
+        wait: Patience,
     ) -> Result<Connected, Failed> {
-        let deadline = Instant::now() + self.pool.times.handshake;
-        self.authenticate(id, running, &stream, deadline)?;
-        self.agree(running, stream, deadline)
+        self.authenticate(id, running, &stream, &wait)?;
+        self.agree(running, stream, wait)
+    }
+
+    /// The time for a handshake that begins now.
+    fn patience(&self, since: u32) -> Patience {
+        Patience {
+            end: self.clock.look() + self.pool.times.handshake,
+            since,
+        }
+    }
+
+    /// Whether the child is to blame, by the standstills up to now.
+    fn failed(&self, cause: GoneCause, since: u32) -> Failed {
+        if self.clock.stood_still_since(since) {
+            Failed::Paused(cause)
+        } else {
+            Failed::Child(cause)
+        }
+    }
+
+    /// Takes over anew a ready child whose connection a standstill has cost.
+    fn reconnect(&self, id: ChildId, running: &mut Running) -> Result<Connected, Failed> {
+        let mut restarts = RESTARTS;
+        loop {
+            // The child is another supervisor's then, and the end leaves it alone.
+            if matches!(self.claim(), Claim::TakenOver) {
+                return Err(Failed::Child(GoneCause::ConnectionLost));
+            }
+            let found = self.reach(id, self.pool.times.handshake, &mut restarts);
+            if let Some(cause) = self.ended(running) {
+                if let Found::Live(mut found, ..) | Found::Stuck(mut found, _) = found {
+                    found.leave();
+                }
+                return Err(Failed::Child(cause));
+            }
+            let (stream, since) = match found {
+                Found::Live(mut found, stream, since) => {
+                    found.leave();
+                    if !running.is_same(&found).map_err(Failed::Own)? {
+                        let text = "another process answers on its socket";
+                        return Err(Failed::Child(GoneCause::Handshake(text.to_string())));
+                    }
+                    (stream, since)
+                }
+                Found::Stuck(mut found, e) => {
+                    found.leave();
+                    let text = format!("cannot connect: {e}");
+                    return Err(Failed::Child(GoneCause::Handshake(text)));
+                }
+                Found::Unknown(e) => return Err(Failed::Own(e)),
+                Found::Dead(_) | Found::TakenOver => {
+                    return Err(Failed::Child(GoneCause::ConnectionLost))
+                }
+            };
+            match self.take_over(id, running, stream, self.patience(since)) {
+                Err(Failed::Paused(_)) if start_over(&mut restarts) => {}
+                done => return done,
+            }
+        }
     }
 
     /// Does a step of the handshake that waits for no answer. Only a closed
@@ -918,14 +1193,14 @@ impl Keeper {
     fn step<T>(
         &self,
         running: &mut Running,
-        deadline: Instant,
+        wait: &Patience,
         step: impl FnOnce() -> io::Result<T>,
     ) -> Result<T, Failed> {
         #[cfg(test)]
         let step = || tests::refuse_step(&running.dir.path).and_then(|()| step());
         step().map_err(|e| match e.kind() {
             io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                Failed::Child(self.closed(running, Some(deadline)))
+                self.closed(running, wait.since, Some(wait.end))
             }
             _ => self.ended(running).map_or(Failed::Own(e), Failed::Child),
         })
@@ -937,21 +1212,21 @@ impl Keeper {
         &self,
         running: &mut Running,
         stream: UnixStream,
-        deadline: Instant,
+        mut wait: Patience,
     ) -> Result<Connected, Failed> {
         // So half the lease is left once the child is reported.
-        let deadline = deadline.min(Instant::now() + LEASE / 2);
+        wait.end = wait.end.min(self.clock.look() + LEASE / 2);
         let grant = self.grant_frame();
-        self.step(running, deadline, || (&stream).write_all(&grant))?;
+        self.step(running, &wait, || (&stream).write_all(&grant))?;
         let list = frame::TsToRustMessageType::ListPrefixes;
         let request_id = 1u32;
         let request = request_id.to_be_bytes();
-        self.step(running, deadline, || {
+        self.step(running, &wait, || {
             frame::write_ts_to_rust_frame(&mut &stream, list, &request)
         })?;
         loop {
             let limit = frame::DEFAULT_MAX_FRAME_LENGTH;
-            let answer = self.read_frame(running, &stream, deadline, limit)?;
+            let answer = self.read_frame(running, &stream, &wait, limit)?;
             // A `StatsPush` comes first, and more may follow.
             if answer.message_type == frame::RustToTsMessageType::StatsPush as u8 {
                 continue;
@@ -970,6 +1245,7 @@ impl Keeper {
             }
             return Ok(Connected {
                 stream,
+                since: wait.since,
                 prefixes: Some(prefixes),
             });
         }
@@ -1018,26 +1294,22 @@ impl Keeper {
     }
 
     /// Reports the child ready, then returns why it is over and how long it
-    /// was ready.
+    /// was ready; or the error of this side that keeps the pool from it.
     fn watch(
         &self,
         id: ChildId,
         running: &mut Running,
-        connected: Connected,
-    ) -> (GoneCause, Duration) {
+        mut connected: Connected,
+    ) -> io::Result<(GoneCause, Duration)> {
         let ready = Instant::now();
         let pid = running.pid();
         // Before the event: a wake that follows it finds the child ready.
         self.pool.ready(&self.key, connected.prefixes.is_none());
-        self.send(match connected.prefixes {
+        self.send(match connected.prefixes.take() {
             Some(prefixes) => ChildEvent::Adopted { id, pid, prefixes },
             None => ChildEvent::Ready { id, pid },
         });
-        let mut watch = Watch {
-            detector: HangDetector::new(ready),
-            next_grant: ready + TICK,
-            drain: Drain::No,
-        };
+        let mut watch = Watch::new(ready, connected.since);
         let cause = loop {
             let mut wait = Wait::Push(&mut watch);
             let stream = &connected.stream;
@@ -1045,7 +1317,23 @@ impl Keeper {
                 Ok(Ok(frame)) => frame,
                 // Where the next frame starts is unknown now.
                 Ok(Err(_)) => break GoneCause::ConnectionLost,
-                Err(cause) => break cause,
+                // The child hangs up on a supervisor that reads nothing for long.
+                Err(Failed::Paused(_)) if !matches!(watch.drain, Drain::Done(_)) => {
+                    connected = match self.reconnect(id, running) {
+                        Ok(connected) => connected,
+                        Err(Failed::Child(cause) | Failed::Paused(cause)) => break cause,
+                        Err(Failed::Own(e)) => return Err(e),
+                    };
+                    log(format_args!(
+                        "child {id} is connected again after a standstill of the supervisor"
+                    ));
+                    // An answer to a `Drain` went with the old connection.
+                    self.pool.cancel_idle_end(&self.key, false);
+                    watch = Watch::new(Instant::now(), connected.since);
+                    continue;
+                }
+                Err(Failed::Child(cause) | Failed::Paused(cause)) => break cause,
+                Err(Failed::Own(e)) => return Err(e),
             };
             // Anything but a push is no sign of life.
             if frame.message_type == frame::RustToTsMessageType::StatsPush as u8 {
@@ -1090,7 +1378,7 @@ impl Keeper {
             }
             cause => cause,
         };
-        (cause, ready.elapsed())
+        Ok((cause, ready.elapsed()))
     }
 
     /// Starts the process and notes which one it is; the inner error if that
@@ -1141,19 +1429,24 @@ impl Keeper {
 
     /// Connects once the child listens and authenticates as its supervisor.
     fn handshake(&self, id: ChildId, running: &mut Running) -> Result<Connected, GoneCause> {
-        let deadline = Instant::now() + self.pool.times.handshake;
-        let stream = self.connect(&self.pool.layout.socket(id), running, deadline)?;
-        let agreed = self
-            .authenticate(id, running, &stream, deadline)
-            .and_then(|()| self.agree(running, stream, deadline));
-        match agreed {
-            Ok(connected) => Ok(Connected {
-                prefixes: None,
-                ..connected
-            }),
-            Err(Failed::Child(cause)) => Err(cause),
-            // No run ever reached it.
-            Err(Failed::Own(e)) => Err(GoneCause::Handshake(e.to_string())),
+        let mut restarts = RESTARTS;
+        loop {
+            let wait = self.patience(self.clock.standstills());
+            let agreed = self
+                .connect(&self.pool.layout.socket(id), running, &wait)
+                .and_then(|stream| self.take_over(id, running, stream, wait));
+            match agreed {
+                Ok(connected) => {
+                    return Ok(Connected {
+                        prefixes: None,
+                        ..connected
+                    })
+                }
+                Err(Failed::Paused(_)) if start_over(&mut restarts) => {}
+                Err(Failed::Child(cause) | Failed::Paused(cause)) => return Err(cause),
+                // No run ever reached it.
+                Err(Failed::Own(e)) => return Err(GoneCause::Handshake(e.to_string())),
+            }
         }
     }
 
@@ -1162,9 +1455,9 @@ impl Keeper {
         id: ChildId,
         running: &mut Running,
         stream: &UnixStream,
-        deadline: Instant,
+        wait: &Patience,
     ) -> Result<(), Failed> {
-        self.step(running, deadline, || {
+        self.step(running, wait, || {
             stream
                 .set_read_timeout(Some(READ_POLL))
                 .map_err(|e| match e.kind() {
@@ -1174,7 +1467,7 @@ impl Keeper {
                 })
         })?;
         let mut descriptor_token = vec![0; DESCRIPTOR_TOKEN_LEN];
-        self.step(running, deadline, || {
+        self.step(running, wait, || {
             (&self.pool.random).read_exact(&mut descriptor_token)
         })?;
         let auth = frame::encode_authenticate_payload(&frame::AuthenticatePayload {
@@ -1186,10 +1479,10 @@ impl Keeper {
             descriptor_token,
         });
         let authenticate = frame::TsToRustMessageType::Authenticate;
-        self.step(running, deadline, || {
+        self.step(running, wait, || {
             frame::write_ts_to_rust_frame(&mut &*stream, authenticate, &auth)
         })?;
-        let answer = self.read_frame(running, stream, deadline, frame::AUTH_MAX_FRAME_LENGTH)?;
+        let answer = self.read_frame(running, stream, wait, frame::AUTH_MAX_FRAME_LENGTH)?;
         if answer.message_type != frame::RustToTsMessageType::Hello as u8 {
             return Err(Failed::Child(GoneCause::Handshake(format!(
                 "expected Hello, got message type {:#04x}",
@@ -1204,7 +1497,7 @@ impl Keeper {
                 hello.status, hello.message
             ))));
         }
-        let expected = self.step(running, deadline, || id.to_wire())?;
+        let expected = self.step(running, wait, || id.to_wire())?;
         if hello.child.id != expected {
             return Err(Failed::Child(GoneCause::Handshake(format!(
                 "child {} answered for child {expected}",
@@ -1222,11 +1515,11 @@ impl Keeper {
         &self,
         running: &mut Running,
         stream: &UnixStream,
-        deadline: Instant,
+        wait: &Patience,
         limit: u32,
-    ) -> Result<frame::Frame, GoneCause> {
-        self.next_frame(running, stream, &mut Wait::Handshake(deadline), limit)?
-            .map_err(|e| GoneCause::Handshake(e.to_string()))
+    ) -> Result<frame::Frame, Failed> {
+        let frame = self.next_frame(running, stream, &mut Wait::Handshake(wait), limit)?;
+        Ok(frame.map_err(|e| GoneCause::Handshake(e.to_string()))?)
     }
 
     /// The next frame, or why its bytes are none; `Err` once the child is over.
@@ -1236,17 +1529,17 @@ impl Keeper {
         stream: &UnixStream,
         wait: &mut Wait<'_>,
         limit: u32,
-    ) -> Result<io::Result<frame::Frame>, GoneCause> {
+    ) -> Result<io::Result<frame::Frame>, Failed> {
         let mut reader = FrameReader {
             keeper: self,
             stream,
             running,
             wait,
-            cause: None,
+            failed: None,
         };
         let frame = frame::read_frame_with_limit(&mut reader, limit);
-        match reader.cause {
-            Some(cause) => Err(cause),
+        match reader.failed {
+            Some(failed) => Err(failed),
             None => Ok(frame),
         }
     }
@@ -1255,17 +1548,18 @@ impl Keeper {
         &self,
         socket: &Path,
         running: &mut Running,
-        deadline: Instant,
-    ) -> Result<UnixStream, GoneCause> {
+        wait: &Patience,
+    ) -> Result<UnixStream, Failed> {
         loop {
             if let Some(cause) = self.ended(running) {
-                return Err(cause);
+                return Err(cause.into());
             }
             match peer::connect(socket) {
                 Ok(stream) => return Ok(stream),
                 // Before the child's bind, and between its bind and listen.
-                Err(e) if Instant::now() >= deadline => {
-                    return Err(GoneCause::Handshake(format!("cannot connect: {e}")))
+                Err(e) if self.clock.look() >= wait.end => {
+                    let cause = GoneCause::Handshake(format!("cannot connect: {e}"));
+                    return Err(self.failed(cause, wait.since));
                 }
                 Err(_) => {
                     self.stopped_within(CONNECT_POLL);
@@ -1281,7 +1575,7 @@ impl Keeper {
         running: &mut Running,
         buf: &mut [u8],
         wait: &mut Wait<'_>,
-    ) -> Result<usize, GoneCause> {
+    ) -> Result<usize, Failed> {
         use io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
         loop {
             if let Some(cause) = self.ended(running) {
@@ -1295,20 +1589,26 @@ impl Keeper {
                         return Ok(n);
                     }
                 }
-                return Err(cause);
+                return Err(cause.into());
             }
+            #[cfg(test)]
+            if matches!(wait, Wait::Push(_)) {
+                tests::stand_still(&running.dir.path, "watch");
+            }
+            let looked = self.clock.look();
             let now = Instant::now();
             match wait {
-                Wait::Handshake(deadline) if now >= *deadline => {
-                    return Err(GoneCause::Handshake("no answer in time".to_string()));
+                Wait::Handshake(patience) if looked >= patience.end => {
+                    let cause = GoneCause::Handshake("no answer in time".to_string());
+                    return Err(self.failed(cause, patience.since));
                 }
                 Wait::Handshake(_) => {}
                 Wait::Push(watch) => {
                     if let Some(hang) = watch.detector.check(now) {
-                        return Err(GoneCause::Hung(hang));
+                        return Err(GoneCause::Hung(hang).into());
                     }
                     match watch.drain {
-                        Drain::Done(end) if now >= end => return Err(GoneCause::Idle),
+                        Drain::Done(end) if now >= end => return Err(GoneCause::Idle.into()),
                         Drain::Asked(end) if now >= end => {
                             watch.drain = Drain::Owed;
                             self.pool.cancel_idle_end(&self.key, true);
@@ -1323,37 +1623,47 @@ impl Keeper {
                 }
             }
             match stream.read(buf) {
-                Err(e) if matches!(e.kind(), WouldBlock | TimedOut | Interrupted) => {}
+                Err(e) if matches!(e.kind(), WouldBlock | TimedOut) => {
+                    if let Wait::Push(watch) = wait {
+                        // Open, and all from before the last look is read.
+                        watch.since = self.clock.standstills.get();
+                    }
+                }
+                Err(e) if e.kind() == Interrupted => {}
                 Ok(0) | Err(_) => {
-                    let handshake = match wait {
-                        Wait::Handshake(deadline) => Some(*deadline),
-                        Wait::Push(_) => None,
+                    let (since, handshake) = match wait {
+                        Wait::Handshake(patience) => (patience.since, Some(patience.end)),
+                        Wait::Push(watch) => (watch.since, None),
                     };
-                    return Err(self.closed(running, handshake));
+                    return Err(self.closed(running, since, handshake));
                 }
                 Ok(n) => return Ok(n),
             }
         }
     }
 
-    /// The cause once the connection is closed; `handshake` is the deadline of
-    /// a handshake still running.
-    fn closed(&self, running: &mut Running, handshake: Option<Instant>) -> GoneCause {
-        let grace = Instant::now() + EXIT_GRACE;
+    /// Why the child is over once its connection is closed; `handshake` is the
+    /// deadline of a handshake still running.
+    fn closed(&self, running: &mut Running, since: u32, handshake: Option<Instant>) -> Failed {
+        let cause = match handshake {
+            Some(_) => GoneCause::Handshake("closed during the handshake".to_string()),
+            None => GoneCause::ConnectionLost,
+        };
+        // Before the wait: a standstill from here on did not cause the close.
+        let lost = self.failed(cause, since);
+        #[cfg(test)]
+        tests::stand_still(&running.dir.path, "closed");
+        let grace = self.clock.look() + EXIT_GRACE;
         let deadline = handshake.map_or(grace, |d| d.min(grace));
         loop {
             // Before the deadline check, so the last wait is looked at too.
             if let Some(cause) = self.ended(running) {
-                return cause;
+                return cause.into();
             }
-            if Instant::now() >= deadline {
-                break;
+            if self.clock.look() >= deadline {
+                return lost;
             }
             self.stopped_within(CONNECT_POLL);
-        }
-        match handshake {
-            Some(_) => GoneCause::Handshake("closed during the handshake".to_string()),
-            None => GoneCause::ConnectionLost,
         }
     }
 
@@ -1376,29 +1686,28 @@ impl Keeper {
 
 /// What ends a read from a child that is not over.
 enum Wait<'a> {
-    /// This deadline.
-    Handshake(Instant),
+    /// Its time running out.
+    Handshake(&'a Patience),
     /// The child being stuck, or drained and not gone in time. Grants go out.
     Push(&'a mut Watch),
 }
 
-/// [`Keeper::read`] as a `Read` for the frame codec; keeps the cause.
+/// [`Keeper::read`] as a `Read` for the frame codec; keeps why it failed.
 struct FrameReader<'a, 'w> {
     keeper: &'a Keeper,
     stream: &'a UnixStream,
     running: &'a mut Running,
     wait: &'a mut Wait<'w>,
-    cause: Option<GoneCause>,
+    failed: Option<Failed>,
 }
 
 impl Read for FrameReader<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.keeper
             .read(self.stream, self.running, buf, self.wait)
-            .map_err(|cause| {
-                let e = io::Error::other(cause.to_string());
-                self.cause = Some(cause);
-                e
+            .map_err(|failed| {
+                self.failed = Some(failed);
+                io::ErrorKind::Other.into()
             })
     }
 }
@@ -1499,6 +1808,26 @@ mod tests {
         }
     }
 
+    /// Fails if no connection comes.
+    fn accept(listener: &UnixListener) -> UnixStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) => assert!(Instant::now() < deadline, "accept: {e}"),
+            }
+            std::thread::sleep(CONNECT_POLL);
+        };
+        stream.set_nonblocking(false).unwrap();
+        match stream.set_read_timeout(Some(TIMEOUT)) {
+            // On macOS: the other end has closed already, so a read ends at once.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+            set => set.unwrap(),
+        }
+        stream
+    }
+
     impl Pool {
         fn wake(&self) {
             self.real.wake(KEY).unwrap();
@@ -1522,20 +1851,7 @@ mod tests {
                 }
                 std::thread::sleep(CONNECT_POLL);
             };
-            listener.set_nonblocking(true).unwrap();
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(e) => assert!(Instant::now() < deadline, "accept: {e}"),
-                }
-                std::thread::sleep(CONNECT_POLL);
-            };
-            stream.set_nonblocking(false).unwrap();
-            match stream.set_read_timeout(Some(TIMEOUT)) {
-                // On macOS: the other end has closed already, so a read ends at once.
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
-                set => set.unwrap(),
-            }
+            let mut stream = accept(&listener);
             let auth = frame::read_ts_to_rust_frame(&mut stream).unwrap();
             assert_eq!(auth.message_type, frame::TsToRustMessageType::Authenticate);
             let auth = frame::parse_authenticate_payload(&auth.payload).unwrap();
@@ -1565,8 +1881,13 @@ mod tests {
         n: 2,
     };
 
-    fn say_hello(stream: &mut UnixStream, status: frame::HelloStatus, id: u64, message: &str) {
-        say_hello_with_key(stream, status, id, message, Some(KEY));
+    fn say_hello(
+        stream: &mut UnixStream,
+        status: frame::HelloStatus,
+        id: u64,
+        message: &str,
+    ) -> io::Result<()> {
+        say_hello_with_key(stream, status, id, message, Some(KEY))
     }
 
     fn say_hello_with_key(
@@ -1575,41 +1896,41 @@ mod tests {
         id: u64,
         message: &str,
         key: Option<&str>,
-    ) {
+    ) -> io::Result<()> {
         let facts = frame::ChildFacts {
             id,
             kind: frame::ChildKind::None,
             key: key.map(str::to_string),
         };
         let hello = frame::encode_hello_payload(status, &facts, &[], message);
-        frame::write_rust_to_ts_frame(stream, frame::RustToTsMessageType::Hello, &hello).unwrap();
+        frame::write_rust_to_ts_frame(stream, frame::RustToTsMessageType::Hello, &hello)
     }
 
-    fn read_grant(stream: &mut UnixStream) -> frame::Grant {
-        let grant = frame::read_ts_to_rust_frame(stream).unwrap();
+    fn read_grant(stream: &mut UnixStream) -> io::Result<frame::Grant> {
+        let grant = frame::read_ts_to_rust_frame(stream)?;
         assert_eq!(grant.message_type, frame::TsToRustMessageType::Grant);
-        frame::parse_grant_payload(&grant.payload).unwrap()
+        Ok(frame::parse_grant_payload(&grant.payload).unwrap())
     }
 
     /// Reads the first grant and the request after it; returns the request's payload.
-    fn read_grant_then_list(stream: &mut UnixStream) -> Vec<u8> {
+    fn read_grant_then_list(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
         let grant = frame::Grant {
             max_bytes: CEILING,
             lease_ms: 10_000,
         };
-        assert_eq!(read_grant(stream), grant);
-        let list = frame::read_ts_to_rust_frame(stream).unwrap();
+        assert_eq!(read_grant(stream)?, grant);
+        let list = frame::read_ts_to_rust_frame(stream)?;
         assert_eq!(list.message_type, frame::TsToRustMessageType::ListPrefixes);
-        list.payload
+        Ok(list.payload)
     }
 
     /// Answers a `ListPrefixes` with one held prefix.
-    fn answer_list(stream: &mut UnixStream, mut answer: Vec<u8>) {
+    fn answer_list(stream: &mut UnixStream, mut answer: Vec<u8>) -> io::Result<()> {
         answer.extend([1, 0, 0, 0, 0, 1, 0, 0, 0, 1, b'p']);
         answer.extend([7; 16]);
         answer.extend([0, 0, 0, 0, 64, 0, 0, 0, 87]);
         let result = frame::RustToTsMessageType::ListPrefixesResult;
-        frame::write_rust_to_ts_frame(stream, result, &answer).unwrap();
+        frame::write_rust_to_ts_frame(stream, result, &answer)
     }
 
     #[test]
@@ -1650,8 +1971,9 @@ mod tests {
             frame::HelloStatus::Ok,
             FIRST.to_wire().unwrap(),
             "",
-        );
-        read_grant_then_list(&mut stream);
+        )
+        .unwrap();
+        read_grant_then_list(&mut stream).unwrap();
         let since = Instant::now();
         let cause = GoneCause::Handshake("no answer in time".to_string());
         assert_eq!(pool.gone().cause, cause);
@@ -1663,7 +1985,7 @@ mod tests {
         let (pool, mut stream) = ready_pool();
         let since = Instant::now();
         for _ in 0..8 {
-            assert_eq!(read_grant(&mut stream).max_bytes, CEILING);
+            assert_eq!(read_grant(&mut stream).unwrap().max_bytes, CEILING);
         }
         assert!(since.elapsed() >= TICK * 6 && since.elapsed() < TICK * 8 + LEASE / 2);
         pool.stop();
@@ -1789,7 +2111,7 @@ mod tests {
         ] {
             let pool = pool("sleeps.sh", HOUR, HOUR);
             let (mut stream, _) = pool.accept();
-            say_hello(&mut stream, status, id, "refused");
+            say_hello(&mut stream, status, id, "refused").unwrap();
             let gone = pool.gone();
             assert!(matches!(gone.cause, GoneCause::Handshake(_)), "{gone:?}");
             pool.stop();
@@ -1808,12 +2130,12 @@ mod tests {
     fn ready_of(pool: Pool) -> (Pool, UnixStream) {
         let (mut stream, _) = pool.accept();
         let id = FIRST.to_wire().unwrap();
-        say_hello(&mut stream, frame::HelloStatus::Ok, id, "");
-        let list = read_grant_then_list(&mut stream);
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        let list = read_grant_then_list(&mut stream).unwrap();
         // Read, but not yet answered: the grant may not be in force.
         let early = pool.events.recv_timeout(Duration::from_millis(100));
         assert_eq!(early, Err(RecvTimeoutError::Timeout));
-        answer_list(&mut stream, list);
+        answer_list(&mut stream, list).unwrap();
         let ready = pool.events.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(ready, ChildEvent::Ready { id: FIRST, .. }));
         (pool, stream)
@@ -2074,7 +2396,7 @@ mod tests {
             let pool = pool("sleeps.sh", HOUR, HOUR);
             let (mut stream, _) = pool.accept();
             let id = FIRST.to_wire().unwrap();
-            say_hello_with_key(&mut stream, frame::HelloStatus::Ok, id, "", key);
+            say_hello_with_key(&mut stream, frame::HelloStatus::Ok, id, "", key).unwrap();
             assert_eq!(pool.gone().cause, cause);
             pool.stop();
         }
@@ -2117,61 +2439,113 @@ mod tests {
             std::thread::sleep(TIMEOUT * 2);
             std::process::exit(1);
         });
-        // A test that aborts it needs no core dump.
+        // A test that aborts it needs no core dump. With 0 one is still piped to
+        // a program such as systemd-coredump, which holds up the end.
         let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
+            rlim_cur: 1,
+            rlim_max: 1,
         };
         // SAFETY: `none` is valid for the call.
         let set = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const none) };
         assert_eq!(set, 0);
         let listener = UnixListener::bind(&socket).unwrap();
-        // A closed connection must not end the process: a real child stays too,
-        // and takes the next one.
-        let handshake = |stream: &mut UnixStream| {
-            frame::read_ts_to_rust_frame(stream).unwrap();
+        let hang_up = socket.with_file_name("hang-up");
+        let (mut connections, mut hung_up) = (0, false);
+        let mut handshake = |stream: &mut UnixStream| -> io::Result<()> {
+            frame::read_ts_to_rust_frame(stream)?;
+            connections += 1;
             match mode.as_str() {
                 "silent" => {}
-                "hangs up" => {
+                "mutes" if hung_up => {}
+                "closes once" if connections == 1 => {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                "drips" => {
+                    // A frame that never gets whole.
+                    stream.write_all(&1000u32.to_be_bytes())?;
+                    loop {
+                        stream.write_all(&[frame::RustToTsMessageType::Hello as u8])?;
+                        std::thread::sleep(READ_POLL);
+                    }
+                }
+                "hangs up" | "hangs up once" if mode == "hangs up" || connections == 1 => {
                     // First so that nothing can be written once `Hello` is there.
-                    stream.shutdown(Shutdown::Read).unwrap();
-                    say_hello(stream, frame::HelloStatus::Ok, id, "");
+                    stream.shutdown(Shutdown::Read)?;
+                    say_hello(stream, frame::HelloStatus::Ok, id, "")?;
                     // macOS refuses it if the other end has closed already.
                     let _ = stream.shutdown(Shutdown::Both);
+                    return Err(io::ErrorKind::ConnectionReset.into());
                 }
                 "other version" => {
                     let status = frame::HelloStatus::VersionMismatch;
-                    say_hello(stream, status, id, "another version");
+                    say_hello(stream, status, id, "another version")?;
                 }
                 "other key" | "no key" => {
                     let key = (mode == "other key").then_some("another key");
                     let status = frame::HelloStatus::Ok;
-                    say_hello_with_key(stream, status, id, "", key);
+                    say_hello_with_key(stream, status, id, "", key)?;
                 }
                 _ => {
                     let status = frame::HelloStatus::Ok;
-                    say_hello_with_key(stream, status, id, "", Some(&own_key));
-                    let mut answer = read_grant_then_list(stream);
+                    say_hello_with_key(stream, status, id, "", Some(&own_key))?;
+                    let mut answer = read_grant_then_list(stream)?;
                     // A push may come before the answer.
                     let push = frame::RustToTsMessageType::StatsPush;
-                    frame::write_rust_to_ts_frame(stream, push, &[0; 9]).unwrap();
+                    frame::write_rust_to_ts_frame(stream, push, &[0; 9])?;
                     if mode == "other request" {
                         answer[3] += 1;
                     }
-                    answer_list(stream, answer);
+                    answer_list(stream, answer)?;
                     // Asked again once the other children were looked at.
-                    if !started && !matches!(mode.as_str(), "exits" | "answers once") {
-                        let list = read_grant_then_list(stream);
-                        answer_list(stream, list);
+                    let once = matches!(mode.as_str(), "exits" | "answers once");
+                    if !started && !once && !hung_up {
+                        let list = read_grant_then_list(stream)?;
+                        answer_list(stream, list)?;
                     }
                 }
             }
+            if mode == "idles" {
+                // Then it reads no more, so nothing holds up its hanging up.
+                loop {
+                    push_idle(stream, HOUR);
+                    if drain_comes(stream, TICK) {
+                        break;
+                    }
+                }
+                File::create(socket.with_file_name("asked")).unwrap();
+            }
+            if matches!(mode.as_str(), "answers" | "idles")
+                || mode.ends_with(" once") && mode != "answers once"
+                || mode == "mutes" && !hung_up
+            {
+                loop {
+                    push(stream, &[])?;
+                    if std::fs::exists(&hang_up)? {
+                        hung_up = true;
+                        stream.shutdown(Shutdown::Both)?;
+                        std::fs::remove_file(&hang_up)?;
+                        return Err(io::ErrorKind::ConnectionReset.into());
+                    }
+                    std::thread::sleep(TICK);
+                }
+            }
+            Ok(())
         };
+        // Like a real child it outlives a closed connection and takes the next.
+        // Any other error ends it, which its test then sees.
         let mut stream = loop {
             let (mut stream, _) = listener.accept().unwrap();
-            let shaken = std::panic::AssertUnwindSafe(|| handshake(&mut stream));
-            if std::panic::catch_unwind(shaken).is_ok() || mode != "answers" {
-                break stream;
+            match handshake(&mut stream) {
+                Ok(()) => break stream,
+                Err(e) => assert!(
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                    ),
+                    "{e}"
+                ),
             }
         };
         match mode.as_str() {
@@ -2190,15 +2564,15 @@ mod tests {
                 }
                 File::create(socket.with_file_name("aborted")).unwrap();
             }
-            "answers" | "freezes" => {
+            "freezes" => {
                 let start = Instant::now();
                 loop {
                     let turn = TurnAge {
                         age_ms: start.elapsed().as_millis() as u32,
                         wall_cap_ms: 100,
                     };
-                    let turns = if mode == "freezes" { &[turn][..] } else { &[] };
-                    let _ = push(&mut stream, turns);
+                    // Fails once the slot is through with it.
+                    let _ = push(&mut stream, &[turn]);
                     std::thread::sleep(TICK);
                 }
             }
@@ -2216,7 +2590,58 @@ mod tests {
         std::fs::write(dir.join("refuse"), skip.to_string()).unwrap();
     }
 
+    thread_local! {
+        /// How far the clock of this thread's waits is ahead.
+        static AHEAD: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// The clock of [`Clock`].
+    pub(super) fn now() -> Instant {
+        Instant::now() + AHEAD.get()
+    }
+
+    /// Lets the supervisor's thread stand still for longer than any wait at each
+    /// `x` of `when`, which has one character per step of the handshake with the
+    /// child of this directory, per try to `reach` it, or per read while it is
+    /// ready (`watch`), or once its connection is `closed`. At an `h` the child
+    /// hangs up meanwhile.
+    fn stand_still_later(dir: &Path, at: &str, when: &str) {
+        let new = dir.join("stands.tmp");
+        std::fs::write(&new, when).unwrap();
+        std::fs::rename(new, dir.join(format!("stands-{at}"))).unwrap();
+    }
+
+    pub(super) fn stand_still(dir: &Path, at: &str) {
+        let path = dir.join(format!("stands-{at}"));
+        let Ok(when) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if when.starts_with('h') {
+            hang_up(dir);
+        }
+        if when.starts_with(['x', 'h']) {
+            AHEAD.set(AHEAD.get() + HOUR * 2);
+        }
+        match &when[1..] {
+            "" => std::fs::remove_file(&path).unwrap(),
+            rest => stand_still_later(dir, at, rest),
+        }
+    }
+
+    /// Lets the [`Fake`] of this directory, in the mode `answers`, `idles` or
+    /// `mutes`, hang up, and waits until it has.
+    fn hang_up(dir: &Path) {
+        let path = dir.join("hang-up");
+        File::create(&path).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while path.exists() {
+            assert!(Instant::now() < deadline, "it never hung up");
+            std::thread::sleep(CONNECT_POLL);
+        }
+    }
+
     pub(super) fn refuse_step(dir: &Path) -> io::Result<()> {
+        stand_still(dir, "step");
         let path = dir.join("refuse");
         let Ok(skip) = std::fs::read_to_string(&path) else {
             return Ok(());
@@ -2310,7 +2735,10 @@ mod tests {
     impl Drop for Fake {
         fn drop(&mut self) {
             let _ = self.process.kill();
-            let _ = self.process.wait();
+            let status = self.process.wait();
+            // How the test harness ends after a panic.
+            let failed = status.is_ok_and(|status| status.code() == Some(101));
+            assert!(!failed || std::thread::panicking(), "the stand-in failed");
         }
     }
 
@@ -2422,34 +2850,367 @@ mod tests {
         pool.stop();
     }
 
+    /// No wait runs out, and a wake looks at a blocked key at once.
+    const AT_ONCE: PoolTimes = PoolTimes {
+        idle: HOUR,
+        handshake: HOUR,
+        first_wait: HOUR,
+        look_again: Duration::ZERO,
+    };
+
+    /// A directory whose socket this process listens on itself: its own pid comes
+    /// back, so it is neither adopted nor ended.
+    fn unclear(layout: &Layout, incarnation: &mut Incarnation) -> Lone {
+        let id = incarnation.next_child().unwrap();
+        child_dir(layout, id);
+        (id, UnixListener::bind(layout.socket(id)).unwrap())
+    }
+
+    /// Nothing is served or started beside a process that may still run.
     #[test]
-    fn a_child_whose_process_cannot_be_confirmed_is_left_alone() {
-        // Found before the adopted child, or next to it as surplus.
-        for unconfirmed_first in [false, true] {
+    fn a_child_that_could_be_adopted_waits_until_the_other_old_one_is_gone() {
+        for unclear_first in [false, true] {
             let dir = TempDir::new("unconfirmed");
             let layout = Layout::new(&dir.0);
             let mut first = layout.next_incarnation().unwrap();
-            // This process listens itself, so its own pid comes back.
-            let listen = |first: &mut Incarnation| {
-                let id = first.next_child().unwrap();
-                child_dir(&layout, id);
-                (id, UnixListener::bind(layout.socket(id)).unwrap())
-            };
-            let mut unconfirmed = unconfirmed_first.then(|| listen(&mut first));
+            let mut other = unclear_first.then(|| unclear(&layout, &mut first));
             let mut fake = Fake::start(&layout, &mut first, "answers");
-            let (id, _listener) = unconfirmed.take().unwrap_or_else(|| listen(&mut first));
+            let other = other.take().unwrap_or_else(|| unclear(&layout, &mut first));
             let second = layout.next_incarnation().unwrap();
-            let pool = pool_in(dir, second, "sleeps.sh", times(HOUR, HOUR));
-            assert_eq!(pool.adopted().0, fake.id);
+            let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+            let oldest = other.0.min(fake.id);
+            assert_eq!(pool.blocked(), oldest);
+            // A wake changes nothing.
+            pool.wake();
+            assert_eq!(pool.blocked(), oldest);
             assert!(fake.alive());
-            drop(pool.real);
-            assert!(layout.socket(id).exists());
-            let sent: Vec<ChildEvent> = pool.events.iter().collect();
-            assert!(
-                matches!(&sent[..], [ChildEvent::Gone(gone)] if gone.id == fake.id),
-                "{sent:?}"
-            );
+            assert_eq!(layout.children().unwrap().len(), 2);
+
+            drop(other.1);
+            pool.wake();
+            assert_eq!(pool.gone().id, other.0);
+            let (id, pid, _) = pool.adopted();
+            assert_eq!((id, pid), (fake.id, fake.process.id()));
+            quiet(&pool, TICK);
+            assert_eq!(layout.children().unwrap(), [fake.id]);
+            pool.stop();
         }
+    }
+
+    #[test]
+    fn a_key_runs_again_once_the_child_it_could_have_adopted_is_gone_too() {
+        let dir = TempDir::new("bothgone");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let other = unclear(&layout, &mut first);
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        let second = layout.next_incarnation().unwrap();
+        let times = PoolTimes {
+            look_again: Duration::from_secs(2),
+            ..AT_ONCE
+        };
+        let pool = pool_in(dir, second, "exits.sh", times);
+        assert_eq!(pool.blocked(), other.0);
+        assert_eq!(pool.real.wake(KEY), Err(WakeError::Blocked));
+        fake.process.kill().unwrap();
+        fake.process.wait().unwrap();
+        std::thread::sleep(times.look_again);
+        pool.wake();
+        assert_eq!(pool.gone().id, fake.id);
+        assert_eq!(pool.blocked(), other.0);
+        assert_eq!(pool.real.wake(KEY), Err(WakeError::Blocked));
+        drop(other.1);
+        std::thread::sleep(times.look_again);
+        pool.wake();
+        assert_eq!(pool.gone().id, other.0);
+        assert_eq!(pool.gone().id.to_string(), "2.1");
+        pool.stop();
+    }
+
+    #[test]
+    fn a_stop_ends_a_child_that_waits_for_another_old_one() {
+        let dir = TempDir::new("waits");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let other = unclear(&layout, &mut first);
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+        assert_eq!(pool.blocked(), other.0);
+        drop(pool.real);
+        assert!(fake.killed());
+        assert!(layout.socket(other.0).exists());
+        let sent: Vec<ChildEvent> = pool.events.iter().collect();
+        let stopped = left_over(fake.id, GoneCause::Stopped, Culprit::False);
+        assert_eq!(sent, [ChildEvent::Gone(stopped)]);
+    }
+
+    #[test]
+    fn a_stop_during_a_look_also_ends_a_child_left_earlier_in_it() {
+        let dir = TempDir::new("stoplook");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        // Looks like a child still starting: the look lasts until the stop.
+        let starting = first.next_child().unwrap();
+        child_dir(&layout, starting);
+        let _lock = layout.take_lock(starting).unwrap();
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        let path = layout.child_dir(fake.id);
+        refuse_later(&path, AUTHENTICATE);
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+        wait_until("it was never refused", || !path.join("refuse").exists());
+        quiet(&pool, TICK);
+        assert!(fake.alive());
+        drop(pool.real);
+        assert!(fake.killed());
+        assert_eq!(layout.children().unwrap(), [starting]);
+        let sent: Vec<ChildEvent> = pool.events.iter().collect();
+        let stopped = left_over(fake.id, GoneCause::Stopped, Culprit::False);
+        assert_eq!(sent, [ChildEvent::Gone(stopped)]);
+    }
+
+    /// As a supervisor that stands still while it takes the next incarnation.
+    fn starting_supervisor(dir: &Path) -> File {
+        let lock = File::open(dir.join("incarnation.lock")).unwrap();
+        lock.lock().unwrap();
+        lock
+    }
+
+    #[test]
+    fn a_supervisor_that_stands_still_while_it_starts_holds_up_no_stop() {
+        // With a child in service, and with one to be started.
+        for serves in [true, false] {
+            let dir = TempDir::new("held");
+            let layout = Layout::new(&dir.0);
+            let mut first = layout.next_incarnation().unwrap();
+            let mut fake = serves.then(|| Fake::start(&layout, &mut first, "answers"));
+            let second = layout.next_incarnation().unwrap();
+            let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+            if let Some(fake) = &fake {
+                assert_eq!(pool.adopted().0, fake.id);
+            }
+            let lock = starting_supervisor(&pool.dir.0);
+            if !serves {
+                pool.wake();
+                quiet(&pool, TICK);
+            }
+            let (tx, stopped) = channel();
+            let real = pool.real;
+            std::thread::spawn(move || {
+                drop(real);
+                let _ = tx.send(());
+            });
+            assert_eq!(stopped.recv_timeout(TIMEOUT), Ok(()));
+            // It may be the other one's by now.
+            assert!(fake.as_mut().is_none_or(Fake::alive));
+            assert_eq!(pool.events.iter().count(), 0);
+            assert_eq!(layout.children().unwrap().len(), usize::from(serves));
+            drop(lock);
+        }
+    }
+
+    #[test]
+    fn a_child_starts_once_the_directory_is_free_and_fails_if_it_stays_held() {
+        for stays in [false, true] {
+            let dir = TempDir::new("free");
+            let incarnation = Layout::new(&dir.0).next_incarnation().unwrap();
+            let pool = pool_in(dir, incarnation, "exits.sh", AT_ONCE);
+            let lock = starting_supervisor(&pool.dir.0);
+            pool.wake();
+            quiet(&pool, TICK);
+            if !stays {
+                drop(lock.unlock());
+            }
+            let gone = pool.gone();
+            assert_eq!(gone.id, FIRST);
+            let spawn = matches!(gone.cause, GoneCause::Spawn(_));
+            assert_eq!(spawn, stays, "{gone:?}");
+            drop(lock);
+            pool.stop();
+        }
+    }
+
+    /// A process that ends while another one is waited for does not count.
+    #[test]
+    fn what_ends_during_the_last_waits_of_a_look_is_not_left() {
+        let dir = TempDir::new("lastwaits");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        // Killed at an earlier look, but their locks are held: each is waited for.
+        let (mut old, mut locks) = (Vec::new(), Vec::new());
+        for _ in 0..8 {
+            let id = first.next_child().unwrap();
+            let path = child_dir(&layout, id);
+            locks.push(layout.take_lock(id).unwrap());
+            let peer = Peer::from_parts(std::process::id(), 1).unwrap();
+            let stuck = Stuck {
+                running: Running {
+                    process: Process::Adopted(peer),
+                    crash: None,
+                    dir: ChildDir { path, keep: true },
+                },
+                cause: GoneCause::ConnectionLost,
+                culprit: Culprit::Unknown,
+            };
+            old.push(Old {
+                stuck: Some(stuck),
+                ..Old::new(id)
+            });
+        }
+        let stuck: Vec<ChildId> = old.iter().map(Old::id).collect();
+        // Newer, so looked at first.
+        let (other, listener) = unclear(&layout, &mut first);
+        old.push(Old::new(other));
+        let second = layout.next_incarnation().unwrap();
+        let (binary, times) = (PathBuf::new(), AT_ONCE);
+        let shared = Shared::new(second, layout, binary, LIMITS, channel().0, times).unwrap();
+        let (_stop, stopped) = channel();
+        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped);
+        let look = std::thread::spawn(move || {
+            let (adopted, left) = keeper.adopt(old, &mut 0).unwrap();
+            assert!(adopted.is_none());
+            left.iter().map(Old::id).collect::<Vec<_>>()
+        });
+        accept(&listener);
+        // The waits take 2 s.
+        std::thread::sleep(TICK);
+        drop(listener);
+        let mut left = look.join().unwrap();
+        left.sort_unstable();
+        assert_eq!(left, stuck);
+    }
+
+    /// It holds its lock and has no socket and no `process` file, so it cannot be
+    /// ended, or it has survived SIGKILL as far as the lock shows.
+    #[test]
+    fn a_child_that_cannot_be_ended_keeps_the_other_from_being_adopted() {
+        // Named by its file it is killed, but the lock stays held.
+        for survives in [false, true] {
+            let (dir, layout, mut process, id) = deaf("both", false, |layout, id, peer, here| {
+                if survives {
+                    layout.write_process(id, &peer, &here).unwrap();
+                }
+            });
+            let lock = File::open(layout.lock(id)).unwrap();
+            lock.lock().unwrap();
+            // Of a later supervisor, so newer.
+            let mut first = layout.next_incarnation().unwrap();
+            let mut fake = Fake::start(&layout, &mut first, "answers");
+            let next = layout.next_incarnation().unwrap();
+            let times = PoolTimes {
+                handshake: Duration::from_secs(3),
+                ..AT_ONCE
+            };
+            let pool = pool_in(dir, next, "sleeps.sh", times);
+            for look in 0..2 {
+                assert_eq!(pool.blocked(), id, "look {look}");
+                assert!(fake.alive());
+                assert_eq!(layout.children().unwrap(), [id, fake.id]);
+                let signalled = process.0.try_wait().unwrap().is_some();
+                assert_eq!(signalled, survives);
+                if look == 1 {
+                    // Gone now, both ways.
+                    drop(lock.unlock());
+                    let _ = process.0.kill();
+                    process.0.wait().unwrap();
+                }
+                pool.wake();
+            }
+            assert_eq!(pool.gone().id, id);
+            let (adopted, pid, _) = pool.adopted();
+            assert_eq!((adopted, pid), (fake.id, fake.process.id()));
+            pool.stop();
+        }
+    }
+
+    #[test]
+    fn a_left_child_is_no_surplus_once_the_chosen_one_is_gone() {
+        // Named by its file it is killed, but it is waited for: its lock is held.
+        let (dir, layout, mut slow, id) = deaf("chosen", false, |layout, id, peer, here| {
+            layout.write_process(id, &peer, &here).unwrap();
+        });
+        let lock = File::open(layout.lock(id)).unwrap();
+        lock.lock().unwrap();
+        let mut first = layout.next_incarnation().unwrap();
+        let mut chosen = Fake::start(&layout, &mut first, "answers");
+        let mut refused = Fake::start(&layout, &mut first, "answers");
+        refuse_later(&layout.child_dir(refused.id), AUTHENTICATE);
+        let next = layout.next_incarnation().unwrap();
+        let times = PoolTimes {
+            handshake: Duration::from_secs(3),
+            ..AT_ONCE
+        };
+        let pool = pool_in(dir, next, "sleeps.sh", times);
+        // Looked at last and ended first, so the other one is chosen by now.
+        assert_eq!(slow.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+        chosen.process.kill().unwrap();
+        chosen.process.wait().unwrap();
+        drop(lock.unlock());
+        assert_eq!(pool.gone().id, id);
+        let cause = GoneCause::ReapedElsewhere;
+        assert_eq!(pool.gone(), left_over(chosen.id, cause, Culprit::Unknown));
+        assert_eq!(pool.blocked(), refused.id);
+        assert!(refused.alive());
+        pool.wake();
+        assert_eq!(pool.adopted().0, refused.id);
+        pool.stop();
+    }
+
+    #[test]
+    fn the_last_look_at_a_process_that_could_not_be_ended_sends_no_signal() {
+        let (_dir, layout, mut process, id) = deaf("lastlook", false, |_, _, _, _| {});
+        let second = layout.next_incarnation().unwrap();
+        let (binary, times) = (PathBuf::new(), AT_ONCE);
+        let of_pool = layout.clone();
+        let shared = Shared::new(second, of_pool, binary, LIMITS, channel().0, times).unwrap();
+        let (_stop, stopped) = channel();
+        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped);
+        let peer = Peer::of_child(process.0.id()).unwrap().unwrap();
+        let mut old = Old {
+            stuck: Some(Stuck {
+                running: Running {
+                    process: Process::Adopted(peer),
+                    crash: None,
+                    dir: ChildDir {
+                        path: layout.child_dir(id),
+                        keep: true,
+                    },
+                },
+                cause: GoneCause::ConnectionLost,
+                culprit: Culprit::Unknown,
+            }),
+            ..Old::new(id)
+        };
+        assert_eq!(keeper.is_gone(&mut old, None), Some(false));
+        std::thread::sleep(TICK);
+        assert!(process.0.try_wait().unwrap().is_none(), "it got a signal");
+        // Another supervisor's from here on.
+        layout.next_incarnation().unwrap();
+        assert_eq!(keeper.is_gone(&mut old, None), None);
+        assert!(layout.child_dir(id).exists());
+    }
+
+    #[test]
+    fn a_process_that_is_gone_by_the_end_of_the_look_blocks_nothing() {
+        let dir = TempDir::new("byend");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        // The look at this one lasts until its socket is back.
+        let (socket, away) = (layout.socket(fake.id), dir.0.join("away"));
+        std::fs::rename(&socket, &away).unwrap();
+        let (other, listener) = unclear(&layout, &mut first);
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+        // Newer, so looked at first; it cannot be judged from here on.
+        accept(&listener);
+        drop(listener);
+        std::fs::rename(&away, &socket).unwrap();
+        assert_eq!(pool.gone().id, other);
+        assert_eq!(pool.adopted().0, fake.id);
+        assert!(fake.alive());
+        pool.stop();
     }
 
     #[test]
@@ -2468,7 +3229,10 @@ mod tests {
         let incarnation = layout.next_incarnation().unwrap();
         let path = child_dir(&layout, FIRST);
         let soon = Duration::from_millis(50);
-        let times = AT_ONCE;
+        let times = PoolTimes {
+            handshake: soon,
+            ..AT_ONCE
+        };
         let shared = Shared::new(
             incarnation,
             layout,
@@ -2487,8 +3251,8 @@ mod tests {
         };
         let (stream, child) = UnixStream::pair().unwrap();
         drop(child);
-        let wait = Instant::now() + soon;
-        let failed = keeper.authenticate(FIRST, &mut running, &stream, wait);
+        let wait = keeper.patience(0);
+        let failed = keeper.authenticate(FIRST, &mut running, &stream, &wait);
         let closed = GoneCause::Handshake("closed during the handshake".to_string());
         assert!(
             matches!(&failed, Err(Failed::Child(cause)) if *cause == closed),
@@ -2516,32 +3280,18 @@ mod tests {
     const GRANT: usize = 4;
     const STEPS: usize = 8;
 
-    /// A pool with children of an earlier supervisor that answer. A step of the
-    /// handshake with the newest fails. The other process, if wanted, is newer
-    /// and cannot be judged.
-    fn restart_refused(
-        older: usize,
-        skip: usize,
-        unclear: bool,
-    ) -> (Pool, Vec<Fake>, Option<Lone>) {
+    /// A pool with children of an earlier supervisor that answer. `trouble` gets
+    /// the directory of the newest.
+    fn restart_with(older: usize, trouble: impl FnOnce(&Path)) -> (Pool, Vec<Fake>) {
         let dir = TempDir::new("refused");
         let layout = Layout::new(&dir.0);
         let mut first = layout.next_incarnation().unwrap();
         let fakes: Vec<Fake> = (0..=older)
             .map(|_| Fake::start(&layout, &mut first, "answers"))
             .collect();
-        refuse_later(&layout.child_dir(fakes[older].id), skip);
-        let unclear = unclear.then(|| {
-            let id = first.next_child().unwrap();
-            child_dir(&layout, id);
-            (id, UnixListener::bind(layout.socket(id)).unwrap())
-        });
+        trouble(&layout.child_dir(fakes[older].id));
         let second = layout.next_incarnation().unwrap();
-        let times = PoolTimes {
-            look_again: Duration::ZERO,
-            ..times(HOUR, HOUR)
-        };
-        (pool_in(dir, second, "sleeps.sh", times), fakes, unclear)
+        (pool_in(dir, second, "sleeps.sh", AT_ONCE), fakes)
     }
 
     /// A child directory whose socket this process listens on.
@@ -2550,7 +3300,7 @@ mod tests {
     #[test]
     fn an_error_of_the_supervisor_during_the_handshake_leaves_the_child() {
         for skip in 0..STEPS {
-            let (pool, mut fakes, _) = restart_refused(0, skip, false);
+            let (pool, mut fakes) = restart_with(0, |dir| refuse_later(dir, skip));
             let fake = &mut fakes[0];
             // No `Gone` before it, nor before the adoption.
             assert_eq!(pool.blocked(), fake.id, "step {skip}");
@@ -2568,28 +3318,492 @@ mod tests {
 
     #[test]
     fn a_child_left_after_an_error_of_the_supervisor_joins_the_others_that_are_left() {
-        let (pool, mut fakes, unclear) = restart_refused(0, STEPS - 2, true);
-        let (unclear, _listener) = unclear.unwrap();
+        let dir = TempDir::new("joins");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        refuse_later(&layout.child_dir(fake.id), AUTHENTICATE);
+        let (other, listener) = unclear(&layout, &mut first);
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
         // The oldest comes first.
-        assert_eq!(pool.blocked(), fakes[0].id);
+        assert_eq!(pool.blocked(), fake.id);
+        assert!(!layout.child_dir(fake.id).join("refuse").exists());
+        assert!(fake.alive());
+        drop(listener);
         pool.wake();
-        assert_eq!(pool.adopted().0, fakes[0].id);
-        fakes[0].process.kill().unwrap();
-        assert_eq!(pool.gone().id, fakes[0].id);
-        assert_eq!(pool.blocked(), unclear);
+        assert_eq!(pool.gone().id, other);
+        assert_eq!(pool.adopted().0, fake.id);
+        pool.stop();
     }
 
     #[test]
-    fn an_older_child_is_adopted_while_the_newest_is_left() {
-        let (pool, mut fakes, _) = restart_refused(1, AUTHENTICATE, false);
-        assert_eq!(pool.adopted().0, fakes[0].id);
-        assert!(fakes[1].alive());
-        fakes[0].process.kill().unwrap();
-        assert_eq!(pool.gone().id, fakes[0].id);
-        assert_eq!(pool.blocked(), fakes[1].id);
+    fn the_newest_is_surplus_if_an_error_of_the_supervisor_made_an_older_one_the_chosen() {
+        let stands = UP_TO_HELLO.repeat(RESTARTS as usize + 1);
+        let troubles: [&dyn Fn(&Path); 2] = [&|dir| refuse_later(dir, AUTHENTICATE), &|dir| {
+            stand_still_later(dir, "step", &stands);
+        }];
+        for trouble in troubles {
+            let (pool, mut fakes) = restart_with(1, trouble);
+            let surplus = left_over(fakes[1].id, GoneCause::Surplus, Culprit::False);
+            assert_eq!(pool.gone(), surplus);
+            assert!(fakes[1].killed());
+            assert_eq!(pool.adopted().0, fakes[0].id);
+            assert!(fakes[0].alive());
+            pool.stop();
+        }
+    }
+
+    /// A standstill at every step before the first answer is waited for.
+    const UP_TO_HELLO: &str = "xxx";
+
+    #[test]
+    fn a_standstill_of_the_supervisor_during_the_handshake_is_no_silence_of_the_child() {
+        for skip in 0..STEPS {
+            let (pool, mut fakes) = restart_with(0, |dir| {
+                stand_still_later(dir, "step", &(".".repeat(skip) + "x"))
+            });
+            let fake = &mut fakes[0];
+            let (id, pid, _) = pool.adopted();
+            assert_eq!((id, pid), (fake.id, fake.process.id()), "step {skip}");
+            assert!(!pool.layout.child_dir(id).join("stands-step").exists());
+            quiet(&pool, TICK);
+            assert!(fake.alive());
+            pool.stop();
+        }
+    }
+
+    #[test]
+    fn after_too_many_standstills_a_child_counts_as_one_that_never_answers() {
+        let restarts = RESTARTS as usize;
+        // In each try up to the first answer, or once the others were looked at.
+        let late = "......x.";
+        assert_eq!(restarts + 1, 3, "three tries");
+        let too_many = [
+            UP_TO_HELLO.repeat(restarts + 1),
+            late.repeat(restarts + 1),
+            UP_TO_HELLO.to_string() + &late.repeat(restarts),
+        ];
+        let stand = |when: &str| restart_with(0, |dir| stand_still_later(dir, "step", when));
+        for when in &too_many {
+            // One less is allowed.
+            let last = if when.ends_with(late) {
+                late
+            } else {
+                UP_TO_HELLO
+            };
+            let (pool, fakes) = stand(when.strip_suffix(last).unwrap());
+            assert_eq!(pool.adopted().0, fakes[0].id, "{when}");
+            assert!(!pool
+                .layout
+                .child_dir(fakes[0].id)
+                .join("stands-step")
+                .exists());
+            pool.stop();
+
+            let (pool, mut fakes) = stand(when);
+            let gone = pool.gone();
+            assert_eq!(gone.id, fakes[0].id);
+            assert_eq!((gone.cause, gone.culprit), (no_answer(), Culprit::Unknown));
+            assert!(fakes[0].killed(), "{when}");
+            pool.stop();
+        }
+    }
+
+    fn no_answer() -> GoneCause {
+        GoneCause::Handshake("no answer in time".to_string())
+    }
+
+    #[test]
+    fn a_connection_closed_after_a_standstill_is_no_close_by_the_child() {
+        // It closes before its answer, seen by a read, or by the write of a grant. A
+        // standstill is 2 hours long: the first is within the time for the answer.
+        for (mode, when, handshake) in [
+            ("closes once", "x", HOUR * 3),
+            ("closes once", "x", HOUR),
+            ("hangs up once", "....x", HOUR),
+        ] {
+            let dir = TempDir::new("closes");
+            let layout = Layout::new(&dir.0);
+            let mut first = layout.next_incarnation().unwrap();
+            let mut fake = Fake::start(&layout, &mut first, mode);
+            stand_still_later(&layout.child_dir(fake.id), "step", when);
+            let second = layout.next_incarnation().unwrap();
+            let times = PoolTimes {
+                handshake,
+                ..AT_ONCE
+            };
+            let pool = pool_in(dir, second, "sleeps.sh", times);
+            assert_eq!(pool.adopted().0, fake.id, "{mode}");
+            assert!(fake.alive());
+            pool.stop();
+        }
+    }
+
+    #[test]
+    fn a_child_that_closes_at_every_try_is_ended_whatever_the_supervisor_did() {
+        for tries in [1, RESTARTS as usize + 1] {
+            let dir = TempDir::new("closing");
+            let layout = Layout::new(&dir.0);
+            let mut first = layout.next_incarnation().unwrap();
+            let mut fake = Fake::start(&layout, &mut first, "hangs up");
+            // With one try the next has no standstill, else each has.
+            let when = "....x".repeat(tries);
+            stand_still_later(&layout.child_dir(fake.id), "step", &when);
+            let second = layout.next_incarnation().unwrap();
+            let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+            let cause = GoneCause::Handshake("closed during the handshake".to_string());
+            assert_eq!(pool.gone(), left_over(fake.id, cause, Culprit::Unknown));
+            assert!(fake.killed());
+            pool.stop();
+        }
+    }
+
+    /// An adopted child in service in this mode, and its directory.
+    fn in_service(mode: &str, times: PoolTimes) -> (Pool, Fake, PathBuf) {
+        let dir = TempDir::new("service");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let fake = Fake::start(&layout, &mut first, mode);
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", times);
+        assert_eq!(pool.adopted().0, fake.id);
+        let path = layout.child_dir(fake.id);
+        (pool, fake, path)
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(CONNECT_POLL);
+        }
+    }
+
+    fn wait_until_gone(path: &Path) {
+        wait_until("a standstill never came", || !path.exists());
+    }
+
+    #[test]
+    fn a_ready_child_that_hung_up_during_a_standstill_is_connected_again() {
+        // With as many standstills on the way back as are allowed.
+        for when in [".", &UP_TO_HELLO.repeat(RESTARTS as usize)] {
+            let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+            for _ in 0..2 {
+                // One more step shows that the handshake got further.
+                stand_still_later(&path, "step", &format!("{when}....."));
+                stand_still_later(&path, "watch", "h");
+                wait_until_gone(&path.join("stands-step"));
+                quiet(&pool, TICK * 2);
+                assert!(fake.alive());
+            }
+            // In service, and a wake finds it so.
+            pool.wake();
+            quiet(&pool, TICK);
+            hang_up(&path);
+            assert_eq!(pool.gone().cause, GoneCause::ConnectionLost);
+            assert!(fake.killed());
+            pool.stop();
+        }
+    }
+
+    #[test]
+    fn a_wake_during_the_idle_end_counts_though_the_connection_is_made_anew() {
+        // Much longer than the way back takes, which begins with that grace.
+        let idle = EXIT_GRACE * 2;
+        let (pool, mut fake, path) = in_service("idles", PoolTimes { idle, ..AT_ONCE });
+        let asked = path.join("asked");
+        wait_until("not asked to end", || asked.exists());
+        std::fs::remove_file(&asked).unwrap();
         pool.wake();
-        assert_eq!(pool.adopted().0, fakes[1].id);
+        let since = Instant::now();
+        stand_still_later(&path, "watch", "h");
+        wait_until("not asked again", || asked.exists());
+        assert!(since.elapsed() >= idle, "the wake was forgotten");
+        hang_up(&path);
+        assert_eq!(pool.gone().cause, GoneCause::ConnectionLost);
+        assert!(fake.killed());
         pool.stop();
+    }
+
+    #[test]
+    fn a_connection_lost_long_after_a_standstill_ends_the_child() {
+        let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+        stand_still_later(&path, "watch", "x");
+        wait_until_gone(&path.join("stands-watch"));
+        quiet(&pool, TICK * 4);
+        hang_up(&path);
+        let gone = pool.gone();
+        assert_eq!((gone.id, gone.cause), (fake.id, GoneCause::ConnectionLost));
+        assert!(fake.killed());
+        pool.stop();
+    }
+
+    #[test]
+    fn a_standstill_after_the_close_does_not_excuse_it() {
+        let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+        stand_still_later(&path, "closed", "x");
+        hang_up(&path);
+        assert_eq!(pool.gone().cause, GoneCause::ConnectionLost);
+        assert!(!path.join("stands-closed").exists());
+        assert!(fake.killed());
+        pool.stop();
+
+        // It closes when it has read `Authenticate`: seen by a read.
+        let dir = TempDir::new("afterclose");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut fake = Fake::start(&layout, &mut first, "closes once");
+        stand_still_later(&layout.child_dir(fake.id), "closed", "x");
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+        let cause = GoneCause::Handshake("closed during the handshake".to_string());
+        assert_eq!(pool.gone(), left_over(fake.id, cause, Culprit::Unknown));
+        assert!(fake.killed());
+        pool.stop();
+    }
+
+    #[test]
+    fn a_ready_child_that_cannot_be_connected_again_is_ended_in_bounded_time() {
+        // Standstills in each of the three tries.
+        let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+        stand_still_later(&path, "step", &UP_TO_HELLO.repeat(3));
+        stand_still_later(&path, "watch", "h");
+        let gone = pool.gone();
+        assert_eq!((gone.id, gone.cause), (fake.id, no_answer()));
+        assert_eq!(gone.retry_in, Some(HOUR));
+        assert!(fake.killed());
+        pool.stop();
+
+        // Without one: one wait, not one for each try.
+        let handshake = Duration::from_secs(3);
+        let times = PoolTimes {
+            handshake,
+            ..AT_ONCE
+        };
+        let (pool, mut fake, path) = in_service("mutes", times);
+        let since = Instant::now();
+        stand_still_later(&path, "watch", "h");
+        assert_eq!(pool.gone().cause, no_answer());
+        let took = since.elapsed();
+        assert!(
+            took >= handshake && took < handshake * 2 + EXIT_GRACE,
+            "{took:?}"
+        );
+        assert!(fake.killed());
+        pool.stop();
+    }
+
+    #[test]
+    fn after_a_standstill_the_child_of_a_newer_supervisor_is_left_alone() {
+        let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+        pool.layout.next_incarnation().unwrap();
+        // It would be used up by a handshake.
+        stand_still_later(&path, "step", "..");
+        stand_still_later(&path, "watch", "h");
+        let event = pool.events.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(event, ChildEvent::TakenOver);
+        drop(pool.real);
+        assert!(fake.alive());
+        assert_eq!(
+            std::fs::read_to_string(path.join("stands-step")).unwrap(),
+            ".."
+        );
+        assert!(path.join("key").exists() && path.join("sock").exists());
+    }
+
+    #[test]
+    fn an_error_of_the_supervisor_on_the_way_back_leaves_the_child() {
+        let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+        refuse_later(&path, AUTHENTICATE);
+        stand_still_later(&path, "watch", "h");
+        assert_eq!(pool.blocked(), fake.id);
+        assert!(fake.alive());
+        assert!(path.exists());
+        drop(pool.real);
+        assert!(fake.killed());
+    }
+
+    #[test]
+    fn another_process_on_the_socket_is_not_taken_for_the_child() {
+        let (pool, mut fake, path) = in_service("answers", AT_ONCE);
+        let dir = TempDir::new("impostor");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut other = Fake::start(&layout, &mut first, "answers");
+        std::fs::rename(layout.socket(other.id), path.join("sock")).unwrap();
+        stand_still_later(&path, "watch", "h");
+        let gone = pool.gone();
+        let cause = GoneCause::Handshake("another process answers on its socket".to_string());
+        assert_eq!((gone.id, gone.cause), (fake.id, cause));
+        assert!(fake.killed());
+        assert!(other.alive());
+        pool.stop();
+    }
+
+    /// A pool with a ready child of its own for the key `answers-1`.
+    fn own_child(name: &str) -> (crate::Pool, Receiver<PoolEvent>, TempDir, ChildId, i32) {
+        let dir = TempDir::new(name);
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(dir.0.join("fake"), exe.to_str().unwrap()).unwrap();
+        let (tx, events) = channel();
+        let (layout, binary) = (Layout::new(&dir.0), script("fake.sh"));
+        let pool = crate::Pool::start_with(layout, binary, LIMITS, tx, AT_ONCE).unwrap();
+        pool.wake("answers-1").unwrap();
+        let ready = events.recv_timeout(TIMEOUT).unwrap().event;
+        let ChildEvent::Ready { id, pid } = ready else {
+            panic!("expected Ready, got {ready:?}");
+        };
+        (pool, events, dir, id, i32::try_from(pid).unwrap())
+    }
+
+    /// The pool started it, so its exit status is known also after that.
+    #[test]
+    fn a_child_connected_again_is_still_the_pools_own() {
+        let (_pool, events, dir, id, pid) = own_child("own");
+        let path = Layout::new(&dir.0).child_dir(id);
+        stand_still_later(&path, "step", ".....");
+        stand_still_later(&path, "watch", "h");
+        wait_until_gone(&path.join("stands-step"));
+        let quiet = events.recv_timeout(TICK * 2);
+        assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+        // SAFETY: plain syscall; the pool has not reaped the child.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let gone = events.recv_timeout(TIMEOUT).unwrap().event;
+        let killed = GoneCause::Exited(ExitStatus::from_raw(libc::SIGKILL));
+        assert!(
+            matches!(&gone, ChildEvent::Gone(gone) if gone.cause == killed),
+            "{gone:?}"
+        );
+    }
+
+    #[test]
+    fn an_own_child_left_on_the_way_back_is_collected_and_a_stop_still_ends_it() {
+        for stops in [false, true] {
+            let (pool, events, dir, id, pid) = own_child("collected");
+            let path = Layout::new(&dir.0).child_dir(id);
+            refuse_later(&path, AUTHENTICATE);
+            stand_still_later(&path, "watch", "h");
+            let blocked = events.recv_timeout(TIMEOUT).unwrap().event;
+            assert_eq!(blocked, ChildEvent::Blocked { id });
+            // SAFETY: plain syscall that only looks, also for a zombie.
+            let there = || unsafe { libc::kill(pid, 0) } == 0;
+            assert!(there());
+            let mut pool = Some(pool);
+            if stops {
+                pool = None;
+            } else {
+                // SAFETY: plain syscall; the child was just seen.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            wait_until("it is a zombie", || !there());
+            if let Some(pool) = &pool {
+                pool.wake("answers-1").unwrap();
+            }
+            let gone = events.recv_timeout(TIMEOUT).unwrap().event;
+            assert!(matches!(&gone, ChildEvent::Gone(gone) if gone.id == id));
+            if pool.is_some() {
+                let next = events.recv_timeout(TIMEOUT).unwrap().event;
+                assert!(matches!(next, ChildEvent::Ready { id: next, .. } if next != id));
+            }
+        }
+    }
+
+    #[test]
+    fn a_standstill_before_the_child_listens_is_no_silence_either() {
+        let too_many = RESTARTS as usize + 1;
+        for stands in [1, too_many] {
+            let dir = TempDir::new("unreached");
+            let layout = Layout::new(&dir.0);
+            let mut first = layout.next_incarnation().unwrap();
+            let mut fake = Fake::start(&layout, &mut first, "answers");
+            // Known to live: without a standstill it would be ended.
+            let peer = Peer::of_child(fake.process.id()).unwrap().unwrap();
+            let here = Place::here().unwrap();
+            layout.write_process(fake.id, &peer, &here).unwrap();
+            let (socket, away) = (layout.socket(fake.id), dir.0.join("away"));
+            std::fs::rename(&socket, &away).unwrap();
+            let path = layout.child_dir(fake.id);
+            stand_still_later(&path, "reach", &"x".repeat(stands));
+            let second = layout.next_incarnation().unwrap();
+            let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+            if stands == too_many {
+                let gone = pool.gone();
+                assert!(matches!(gone.cause, GoneCause::Handshake(_)), "{gone:?}");
+                assert_eq!(gone.id, fake.id);
+                assert!(fake.killed());
+                std::fs::remove_file(&away).unwrap();
+            } else {
+                wait_until_gone(&path.join("stands-reach"));
+                quiet(&pool, TICK);
+                assert!(fake.alive());
+                std::fs::rename(&away, &socket).unwrap();
+                assert_eq!(pool.adopted().0, fake.id);
+            }
+            pool.stop();
+        }
+    }
+
+    #[test]
+    fn a_child_that_cannot_be_judged_gets_no_signal_after_too_many_standstills() {
+        // Only its lock shows that it lives.
+        let (dir, layout, mut process, id) = deaf("unjudged", true, |_, _, _, _| {});
+        let stands = "x".repeat(RESTARTS as usize + 1);
+        stand_still_later(&layout.child_dir(id), "reach", &stands);
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "sleeps.sh", AT_ONCE);
+        assert_eq!(pool.blocked(), id);
+        assert!(process.0.try_wait().unwrap().is_none(), "it got a signal");
+        drop(pool.real);
+        assert!(process.0.try_wait().unwrap().is_none(), "it got a signal");
+    }
+
+    /// Neither silence nor single bytes prolong the wait.
+    #[test]
+    fn an_old_child_that_never_answers_is_ended_after_one_wait() {
+        let wait = Duration::from_secs(3);
+        for mode in ["silent", "drips"] {
+            let since = Instant::now();
+            let (pool, mut fakes) = restart(&[mode], wait);
+            let cause = GoneCause::Handshake("no answer in time".to_string());
+            assert_eq!(pool.gone(), left_over(fakes[0].id, cause, Culprit::Unknown));
+            let took = since.elapsed();
+            assert!(took >= wait && took < wait * 2, "{mode}: {took:?}");
+            assert!(fakes[0].killed());
+            pool.stop();
+        }
+    }
+
+    #[test]
+    fn a_standstill_does_not_end_a_new_child_unless_there_are_too_many() {
+        for stands in [1, RESTARTS as usize + 1] {
+            let pool = pool("sleeps.sh", HOUR, HOUR);
+            let dir = pool.layout.child_dir(FIRST);
+            wait_for(&dir.join("process"));
+            stand_still_later(&dir, "step", &UP_TO_HELLO.repeat(stands));
+            let listener = UnixListener::bind(pool.layout.socket(FIRST)).unwrap();
+            // The tries that stood still.
+            for _ in 0..stands {
+                let mut stream = accept(&listener);
+                frame::read_ts_to_rust_frame(&mut stream).unwrap();
+                let closed = frame::read_ts_to_rust_frame(&mut stream).unwrap_err();
+                assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            if stands > 1 {
+                let gone = pool.gone();
+                assert_eq!((gone.cause, gone.culprit), (no_answer(), Culprit::False));
+            } else {
+                let mut stream = accept(&listener);
+                frame::read_ts_to_rust_frame(&mut stream).unwrap();
+                let id = FIRST.to_wire().unwrap();
+                say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+                let list = read_grant_then_list(&mut stream).unwrap();
+                answer_list(&mut stream, list).unwrap();
+                let ready = pool.events.recv_timeout(TIMEOUT).unwrap();
+                assert!(matches!(ready, ChildEvent::Ready { id: FIRST, .. }));
+            }
+            pool.stop();
+        }
     }
 
     #[test]
@@ -2607,9 +3821,16 @@ mod tests {
             crash: None,
             dir: ChildDir { path, keep: false },
         };
-        let deadline = Instant::now() + TIMEOUT;
-        let failed = keeper.step(&mut running, deadline, || Err::<(), _>(no_memory()));
-        assert!(matches!(failed, Err(Failed::Child(GoneCause::Stopped))));
+        let process = Peer::of_child(running.pid()).unwrap().unwrap();
+        let wait = keeper.patience(0);
+        let failed = keeper.step(&mut running, &wait, || Err::<(), _>(no_memory()));
+        let Err(Failed::Child(GoneCause::Stopped)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(!process.is_gone());
+        let finish = keeper.finish(&mut running, &GoneCause::Stopped);
+        assert!(matches!(finish, Finish::Gone(_)));
+        assert!(process.is_gone());
     }
 
     #[test]
@@ -2633,7 +3854,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             if skip == GRANT {
                 let hello = FIRST.to_wire().unwrap();
-                say_hello(&mut stream, frame::HelloStatus::Ok, hello, "");
+                say_hello(&mut stream, frame::HelloStatus::Ok, hello, "").unwrap();
             }
             let gone = pool.gone();
             let cause = GoneCause::Handshake(no_memory().to_string());
@@ -3046,7 +4267,7 @@ mod tests {
         pool.wake();
         // Asked, not drained: it is never killed for being idle.
         quiet(&pool, EXIT_GRACE + TICK * 2);
-        let grants = (0..4).map(|_| read_grant(&mut stream).max_bytes);
+        let grants = (0..4).map(|_| read_grant(&mut stream).unwrap().max_bytes);
         assert_eq!(grants.collect::<Vec<_>>(), [CEILING; 4]);
 
         answer_drain(&mut stream, frame::DrainStatus::Drained);
@@ -3234,11 +4455,11 @@ mod tests {
         let dir = TempDir::new("shared");
         let layout = Layout::new(&dir.0);
         layout.next_incarnation().unwrap();
-        let held = layout.lock_shared().unwrap();
+        let held = layout.try_lock_shared().unwrap();
         let (tx, done) = channel();
         let (second, next) = (tx.clone(), tx);
         let other = layout.clone();
-        std::thread::spawn(move || second.send(other.lock_shared().unwrap().1));
+        std::thread::spawn(move || second.send(other.try_lock_shared().unwrap().1));
         assert_eq!(done.recv_timeout(TIMEOUT), Ok(1));
         std::thread::spawn(move || next.send(layout.next_incarnation().unwrap().number()));
         let early = done.recv_timeout(TICK);
@@ -3514,9 +4735,9 @@ mod tests {
         process.0.kill().unwrap();
         process.0.wait().unwrap();
         assert_eq!(running.over(), None);
-        assert!(!running.kill(TICK));
+        assert!(!running.kill(TICK, || {}));
         drop(lock);
-        assert!(running.kill(TIMEOUT));
+        assert!(running.kill(TIMEOUT, || {}));
         assert_eq!(running.over(), Some(GoneCause::ReapedElsewhere));
         drop(dir);
     }
@@ -3675,26 +4896,6 @@ mod tests {
         let ready = events.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(ready.key, blocked);
         assert!(matches!(ready.event, ChildEvent::Ready { .. }));
-    }
-
-    #[test]
-    fn a_key_whose_old_process_stays_is_blocked_once_its_child_has_ended() {
-        let dir = TempDir::new("staysold");
-        let layout = Layout::new(&dir.0);
-        let mut first = layout.next_incarnation().unwrap();
-        let stays = first.next_child().unwrap();
-        child_dir(&layout, stays);
-        // This process listens itself, which cannot be judged.
-        let _listener = UnixListener::bind(layout.socket(stays)).unwrap();
-        let mut fake = Fake::start(&layout, &mut first, "answers");
-        let second = layout.next_incarnation().unwrap();
-        let pool = pool_in(dir, second, "exits.sh", times(HOUR, HOUR));
-        assert_eq!(pool.adopted().0, fake.id);
-        fake.process.kill().unwrap();
-        assert_eq!(pool.gone().id, fake.id);
-        assert_eq!(pool.blocked(), stays);
-        // The look counts from now.
-        assert_eq!(pool.real.wake(KEY), Err(WakeError::Blocked));
     }
 
     #[test]
