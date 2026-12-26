@@ -141,6 +141,13 @@ export class StreamSourceRegistry {
   }
 
   /**
+   * Whether a body was ever registered; what was read of it cannot be read again.
+   */
+  get used(): boolean {
+    return this.nextId > 1
+  }
+
+  /**
    * Stream ids registered since the last take — the client activates their
    * pumps once the frame carrying the descriptors has been written.
    */

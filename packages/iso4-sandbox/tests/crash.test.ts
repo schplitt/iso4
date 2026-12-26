@@ -3,8 +3,10 @@
  * next process, and nothing that may have run is run again.
  */
 
+import { Buffer } from 'node:buffer'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readlink, rm, symlink } from 'node:fs/promises'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
@@ -14,8 +16,11 @@ import { resolveRuntimeBinary } from '../src/binary.js'
 import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
 import type { CallResult, RunResult, Sandbox, SandboxOptions } from '../src/index.js'
+import { FrameReader, PeerRole, TsToRustMessageTypes, VERSION, encodeAuthenticatePayload, encodeTsToRustFrame } from '../src/ipc.js'
 import { RUNS_PER_CONNECTION } from '../src/pool.js'
-import { clientsOf, paused, processOf, supervisorPid } from './internals.js'
+import { serializationProbe } from '../src/v8-codec.js'
+import { DESCRIPTOR_TOKEN_LEN } from '../src/web-codec.js'
+import { clientsOf, paused, processOf, socketPathOf, supervisorPid } from './internals.js'
 
 let dir: string
 
@@ -389,6 +394,81 @@ describe('two sandboxes', () => {
       expect(await prefix.call({ export: 'default' })).toMatchObject({ value: 2 })
       expect(processOf(other).pid).toBe(pid)
       await worker.terminate()
+    })
+  }, 20_000)
+})
+
+describe('a process that ends on purpose', () => {
+  /**
+   * What a supervisor asks of an idle process.
+   * @param sandbox
+   */
+  async function drain(sandbox: Sandbox): Promise<void> {
+    const socket = createConnection(socketPathOf(sandbox))
+    socket.on('error', () => {})
+    const reader = new FrameReader()
+    socket.on('data', (chunk) => reader.push(chunk))
+    const auth = encodeAuthenticatePayload({
+      version: VERSION,
+      role: PeerRole.Supervisor,
+      probe: serializationProbe(),
+      descriptorToken: new Uint8Array(DESCRIPTOR_TOKEN_LEN),
+    })
+    // With the incarnation of its supervisor, 1.
+    const at = 4 + Buffer.byteLength(VERSION) + 1
+    const incarnation = Buffer.from([1, 0, 0, 0, 0, 0, 0, 0, 1])
+    const payload = Buffer.concat([auth.subarray(0, at), incarnation, auth.subarray(at + 1)])
+    socket.write(encodeTsToRustFrame(TsToRustMessageTypes.Authenticate, payload))
+    await reader.readFrame()
+    socket.write(encodeTsToRustFrame(0x0F as never, Buffer.from([0, 0, 0, 1])))
+    for (;;) {
+      const { messageType, payload: answer } = await reader.readFrame()
+      if (messageType === 0x0F) {
+        expect([...answer]).toEqual([0, 0, 0, 1, 0])
+        return
+      }
+    }
+  }
+
+  test('runs and calls that come just then are asked once more, on the next one', async () => {
+    await withSandbox({ maxConcurrentRuns: 8 }, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'let n = 0; export default () => ++n' })
+      expect(await prefix.call({ export: 'default' })).toMatchObject({ value: 1 })
+      const { pid } = processOf(sb)
+      await drain(sb)
+      const sent = vi.spyOn(RuntimeIpcClient.prototype, 'runRawCode')
+      const [run, call, other] = await Promise.all([
+        sb.run({ code: 'export default 1' }),
+        prefix.call({ export: 'default' }),
+        sb.run({ code: 'export default 2' }),
+      ])
+      expect(run).toMatchObject({ exports: { default: 1 } })
+      expect(call).toMatchObject({ value: 1 })
+      expect(other).toMatchObject({ exports: { default: 2 } })
+      expect(sent).toHaveBeenCalledTimes(4)
+      expect(processOf(sb).pid).not.toBe(pid)
+    })
+  })
+
+  test('without an open connection too', async () => {
+    await withSandbox({}, async (sb) => {
+      const { pid } = processOf(sb)
+      await drain(sb)
+      expect(await sb.run({ code: 'export default 1' })).toMatchObject({ exports: { default: 1 } })
+      expect(processOf(sb).pid).not.toBe(pid)
+    })
+  }, 20_000)
+
+  test('a second refusal stands', async () => {
+    await withSandbox({}, async (sb) => {
+      expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
+      const real = RuntimeIpcClient.prototype.runRawCode
+      const sent = vi.spyOn(RuntimeIpcClient.prototype, 'runRawCode').mockImplementation(async function (this: RuntimeIpcClient, ...args) {
+        await drain(sb)
+        return real.apply(this, args)
+      })
+      expect(await sb.run({ code: 'export default 1' })).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CAPACITY_CPU' } })
+      expect(sent).toHaveBeenCalledTimes(2)
     })
   }, 20_000)
 })

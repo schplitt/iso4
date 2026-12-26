@@ -642,6 +642,39 @@ async function resultForError(
 }
 
 /**
+ * How the runtime words `ERR_CAPACITY_CPU` when the process ends on purpose.
+ * It was idle then, and exits right after.
+ */
+const DRAINING = 'this child is draining and takes no new runs'
+
+/**
+ * `ask`, and once more if the process was just ending on purpose when the run
+ * came. Nothing ran then. After a crash nothing is asked again.
+ *
+ * Open: a run with a streamed body is not asked again, since the start of the
+ * body may be read and sent already. That needs the host to keep what it sent
+ * until the run has started. Nothing ends a process on purpose yet.
+ * @param processes
+ * @param streams the run's streamed bodies; with one the refusal stands
+ * @param connection the one `ask` used
+ * @param ask
+ */
+async function askAgainIfEnding<T extends RunResult | CallResult>(
+  processes: ProcessKeeper,
+  streams: StreamSourceRegistry,
+  connection: () => RuntimeIpcClient | undefined,
+  ask: () => Promise<T>,
+): Promise<T> {
+  const result = await ask()
+  if (result.status !== 'failed' || result.started
+    || result.error.code !== 'ERR_CAPACITY_CPU' || !result.error.message.includes(DRAINING)) {
+    return result
+  }
+  processes.leave(connection()!)
+  return streams.used ? result : ask()
+}
+
+/**
  * The longest `prepare({ id })`, in UTF-8 bytes; the runtime enforces it too.
  */
 const MAX_PREFIX_ID_BYTES = 200
@@ -881,7 +914,7 @@ class SandboxImpl implements Sandbox {
             exportPath: options.call.export,
             argsBlob: await serializeHostValue(options.call.args ?? [], this.brandKey, streams),
           }
-      return await this.pool.withClient(async (client, queueWaitMs) => {
+      return await askAgainIfEnding(this.processes, streams, () => connection, () => this.pool.withClient(async (client, queueWaitMs) => {
         connection = client
         // Every global is installed natively by the runtime, so user code
         // always starts at line 1.
@@ -927,7 +960,7 @@ class SandboxImpl implements Sandbox {
             return abortedResult(options.hardAbortSignal.reason, progress.started, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, options.hardAbortSignal)
+      }, options.signal, options.hardAbortSignal))
     } catch (error) {
       // Failure before or during the exchange: nothing will pump these
       // sources anymore; release them (idempotent with the client's own
@@ -1319,62 +1352,65 @@ implements Prefix<G, M> {
         exportPath: options.export,
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
-      return await this.pool.withClient(async (client, queueWaitMs) => {
-        connection = client
-        // Disposed while waiting for a connection: never sent.
-        if (open.controller.signal.aborted)
-          throw open.controller.signal.reason
-        open.sent = true
-        const raw = await client.prefixRun({
-          prefixId: this.id,
-          hash: this.hash,
-          limits: { ...this.defaultLimits, ...wireLimits(options.limits) },
-          globals: defs,
-          dispatch,
-          importRebinds: merged.rebinds,
-          importDispatch: merged.handlers,
-          signal: options.signal,
-          hardAbortSignal,
-          call,
-          streams,
-          progress,
-        })
-        // The value blob is the function's return value. Streamed result
-        // bodies hydrate through the run's outbound registry.
-        const completion = decodeReply(client, progress, () => withBodyStreamBinder(
-          (id) => raw.outStreams.attach(id),
-          () => decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds, progress.started),
-        ))
-        const decoded = completion.result
-        if (decoded.status === 'failed' && (decoded.error.code as string) === 'ERR_PREFIX_BROKEN') {
+      return await askAgainIfEnding(this.processes, streams, () => connection, () => {
+        open.sent = false
+        return this.pool.withClient(async (client, queueWaitMs) => {
+          connection = client
+          // Disposed while waiting for a connection: never sent.
+          if (open.controller.signal.aborted)
+            throw open.controller.signal.reason
+          open.sent = true
+          const raw = await client.prefixRun({
+            prefixId: this.id,
+            hash: this.hash,
+            limits: { ...this.defaultLimits, ...wireLimits(options.limits) },
+            globals: defs,
+            dispatch,
+            importRebinds: merged.rebinds,
+            importDispatch: merged.handlers,
+            signal: options.signal,
+            hardAbortSignal,
+            call,
+            streams,
+            progress,
+          })
+          // The value blob is the function's return value. Streamed result
+          // bodies hydrate through the run's outbound registry.
+          const completion = decodeReply(client, progress, () => withBodyStreamBinder(
+            (id) => raw.outStreams.attach(id),
+            () => decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds, progress.started),
+          ))
+          const decoded = completion.result
+          if (decoded.status === 'failed' && (decoded.error.code as string) === 'ERR_PREFIX_BROKEN') {
           // The runtime remembered a cold start this client did not see.
-          if (completion.prefixCause !== undefined)
-            this.markBroken(completion.prefixCause, client)
-          throw this.brokenError(completion.prefixCause ?? this._error)
-        }
-        if (decoded.status === 'failed' && decoded.error.stage === 'prefix')
-          this.markBroken(decoded.error, client)
-        if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
-          throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
-        // waitUntil — see the note in SandboxImpl.run.
-        if (raw.epilogue !== undefined && raw.graceWork && decoded.ok) {
-          decoded.waitUntil = raw.epilogue.then(waitUntilResultFrom)
-          epilogue = raw.epilogue
-        }
-        // See the note in SandboxImpl.run — remap a graceful ERR_ABORTED Result
-        // to `status: 'aborted'`, preserving the runtime's telemetry.
-        if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
-          if (options.signal?.aborted)
-            return abortedResult(options.signal.reason, progress.started, decoded)
-          if (hardAbortSignal.aborted)
-            return abortedResult(hardAbortSignal.reason, progress.started, decoded)
-        }
-        return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, hardAbortSignal, (client) => {
-        const { broken } = this.hold
-        return broken === undefined || broken.process === this.processes.ownerOf(client)
-          ? restorePrefix(this.hold, client, this.processes)
-          : Promise.reject(new PrefixAlreadyBrokenError('the prefix is broken', { cause: broken.error }))
+            if (completion.prefixCause !== undefined)
+              this.markBroken(completion.prefixCause, client)
+            throw this.brokenError(completion.prefixCause ?? this._error)
+          }
+          if (decoded.status === 'failed' && decoded.error.stage === 'prefix')
+            this.markBroken(decoded.error, client)
+          if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
+            throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
+          // waitUntil — see the note in SandboxImpl.run.
+          if (raw.epilogue !== undefined && raw.graceWork && decoded.ok) {
+            decoded.waitUntil = raw.epilogue.then(waitUntilResultFrom)
+            epilogue = raw.epilogue
+          }
+          // See the note in SandboxImpl.run — remap a graceful ERR_ABORTED Result
+          // to `status: 'aborted'`, preserving the runtime's telemetry.
+          if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
+            if (options.signal?.aborted)
+              return abortedResult(options.signal.reason, progress.started, decoded)
+            if (hardAbortSignal.aborted)
+              return abortedResult(hardAbortSignal.reason, progress.started, decoded)
+          }
+          return withQueueWait(decoded, queueWaitMs)
+        }, options.signal, hardAbortSignal, (client) => {
+          const { broken } = this.hold
+          return broken === undefined || broken.process === this.processes.ownerOf(client)
+            ? restorePrefix(this.hold, client, this.processes)
+            : Promise.reject(new PrefixAlreadyBrokenError('the prefix is broken', { cause: broken.error }))
+        })
       })
     } catch (error) {
       streams.releaseAll()
