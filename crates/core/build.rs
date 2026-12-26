@@ -18,6 +18,8 @@
 mod blob;
 #[path = "src/cpuclock.rs"]
 mod cpuclock;
+#[path = "src/database.rs"]
+mod database;
 #[path = "src/errors.rs"]
 mod errors;
 #[path = "src/link.rs"]

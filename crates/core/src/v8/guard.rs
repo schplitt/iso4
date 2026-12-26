@@ -381,6 +381,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -749,6 +750,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
+use crate::database::Database;
 use crate::errors::failure;
 use crate::types;
 use crate::types::{HostGlobalDef, ImportBinding};
@@ -1123,6 +1124,8 @@ pub struct PrefixSpec<'a> {
     pub globals: &'a [HostGlobalDef],
     /// A V8 code cache made from exactly `code`, consumed at compile.
     pub code_cache: Option<&'a [u8]>,
+    /// Puts `env.db` into the context.
+    pub database: Option<&'a Arc<dyn Database>>,
 }
 
 /// Build a fresh isolate + context, run the boot fixups, and
@@ -1141,7 +1144,8 @@ pub fn create_instance_core(
     init_platform();
     let start = std::time::Instant::now();
 
-    let run_table = RunTable::boxed();
+    let mut run_table = RunTable::boxed();
+    run_table.database = prefix.database.cloned();
     let reason = Arc::new(ReasonCell::new());
     let oom = OomRecord::new(oom);
     let near_heap = NearHeapData::new(&reason, hard_memory_mb);
@@ -1222,6 +1226,34 @@ pub fn create_instance_core(
             start,
         )),
     }
+}
+
+/// Runs `read` in the context of an isolate that lives only for it: for a value
+/// of the host, with no customer code. Works on any thread that may run V8.
+pub(super) fn with_short_isolate(
+    hard_memory_mb: u32,
+    brand_key: &str,
+    read: impl FnOnce(&mut v8::PinScope) -> Result<(), RunError>,
+) -> Result<(), RunError> {
+    init_platform();
+    let run_table = RunTable::boxed();
+    let reason = Arc::new(ReasonCell::new());
+    let oom = OomRecord::new(OomRunLabel {
+        prefix_id: None,
+        run: crate::v8::OomRun::None,
+    });
+    let near_heap = NearHeapData::new(&reason, hard_memory_mb);
+    let (mut isolate, _alloc_state) = new_capped_isolate(hard_memory_mb, &reason, &oom, &near_heap);
+    crate::webcodec::set_brand_key(&mut isolate, brand_key.to_string());
+    let done = {
+        v8::scope!(let scope, &mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        crate::snapshot::boot_context(scope, &*run_table)
+            .map_err(RunError::Internal)
+            .and_then(|()| read(scope))
+    };
+    done.map_err(|e| warmup_error(&reason, e))
 }
 
 /// Seconds an instance must be idle before it settles its heap once (one GC,
@@ -1463,6 +1495,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let err = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .map(|_| ())
@@ -1484,6 +1517,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1511,6 +1545,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1536,6 +1571,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1559,6 +1595,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let mut core = create_instance_core(prefix, &[], 128, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1647,6 +1684,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let mut core = create_instance_core(prefix, &[], 87, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1666,6 +1704,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let mut core = create_instance_core(prefix, &[], 64, crate::v8::OomRunLabel::NONE, None)
             .expect("prefix warms up");
@@ -1727,6 +1766,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         create_instance_core(
             prefix,
@@ -2059,6 +2099,7 @@ mod tests {
             filename: "<prefix>",
             globals: &[],
             code_cache: None,
+            database: None,
         };
         let err = create_instance_core(prefix, &imports, 32, crate::v8::OomRunLabel::NONE, None)
             .map(|_| ())
@@ -2912,6 +2953,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -2963,6 +3005,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -3063,6 +3106,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -3121,6 +3165,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -3164,6 +3209,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,

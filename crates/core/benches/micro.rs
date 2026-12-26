@@ -582,6 +582,7 @@ fn bench_engine(c: &mut Criterion) {
             Vec::new(),
             Vec::new(),
             [0; 16],
+            None,
         )
         .expect("stored");
     run_id += 1;
@@ -608,6 +609,7 @@ fn bench_engine(c: &mut Criterion) {
             vec![HostGlobalDef::bridge("tool")],
             Vec::new(),
             [0; 16],
+            None,
         )
         .expect("stored");
     let answer = testval::to_blob(&testval::TestValue::Number(1.0));
@@ -682,6 +684,7 @@ fn bench_engine(c: &mut Criterion) {
                 Vec::new(),
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         let cold_run = |run_id: u32| {

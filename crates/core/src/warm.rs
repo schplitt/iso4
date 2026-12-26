@@ -1182,6 +1182,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         })
     }
 
@@ -1539,6 +1540,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 128);
         let mut seen = Vec::new();
@@ -1585,6 +1587,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 48);
         for expected in 1..=12 {
@@ -1628,6 +1631,7 @@ mod tests {
                 declared_globals: Vec::new(),
                 declared_imports: Vec::new(),
                 code_cache: Default::default(),
+                database: None,
             });
             let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
             for expected in 1..=12 {
@@ -2288,6 +2292,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         });
         let churn_job = || {
             let mut job = bump_job();
@@ -2553,6 +2558,7 @@ mod tests {
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         })
     }
 
@@ -2571,6 +2577,7 @@ mod tests {
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         })
     }
 
@@ -2603,6 +2610,7 @@ mod tests {
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         })
     }
 
@@ -3897,6 +3905,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         });
         let dead = spawn_test(throwing, 0).expect("spawn instance");
         let first = dead.call(bump_job());
@@ -3929,6 +3938,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         });
         let handle = spawn_test(heavy, 32).expect("spawn instance");
         let outcome = handle.call(bump_job());
@@ -3956,6 +3966,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: Default::default(),
+            database: None,
         });
         let dead = spawn_test(looping, 0).expect("spawn instance");
         let first = dead.call(bump_job());
