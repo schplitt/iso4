@@ -152,6 +152,8 @@ iso4/                              ← workspace root
         hooks.rs                   ← the connection's authorizer and update hook: which rowid a statement itself inserted
         rules.rs                   ← which SQL is refused, and the fixed limits of a statement
         query.rs                   ← Database::query: one statement, plain values, counters, error names
+        stop.rs                    ← ends a statement at a limit: steps, page reads and memory ask a check
+        functions.rs               ← SQLite's slow text functions, LIKE and GLOB again, with that check
         vfs.rs                     ← SQLite's file layer: pages from the session, one save per commit; SQL's clock
 ```
 
