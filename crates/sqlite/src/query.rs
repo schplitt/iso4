@@ -2,12 +2,25 @@
 //! names of SQLite's error codes.
 
 use rusqlite::types::ValueRef;
+use std::cell::Cell;
+
 use rusqlite::{ffi, Connection, Statement, StatementStatus};
 
 use crate::hooks::Hooks;
 use crate::rules::{self, MAX_VALUE};
 use crate::stop::{self, Stop};
 use crate::{interrupted, storage_failed, vfs, Database};
+
+/// What a statement gets from the run it belongs to.
+pub struct Run<'a> {
+    /// What SQL sees as the current time, in Unix milliseconds.
+    pub now_ms: i64,
+    /// Asked often. Once it says so, the statement ends.
+    pub stop: &'a dyn Fn() -> bool,
+    /// What SQL's own `last_insert_rowid()` gives. A statement that succeeds
+    /// writes back what it is then.
+    pub last_rowid: &'a Cell<i64>,
+}
 
 /// Takes what a statement returns. The values are only borrowed; after the
 /// first [`Refused`] nothing more comes.
@@ -95,26 +108,28 @@ impl From<rusqlite::Error> for QueryError {
 }
 
 impl Database {
-    /// Runs one statement. For all of it, SQL sees `now_ms` (Unix time) as the
-    /// current time. Once `stop` says so, the statement ends with
-    /// `SQLITE_INTERRUPT` and nothing of it is saved; it is asked often.
+    /// Runs one statement. If it is stopped, it ends with `SQLITE_INTERRUPT` and
+    /// nothing of it is saved.
     ///
     /// As with [`Database::run`], look at [`Database::failure`] after an error.
     pub fn query(
         &self,
-        now_ms: i64,
+        of: &Run<'_>,
         sql: &str,
         params: &[ValueRef<'_>],
-        stop: &dyn Fn() -> bool,
         output: &mut impl Output,
     ) -> Result<Counters, QueryError> {
         // SQLite would stop reading there and run what came before.
         if sql.contains('\0') {
             return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
         }
-        let _clock = vfs::Clock::set(now_ms);
+        let _clock = vfs::Clock::set(of.now_ms);
         let _rules = self.hooks.rules();
-        let _stop = Stop::set(stop);
+        let _stop = Stop::set(of.stop);
+        // SAFETY: the connection is open.
+        unsafe {
+            ffi::sqlite3_set_last_insert_rowid(self.connection.handle(), of.last_rowid.get());
+        }
         let counters = run(&self.connection, &self.hooks, sql, params, output).map_err(|e| {
             match self.hooks.refused() {
                 Some(why) => QueryError::Blocked(why),
@@ -126,6 +141,7 @@ impl Database {
         if self.failure().is_some() {
             return Err(storage_failed().into());
         }
+        of.last_rowid.set(self.connection.last_insert_rowid());
         Ok(counters)
     }
 }

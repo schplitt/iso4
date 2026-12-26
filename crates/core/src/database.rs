@@ -1,6 +1,7 @@
 //! What `env.db` needs from a database. The engine knows no SQL: a frontend
 //! hands an implementation to [`crate::Engine::prepare`].
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,6 +31,9 @@ pub struct Query<'a> {
     /// Waiting for anything ends here, with an error.
     pub deadline: Instant,
     pub run: &'a dyn RunEnd,
+    /// What SQL's `last_insert_rowid()` gives: the last row this run inserted, 0
+    /// without one. The database writes back what it is after the query.
+    pub last_rowid: &'a Cell<i64>,
 }
 
 /// Ends what a database does right now. Called on any thread, also when nothing

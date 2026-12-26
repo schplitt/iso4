@@ -1,8 +1,10 @@
 //! One statement with plain values.
 
+use std::cell::Cell;
+
 use crate::common::{claim_and_open, count, exec, TempDir};
 use crate::side::Storage;
-use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, ValueRef};
+use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, Run, ValueRef};
 use rusqlite::types::Value;
 
 /// 2026-01-02 03:04:05.678 UTC.
@@ -46,14 +48,34 @@ fn owned(value: ValueRef<'_>) -> Value {
     }
 }
 
+/// All these belong to one run.
 fn query(
     db: &Database,
     sql: &str,
     params: &[ValueRef<'_>],
 ) -> Result<(Table, Counters), QueryError> {
+    let last = db.run(|c| Ok(c.last_insert_rowid())).unwrap();
+    query_of(db, &Cell::new(last), sql, params)
+}
+
+/// The run has inserted the row `last_rowid`.
+fn query_of(
+    db: &Database,
+    last_rowid: &Cell<i64>,
+    sql: &str,
+    params: &[ValueRef<'_>],
+) -> Result<(Table, Counters), QueryError> {
     let mut table = Table::default();
-    let counters = db.query(NOW, sql, params, &|| false, &mut table)?;
+    let counters = db.query(&run(NOW, last_rowid), sql, params, &mut table)?;
     Ok((table, counters))
+}
+
+fn run(now_ms: i64, last_rowid: &Cell<i64>) -> Run<'_> {
+    Run {
+        now_ms,
+        stop: &|| false,
+        last_rowid,
+    }
 }
 
 fn code(db: &Database, sql: &str) -> Option<&'static str> {
@@ -139,6 +161,44 @@ fn sql_sees_the_last_inserted_rowid() {
         assert_eq!(rowid("INSERT INTO parent VALUES (42)"), 42);
         assert_eq!(rowid("UPDATE child SET parent = last_insert_rowid()"), 0);
         assert_eq!(count(db, "SELECT parent FROM child"), 42);
+    });
+}
+
+/// All runs of a program share one connection, and see their own rows only.
+#[test]
+fn sql_sees_the_last_rowid_of_its_own_run() {
+    with_database("query-rowid-runs", |db| {
+        let runs = [Cell::new(0), Cell::new(0)];
+        let of = |run: usize, sql: &str| query_of(db, &runs[run], sql, &[]).unwrap();
+        let last = |run: usize| match of(run, "SELECT last_insert_rowid()").0.rows[0][0] {
+            Value::Integer(n) => n,
+            ref other => panic!("{other:?}"),
+        };
+        of(0, "CREATE TABLE t (n INTEGER PRIMARY KEY, x UNIQUE)");
+        of(0, "CREATE TABLE log (n, last)");
+        of(
+            0,
+            "CREATE TRIGGER g AFTER INSERT ON t WHEN new.n < 10
+             BEGIN INSERT INTO log VALUES (new.n, last_insert_rowid()); END",
+        );
+        of(0, "INSERT INTO t VALUES (7, 'a')");
+        assert_eq!((last(0), last(1)), (7, 0));
+        assert_eq!(
+            of(1, "INSERT INTO t VALUES (20, 'b')").1.last_insert_rowid,
+            20
+        );
+        assert_eq!((last(0), last(1)), (7, 20));
+        // A trigger sees the row that fired it, as SQLite has it.
+        assert_eq!(count(db, "SELECT last FROM log WHERE n = 7"), 7);
+        // The same number as in the other run is an insert like any other.
+        assert_eq!(
+            of(0, "REPLACE INTO t VALUES (20, 'c')").1.last_insert_rowid,
+            20
+        );
+        // Nothing of a statement that fails is there, its last row neither.
+        let fails = "INSERT INTO t VALUES (30, 'd'), (31, 'c')";
+        assert!(query_of(db, &runs[1], fails, &[]).is_err());
+        assert_eq!((last(0), last(1)), (20, 20));
     });
 }
 
@@ -313,7 +373,7 @@ fn a_refused_row_leaves_nothing_behind() {
         };
         let sql = "INSERT INTO t VALUES (1), (2) RETURNING n";
         assert_eq!(
-            db.query(NOW, sql, &[], &|| false, &mut table),
+            db.query(&run(NOW, &Cell::new(0)), sql, &[], &mut table),
             Err(QueryError::Refused)
         );
         assert_eq!(count(&db, "SELECT count(*) FROM t"), 0);
@@ -366,7 +426,9 @@ fn sql_sees_the_given_time() {
         assert_eq!(table.rows, [[Value::Text("2026-01-02 03:04:05".into())]]);
         // The next statement gets its own time.
         let mut later = Table::default();
-        db.query(NOW + 1000, "SELECT unixepoch()", &[], &|| false, &mut later)
+        let last_rowid = Cell::new(0);
+        let of = run(NOW + 1000, &last_rowid);
+        db.query(&of, "SELECT unixepoch()", &[], &mut later)
             .unwrap();
         assert_eq!(later.rows, [[Value::Integer(NOW / 1000 + 1)]]);
     });
@@ -417,6 +479,9 @@ fn refused_statements_are_refused_in_any_spelling() {
             ("SELECT load_extension('a')", "extensions"),
             ("SELECT Load_Extension('a', 'b') WHERE 0", "extensions"),
             ("SELECT rtreecheck('t')", "rtree"),
+            ("SELECT changes()", "meta.changes"),
+            ("INSERT INTO t SELECT Total_Changes()", "meta.changes"),
+            ("UPDATE t SET x = \"changes\"()", "meta.changes"),
             ("SELECT json_patch('{}', '{}')", "json_set"),
             ("SELECT JSONB_patch('{}', '{}')", "json_set"),
             ("CREATE VIRTUAL TABLE a USING rtree(i, b, c)", "'rtree'"),
@@ -466,6 +531,25 @@ fn a_long_vacuum_is_no_vacuum_into() {
             );
             assert!(too_long, "{sql}: {done:?}");
         }
+    });
+}
+
+/// They are compiled only with the statement that uses them.
+#[test]
+fn views_and_triggers_follow_the_rules_too() {
+    with_database("query-blocked-inside", |db| {
+        for sql in [
+            "CREATE TABLE t (x)",
+            "CREATE VIEW v AS SELECT changes() AS n",
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN UPDATE t SET x = total_changes(); END",
+        ] {
+            query(db, sql, &[]).unwrap();
+        }
+        for sql in ["SELECT n FROM v", "INSERT INTO t VALUES (1)"] {
+            let text = blocked(db, sql);
+            assert!(text.contains("meta.changes"), "{sql}: {text}");
+        }
+        assert_eq!(count(db, "SELECT count(*) FROM t"), 0);
     });
 }
 

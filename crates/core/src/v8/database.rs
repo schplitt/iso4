@@ -145,10 +145,12 @@ fn query_callback(
     let Some(database) = table.database.as_deref() else {
         return;
     };
-    if attributed_state(scope, table).is_null() {
+    let state = attributed_state(scope, table);
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    let Some(state) = (unsafe { state.as_ref() }) else {
         refuse_outside_a_run(scope);
         return;
-    }
+    };
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
         return;
     };
@@ -187,6 +189,7 @@ fn query_callback(
             as i64,
         deadline,
         run: &*reason,
+        last_rowid: &state.last_rowid,
     };
     let mut rows = Rows {
         scope,

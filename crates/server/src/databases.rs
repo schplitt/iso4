@@ -181,10 +181,13 @@ impl Stored {
             .run
             .on_end(Some(Box::new(move || interrupter.interrupt())));
         let done = connection.database.query(
-            query.now_ms,
+            &iso4_sqlite::Run {
+                now_ms: query.now_ms,
+                stop: &|| query.run.over() || Instant::now() >= query.deadline,
+                last_rowid: query.last_rowid,
+            },
             statement.sql,
             &params,
-            &|| query.run.over() || Instant::now() >= query.deadline,
             &mut Output(rows),
         );
         query.run.on_end(None);
