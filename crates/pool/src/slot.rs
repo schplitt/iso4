@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use iso4_types::DESCRIPTOR_TOKEN_LEN;
@@ -454,7 +454,7 @@ fn start_over(restarts: &mut u32) -> bool {
 
 /// A ready child: its supervisor connection, and its prefixes if adopted.
 struct Connected {
-    stream: UnixStream,
+    stream: Arc<UnixStream>,
     /// The standstills before it was opened.
     since: u32,
     prefixes: Option<Vec<frame::HeldPrefix>>,
@@ -502,21 +502,32 @@ fn leave_all<T>(others: Vec<(Old, Running, GoneCause)>, adopted: Option<Adopted>
     None
 }
 
+/// The connection a ready child is watched on: shutting it down for reading ends
+/// the read its thread waits in.
+pub(crate) type Watched = Arc<Mutex<Weak<UnixStream>>>;
+
 /// The thread of one key.
 pub(crate) struct Keeper {
     pool: Arc<Shared>,
     /// Never logged. Empty on the thread that cleans up.
     key: String,
     stop: Receiver<Infallible>,
+    watched: Watched,
     clock: Clock,
 }
 
 impl Keeper {
-    pub(crate) fn new(pool: Arc<Shared>, key: String, stop: Receiver<Infallible>) -> Self {
+    pub(crate) fn new(
+        pool: Arc<Shared>,
+        key: String,
+        stop: Receiver<Infallible>,
+        watched: Watched,
+    ) -> Self {
         Self {
             pool,
             key,
             stop,
+            watched,
             clock: Clock::new(),
         }
     }
@@ -1136,7 +1147,7 @@ impl Keeper {
         wait: Patience,
     ) -> Result<Connected, Failed> {
         self.authenticate(id, running, &stream, &wait)?;
-        self.agree(running, stream, wait)
+        self.agree(running, Arc::new(stream), wait)
     }
 
     /// The time for a handshake that begins now.
@@ -1221,18 +1232,18 @@ impl Keeper {
     fn agree(
         &self,
         running: &mut Running,
-        stream: UnixStream,
+        stream: Arc<UnixStream>,
         mut wait: Patience,
     ) -> Result<Connected, Failed> {
         // So half the lease is left once the child is reported.
         wait.end = wait.end.min(self.clock.look() + LEASE / 2);
         let grant = self.grant_frame();
-        self.step(running, &wait, || (&stream).write_all(&grant))?;
+        self.step(running, &wait, || (&*stream).write_all(&grant))?;
         let list = frame::TsToRustMessageType::ListPrefixes;
         let request_id = 1u32;
         let request = request_id.to_be_bytes();
         self.step(running, &wait, || {
-            frame::write_ts_to_rust_frame(&mut &stream, list, &request)
+            frame::write_ts_to_rust_frame(&mut &*stream, list, &request)
         })?;
         loop {
             let limit = frame::DEFAULT_MAX_FRAME_LENGTH;
@@ -1323,6 +1334,8 @@ impl Keeper {
         let cause = loop {
             let mut wait = Wait::Push(&mut watch);
             let stream = &connected.stream;
+            // Before the look at stop in the read, so one of the two sees it.
+            *self.watched.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(stream);
             let frame = match self.next_frame(running, stream, &mut wait, PUSH_MAX_LENGTH) {
                 Ok(Ok(frame)) => frame,
                 // Where the next frame starts is unknown now.
@@ -2026,7 +2039,12 @@ mod tests {
         let incarnation = layout.next_incarnation().unwrap();
         let (binary, times) = (PathBuf::new(), PoolTimes::default());
         let shared = Shared::new(incarnation, layout, binary, LIMITS, channel().0, times).unwrap();
-        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), channel().1);
+        let keeper = Keeper::new(
+            Arc::new(shared),
+            KEY.to_string(),
+            channel().1,
+            Arc::default(),
+        );
         let (stream, mut child) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         let mut sent = 0;
@@ -2453,6 +2471,20 @@ mod tests {
             retry_in: None,
         };
         assert_eq!(pool.stop(), [ChildEvent::Gone(stopped)]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_read_from_a_ready_child_at_once() {
+        // One quick stop is enough: a loaded machine only makes one slower.
+        let quick = (0..20).any(|_| {
+            let (pool, _stream) = ready_pool();
+            // The read has begun, and most of its time is left.
+            std::thread::sleep(Duration::from_millis(5));
+            let begun = Instant::now();
+            pool.stop();
+            begun.elapsed() < READ_POLL / 2
+        });
+        assert!(quick);
     }
 
     #[test]
@@ -3175,7 +3207,7 @@ mod tests {
         let (binary, times) = (PathBuf::new(), AT_ONCE);
         let shared = Shared::new(second, layout, binary, LIMITS, channel().0, times).unwrap();
         let (_stop, stopped) = channel();
-        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped);
+        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped, Arc::default());
         let look = std::thread::spawn(move || {
             let (adopted, left) = keeper.adopt(old, &mut 0).unwrap();
             assert!(adopted.is_none());
@@ -3274,7 +3306,7 @@ mod tests {
         let of_pool = layout.clone();
         let shared = Shared::new(second, of_pool, binary, LIMITS, channel().0, times).unwrap();
         let (_stop, stopped) = channel();
-        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped);
+        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped, Arc::default());
         let peer = Peer::of_child(process.0.id()).unwrap().unwrap();
         let mut old = Old {
             stuck: Some(Stuck {
@@ -3352,7 +3384,7 @@ mod tests {
         )
         .unwrap();
         let (_stop, stopped) = channel();
-        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped);
+        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped, Arc::default());
         let mut running = Running {
             process: Process::Own(Command::new("sleep").arg("60").spawn().unwrap()),
             crash: None,
@@ -3930,7 +3962,12 @@ mod tests {
         let (binary, times) = (PathBuf::new(), PoolTimes::default());
         let shared = Shared::new(incarnation, layout, binary, LIMITS, channel().0, times).unwrap();
         // Its stop is gone, as after the drop of the pool.
-        let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), channel().1);
+        let keeper = Keeper::new(
+            Arc::new(shared),
+            KEY.to_string(),
+            channel().1,
+            Arc::default(),
+        );
         let mut running = Running {
             process: Process::Own(Command::new("sleep").arg("60").spawn().unwrap()),
             crash: None,
