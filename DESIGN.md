@@ -3432,6 +3432,10 @@ on no turn.
   descriptor. Without a `lock` file no child was started. A lock that cannot be
   tried or a socket that fails in another way shows nothing, so the child may
   live.
+- **One child may have no key.** `Pool::wake_without_key` starts it, for code
+  that names none. It runs nothing that carries a key, counts in
+  `max_children`, is adopted after a restart like the others and has no idle
+  end. Its key file has length 0; `PoolEvent::key` is empty for it.
 - **One child per key, started on demand.** `Pool::wake(key)` makes sure the
   key has a child or gets one; nothing else starts one. Each key with a
   child has a thread of its own, so a slow or crashing key delays no other.

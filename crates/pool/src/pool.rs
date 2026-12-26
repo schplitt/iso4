@@ -62,6 +62,7 @@ impl Default for PoolTimes {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolEvent {
+    /// Empty for the child without a key.
     pub key: String,
     pub event: ChildEvent,
 }
@@ -226,6 +227,16 @@ impl Pool {
     /// [`ChildEvent::Blocked`] comes instead of [`ChildEvent::Ready`], wake again.
     pub fn wake(&self, key: &str) -> Result<(), WakeError> {
         check_key(key).map_err(|e| WakeError::BadKey(e.to_string()))?;
+        self.wake_any(key)
+    }
+
+    /// As [`Pool::wake`] for the child that is started without a key. It counts
+    /// in `max_children` and has no idle end.
+    pub fn wake_without_key(&self) -> Result<(), WakeError> {
+        self.wake_any("")
+    }
+
+    fn wake_any(&self, key: &str) -> Result<(), WakeError> {
         let mut state = self.shared.state();
         if state.taken_over {
             return Err(WakeError::TakenOver);
