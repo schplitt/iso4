@@ -1971,7 +1971,7 @@ iso4/
     pool/                           ← iso4-pool (lib and bin iso4-supervisor, no V8): the pool supervisor (§17)
   scripts/
     prepare-v8.ts                   ← unpacks + patches the v8 crate into crates/vendor
-    build-native.ts                 ← cargo build + copy the binary into the platform package
+    build-native.ts                 ← cargo build + copy both programs into the platform package
 ```
 
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
