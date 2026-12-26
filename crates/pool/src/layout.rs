@@ -179,8 +179,9 @@ impl Layout {
 
     /// The recorded incarnation (0 when none is), and a lock that keeps it from
     /// changing. Many can hold it at once: a kill under it takes up to 5 s.
-    pub(crate) fn lock_shared(&self) -> io::Result<(File, u64)> {
-        self.recorded(File::lock_shared)
+    /// `WouldBlock` while a supervisor takes the next one: it may stand still.
+    pub(crate) fn try_lock_shared(&self) -> io::Result<(File, u64)> {
+        self.recorded(|lock| Ok(lock.try_lock_shared()?))
     }
 
     fn recorded(&self, lock_with: fn(&File) -> io::Result<()>) -> io::Result<(File, u64)> {
@@ -213,7 +214,7 @@ impl Layout {
         &self,
         prepare: impl FnOnce(Incarnation) -> io::Result<T>,
     ) -> io::Result<T> {
-        let (_lock, last) = self.recorded(File::lock)?;
+        let (lock, last) = self.recorded(File::lock)?;
         let path = self.root.join("incarnation");
         let number = last
             .checked_add(1)
@@ -223,6 +224,8 @@ impl Layout {
             last_child: 0,
         })?;
         write_atomic(&path, format!("{number}\n").as_bytes())?;
+        // Not left to the close: a process just being started may have a copy.
+        let _ = lock.unlock();
         Ok(prepared)
     }
 }
@@ -374,7 +377,10 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)?;
     // The new contents are in force already: only a crash of the machine could
     // still undo them.
-    if let Err(e) = dir.sync_all() {
+    let synced = dir.sync_all();
+    #[cfg(test)]
+    let synced = synced.and(tests::refuse_sync(path));
+    if let Err(e) = synced {
         log(format_args!("cannot sync after {}: {e}", path.display()));
     }
     Ok(())
@@ -408,6 +414,34 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The sync of the directory fails while `path` has a neighbour `refuse`.
+    pub(super) fn refuse_sync(path: &Path) -> io::Result<()> {
+        match path.with_file_name("refuse").exists() {
+            true => Err(io::Error::from_raw_os_error(libc::EIO)),
+            false => Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_directory_fails_no_start() {
+        let tmp = TempDir::new("nosync");
+        let layout = Layout::new(&tmp.0);
+        let refuse = tmp.0.join("refuse");
+        fs::write(&refuse, "").unwrap();
+        assert!(refuse_sync(&tmp.0.join("incarnation")).is_err());
+        let limits = crate::PoolLimits {
+            max_children: 1,
+            fixed_ceiling_bytes: 0,
+        };
+        let (events, _) = std::sync::mpsc::channel();
+        crate::Pool::start(layout.clone(), PathBuf::new(), limits, events).unwrap();
+        // The number stands.
+        let text = fs::read_to_string(tmp.0.join("incarnation")).unwrap();
+        assert_eq!(text, "1\n");
+        fs::remove_file(refuse).unwrap();
+        assert_eq!(layout.next_incarnation().unwrap().number(), 2);
     }
 
     #[test]

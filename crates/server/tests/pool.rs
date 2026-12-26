@@ -94,8 +94,17 @@ fn start(
     limits: PoolLimits,
     times: PoolTimes,
 ) -> (iso4_pool::Pool, Receiver<PoolEvent>) {
+    start_binary(layout, env!("CARGO_BIN_EXE_iso4-v8"), limits, times)
+}
+
+fn start_binary(
+    layout: &Layout,
+    binary: &str,
+    limits: PoolLimits,
+    times: PoolTimes,
+) -> (iso4_pool::Pool, Receiver<PoolEvent>) {
     let (tx, events) = channel();
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8"));
+    let binary = PathBuf::from(binary);
     let pool = iso4_pool::Pool::start_with(layout.clone(), binary, limits, tx, times).unwrap();
     (pool, events)
 }
@@ -377,6 +386,18 @@ fn run(stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32)
 }
 
 fn run_of(key: &str, stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32) {
+    run_with(&[0; 4], key, stream, code, cpu_time_ms, wall_time_ms);
+}
+
+/// `globals` as they are encoded on the wire.
+fn run_with(
+    globals: &[u8],
+    key: &str,
+    stream: &mut UnixStream,
+    code: &str,
+    cpu_time_ms: u32,
+    wall_time_ms: u32,
+) {
     let mut p = 1u32.to_be_bytes().to_vec();
     p.push(1);
     p.extend((key.len() as u32).to_be_bytes());
@@ -389,9 +410,10 @@ fn run_of(key: &str, stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall
         p.push(1);
         p.extend(limit.to_be_bytes());
     }
-    // The other six limits, then no globals, imports or call.
+    // The other six limits, then the globals, and no imports or call.
     p.extend([0; 6]);
-    p.extend([0; 9]);
+    p.extend(globals);
+    p.extend([0; 5]);
     frame::write_ts_to_rust_frame(stream, frame::TsToRustMessageType::Run, &p).unwrap();
 }
 
@@ -613,6 +635,233 @@ fn a_pause_longer_than_the_lease_ends_with_the_next_grant() {
 
     drop(killed);
     supervisor.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+const TAKING_POOL: &str = "ISO4_TEST_TAKING_POOL";
+
+/// So long an earlier child may take to answer the next supervisor.
+#[cfg(target_os = "linux")]
+const ANSWER_TIME: Duration = Duration::from_secs(5);
+
+/// Not a test: the supervisor process of the next ones, in this binary.
+#[cfg(target_os = "linux")]
+#[test]
+fn taking_supervisor() {
+    let Some(dir) = std::env::var_os(TAKING_POOL).map(PathBuf::from) else {
+        return;
+    };
+    let times = PoolTimes {
+        handshake: ANSWER_TIME,
+        ..PoolTimes::default()
+    };
+    let binary = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/pushes-fast.sh");
+    let (pool, events) = start_binary(&Layout::new(&dir), binary, LIMITS, times);
+    // Starts one, unless there is one to take over.
+    pool.wake(KEY).unwrap();
+    // Killed by the test; else ends by itself, and its child with it.
+    let mut told = String::new();
+    while let Ok(event) = events.recv_timeout(TIMEOUT) {
+        told += &format!("{:?}\n", event.event);
+        std::fs::write(dir.join("told.tmp"), &told).unwrap();
+        std::fs::rename(dir.join("told.tmp"), dir.join("told")).unwrap();
+    }
+}
+
+/// How many connections this socket has at its listener, accepted or not.
+#[cfg(target_os = "linux")]
+fn connections(socket: &Path) -> usize {
+    let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+    let path = format!(" {}", socket.display());
+    let named = sockets.lines().filter(|line| line.ends_with(&path));
+    // One is the listener itself.
+    named.count().saturating_sub(1)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A supervisor process over this pool directory: this binary with only the test
+/// `name`, which does nothing without `variable`.
+#[cfg(target_os = "linux")]
+fn supervisor(dir: &TempDir, name: &str, variable: &str) -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(variable, &dir.0)
+        .env("ISO4_TEST_BINARY", env!("CARGO_BIN_EXE_iso4-v8"))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_until_stopped(pid: u32) {
+    wait_until("not stopped", || {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit_once(')').unwrap().1.starts_with(" T")
+    });
+}
+
+/// The pid in the process file of a child.
+#[cfg(target_os = "linux")]
+fn pid_of(layout: &Layout, id: ChildId) -> u32 {
+    let process = std::fs::read(layout.process(id)).unwrap();
+    u32::from_be_bytes(process[..4].try_into().unwrap())
+}
+
+/// The answer lies ready when the supervisor goes on, but its time is over.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_supervisor_that_stood_still_during_the_takeover_adopts_the_child_and_its_run_goes_on() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let mut old = supervisor(&dir, "first_supervisor", FIRST_SUPERVISOR);
+    // Its child is left alive by this.
+    let old_killed = Killed(vec![old.id()]);
+    wait_until("no child", || dir.0.join("ready").exists());
+    drop(old_killed);
+    old.wait().unwrap();
+    let id = ChildId {
+        incarnation: 1,
+        n: 1,
+    };
+    let child = pid_of(&layout, id);
+    let mut killed = Killed(vec![child]);
+    let mut node = connect_node(&layout.socket(id));
+    let code = "await new Promise((r) => setTimeout(r, 10000)); export default 'served'";
+    run(&mut node, code, 5_000, 60_000);
+
+    signal(child, libc::SIGSTOP);
+    wait_until_stopped(child);
+    let before = connections(&layout.socket(id));
+    let mut taking = supervisor(&dir, "taking_supervisor", TAKING_POOL);
+    killed.0.push(taking.id());
+    wait_until("it never connected", || {
+        connections(&layout.socket(id)) > before
+    });
+    // It asks at once, and the stopped child cannot answer.
+    std::thread::sleep(ANSWER_TIME / 10);
+    signal(taking.id(), libc::SIGSTOP);
+    let stopped = Instant::now();
+    wait_until_stopped(taking.id());
+    assert!(!dir.0.join("told").exists());
+    signal(child, libc::SIGCONT);
+    assert!(run_text(&mut connect_node(&layout.socket(id))).contains("served"));
+    std::thread::sleep((ANSWER_TIME + Duration::from_secs(1)).saturating_sub(stopped.elapsed()));
+    signal(taking.id(), libc::SIGCONT);
+
+    wait_until("nothing told", || dir.0.join("told").exists());
+    assert!(result_text(&mut node).contains("served"));
+    let adopted = ChildEvent::Adopted {
+        id,
+        pid: child,
+        prefixes: Vec::new(),
+    };
+    let told = std::fs::read_to_string(dir.0.join("told")).unwrap();
+    assert_eq!(told, format!("{adopted:?}\n"));
+    drop(killed);
+    taking.wait().unwrap();
+}
+
+/// Of a supervisor process that started a child: both pids, and the child's id.
+#[cfg(target_os = "linux")]
+fn serving(dir: &TempDir) -> (std::process::Child, Killed, ChildId, u32) {
+    let layout = Layout::new(&dir.0);
+    let serving = supervisor(dir, "taking_supervisor", TAKING_POOL);
+    let mut killed = Killed(vec![serving.id()]);
+    wait_until("no child", || dir.0.join("told").exists());
+    let id = ChildId {
+        incarnation: 1,
+        n: 1,
+    };
+    let child = pid_of(&layout, id);
+    killed.0.push(child);
+    (serving, killed, id, child)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_that_hung_up_on_a_standing_supervisor_is_connected_again_and_its_run_goes_on() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (mut serving, killed, id, child) = serving(&dir);
+    let told = std::fs::read_to_string(dir.0.join("told")).unwrap();
+    assert_eq!(
+        told,
+        format!("{:?}\n", ChildEvent::Ready { id, pid: child })
+    );
+    let mut node = connect_node(&layout.socket(id));
+    let mut other = connect_node(&layout.socket(id));
+    assert!(run_text(&mut other).contains("served"));
+    // It ends once the host function `gate` is answered.
+    let gate = [&[0, 0, 0, 1, 0, 0, 0, 0, 4][..], b"gate", &[1]].concat();
+    let code = "await gate(); export default 'served'";
+    run_with(&gate, KEY, &mut node, code, 5_000, 60_000);
+    let call = after_started(&mut node);
+    assert_eq!(call.message_type, frame::RustToTsMessageType::BridgeCall);
+    let connected = connections(&layout.socket(id));
+
+    signal(serving.id(), libc::SIGSTOP);
+    wait_until_stopped(serving.id());
+    // Nobody reads its pushes, so it gives the connection up.
+    wait_until("it never hung up", || {
+        connections(&layout.socket(id)) < connected
+    });
+    // From here on only a new grant lets it serve a new run.
+    wait_until("its lease never ran out", || {
+        run_text(&mut other).contains("memory lease")
+    });
+    signal(serving.id(), libc::SIGCONT);
+    wait_until("no new grant", || run_text(&mut other).contains("served"));
+    // The run from before goes on: the ids of its call, answered with undefined.
+    let answer = [&call.payload[..8], &[1, 0]].concat();
+    let response = frame::TsToRustMessageType::BridgeResponse;
+    frame::write_ts_to_rust_frame(&mut node, response, &answer).unwrap();
+    assert!(result_text(&mut node).contains("served"));
+    // Nothing else was told.
+    let still = std::fs::read_to_string(dir.0.join("told")).unwrap();
+    assert_eq!(still, told);
+    drop(killed);
+    serving.wait().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_supervisor_that_stood_still_during_a_takeover_leaves_the_child_to_the_newer_one() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (mut stood, mut killed, id, child) = serving(&dir);
+    let mut node = connect_node(&layout.socket(id));
+    run(&mut node, SLOW, 5_000, 30_000);
+    signal(stood.id(), libc::SIGSTOP);
+    wait_until_stopped(stood.id());
+    let (pool, events) = start(&layout, LIMITS, PoolTimes::default());
+    assert_eq!(next_child(&events), (KEY.to_string(), id, child));
+    // Long enough to count as a standstill.
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::remove_file(dir.0.join("told")).unwrap();
+    signal(stood.id(), libc::SIGCONT);
+    wait_until("nothing told", || dir.0.join("told").exists());
+    let told = std::fs::read_to_string(dir.0.join("told")).unwrap();
+    let ready = ChildEvent::Ready { id, pid: child };
+    let taken = ChildEvent::TakenOver;
+    assert_eq!(told, format!("{ready:?}\n{taken:?}\n"));
+    assert!(result_text(&mut node).contains("served"));
+    assert!(run_text(&mut node).contains("served"));
+    let quiet = events.recv_timeout(Duration::from_secs(1));
+    assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+    assert!(layout.key(id).exists() && layout.lock(id).exists());
+    // From here on the pool ends it, and its pid may be another process's.
+    killed.0.pop();
+    drop(pool);
+    drop(killed);
+    stood.wait().unwrap();
 }
 
 /// The key file of a child of this key, as the pool writes it.

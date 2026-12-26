@@ -11,8 +11,9 @@ const SILENT_AFTER: Duration = Duration::from_secs(5);
 /// A turn this far over its wall cap is stuck.
 const TURN_MARGIN: Duration = Duration::from_secs(2);
 /// After a gap this long between two pushes the child, or this process, may
-/// have been paused, and a turn's age includes the pause.
-const PAUSE: Duration = Duration::from_secs(1);
+/// have been paused, and a turn's age includes the pause. A step this
+/// long between two looks at the clock shows that this process was.
+pub(crate) const PAUSE: Duration = Duration::from_secs(1);
 
 /// Why a child counts as stuck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
