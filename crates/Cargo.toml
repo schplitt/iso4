@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["types", "wire", "core", "server", "pool", "storage", "sqlite"]
+members = ["types", "wire", "core", "server", "pool", "storage", "storage-link", "storage-server", "sqlite"]
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

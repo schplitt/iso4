@@ -3,6 +3,8 @@
 //! See DESIGN.md §8 for the crate layout.
 
 mod crash;
+#[cfg(all(test, target_os = "linux"))]
+mod database_in_sandbox;
 mod hardening;
 mod oom;
 mod outbox;

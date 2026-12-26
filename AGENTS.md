@@ -123,22 +123,38 @@ iso4/                              ← workspace root
       src/
         lib.rs                     ← the export list; what is on disk and what a failed write means
         storage.rs                 ← Storage (create, claim, open, delete a store) and Session (read a page, save)
+        save.rs                    ← a save that arrives in pieces: what is in memory, whose turn it is, when it counts
         store.rs                   ← one store's files and the order they are written in, replay at opening
         format.rs                  ← the bytes of the owner file, the heads, the log's slots and records
         disk.rs                    ← every change on disk goes through here
         faults.rs                  ← feature `faults`, tests only: a hook that sees those changes and fails them
         id.rs, error.rs            ← random worker and store ids; Error, Refusal
+    storage-link/                  ← iso4-storage-link (lib, no V8): the messages of the storage program and the side that asks
+      src/
+        message.rs                 ← every message, bytes in, bytes out
+        endpoint.rs                ← the sandbox process: takes connections, opens stores, RemoteSession
+        control.rs                 ← whoever starts sandbox processes: create, claim, delete, attach
+        process.rs, time.rs        ← a process start (number and start time); sending and receiving up to a point in time
+    storage-server/                ← iso4-storage-server (lib + bin, no V8, no SQLite): the storage program
+      src/
+        main.rs                    ← arguments, the limit of open files
+        lib.rs                     ← Server: the control socket, the attached processes, Limits
+        process.rs                 ← one attached process: connects to it, checks who listens there, its places
+        connection.rs              ← one open store: its requests, a save piece by piece
+      tests/                       ← the cases of iso4-storage and iso4-sqlite with two processes, and border.rs
+      benches/border.rs            ← what the border costs, what a busy process costs another
     sqlite/                        ← iso4-sqlite (lib, no V8): SQLite on a storage session
       src/
-        lib.rs                     ← Database: opens SQLite on a session
+        lib.rs                     ← Database: opens SQLite on a session, runs SQL
         vfs.rs                     ← SQLite's file layer: pages from the session, one save per commit
 ```
 
 ### `crates/`
 
-Seven crates. `server` → `core` → `types`; `server` → `wire` → `types`;
-`sqlite` → `storage`; `pool` stands apart. Only `core` and `server` link V8.
-Nothing uses `sqlite` and `storage` yet.
+Nine crates. `server` → `core` → `types`; `server` → `wire` → `types`;
+`storage-server` → `storage-link` → `storage`; `sqlite` → `storage`; `pool`
+stands apart. Only `core` and `server` link V8. Nothing uses the database
+crates yet, except tests.
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,
@@ -162,8 +178,16 @@ Nothing uses `sqlite` and `storage` yet.
   the order of writes and flushes, owner numbers, deletion, and the check of
   every save. It knows pages, not SQL. Every change on disk goes through
   `disk.rs`, so the tests can fail and record it.
+- **`iso4-storage-link`** owns the messages of the storage program (DESIGN
+  §18.5), the sandbox process's side of them, and the control side. It opens no
+  file. A test case of `storage` or `sqlite` lies in `tests/cases/` and runs
+  twice: there in one process, in `storage-server` with two.
+- **`iso4-storage-server`** owns the storage program: which process may use
+  which workers, and what one process can cost the others. A sandbox process
+  can send it anything, so it must not panic (a release build aborts, for
+  everybody) nor wait for a process while it holds something shared.
 - **`iso4-sqlite`** owns SQLite and its file layer. It opens no file: pages
-  come from an `iso4-storage` session. The first open removes SQLite's own
+  come from an `iso4_storage::OpenStore`. The first open removes SQLite's own
   file layers for the whole process.
 
 ### `packages/iso4-sandbox`

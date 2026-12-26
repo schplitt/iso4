@@ -1,0 +1,21 @@
+[package]
+name = "iso4-storage-link"
+version = "0.0.0"
+edition = "2021"
+description = "The messages of the iso4 storage program and the side that asks it. Opens no file"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_storage_link"
+path = "src/lib.rs"
+bench = false
+
+[dependencies]
+iso4-storage = { path = "../storage" }
+
+# A connect with a time limit, which std does not have
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -454,6 +454,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "fslock"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -498,6 +504,24 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "zerocopy",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown",
 ]
 
 [[package]]
@@ -633,6 +657,9 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "iso4-core",
+ "iso4-sqlite",
+ "iso4-storage-link",
+ "iso4-storage-server",
  "iso4-types",
  "iso4-wire",
  "landlock",
@@ -655,6 +682,25 @@ version = "0.0.0"
 dependencies = [
  "getrandom",
  "sha2",
+]
+
+[[package]]
+name = "iso4-storage-link"
+version = "0.0.0"
+dependencies = [
+ "iso4-storage",
+ "libc",
+]
+
+[[package]]
+name = "iso4-storage-server"
+version = "0.0.0"
+dependencies = [
+ "iso4-sqlite",
+ "iso4-storage",
+ "iso4-storage-link",
+ "libc",
+ "rusqlite",
 ]
 
 [[package]]
@@ -946,6 +992,7 @@ dependencies = [
  "bitflags",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]

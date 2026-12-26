@@ -6,30 +6,39 @@ use std::path::{Path, PathBuf};
 use crate::disk::{self, File};
 use crate::error::{Error, Refusal};
 use crate::format::{
-    check_head, damaged, head, Block, Ids, Kind, Owner, Record, RecordSum, Slot, BLOCK, FRONT,
+    check_head, damaged, head, u32_at, Block, Ids, Kind, Owner, Record, RecordSum, Slot, BLOCK,
+    FRONT, RECORD_HEAD,
 };
 use crate::id::random_bytes;
-use crate::{Page, StoreId};
+use crate::Page;
 
-/// Past this many bytes of records the log starts over. The tests that fail
-/// every single write need that to happen after few of them.
-const LOG_LIMIT: u64 = if cfg!(feature = "faults") { 16 } else { 1024 } * BLOCK as u64;
+/// Past this many bytes of records the log starts over.
+fn log_limit() -> u64 {
+    BLOCK as u64 * if small() { 16 } else { 1024 }
+}
 
-/// A set of pages that becomes the new state of a store, whole or not at all.
-#[derive(Debug)]
-pub struct Save<'a> {
-    pub store: StoreId,
-    pub owner: u64,
-    /// The number of the save this one follows.
-    pub last: u64,
-    /// The size of the database after the save, in pages.
-    pub size: u32,
-    /// Page numbers start at 1.
-    pub pages: Vec<(u32, &'a Page)>,
+/// No more of a save than this is ever in memory at once. Whole blocks.
+pub fn piece_len() -> usize {
+    BLOCK * if small() { 4 } else { 64 }
+}
+
+/// A large save is flushed each time it wrote this much: one flush of all of it
+/// would keep every other store on the disk waiting.
+pub fn flush_len() -> usize {
+    BLOCK * if small() { 8 } else { 1024 }
+}
+
+/// Tests that fail every single write need all of this to happen after few.
+fn small() -> bool {
+    #[cfg(feature = "faults")]
+    return crate::faults::small_sizes();
+    #[cfg(not(feature = "faults"))]
+    false
 }
 
 /// A loaded store. After any error from a method that writes it must be
-/// dropped and loaded again: what reached the disk is then unknown.
+/// dropped and loaded again: what reached the disk is then unknown. Only an
+/// error of [`Store::write_piece`] does no harm.
 #[derive(Debug)]
 pub struct Store {
     ids: Ids,
@@ -181,9 +190,14 @@ impl Store {
             .log
             .write(&store.slot.encode(ids), slot_at(store.place))?;
         if let Some((at, record)) = found.records.last() {
-            let mut bytes = vec![0; record.len() as usize];
-            store.log.read(&mut bytes, *at)?;
-            store.log.write(&bytes, *at)?;
+            let mut piece = vec![0; piece_len().min(record.len() as usize)];
+            let (mut at, end) = (*at, at + record.len());
+            while at < end {
+                let len = piece.len().min((end - at) as usize);
+                store.log.read(&mut piece[..len], at)?;
+                store.log.write(&piece[..len], at)?;
+                at += len as u64;
+            }
         }
         store.log.flush()?;
         for (at, record) in &found.records {
@@ -193,15 +207,33 @@ impl Store {
         Ok(store)
     }
 
+    /// Copies the pages of a record in the log to `pages`.
     fn replay(&self, at: u64, record: &Record) -> io::Result<()> {
-        let mut head = vec![0; record.head_len()];
-        self.log.read(&mut head, at)?;
-        let mut from = at + head.len() as u64;
-        for no in record.page_numbers(&head) {
-            let mut page = [0; BLOCK];
-            self.log.read(&mut page, from)?;
-            self.pages.write(&page, page_at(no))?;
-            from += BLOCK as u64;
+        let mut numbers: Block = [0; BLOCK];
+        let mut number_at = RECORD_HEAD as u64;
+        self.log.read(&mut numbers, at)?;
+        let mut from = at + record.head_len();
+        let end = at + record.len();
+        let mut piece = vec![0; piece_len().min((end - from) as usize)];
+        let mut unflushed = 0;
+        while from < end {
+            let len = piece.len().min((end - from) as usize);
+            self.log.read(&mut piece[..len], from)?;
+            for page in piece[..len].as_chunks::<BLOCK>().0 {
+                let in_block = (number_at % BLOCK as u64) as usize;
+                if in_block == 0 {
+                    self.log.read(&mut numbers, at + number_at)?;
+                }
+                self.pages
+                    .write(page, page_at(u32_at(&numbers, in_block)))?;
+                number_at += 4;
+            }
+            from += len as u64;
+            unflushed += len;
+            if unflushed >= flush_len() {
+                unflushed = 0;
+                self.pages.flush()?;
+            }
         }
         self.pages.set_len(pages_len(record.size))
     }
@@ -222,6 +254,10 @@ impl Store {
         self.slot = slot;
         self.place = place;
         self.end = FRONT;
+        // Gives back what a large save or an unfinished one took.
+        if self.log.len()? > FRONT + log_limit() {
+            self.log.set_len(FRONT + log_limit())?;
+        }
         Ok(())
     }
 
@@ -236,34 +272,67 @@ impl Store {
         Ok(self.pages.read(out, page_at(no))?)
     }
 
-    /// Writes a save that passed every check.
-    pub fn save(&mut self, save: &Save<'_>) -> io::Result<()> {
-        // A length the file system refuses fails here, before the save exists.
-        // It takes no room yet: a full disk shows at the log write.
-        if save.size > self.size {
-            self.pages.set_len(pages_len(save.size))?;
-        }
-        let record = Record {
+    /// The record of the next save.
+    pub fn next(&self, size: u32, count: u32) -> Record {
+        Record {
             store: self.ids.store,
             owner: self.owner.number,
             number: self.last + 1,
             seq: self.slot.seq,
             salt: self.slot.salt,
-            size: save.size,
-            count: u32::try_from(save.pages.len()).map_err(io::Error::other)?,
-        };
-        self.log.write(&record.encode(&save.pages), self.end)?;
+            size,
+            count,
+        }
+    }
+
+    /// Whether `record` is still the next save, so that its pieces lie where
+    /// they belong.
+    pub fn is_next(&self, record: &Record) -> bool {
+        record.salt == self.slot.salt && record.number == self.last + 1
+    }
+
+    /// Writes a piece of the next save, `at` bytes into its record. Without the
+    /// start of the record it is no save.
+    pub fn write_piece(&self, piece: &[u8], at: u64) -> io::Result<()> {
+        self.log.write(piece, self.end + at)
+    }
+
+    /// Only for the sake of other stores; the save counts with a later flush.
+    pub fn flush_pieces(&self) -> io::Result<()> {
+        self.log.flush()
+    }
+
+    /// Gives back the room that pieces of an unfinished save took.
+    pub fn drop_pieces(&self) -> io::Result<()> {
+        self.log.set_len(self.end)
+    }
+
+    /// Makes the next save count. `start` is the start of its record, with the
+    /// checksum; the rest was written as pieces.
+    pub fn commit(&mut self, record: &Record, start: &[u8]) -> io::Result<()> {
+        // A length the file system refuses fails here, before the save exists.
+        // It takes no room yet: a full disk shows at the log write.
+        if record.size > self.size {
+            self.pages.set_len(pages_len(record.size))?;
+        }
+        self.log.write(start, self.end)?;
         self.log.flush()?;
+        if start.len() as u64 == record.len() {
+            let (head, pages) = start.split_at(record.head_len() as usize);
+            for (i, page) in pages.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let no = u32_at(head, RECORD_HEAD + 4 * i);
+                self.pages.write(page, page_at(no))?;
+            }
+            if record.size < self.size {
+                self.pages.set_len(pages_len(record.size))?;
+            }
+        } else {
+            self.replay(self.end, record)?;
+        }
         self.end += record.len();
-        for (no, page) in &save.pages {
-            self.pages.write(*page, page_at(*no))?;
-        }
-        if save.size < self.size {
-            self.pages.set_len(pages_len(save.size))?;
-        }
         self.last = record.number;
-        self.size = save.size;
-        if self.end - FRONT > LOG_LIMIT {
+        self.size = record.size;
+        if self.end - FRONT > log_limit() {
             self.start_log_over()?;
         }
         Ok(())
@@ -347,14 +416,14 @@ fn whole_record(
     if record.seq != slot.seq || record.salt != slot.salt || at + record.len() > len {
         return Ok(None);
     }
-    let mut head = vec![0; record.head_len()];
-    log.read(&mut head, at)?;
-    let mut sum = RecordSum::new(&head);
-    let mut from = at + head.len() as u64;
-    for _ in 0..record.count {
+    let mut sum = RecordSum::new(&block);
+    let start = block;
+    let end = at + record.len();
+    let mut from = at + BLOCK as u64;
+    while from < end {
         log.read(&mut block, from)?;
         sum.add(&block);
         from += BLOCK as u64;
     }
-    Ok(sum.matches().then_some(record))
+    Ok(sum.matches(&start).then_some(record))
 }

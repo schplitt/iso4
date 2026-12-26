@@ -1,0 +1,1304 @@
+//! What the border between two processes adds: who may use what, lost
+//! connections, time limits, and senders of anything. The storage program is
+//! the real binary.
+
+#![expect(clippy::unwrap_used, clippy::print_stdout, reason = "test helpers")]
+
+#[path = "../../sqlite/tests/common/mod.rs"]
+mod common;
+mod side;
+
+use std::fs;
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{count, exec, Rng, Rows, TempDir};
+use iso4_sqlite::Database;
+use iso4_storage::faults::Op;
+use iso4_storage::{
+    Error, LinkError, OpenStore as _, Page, Refusal, Save, SaveHead, StoreId, WorkerId, PAGE_SIZE,
+};
+use iso4_storage_link::message::{Answer, Attach, Request, VERSION};
+use iso4_storage_link::{Control, Deadline, Endpoint, ProcessStart, RemoteSession};
+use side::soon;
+
+#[cfg(target_os = "linux")]
+fn within(limit: Duration) -> Deadline {
+    Deadline::new(Instant::now() + limit)
+}
+
+/// The storage program and where it listens.
+struct Program {
+    child: Child,
+    control: Control,
+}
+
+impl Program {
+    fn start(data: &Path, sockets: &Path) -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let socket = sockets.join(format!("control{n}"));
+        let child = Command::new(env!("CARGO_BIN_EXE_iso4-storage-server"))
+            .arg("--data")
+            .arg(data)
+            .arg("--control")
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        while UnixStream::connect(&socket).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Self {
+            child,
+            control: Control::new(&socket, soon()),
+        }
+    }
+
+    fn control(&self) -> &Control {
+        self.control
+            .deadline
+            .set(Instant::now() + Duration::from_secs(30));
+        &self.control
+    }
+
+    fn attach(
+        &self,
+        name: &str,
+        process: ProcessStart,
+        socket: &Path,
+        workers: &[WorkerId],
+    ) -> Result<(), Error> {
+        self.control().attach(Attach {
+            name: name.into(),
+            process,
+            socket: socket.into(),
+            workers: workers.into(),
+        })
+    }
+
+    fn signal(&self, signal: i32) {
+        // SAFETY: a signal to our own child, which was not waited for.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+
+    /// Returns once every thread has stopped; the signal alone does not wait.
+    fn stop(&self) {
+        self.signal(libc::SIGSTOP);
+        let pid = self.child.id() as i32;
+        let mut status = 0;
+        // SAFETY: our own child, and a pointer to a local.
+        let stopped = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        assert!(stopped == pid && libc::WIFSTOPPED(status), "{status}");
+    }
+
+    /// The most memory it ever had, in bytes.
+    #[cfg(target_os = "linux")]
+    fn peak_memory(&self) -> u64 {
+        let status = fs::read_to_string(format!("/proc/{}/status", self.child.id())).unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM")).unwrap();
+        let kb: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        kb * 1024
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        // It may have ended before; a second panic would hide the first.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Two directories: one on a real disk, and one with a short path.
+struct Dirs {
+    data: TempDir,
+    sockets: PathBuf,
+}
+
+impl Dirs {
+    fn new(name: &str) -> Self {
+        Self {
+            data: TempDir::new(name),
+            sockets: side::socket_dir(),
+        }
+    }
+
+    fn start(&self) -> Program {
+        Program::start(&self.data.0, &self.sockets)
+    }
+
+    fn file(&self, worker: WorkerId, store: StoreId, name: &str) -> PathBuf {
+        self.data.0.join(format!("data/{worker}/{store}/{name}"))
+    }
+}
+
+impl Drop for Dirs {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.sockets);
+    }
+}
+
+fn me() -> ProcessStart {
+    ProcessStart::current().unwrap()
+}
+
+/// A worker with one store that was claimed once.
+fn claimed_store(program: &Program) -> (WorkerId, StoreId) {
+    let worker = program.control().create_worker().unwrap();
+    let store = program.control().create_store(worker).unwrap();
+    assert_eq!(program.control().claim(worker, store).unwrap(), 1);
+    (worker, store)
+}
+
+fn save_page(session: &mut RemoteSession, fill: u8) -> Result<u64, Error> {
+    session.save(&Save {
+        store: session.store(),
+        owner: session.owner(),
+        last: session.last(),
+        size: 1,
+        pages: vec![(1, &[fill; PAGE_SIZE])],
+    })
+}
+
+fn page(session: &RemoteSession) -> Result<u8, Error> {
+    let mut page: Page = [0; PAGE_SIZE];
+    session.read(1, &mut page)?;
+    Ok(page[0])
+}
+
+fn link_error<T: std::fmt::Debug>(result: Result<T, Error>) -> LinkError {
+    match result {
+        Err(Error::Link(e)) => e,
+        other => panic!("no link error: {other:?}"),
+    }
+}
+
+/// A sandbox process that says whatever a test wants.
+struct Raw {
+    listener: UnixListener,
+}
+
+impl Raw {
+    fn bind(program: &Program, sockets: &Path, name: &str, workers: &[WorkerId]) -> Self {
+        let socket = sockets.join(name);
+        let listener = UnixListener::bind(&socket).unwrap();
+        program.attach(name, me(), &socket, workers).unwrap();
+        Self { listener }
+    }
+
+    fn accept(&self) -> UnixStream {
+        self.listener.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    // Some systems hand the listener's mode on.
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < until, "no connection");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// The next connection, after `bytes` were sent on it.
+    fn send(&self, bytes: &[u8]) -> UnixStream {
+        let mut stream = self.accept();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let _ = stream.write_all(bytes);
+        stream
+    }
+
+    fn open(&self, worker: WorkerId, store: StoreId, owner: u64) -> (UnixStream, Answer) {
+        let mut stream = self.send(&opening(worker, store, owner));
+        let answer = answer(&mut stream).unwrap();
+        (stream, answer)
+    }
+}
+
+fn opening(worker: WorkerId, store: StoreId, owner: u64) -> Vec<u8> {
+    let mut bytes = VERSION.to_vec();
+    Request::Open {
+        worker,
+        store,
+        owner,
+    }
+    .encode(&mut bytes);
+    bytes
+}
+
+fn request(request: Request) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    request.encode(&mut bytes);
+    bytes
+}
+
+/// `None` once the other side has closed.
+fn answer(stream: &mut UnixStream) -> Option<Answer> {
+    let mut len = [0; 4];
+    match stream.read_exact(&mut len) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => panic!("no answer and no end"),
+        read => read.ok()?,
+    }
+    let mut message = vec![0; u32::from_le_bytes(len) as usize];
+    stream.read_exact(&mut message).ok()?;
+    Some(Answer::decode(&message).unwrap())
+}
+
+// ── Who may use what ────────────────────────────────────────────────────────
+
+/// Two processes, each with a worker and a store of its own.
+#[test]
+fn a_process_reaches_only_its_own_workers() {
+    let dirs = Dirs::new("workers");
+    let program = dirs.start();
+    let mine = claimed_store(&program);
+    let theirs = claimed_store(&program);
+    let their_endpoint = Endpoint::bind(&dirs.sockets.join("theirs")).unwrap();
+    program
+        .attach("theirs", me(), &dirs.sockets.join("theirs"), &[theirs.0])
+        .unwrap();
+    let mut their_session = their_endpoint
+        .open_store(theirs.0, theirs.1, 1, &soon())
+        .unwrap();
+    save_page(&mut their_session, 7).unwrap();
+    let files = || {
+        ["owner", "pages", "log"].map(|name| fs::read(dirs.file(theirs.0, theirs.1, name)).unwrap())
+    };
+    let before = files();
+
+    let raw = Raw::bind(&program, &dirs.sockets, "mine", &[mine.0]);
+    // Every owner number, the right one too.
+    for owner in 0..4 {
+        let (mut stream, opened) = raw.open(theirs.0, theirs.1, owner);
+        assert!(matches!(
+            opened,
+            Answer::Failed(Error::Link(LinkError::NotAllowed))
+        ));
+        // Reading or saving all the same gets nothing.
+        let _ = stream.write_all(&request(Request::Read { page: 1 }));
+        assert!(answer(&mut stream).is_none());
+        // Their store under my worker does not exist.
+        let (_, opened) = raw.open(mine.0, theirs.1, owner);
+        assert!(matches!(opened, Answer::Failed(Error::NoSuchStore)));
+    }
+    // Reading: only the page of the store that was opened.
+    let (mut stream, opened) = raw.open(mine.0, mine.1, 1);
+    assert!(matches!(opened, Answer::Opened { last: 0, size: 0 }));
+    stream
+        .write_all(&request(Request::Read { page: 1 }))
+        .unwrap();
+    assert!(matches!(
+        answer(&mut stream),
+        Some(Answer::Failed(Error::Refused(Refusal::PageOutOfRange {
+            page: 1,
+            size: 0
+        })))
+    ));
+    // Saving: naming their store on my connection.
+    let mut save = request(Request::Save(SaveHead {
+        store: theirs.1,
+        owner: 1,
+        last: 1,
+        size: 1,
+        count: 1,
+    }));
+    save.extend(1u32.to_le_bytes());
+    save.extend([9; PAGE_SIZE]);
+    stream.write_all(&save).unwrap();
+    assert!(matches!(
+        answer(&mut stream),
+        Some(Answer::Failed(Error::Refused(Refusal::WrongStore { session, save })))
+            if session == mine.1 && save == theirs.1
+    ));
+    // Opening a second store on the same connection ends it.
+    stream
+        .write_all(&opening(theirs.0, theirs.1, 1)[VERSION.len()..])
+        .unwrap();
+    assert!(answer(&mut stream).is_none());
+
+    assert_eq!(files(), before);
+    assert_eq!(page(&their_session).unwrap(), 7);
+}
+
+/// A process that was replaced can guess the new owner number and go on. That
+/// stays among the workers it was attached for.
+#[test]
+fn a_replaced_process_with_a_guessed_owner_number_stays_with_its_workers() {
+    let dirs = Dirs::new("replaced");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let theirs = claimed_store(&program);
+    let old = Raw::bind(&program, &dirs.sockets, "old", &[worker]);
+    assert!(matches!(
+        old.open(worker, store, 1).1,
+        Answer::Opened { .. }
+    ));
+    assert_eq!(program.control().claim(worker, store).unwrap(), 2);
+    assert_eq!(program.control().claim(theirs.0, theirs.1).unwrap(), 2);
+    assert!(matches!(
+        old.open(worker, store, 1).1,
+        Answer::Failed(Error::Refused(Refusal::OldOwner {
+            given: 1,
+            current: 2
+        }))
+    ));
+    assert!(matches!(
+        old.open(worker, store, 2).1,
+        Answer::Opened { .. }
+    ));
+    assert!(matches!(
+        old.open(theirs.0, theirs.1, 2).1,
+        Answer::Failed(Error::Link(LinkError::NotAllowed))
+    ));
+}
+
+/// Elsewhere nothing tells whose socket it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_of_another_process_is_refused() {
+    let dirs = Dirs::new("peer");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let other = Sandbox::start(&dirs.sockets.join("other"));
+    let link = dirs.sockets.join("link");
+    std::os::unix::fs::symlink(dirs.sockets.join("other"), &link).unwrap();
+
+    let attach =
+        |name: &str, process, socket: &Path| program.attach(name, process, socket, &[worker]);
+    // The path is mine, what lies there is not.
+    assert_eq!(
+        link_error(attach("link", me(), &link)),
+        LinkError::WrongProcess
+    );
+    // The right number, but another start of it.
+    let earlier = ProcessStart {
+        started: other.start.started - 1,
+        ..other.start
+    };
+    assert_eq!(
+        link_error(attach("other", earlier, &link)),
+        LinkError::WrongProcess
+    );
+    // Through the link too, once the process is the right one. The name is
+    // free again after a refusal.
+    attach("other", other.start, &link).unwrap();
+    assert_eq!(
+        link_error(attach("other", other.start, &link)),
+        LinkError::AlreadyAttached
+    );
+    assert!(matches!(
+        attach("nothing", me(), &dirs.sockets.join("nothing")),
+        Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound
+    ));
+
+    // The check is made for every connection, not only for the first.
+    let mine = dirs.sockets.join("mine");
+    let endpoint = Endpoint::bind(&mine).unwrap();
+    attach("mine", me(), &mine).unwrap();
+    fs::remove_file(&mine).unwrap();
+    std::os::unix::fs::symlink(dirs.sockets.join("other"), &mine).unwrap();
+    // The connection that was there already works, the next one never comes.
+    let _session = endpoint.open_store(worker, store, 1, &soon()).unwrap();
+    let limit = within(Duration::from_millis(300));
+    assert_eq!(
+        link_error(endpoint.open_store(worker, store, 1, &limit)),
+        LinkError::TimedOut
+    );
+}
+
+#[test]
+fn another_version_is_refused() {
+    let dirs = Dirs::new("version");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let raw = Raw::bind(&program, &dirs.sockets, "raw", &[worker]);
+    let mut other = opening(worker, store, 1);
+    other[3] = b'0';
+    let mut stream = raw.send(&other);
+    assert!(matches!(
+        answer(&mut stream),
+        Some(Answer::Failed(Error::Link(LinkError::OtherVersion)))
+    ));
+    assert!(answer(&mut stream).is_none());
+    assert!(matches!(
+        raw.open(worker, store, 1).1,
+        Answer::Opened { .. }
+    ));
+}
+
+/// So that no process it might ever start inherits one.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_storage_program_closes_every_file_on_exec() {
+    let dirs = Dirs::new("cloexec");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let raw = Raw::bind(&program, &dirs.sockets, "raw", &[worker]);
+    let _open = raw.open(worker, store, 1);
+    let closes = |process: u32, number: u32| {
+        let info = fs::read_to_string(format!("/proc/{process}/fdinfo/{number}")).ok()?;
+        let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).unwrap();
+        Some(i32::from_str_radix(flags.trim(), 8).unwrap() & libc::O_CLOEXEC != 0)
+    };
+    let mut sockets = 0;
+    let mut files = 0;
+    for fd in fs::read_dir(format!("/proc/{}/fd", program.child.id())).unwrap() {
+        let fd = fd.unwrap();
+        let number: u32 = fd.file_name().to_str().unwrap().parse().unwrap();
+        let what = fs::read_link(fd.path()).unwrap();
+        let what = what.to_str().unwrap();
+        // What this process was started with, it passes on.
+        let mine = || fs::read_link(format!("/proc/self/fd/{number}"));
+        if number < 3
+            || (closes(std::process::id(), number) == Some(false)
+                && mine().is_ok_and(|mine| mine == Path::new(what)))
+        {
+            continue;
+        }
+        sockets += u32::from(what.starts_with("socket:"));
+        files += u32::from(what.starts_with(dirs.data.0.to_str().unwrap()));
+        assert_eq!(
+            closes(program.child.id(), number),
+            Some(true),
+            "{number}: {what}"
+        );
+    }
+    // Control, one in use, one unused; the directory, `pages` and `log`.
+    assert!(sockets >= 3 && files >= 3, "{sockets} and {files}");
+}
+
+// ── Restarts ────────────────────────────────────────────────────────────────
+
+/// The storage program is killed again and again while this process saves.
+#[test]
+fn a_killed_storage_program_loses_no_confirmed_row() {
+    const PARTS: usize = 4;
+    const KILLS: u32 = 30;
+    let seed = Rng::new().0;
+    let unanswered = AtomicU32::new(0);
+    common::in_four_parts(|part| {
+        assert!(part < PARTS);
+        let rows = Rows { big: 300_000 };
+        let mut rng = Rng(seed + part as u64);
+        let dirs = Dirs::new("server-kill");
+        let mut program = dirs.start();
+        let (worker, store) = claimed_store(&program);
+        let socket = dirs.sockets.join("sandbox");
+        let endpoint = Endpoint::bind(&socket).unwrap();
+        program.attach("sandbox", me(), &socket, &[worker]).unwrap();
+        let deadline = soon();
+        let open = || {
+            deadline.set(Instant::now() + Duration::from_secs(30));
+            let session = endpoint.open_store(worker, store, 1, &deadline)?;
+            let last = session.last();
+            Database::open(session)
+                .map(|db| (db, last))
+                .map_err(|e| match e {
+                    iso4_sqlite::Error::Storage(e) => e,
+                    e => panic!("{e}"),
+                })
+        };
+        let (db, _) = open().unwrap();
+        rows.create(&db).unwrap();
+        // One large row and two small ones: how long that takes differs a lot
+        // between machines.
+        let start = Instant::now();
+        for n in 1..=3 {
+            rows.insert(&db, n).unwrap();
+        }
+        // A pause just now must not make every wait long.
+        let three_rows = start.elapsed().min(Duration::from_millis(500));
+        drop(db);
+
+        let mut confirmed = 3;
+        let (mut unknown, mut counted, mut not_sent, mut other) = (0, 0, 0, 0);
+        for _ in 0..KILLS {
+            let stop = AtomicBool::new(false);
+            let started = AtomicBool::new(false);
+            let before = confirmed;
+            let (failure, last_saved) = std::thread::scope(|scope| {
+                // The sandbox side: goes on until its database fails.
+                let saver = scope.spawn(|| {
+                    let (db, _) = match open() {
+                        Ok(opened) => opened,
+                        Err(e) => return (Some(e), before),
+                    };
+                    let mut n = before;
+                    while !stop.load(Ordering::Relaxed) {
+                        started.store(true, Ordering::Relaxed);
+                        if rows.insert(&db, n + 1).is_err() {
+                            break;
+                        }
+                        n += 1;
+                    }
+                    let link = match db.failure() {
+                        Some(Error::Link(e)) => Some(Error::Link(*e)),
+                        Some(e) => panic!("{e}"),
+                        None => None,
+                    };
+                    (link, n)
+                });
+                while !started.load(Ordering::Relaxed) && !saver.is_finished() {
+                    std::hint::spin_loop();
+                }
+                let wait = Duration::from_nanos(rng.below(three_rows.as_nanos() as u64 * 3 / 2));
+                let start = Instant::now();
+                while start.elapsed() < wait {
+                    std::hint::spin_loop();
+                }
+                program.child.kill().unwrap();
+                program.child.wait().unwrap();
+                stop.store(true, Ordering::Relaxed);
+                saver.join().unwrap()
+            });
+            confirmed = last_saved;
+
+            program = dirs.start();
+            program.attach("sandbox", me(), &socket, &[worker]).unwrap();
+            let (db, last) = open().unwrap();
+            let row = rows.check(&db).unwrap();
+            // The table is save 1, row n is save n + 1.
+            assert_eq!(last, row as u64 + 1);
+            match failure {
+                Some(Error::Link(LinkError::Unconfirmed { save })) => {
+                    assert_eq!(save, confirmed as u64 + 2);
+                    assert!(row == confirmed || row == confirmed + 1);
+                    unknown += 1;
+                    counted += u32::from(last == save);
+                }
+                Some(Error::Link(LinkError::Lost)) => {
+                    // Not all of it was sent, so it does not exist.
+                    assert_eq!(row, confirmed);
+                    not_sent += 1;
+                }
+                _ => {
+                    assert_eq!(row, confirmed);
+                    other += 1;
+                }
+            }
+            confirmed = row;
+        }
+        println!(
+            "{KILLS} kills, {confirmed} rows: {unknown} left a save unanswered, {counted} of \
+             these exist; {not_sent} cut a save or a read off, {other} hit nothing"
+        );
+        assert!(confirmed > 3);
+        unanswered.fetch_add(unknown, Ordering::Relaxed);
+    });
+    assert!(unanswered.into_inner() > 0);
+}
+
+const SANDBOX: &str = "ISO4_STORAGE_SANDBOX_TEST";
+
+/// Another process with an endpoint. On request it opens a database and saves
+/// rows until it is killed.
+struct Sandbox {
+    child: Child,
+    said: BufReader<ChildStdout>,
+    start: ProcessStart,
+}
+
+impl Sandbox {
+    fn start(socket: &Path) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["sandbox", "--exact", "--ignored", "--nocapture"])
+            .env(SANDBOX, socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = BufReader::new(child.stdout.take().unwrap());
+        let start = ProcessStart::of(child.id()).unwrap();
+        while UnixStream::connect(socket).is_err() {
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Self { child, said, start }
+    }
+
+    fn save_rows(&mut self, worker: WorkerId, store: StoreId, owner: u64) {
+        let to = self.child.stdin.as_mut().unwrap();
+        writeln!(to, "{worker} {store} {owner}").unwrap();
+    }
+
+    /// Kills it a while after its first new row and returns the last one it knew
+    /// of.
+    fn kill_while_saving(mut self) -> i64 {
+        let row = |line: &str| line.strip_prefix("saved ")?.trim_end().parse().ok();
+        let mut last = 0;
+        // The first line names what was there already.
+        let mut lines = 0;
+        while lines < 2 {
+            let mut line = String::new();
+            assert!(self.said.read_line(&mut line).unwrap() > 0);
+            if let Some(n) = row(&line) {
+                last = n;
+                lines += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        self.child.kill().unwrap();
+        let mut said = String::new();
+        self.said.read_to_string(&mut said).unwrap();
+        said.lines().filter_map(row).next_back().unwrap_or(last)
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+const SMALL_ROWS: Rows = Rows { big: 100_000 };
+
+/// Not a test: a sandbox process.
+#[test]
+#[ignore = "started by the tests"]
+fn sandbox() {
+    let Ok(socket) = std::env::var(SANDBOX) else {
+        return;
+    };
+    let endpoint = Endpoint::bind(Path::new(&socket)).unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let mut words = line.split_whitespace();
+    let mut next = || words.next().unwrap();
+    let (worker, store) = (next().parse().unwrap(), next().parse().unwrap());
+    let session = endpoint
+        .open_store(worker, store, next().parse().unwrap(), &soon())
+        .unwrap();
+    let last = session.last();
+    let db = Database::open(session).unwrap();
+    if last == 0 {
+        SMALL_ROWS.create(&db).unwrap();
+    }
+    let mut last = count(&db, "SELECT ifnull(max(n), 0) FROM t");
+    println!("\nsaved {last}");
+    loop {
+        last += 1;
+        SMALL_ROWS.insert(&db, last).unwrap();
+        println!("saved {last}");
+    }
+}
+
+/// The other side restarts: a new process start is attached, connects, and
+/// learns the last save.
+#[test]
+fn a_new_sandbox_process_goes_on_after_the_last_save() {
+    let dirs = Dirs::new("sandbox-kill");
+    let program = dirs.start();
+    let worker = program.control().create_worker().unwrap();
+    let store = program.control().create_store(worker).unwrap();
+    for round in 1..=5 {
+        let socket = dirs.sockets.join(format!("sandbox{round}"));
+        let mut sandbox = Sandbox::start(&socket);
+        program
+            .attach(&format!("{round}"), sandbox.start, &socket, &[worker])
+            .unwrap();
+        let owner = program.control().claim(worker, store).unwrap();
+        sandbox.save_rows(worker, store, owner);
+        let confirmed = sandbox.kill_while_saving();
+
+        // This process takes over and looks.
+        let socket = dirs.sockets.join(format!("next{round}"));
+        let endpoint = Endpoint::bind(&socket).unwrap();
+        program
+            .attach(&format!("next{round}"), me(), &socket, &[worker])
+            .unwrap();
+        let owner = program.control().claim(worker, store).unwrap();
+        let session = endpoint.open_store(worker, store, owner, &soon()).unwrap();
+        let last = session.last();
+        let db = Database::open(session).unwrap();
+        let row = SMALL_ROWS.check(&db).unwrap();
+        assert_eq!(last, row as u64 + 1);
+        assert!(row == confirmed || row == confirmed + 1);
+    }
+}
+
+/// A killed storage program in the middle of a save that never got further.
+#[test]
+fn a_save_cut_off_by_a_crash_never_happened_and_gives_its_room_back() {
+    let dirs = Dirs::new("cut");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let raw = Raw::bind(&program, &dirs.sockets, "raw", &[worker]);
+    let (mut stream, _) = raw.open(worker, store, 1);
+    stream.write_all(&save_start(store, 0, 4000)).unwrap();
+    let part = 8 << 20;
+    stream.write_all(&vec![0x5a; part]).unwrap();
+    let log = dirs.file(worker, store, "log");
+    let until = Instant::now() + Duration::from_secs(20);
+    while fs::metadata(&log).unwrap().len() < part as u64 / 2 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(program);
+
+    let program = dirs.start();
+    let socket = dirs.sockets.join("next");
+    let endpoint = Endpoint::bind(&socket).unwrap();
+    program.attach("next", me(), &socket, &[worker]).unwrap();
+    let mut session = endpoint.open_store(worker, store, 1, &soon()).unwrap();
+    assert_eq!((session.last(), session.size()), (0, 0));
+    assert!(fs::metadata(&log).unwrap().len() <= (3 + 1024) * PAGE_SIZE as u64);
+    save_page(&mut session, 7).unwrap();
+    drop(session);
+    let session = endpoint.open_store(worker, store, 1, &soon()).unwrap();
+    assert_eq!((session.last(), page(&session).unwrap()), (1, 7));
+}
+
+/// A save of `count` pages up to its page numbers.
+fn save_start(store: StoreId, last: u64, count: u32) -> Vec<u8> {
+    let mut bytes = request(Request::Save(SaveHead {
+        store,
+        owner: 1,
+        last,
+        size: count,
+        count,
+    }));
+    bytes.extend((1..=count).flat_map(u32::to_le_bytes));
+    bytes
+}
+
+// ── Time limits ─────────────────────────────────────────────────────────────
+
+/// Runs `wait`, which must end with the limit and not much later.
+#[track_caller]
+fn ends_in_time<T>(deadline: &Deadline, wait: impl FnOnce() -> T) -> T {
+    const LIMIT: Duration = Duration::from_millis(300);
+    let start = Instant::now();
+    deadline.set(start + LIMIT);
+    let result = wait();
+    let took = start.elapsed();
+    println!("limit {LIMIT:?}, took {took:?}");
+    assert!(
+        took >= LIMIT && took < LIMIT + Duration::from_millis(200),
+        "{took:?}"
+    );
+    result
+}
+
+#[test]
+fn a_storage_program_that_hangs_holds_nobody_longer_than_the_limit() {
+    let dirs = Dirs::new("hang");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let (other, other_store) = claimed_store(&program);
+    let socket = dirs.sockets.join("sandbox");
+    let endpoint = Endpoint::bind(&socket).unwrap();
+    program
+        .attach("sandbox", me(), &socket, &[worker, other])
+        .unwrap();
+    let deadline = soon();
+    let open = |worker, store| endpoint.open_store(worker, store, 1, &deadline);
+    let mut reads = open(worker, store).unwrap();
+    save_page(&mut reads, 7).unwrap();
+    let mut saves = open(worker, store).unwrap();
+    let mut large = open(other, other_store).unwrap();
+    let db = {
+        let (worker, store) = claimed_store(&program);
+        let socket = dirs.sockets.join("database");
+        let endpoint = Endpoint::bind(&socket).unwrap();
+        program
+            .attach("database", me(), &socket, &[worker])
+            .unwrap();
+        let session = endpoint.open_store(worker, store, 1, &deadline).unwrap();
+        Database::open(session).unwrap()
+    };
+    exec(&db, "CREATE TABLE t (x)").unwrap();
+
+    program.stop();
+    assert_eq!(
+        link_error(ends_in_time(&deadline, || page(&reads))),
+        LinkError::TimedOut
+    );
+    let unknown = ends_in_time(&deadline, || save_page(&mut saves, 8));
+    assert_eq!(link_error(unknown), LinkError::Unconfirmed { save: 2 });
+    // Too large for the socket, so it is never sent to its end.
+    let pages = vec![[9; PAGE_SIZE]; 2000];
+    let cut = ends_in_time(&deadline, || {
+        large.save(&Save {
+            store: other_store,
+            owner: 1,
+            last: 0,
+            size: 2000,
+            pages: (1..).zip(&pages).collect(),
+        })
+    });
+    assert_eq!(link_error(cut), LinkError::TimedOut);
+    ends_in_time(&deadline, || exec(&db, "INSERT INTO t VALUES (1)")).unwrap_err();
+    assert!(matches!(
+        db.failure(),
+        Some(Error::Link(LinkError::Unconfirmed { save: 2 }))
+    ));
+    // Once for the unused connection that is still there, once for none.
+    for _ in 0..2 {
+        assert_eq!(
+            link_error(ends_in_time(&deadline, || open(worker, store))),
+            LinkError::TimedOut
+        );
+    }
+
+    program.signal(libc::SIGCONT);
+    deadline.set(Instant::now() + Duration::from_secs(30));
+    // No late answer is ever taken for a new one.
+    assert_eq!(link_error(page(&reads)), LinkError::Lost);
+    assert_eq!(link_error(save_page(&mut saves, 9)), LinkError::Lost);
+    exec(&db, "INSERT INTO t VALUES (2)").unwrap_err();
+    // The save was whole, so it was made after all, and opening tells.
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let session = open(worker, store).unwrap();
+        if session.last() == 2 {
+            assert_eq!(page(&session).unwrap(), 8);
+            break;
+        }
+        assert!(Instant::now() < until);
+    }
+    let large = open(other, other_store).unwrap();
+    assert_eq!((large.last(), large.size()), (0, 0));
+}
+
+/// Without a storage program, or before the new one knows this process.
+#[test]
+fn opening_waits_for_the_storage_program_as_long_as_the_caller_does() {
+    let dirs = Dirs::new("wait");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let socket = dirs.sockets.join("sandbox");
+    let endpoint = Endpoint::bind(&socket).unwrap();
+    let deadline = soon();
+    let open = || endpoint.open_store(worker, store, 1, &deadline);
+    assert_eq!(
+        link_error(ends_in_time(&deadline, open)),
+        LinkError::TimedOut
+    );
+    drop(program);
+    let program = dirs.start();
+    assert_eq!(
+        link_error(ends_in_time(&deadline, open)),
+        LinkError::TimedOut
+    );
+    std::thread::scope(|scope| {
+        deadline.set(Instant::now() + Duration::from_secs(30));
+        let opened = scope.spawn(open);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!opened.is_finished());
+        program.attach("sandbox", me(), &socket, &[worker]).unwrap();
+        assert_eq!(opened.join().unwrap().unwrap().last(), 0);
+    });
+}
+
+// ── One process against the others ──────────────────────────────────────────
+
+#[test]
+fn more_open_databases_than_allowed_are_refused() {
+    let dirs = Dirs::new("many");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let socket = dirs.sockets.join("sandbox");
+    let endpoint = Endpoint::bind(&socket).unwrap();
+    program.attach("sandbox", me(), &socket, &[worker]).unwrap();
+    let open = || endpoint.open_store(worker, store, 1, &soon());
+    let mut sessions: Vec<_> = (0..64).map(|_| open().unwrap()).collect();
+    for _ in 0..3 {
+        let start = Instant::now();
+        assert_eq!(link_error(open()), LinkError::TooManyOpen);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+    // One goes, one comes, right away.
+    for _ in 0..20 {
+        drop(sessions.pop());
+        sessions.push(open().unwrap());
+    }
+    assert_eq!(link_error(open()), LinkError::TooManyOpen);
+    save_page(sessions.last_mut().unwrap(), 7).unwrap();
+}
+
+#[test]
+fn a_process_that_never_opens_anything_gets_a_connection_now_and_then() {
+    let dirs = Dirs::new("no-open");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let raw = Raw::bind(&program, &dirs.sockets, "raw", &[worker]);
+    let mut read = VERSION.to_vec();
+    Request::Read { page: 1 }.encode(&mut read);
+    let start = Instant::now();
+    let mut connections = 0;
+    while start.elapsed() < Duration::from_millis(300) {
+        raw.send(&read);
+        connections += 1;
+    }
+    // One every 50 ms, and the one that was there already.
+    assert!(connections <= 8, "{connections}");
+    assert!(matches!(
+        raw.open(worker, store, 1).1,
+        Answer::Opened { .. }
+    ));
+}
+
+/// A storage program in this process, which ends with it.
+fn start_here(dirs: &Dirs, stall: Duration) -> Control {
+    let control = dirs.sockets.join("control");
+    let server = iso4_storage_server::Server::open(
+        &dirs.data.0,
+        &control,
+        iso4_storage_server::Limits {
+            stall,
+            ..iso4_storage_server::Limits::default()
+        },
+    )
+    .unwrap();
+    std::thread::spawn(move || server.run());
+    Control::new(&control, soon())
+}
+
+fn attach_here(control: &Control, dirs: &Dirs, name: &str, workers: &[WorkerId]) -> Raw {
+    let socket = dirs.sockets.join(name);
+    let listener = UnixListener::bind(&socket).unwrap();
+    control
+        .attach(Attach {
+            name: name.into(),
+            process: me(),
+            socket,
+            workers: workers.into(),
+        })
+        .unwrap();
+    Raw { listener }
+}
+
+/// More slow saves than requests are worked on at once.
+#[test]
+fn slow_saves_block_nobody_and_are_cut_off() {
+    // Longer on a disk that is too busy for the first; whoever is blocked waits
+    // longer than any of them.
+    let ended = [2, 6, 18]
+        .into_iter()
+        .any(|stall| slow_saves(Duration::from_secs(stall)));
+    assert!(ended);
+}
+
+/// Returns whether the others were done before the first save was cut off.
+fn slow_saves(stall: Duration) -> bool {
+    let dirs = Dirs::new("slow");
+    let control = start_here(&dirs, stall);
+    let worker = control.create_worker().unwrap();
+    let stores: Vec<_> = (0..8)
+        .map(|_| {
+            let store = control.create_store(worker).unwrap();
+            control.claim(worker, store).unwrap();
+            store
+        })
+        .collect();
+    let raw = attach_here(&control, &dirs, "raw", &[worker]);
+    let log_len = |store: StoreId| {
+        let log = fs::metadata(dirs.file(worker, store, "log")).unwrap();
+        log.len()
+    };
+    let start = Instant::now();
+    // More than one piece, which is 4 pages here.
+    let begin = |store: StoreId| {
+        let (mut stream, _) = raw.open(worker, store, 1);
+        stream.write_all(&save_start(store, 0, 1000)).unwrap();
+        stream.write_all(&[8; 30 * PAGE_SIZE]).unwrap();
+        stream
+    };
+    let mut slow: Vec<_> = stores[..6].iter().map(|store| begin(*store)).collect();
+    while stores[..6]
+        .iter()
+        .any(|s| log_len(*s) <= 5 * PAGE_SIZE as u64)
+    {
+        if start.elapsed() >= stall {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Six saves on their way, and as many as are worked on at once that wait
+    // for the first of them. The same process goes on.
+    let waiting: Vec<_> = (0..4).map(|_| begin(stores[0])).collect();
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..20 {
+        let (mut stream, opened) = raw.open(worker, stores[7], 1);
+        assert!(matches!(opened, Answer::Opened { .. }));
+        stream
+            .write_all(&request(Request::Read { page: 1 }))
+            .unwrap();
+        assert!(answer(&mut stream).is_some());
+    }
+    let mut stream = raw.open(worker, stores[7], 1).0;
+    let mut save = save_start(stores[7], 0, 1);
+    save.extend([9; PAGE_SIZE]);
+    stream.write_all(&save).unwrap();
+    assert!(matches!(answer(&mut stream), Some(Answer::Saved(1))));
+    // A claim does not wait either.
+    assert_eq!(control.claim(worker, stores[1]).unwrap(), 2);
+    if start.elapsed() >= stall {
+        return false;
+    }
+    // Those that wait end with their turn, not after a limit of their own.
+    for stream in waiting {
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        slow.push(stream);
+    }
+    // Each of them is cut off, and what it had written is given back.
+    for stream in &mut slow {
+        assert!(answer(stream).is_none());
+    }
+    println!("cut off after {:?}", start.elapsed());
+    for store in &stores[..6] {
+        let len = log_len(*store);
+        assert!(len <= 5 * PAGE_SIZE as u64, "{len}");
+    }
+    true
+}
+
+/// Every save is held at its flush until five had the time to get there.
+#[test]
+fn a_fifth_request_waits_for_one_of_four() {
+    static AT_WORK: AtomicU32 = AtomicU32::new(0);
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+    let dirs = Dirs::new("at-work");
+    let control = start_here(&dirs, Duration::from_secs(10));
+    let worker = control.create_worker().unwrap();
+    let raw = attach_here(&control, &dirs, "raw", &[worker]);
+    let mut saves: Vec<_> = (0..5)
+        .map(|_| {
+            let store = control.create_store(worker).unwrap();
+            control.claim(worker, store).unwrap();
+            (raw.open(worker, store, 1).0, store)
+        })
+        .collect();
+    let data = dirs.data.0.clone();
+    iso4_storage::faults::set_process_hook(Box::new(move |op| {
+        if matches!(op, Op::Flush(path) if path.starts_with(&data)) {
+            AT_WORK.fetch_add(1, Ordering::SeqCst);
+            while !GO_ON.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        iso4_storage::faults::Answer::Go
+    }));
+    for (stream, store) in &mut saves {
+        let mut save = save_start(*store, 0, 1);
+        save.extend([9; PAGE_SIZE]);
+        stream.write_all(&save).unwrap();
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while AT_WORK.load(Ordering::SeqCst) < 4 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(AT_WORK.load(Ordering::SeqCst), 4);
+    GO_ON.store(true, Ordering::SeqCst);
+    for (stream, _) in &mut saves {
+        assert!(matches!(answer(stream), Some(Answer::Saved(1))));
+    }
+    assert_eq!(AT_WORK.load(Ordering::SeqCst), 5);
+}
+
+/// From now on the listener has room for one connection that nobody took, and
+/// this is it.
+#[cfg(target_os = "linux")]
+fn fill(listener: &UnixListener, socket: &Path) -> UnixStream {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: a valid socket, and no pointers.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    UnixStream::connect(socket).unwrap()
+}
+
+/// Elsewhere such a connect fails at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_that_takes_no_connections_holds_nobody_longer_than_the_limit() {
+    let dirs = Dirs::new("backlog");
+    let stall = Duration::from_millis(900);
+    let control = start_here(&dirs, stall);
+    let worker = control.create_worker().unwrap();
+    let store = control.create_store(worker).unwrap();
+    control.claim(worker, store).unwrap();
+
+    let deaf = dirs.sockets.join("deaf");
+    let listener = UnixListener::bind(&deaf).unwrap();
+    let _filler = fill(&listener, &deaf);
+    // Again if the attach reached the storage program too late to be in the way.
+    let met = (0..10).any(|n| {
+        std::thread::scope(|scope| {
+            let attached = scope.spawn(|| {
+                let start = Instant::now();
+                let attached = control.attach(Attach {
+                    name: "name".into(),
+                    process: me(),
+                    socket: deaf.clone(),
+                    workers: vec![worker],
+                });
+                (attached, start.elapsed(), Instant::now())
+            });
+            std::thread::sleep(stall / 3);
+            // Others go on meanwhile.
+            let start = Instant::now();
+            attach_here(&control, &dirs, &format!("other{n}"), &[worker]);
+            let others = start.elapsed();
+            // Not timed: it waits for the disk.
+            control.create_worker().unwrap();
+            let (attached, took, end) = attached.join().unwrap();
+            assert_eq!(link_error(attached), LinkError::TimedOut);
+            assert!(took >= stall && took < stall * 10, "{took:?}");
+            // It took all of the limit, so it began that long before its end.
+            let in_the_way = end - stall < start;
+            assert!(!in_the_way || others < stall / 2, "{others:?}");
+            in_the_way
+        })
+    });
+    assert!(met);
+    // The name is free again.
+    let raw = attach_here(&control, &dirs, "name", &[worker]);
+
+    // The same for a storage program that takes none.
+    let hung = Control::new(&deaf, soon());
+    assert_eq!(
+        link_error(ends_in_time(&hung.deadline, || hung.create_worker())),
+        LinkError::TimedOut
+    );
+
+    // Later the process may be slow for a while: it is not gone.
+    let mut first = raw.accept();
+    let filler = fill(&raw.listener, &dirs.sockets.join("name"));
+    first.write_all(&opening(worker, store, 1)).unwrap();
+    assert!(matches!(answer(&mut first), Some(Answer::Opened { .. })));
+    std::thread::sleep(stall * 2);
+    drop((raw.accept(), filler));
+    assert!(matches!(
+        raw.open(worker, store, 1).1,
+        Answer::Opened { .. }
+    ));
+}
+
+/// Whatever one process sends, the other one's requests succeed, and the
+/// storage program stays small.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hostile_process_harms_only_itself() {
+    let dirs = Dirs::new("hostile");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let victim = claimed_store(&program);
+    let socket = dirs.sockets.join("victim");
+    let endpoint = Endpoint::bind(&socket).unwrap();
+    program
+        .attach("victim", me(), &socket, &[victim.0])
+        .unwrap();
+    let deadline = soon();
+    let session = endpoint
+        .open_store(victim.0, victim.1, 1, &deadline)
+        .unwrap();
+    let db = Database::open(session).unwrap();
+    SMALL_ROWS.create(&db).unwrap();
+
+    let raw = Raw::bind(&program, &dirs.sockets, "raw", &[worker]);
+    let mut rng = Rng::new();
+    let mut random = |len: u64| -> Vec<u8> { (0..len).map(|_| rng.next() as u8).collect() };
+    let before = program.peak_memory();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (stop, deadline) = (&stop, &deadline);
+        let rows = scope.spawn(move || {
+            let (mut n, mut slowest) = (0, Duration::ZERO);
+            while !stop.load(Ordering::Relaxed) {
+                let start = Instant::now();
+                deadline.set(start + Duration::from_secs(5));
+                n += 1;
+                SMALL_ROWS.insert(&db, n).unwrap();
+                slowest = slowest.max(start.elapsed());
+            }
+            assert_eq!(SMALL_ROWS.check(&db), Some(n));
+            (n, slowest)
+        });
+
+        // Not a message, cut off, or with an impossible length.
+        for len in [0u32, 1, 65, 1 << 20, u32::MAX] {
+            let mut bytes = VERSION.to_vec();
+            bytes.extend(len.to_le_bytes());
+            bytes.extend(random(200));
+            let mut stream = raw.send(&bytes);
+            assert!(answer(&mut stream).is_none(), "{len}");
+        }
+        for _ in 0..50 {
+            let len = rng_len(&mut random);
+            drop(raw.send(&random(len)));
+            let (mut stream, opened) = raw.open(worker, store, 1);
+            assert!(matches!(opened, Answer::Opened { .. }));
+            let _ = stream.write_all(&random(len));
+            // Ends or waits for more: both are its own affair.
+        }
+        // Lots of answers that nobody reads.
+        let (mut deaf, _) = raw.open(worker, store, 1);
+        deaf.set_write_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let reads = request(Request::Read { page: 1 }).repeat(10_000);
+        for _ in 0..100 {
+            if deaf.write_all(&reads).is_err() {
+                break;
+            }
+        }
+        // Many connections that each promise a save as large as can be, and
+        // send some of it.
+        let endless: Vec<_> = (0..40)
+            .map(|_| {
+                let (mut stream, _) = raw.open(worker, store, 1);
+                stream
+                    .write_all(&request(Request::Save(SaveHead {
+                        store,
+                        owner: 1,
+                        last: 0,
+                        size: u32::MAX,
+                        count: u32::MAX,
+                    })))
+                    .unwrap();
+                stream.write_all(&1u32.to_le_bytes().repeat(5000)).unwrap();
+                stream
+            })
+            .collect();
+        // A refused save without end.
+        let (mut refused, _) = raw.open(worker, store, 1);
+        refused.write_all(&save_start(store, 77, 1 << 20)).unwrap();
+        for _ in 0..64 {
+            refused.write_all(&[3; 1 << 20]).unwrap();
+        }
+        // One accepted save of 64 MB.
+        let (mut large, _) = raw.open(worker, store, 1);
+        drop((endless, refused));
+        large.write_all(&save_start(store, 0, 1 << 14)).unwrap();
+        for _ in 0..64 {
+            large.write_all(&[4; 1 << 20]).unwrap();
+        }
+        assert!(matches!(answer(&mut large), Some(Answer::Saved(1))));
+
+        stop.store(true, Ordering::Relaxed);
+        let (n, slowest) = rows.join().unwrap();
+        println!("the other process saved {n} rows, the slowest took {slowest:?}");
+        assert!(n > 10);
+    });
+    let grown = program.peak_memory() - before;
+    println!("memory of the storage program grew by {} KB", grown / 1024);
+    assert!(grown < 32 << 20, "{grown}");
+}
+
+#[cfg(target_os = "linux")]
+fn rng_len(random: &mut impl FnMut(u64) -> Vec<u8>) -> u64 {
+    u64::from(random(1)[0])
+}

@@ -33,8 +33,12 @@ macro_rules! id {
                 random_bytes().map(Self)
             }
 
-            pub(crate) fn bytes(&self) -> &[u8; 16] {
+            pub fn bytes(&self) -> &[u8; 16] {
                 &self.0
+            }
+
+            pub fn from_bytes(bytes: [u8; 16]) -> Self {
+                Self(bytes)
             }
         }
 

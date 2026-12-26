@@ -47,7 +47,7 @@ pub struct Ids {
 pub fn damaged(file: &Path, what: &'static str) -> Error {
     Error::Damaged {
         file: file.into(),
-        what,
+        what: what.into(),
     }
 }
 
@@ -174,42 +174,33 @@ pub struct Record {
 const RECORD_TAG: &[u8; 4] = b"SAVE";
 const RECORD_SUM: usize = 68;
 /// Where the page numbers start.
-const RECORD_HEAD: usize = RECORD_SUM + SUM;
+pub const RECORD_HEAD: usize = RECORD_SUM + SUM;
 
 impl Record {
-    pub fn head_len(&self) -> usize {
-        (RECORD_HEAD + self.count as usize * 4).next_multiple_of(BLOCK)
+    /// Everything before the pages.
+    pub fn head_len(&self) -> u64 {
+        (RECORD_HEAD as u64 + u64::from(self.count) * 4).next_multiple_of(BLOCK as u64)
     }
 
     pub fn len(&self) -> u64 {
-        self.head_len() as u64 + u64::from(self.count) * BLOCK as u64
+        self.head_len() + u64::from(self.count) * BLOCK as u64
     }
 
-    /// The whole record, ready to be written.
-    pub fn encode(&self, pages: &[(u32, &crate::Page)]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.len() as usize);
-        out.extend(RECORD_TAG);
-        out.extend(self.store.bytes());
-        out.extend(self.owner.to_le_bytes());
-        out.extend(self.number.to_le_bytes());
-        out.extend(self.seq.to_le_bytes());
-        out.extend(self.salt);
-        out.extend(self.size.to_le_bytes());
-        out.extend(self.count.to_le_bytes());
-        out.extend([0; SUM]);
-        for (no, _) in pages {
-            out.extend(no.to_le_bytes());
-        }
-        out.resize(self.head_len(), 0);
-        for (_, page) in pages {
-            out.extend(*page);
-        }
-        let sum = Sha256::digest(&out);
-        put(&mut out, RECORD_SUM, &sum);
+    /// What stands before the page numbers, without the checksum.
+    pub fn encode(&self) -> [u8; RECORD_HEAD] {
+        let mut out = [0; RECORD_HEAD];
+        put(&mut out, 0, RECORD_TAG);
+        put(&mut out, 4, self.store.bytes());
+        put(&mut out, 20, &self.owner.to_le_bytes());
+        put(&mut out, 28, &self.number.to_le_bytes());
+        put(&mut out, 36, &self.seq.to_le_bytes());
+        put(&mut out, 44, &self.salt);
+        put(&mut out, 60, &self.size.to_le_bytes());
+        put(&mut out, 64, &self.count.to_le_bytes());
         out
     }
 
-    /// What the block claims to be; only [`RecordSum`] tells whether it is.
+    /// What the block claims to be; only its checksum tells whether it is.
     pub fn decode(block: &Block, ids: Ids) -> Option<Self> {
         let ours = block[..4] == *RECORD_TAG && block[4..20] == *ids.store.bytes();
         ours.then(|| Self {
@@ -222,40 +213,33 @@ impl Record {
             count: u32_at(block, 64),
         })
     }
-
-    pub fn page_numbers<'a>(&self, head: &'a [u8]) -> impl Iterator<Item = u32> + 'a {
-        head[RECORD_HEAD..RECORD_HEAD + self.count as usize * 4]
-            .as_chunks()
-            .0
-            .iter()
-            .map(|no| u32::from_le_bytes(*no))
-    }
 }
 
-/// Checks a record's checksum piece by piece: the whole head, then its pages.
-pub struct RecordSum {
-    hash: Sha256,
-    expected: [u8; SUM],
-}
+/// The checksum of a record, piece by piece from its start. The place of the
+/// checksum itself counts as zeros.
+#[derive(Debug)]
+pub struct RecordSum(Sha256);
 
 impl RecordSum {
-    pub fn new(head: &[u8]) -> Self {
+    /// `start` is at least [`RECORD_HEAD`] bytes.
+    pub fn new(start: &[u8]) -> Self {
         let mut hash = Sha256::new();
-        hash.update(&head[..RECORD_SUM]);
+        hash.update(&start[..RECORD_SUM]);
         hash.update([0; SUM]);
-        hash.update(&head[RECORD_HEAD..]);
-        Self {
-            hash,
-            expected: array_at(head, RECORD_SUM),
-        }
+        hash.update(&start[RECORD_HEAD..]);
+        Self(hash)
     }
 
-    pub fn add(&mut self, page: &Block) {
-        self.hash.update(page);
+    pub fn add(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
     }
 
-    pub fn matches(self) -> bool {
-        self.hash.finalize()[..] == self.expected
+    pub fn matches(self, start: &Block) -> bool {
+        self.0.finalize()[..] == start[RECORD_SUM..RECORD_HEAD]
+    }
+
+    pub fn put_into(self, start: &mut [u8]) {
+        put(start, RECORD_SUM, &self.0.finalize());
     }
 }
 
@@ -269,7 +253,7 @@ fn array_at<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
     out
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(array_at(bytes, at))
 }
 

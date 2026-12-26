@@ -4,25 +4,79 @@ use std::collections::HashMap;
 use std::fs::TryLockError;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::disk;
 use crate::error::{Error, Refusal};
 use crate::format::{Ids, Owner};
-use crate::store::{self, Save, Store};
+use crate::save::{Incoming, Save, SaveHead};
+use crate::store::{self, Store};
 use crate::{Page, StoreId, WorkerId};
 
-/// `None` until the store is opened, and again after a failed write.
-type Shared = Mutex<Option<Store>>;
+/// What the sessions of one store share.
+#[derive(Debug, Default)]
+pub struct Shared {
+    state: Mutex<State>,
+    /// `arriving` became free, or the store has another owner.
+    pub changed: Condvar,
+}
 
-fn lock(shared: &Shared) -> MutexGuard<'_, Option<Store>> {
-    shared.lock().unwrap_or_else(|poisoned| {
-        // A panic may have cut a save in half.
-        shared.clear_poison();
-        let mut store = poisoned.into_inner();
-        *store = None;
-        store
-    })
+#[derive(Debug, Default)]
+pub struct State {
+    /// `None` until the store is opened, and again after a failed write.
+    pub store: Option<Store>,
+    /// Whose pieces lie behind the last save in the log: one save at a time.
+    pub arriving: Option<u64>,
+    turns: u64,
+}
+
+impl Shared {
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| self.after_panic(poisoned))
+    }
+
+    pub fn wait_while<'a>(
+        &self,
+        state: MutexGuard<'a, State>,
+        busy: impl Fn(&State) -> bool,
+    ) -> MutexGuard<'a, State> {
+        self.changed
+            .wait_while(state, |s| busy(s))
+            .unwrap_or_else(|poisoned| self.after_panic(poisoned))
+    }
+
+    /// The panic may have cut a save in half.
+    fn after_panic<'a>(
+        &self,
+        poisoned: PoisonError<MutexGuard<'a, State>>,
+    ) -> MutexGuard<'a, State> {
+        self.state.clear_poison();
+        let mut state = poisoned.into_inner();
+        state.store = None;
+        state
+    }
+}
+
+impl State {
+    pub fn take_turn(&mut self) -> u64 {
+        self.turns += 1;
+        self.arriving = Some(self.turns);
+        self.turns
+    }
+
+    /// Ends an unfinished save.
+    pub fn end_turn(&mut self) {
+        self.arriving = None;
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|s| s.drop_pieces().is_err())
+        {
+            self.store = None;
+        }
+    }
 }
 
 /// All stores of one data directory.
@@ -93,7 +147,7 @@ impl Storage {
         let ids = Ids { worker, store };
         let dir = self.dir(ids);
         let shared = self.shared(store);
-        let mut loaded = lock(&shared);
+        let mut state = shared.lock();
         let owner = live(store::read_owner(&dir, ids)?)?;
         store::open_files(&dir, ids)?;
         let owner = Owner {
@@ -101,12 +155,17 @@ impl Storage {
             deleted,
         };
         if let Err(e) = store::write_owner(&dir, ids, owner) {
-            *loaded = None;
+            state.store = None;
             return Err(e);
         }
-        if let Some(store) = loaded.as_mut() {
+        if let Some(store) = state.store.as_mut() {
             store.owner = owner;
         }
+        // A save of the owner before can no longer finish.
+        if state.arriving.is_some() {
+            state.end_turn();
+        }
+        shared.changed.notify_all();
         Ok(owner.number)
     }
 
@@ -121,7 +180,7 @@ impl Storage {
         let ids = Ids { worker, store };
         let dir = self.dir(ids);
         let shared = self.shared(store);
-        let mut loaded = lock(&shared);
+        let mut state = shared.lock();
         let current = live(store::read_owner(&dir, ids)?)?;
         if current.number == 0 {
             return Err(Refusal::NeverClaimed.into());
@@ -133,12 +192,12 @@ impl Storage {
             }
             .into());
         }
-        let opened = match &mut *loaded {
+        let opened = match &mut state.store {
             Some(opened) => opened,
             none => none.insert(Store::load(&dir, ids, current)?),
         };
         let (last, size) = (opened.last, opened.size);
-        drop(loaded);
+        drop(state);
         Ok(Session {
             _lock: Arc::clone(&self.lock),
             shared,
@@ -179,11 +238,11 @@ fn live(owner: Owner) -> Result<Owner, Refusal> {
 pub struct Session {
     /// It may outlive its `Storage`, and saves are only safe under the lock.
     _lock: Arc<std::fs::File>,
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
     store: StoreId,
     owner: u64,
-    last: u64,
-    size: u32,
+    pub(crate) last: u64,
+    pub(crate) size: u32,
 }
 
 impl Session {
@@ -208,8 +267,8 @@ impl Session {
     /// Refused once the store has another owner or a save this session does
     /// not know.
     pub fn read(&self, page: u32, out: &mut Page) -> Result<(), Error> {
-        let store = lock(&self.shared);
-        let store = store.as_ref().ok_or(Error::Broken)?;
+        let state = self.shared.lock();
+        let store = state.store.as_ref().ok_or(Error::Broken)?;
         self.check(store, self.owner, self.last)?;
         store.read(page, out)
     }
@@ -218,32 +277,41 @@ impl Session {
     /// has to name the store, the owner and the last save itself; what it names
     /// and what the session was opened with must both be right.
     pub fn save(&mut self, save: &Save<'_>) -> Result<u64, Error> {
-        let mut shared = lock(&self.shared);
-        if save.store != self.store {
+        let mut incoming = self.begin_save(save.head()?)?;
+        let mut at = 0;
+        loop {
+            let len = save.copy(at, incoming.space());
+            if len == 0 {
+                return incoming.finish();
+            }
+            if incoming.filled(len)? {
+                incoming.wait_turn()?;
+                incoming.write()?;
+            }
+            at += len as u64;
+        }
+    }
+
+    /// The same for a save that arrives piece by piece.
+    pub fn begin_save(&mut self, head: SaveHead) -> Result<Incoming<'_>, Error> {
+        Incoming::new(self, head)
+    }
+
+    pub(crate) fn check_save<'a>(
+        &self,
+        state: &'a State,
+        head: &SaveHead,
+    ) -> Result<&'a Store, Error> {
+        if head.store != self.store {
             return Err(Refusal::WrongStore {
                 session: self.store,
-                save: save.store,
+                save: head.store,
             }
             .into());
         }
-        let store = shared.as_mut().ok_or(Error::Broken)?;
-        self.check(store, save.owner, save.last)?;
-        for (page, _) in &save.pages {
-            if *page == 0 || *page > save.size {
-                return Err(Refusal::PageOutOfRange {
-                    page: *page,
-                    size: save.size,
-                }
-                .into());
-            }
-        }
-        if let Err(e) = store.save(save) {
-            *shared = None;
-            return Err(e.into());
-        }
-        self.last = store.last;
-        self.size = store.size;
-        Ok(self.last)
+        let store = state.store.as_ref().ok_or(Error::Broken)?;
+        self.check(store, head.owner, head.last)?;
+        Ok(store)
     }
 
     fn check(&self, store: &Store, owner: u64, last: u64) -> Result<(), Refusal> {

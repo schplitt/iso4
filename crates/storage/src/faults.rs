@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub enum Op<'a> {
@@ -39,6 +41,18 @@ pub enum Answer {
     Skip,
 }
 
+static SMALL: AtomicBool = AtomicBool::new(false);
+
+/// From now on a save is written in much smaller pieces and the log starts over
+/// much earlier, so that few pages reach every kind of change.
+pub fn use_small_sizes() {
+    SMALL.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn small_sizes() -> bool {
+    SMALL.load(Ordering::Relaxed)
+}
+
 type Hook = Box<dyn FnMut(&Op<'_>) -> Answer>;
 
 thread_local! {
@@ -50,8 +64,22 @@ pub fn set_hook(hook: Option<Hook>) {
     HOOK.set(hook);
 }
 
+type ProcessHook = Box<dyn Fn(&Op<'_>) -> Answer + Send + Sync>;
+
+static PROCESS_HOOK: OnceLock<ProcessHook> = OnceLock::new();
+
+/// Sets the hook for changes made on any thread that has none of its own. The
+/// first one stays.
+pub fn set_process_hook(hook: ProcessHook) {
+    let _ = PROCESS_HOOK.set(hook);
+}
+
 pub(crate) fn ask(op: &Op<'_>) -> io::Result<Answer> {
-    let answer = HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Answer::Go, |h| h(op)));
+    let answer = HOOK.with_borrow_mut(|hook| match (hook, PROCESS_HOOK.get()) {
+        (Some(hook), _) => hook(op),
+        (None, Some(hook)) => hook(op),
+        (None, None) => Answer::Go,
+    });
     match (answer, op) {
         (Answer::Go | Answer::Skip, _) | (Answer::Half, Op::Write { .. }) => Ok(answer),
         _ => Err(injected()),
