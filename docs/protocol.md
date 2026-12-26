@@ -1843,3 +1843,67 @@ along with whichever V8 each side embeds, on any V8 bump too. That lockstep
 release policy is what makes the hard-fail handshake acceptable: a mismatch
 means the two halves were installed out of sync, which the error message says
 outright.
+
+---
+
+## 9. The supervisor's control socket
+
+`iso4-supervisor` (DESIGN.md §17) keeps the runtime process and tells the host
+about it over a socket of its own, `ctl.sock` in the pool directory. The
+directory is owner-only, and that is the access control, as in §5.1. There is no
+handshake: the program names its version when it starts.
+
+**The start.** The host creates an empty owner-only directory and starts the
+program with it:
+
+```txt
+iso4-supervisor --dir <pool directory> --binary <iso4-v8> --node-pid <pid>
+                --warm-budget-bytes <n> --host-reserve-bytes <n>
+```
+
+It writes two lines to stdout and closes it: its package version, then `ready`
+once `ctl.sock` takes connections, or `error: ` and the reason. The version
+comes before the arguments are read, so a host of another version learns it too.
+
+**Host → supervisor** carries no message. An open connection is a membership.
+A host that is done closes its writing side; when the last member is gone, the
+supervisor ends the process, removes the directory and closes. The end of the
+stream is the proof that nothing is left. It comes without that when the
+supervisor itself dies: then the process goes on, and a new supervisor on the
+same directory takes it over.
+
+**Supervisor → host** uses the envelope of §1 with types of its own:
+
+| Byte   | Message       | When                                                                         |
+| ------ | ------------- | ---------------------------------------------------------------------------- |
+| `0x01` | `Ready`       | A process takes connections, or a new supervisor has taken it over.          |
+| `0x02` | `Gone`        | A process is gone: collected, or its pid with its start time does not exist. |
+| `0x03` | `Unavailable` | None can be started right now; the supervisor goes on trying.                |
+
+A new connection first gets the last `Gone`, if there was one, and what followed
+it. The supervisor starts the next process by itself after every `Gone`, and only
+once the old one is gone. So a message that names a later id also says that every
+earlier process is gone.
+
+`Ready`:
+
+| Field    | Encoding | Notes                                                                        |
+| -------- | -------- | ---------------------------------------------------------------------------- |
+| `id`     | `u64`    | The process's `--id`, as in its `Hello`. Never reused in the pool directory. |
+| `pid`    | `u32`    | For people and tests.                                                        |
+| `socket` | `String` | The path to connect to (§5.1).                                               |
+
+`Gone`:
+
+| Field          | Encoding | Notes                                                                             |
+| -------------- | -------- | --------------------------------------------------------------------------------- |
+| `id`           | `u64`    |                                                                                   |
+| `wasReady`     | `bool`   | This supervisor reported it `Ready` before.                                       |
+| `otherVersion` | `bool`   | The program is of another version than the supervisor.                            |
+| `noMemory`     | `bool`   | The system has no memory left to start it.                                        |
+| `exitKind`     | `u8`     | `0 = unknown`, `1 = exit code`, `2 = signal`. Unknown if the supervisor ended it. |
+| `exitValue`    | `u32`    | The code or the signal, else 0.                                                   |
+| `retryMs`      | `u32`    | How long the next start waits.                                                    |
+| `text`         | `String` | The reason, for people.                                                           |
+
+`Unavailable` carries one `String`, the reason.

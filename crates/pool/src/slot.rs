@@ -125,6 +125,8 @@ pub enum GoneCause {
     /// The process never started, or was killed at once because its `process`
     /// file could not be written.
     Spawn(String),
+    /// The process never started because the system has no memory left for it.
+    NoMemory(String),
     /// The process ended by itself or by a signal from elsewhere.
     Exited(ExitStatus),
     /// Its status is unknown: an earlier supervisor started it, or something
@@ -154,7 +156,7 @@ pub enum GoneCause {
 impl fmt::Display for GoneCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Spawn(e) => write!(f, "cannot start: {e}"),
+            Self::Spawn(e) | Self::NoMemory(e) => write!(f, "cannot start: {e}"),
             Self::Exited(status) => write!(f, "{status}"),
             Self::ReapedElsewhere => f.write_str("reaped elsewhere, exit status unknown"),
             // Quoted: the text may come from the child.
@@ -638,6 +640,9 @@ impl Keeper {
                                 Err(cause) => (cause, None),
                             };
                             (id, cause, ready_for, Some(running))
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                            (id, GoneCause::NoMemory(e.to_string()), None, None)
                         }
                         Err(e) => (id, GoneCause::Spawn(e.to_string()), None, None),
                     }
