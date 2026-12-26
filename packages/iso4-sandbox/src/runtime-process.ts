@@ -8,9 +8,9 @@ import { readFileSync } from 'node:fs'
 import { constants } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import type { SupervisorEvent } from './ipc'
+import type { RuntimeIpcClient } from './client'
+import type { RuntimeStatsPayload, SupervisorEvent } from './ipc'
 import { ConnectionRegistry } from './pool'
-import type { ConnectFn } from './pool'
 import type { Supervision } from './supervisor'
 
 /**
@@ -39,14 +39,26 @@ export class RuntimeProcess {
   private readonly pending = new Set<() => void>()
   private over = false
   private end: string | undefined
+  private readonly seenGone = Promise.withResolvers<void>()
+  private readonly connect: () => Promise<RuntimeIpcClient>
+  /**
+   * The connection for `stats()`: outside the registry, so that a snapshot
+   * answers even while every run slot is busy.
+   */
+  private statsClient: Promise<RuntimeIpcClient> | undefined
   private readonly supervision: Supervision
 
-  constructor(ready: Extract<SupervisorEvent, { type: 'ready' }>, connect: ConnectFn, supervision: Supervision) {
+  constructor(
+    ready: Extract<SupervisorEvent, { type: 'ready' }>,
+    connect: (process: RuntimeProcess) => Promise<RuntimeIpcClient>,
+    supervision: Supervision,
+  ) {
     this.id = ready.id
     this.supervision = supervision
     this.pid = ready.pid
     this.socketPath = ready.socketPath
-    this.connections = new ConnectionRegistry(connect)
+    this.connect = () => connect(this)
+    this.connections = new ConnectionRegistry(this.connect)
   }
 
   /**
@@ -56,6 +68,34 @@ export class RuntimeProcess {
   ended(how: string): void {
     this.end = how
     this.endWaits()
+    this.connections.retire()
+    this.seenGone.resolve()
+  }
+
+  /**
+   * Resolves once it was seen to be gone.
+   */
+  get gone(): Promise<void> {
+    return this.seenGone.promise
+  }
+
+  async openStats(): Promise<RuntimeIpcClient> {
+    const open = this.statsClient
+    const client = await open?.catch(() => undefined)
+    if (client?.usable)
+      return client
+    // Another caller may have opened the next one meanwhile.
+    if (this.statsClient === open || this.statsClient === undefined)
+      this.statsClient = this.connect()
+    return this.statsClient
+  }
+
+  async stats(): Promise<RuntimeStatsPayload> {
+    return (await this.openStats()).stats()
+  }
+
+  async closeStats(): Promise<void> {
+    await this.statsClient?.then((client) => client.dispose(), () => {})
   }
 
   /**

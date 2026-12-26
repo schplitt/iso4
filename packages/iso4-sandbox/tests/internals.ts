@@ -1,6 +1,7 @@
 import type { Socket } from 'node:net'
 import { execFileSync } from 'node:child_process'
 import process from 'node:process'
+import { join } from 'node:path'
 import { expect, vi } from 'vitest'
 import type { RuntimeIpcClient } from '../src/client.js'
 import type { Sandbox } from '../src/index.js'
@@ -24,7 +25,7 @@ interface Runtime {
 }
 
 function runtimeOf(sandbox: Sandbox): Runtime {
-  return (sandbox as unknown as { runtime: Runtime }).runtime
+  return (sandbox as unknown as { processes: { process: Runtime } }).processes.process
 }
 
 export function processOf(sandbox: Sandbox): SandboxProcess {
@@ -46,6 +47,22 @@ export function processOf(sandbox: Sandbox): SandboxProcess {
       }
     },
   }
+}
+
+/**
+ * The supervisor of the pool directory that holds this socket.
+ * @param socketPath
+ */
+export function supervisorOf(socketPath: string): number {
+  const pool = join(socketPath, '../..')
+  const lines = execFileSync('ps', ['-axww', '-o', 'pid=,args='], { encoding: 'utf8' }).split('\n')
+  const line = lines.find((entry) => entry.includes(` --dir ${pool} `))
+  expect(line).toBeDefined()
+  return Number.parseInt(line!, 10)
+}
+
+export function supervisorPid(sandbox: Sandbox): number {
+  return supervisorOf(socketPathOf(sandbox))
 }
 
 export function socketPathOf(sandbox: Sandbox): string {

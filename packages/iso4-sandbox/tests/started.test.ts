@@ -70,17 +70,25 @@ async function withSandbox<T>(options: SandboxOptions, fn: (sandbox: Sandbox) =>
   try {
     return await fn(sandbox)
   } finally {
-    // A stopped process would never see the kill.
-    processOf(sandbox).kill('SIGCONT')
     await sandbox.dispose()
   }
 }
 
-async function killed(sandbox: Sandbox): Promise<void> {
+/**
+ * What `start` sent to a process that dies before it reads anything.
+ * @param sandbox
+ * @param start
+ */
+async function unread<T>(sandbox: Sandbox, start: () => Promise<T>): Promise<T> {
+  // Open the connection first; a stopped process reads nothing from it.
+  expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
   const proc = processOf(sandbox)
+  await paused(proc)
+  const work = start()
+  work.catch(() => {})
+  await sleep(20)
   proc.kill('SIGKILL')
-  while (proc.running())
-    await sleep(1)
+  return work
 }
 
 /**
@@ -384,24 +392,19 @@ const outcomes: Record<string, { status: 'failed' | 'aborted', code: string, sta
       return result
     }),
   },
-  'run(): a dead process': {
+  'run(): a process that died before it read the run': {
     status: 'failed',
     code: 'ERR_CHILD_CRASHED',
     started: false,
-    result: () => withSandbox({}, async (sb) => {
-      expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
-      await killed(sb)
-      return sb.run({ code: 'export default 1' })
-    }),
+    result: () => withSandbox({}, (sb) => unread(sb, () => sb.run({ code: 'export default 1' }))),
   },
-  'call(): a dead process': {
+  'call(): a process that died before it read the call': {
     status: 'failed',
     code: 'ERR_CHILD_CRASHED',
     started: false,
     result: () => withSandbox({}, async (sb) => {
       const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
-      await killed(sb)
-      return prefix.call({ export: 'default' })
+      return unread(sb, () => prefix.call({ export: 'default' }))
     }),
   },
 }
@@ -515,11 +518,10 @@ describe('a sandbox process that dies', () => {
     }
   }, 120_000)
 
-  test('prepare() and readExports() still throw', async () => {
+  test('prepare() and readExports() throw', async () => {
     await withSandbox({}, async (sb) => {
-      await killed(sb)
-      await expect(sb.prepare({ id: 'p', code: 'export default 1' })).rejects.toThrow()
-      await expect(sb.readExports({ code: 'export default 1' })).rejects.toThrow()
+      await expect(unread(sb, () => sb.prepare({ id: 'p', code: 'export default 1' }))).rejects.toMatchObject({ code: 'ERR_CHILD_CRASHED' })
+      await expect(unread(sb, () => sb.readExports({ code: 'export default 1' }))).rejects.toMatchObject({ code: 'ERR_CHILD_CRASHED' })
     })
   })
 })
@@ -726,18 +728,15 @@ describe('a connection lost while the process lives', () => {
     })
   }, 30_000)
 
-  test('a process that exits just after its greeting ran out is ERR_CHILD_CRASHED', async () => {
+  test('a run whose process exits just after its greeting ran out goes to the next one', async () => {
     await withSandbox({}, async (sb) => {
       const proc = processOf(sb)
       connectionsOf(sb).connect = async () => {
         setTimeout(() => proc.kill('SIGKILL'), 50)
         throw new HandshakeError('did not answer')
       }
-      expect(await sb.run({ code: 'export default 1' })).toMatchObject({
-        status: 'failed',
-        started: false,
-        error: { code: 'ERR_CHILD_CRASHED' },
-      })
+      expect(await sb.run({ code: 'export default 1' })).toMatchObject({ status: 'completed', exports: { default: 1 } })
+      expect(processOf(sb).pid).not.toBe(proc.pid)
     })
   })
 
@@ -750,7 +749,10 @@ describe('a connection lost while the process lives', () => {
         started: false,
         error: { code: 'ERR_CHILD_UNREACHABLE', message: expect.stringContaining('ENOENT') },
       })
-      await expect(sb.prepare({ id: 'p', code: 'export default 1' })).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(sb.prepare({ id: 'p', code: 'export default 1' })).rejects.toMatchObject({
+        code: 'ERR_CHILD_UNREACHABLE',
+        message: expect.stringContaining('ENOENT'),
+      })
       await rename(`${socketPath}.away`, socketPath)
       expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
     })
