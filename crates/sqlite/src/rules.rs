@@ -14,6 +14,10 @@ pub const MAX_VALUE: usize = 2 * 1024 * 1024;
 /// The longest SQL text, in bytes.
 pub const MAX_SQL: usize = 100_000;
 
+/// What SQLite may use in this process, in bytes. It has one limit for all
+/// databases, and no way to take the cache of one for another.
+pub const MAX_MEMORY: i64 = 64 * 1024 * 1024;
+
 const LIMITS: [(c_int, c_int); 11] = [
     (ffi::SQLITE_LIMIT_LENGTH, MAX_VALUE as c_int),
     (ffi::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL as c_int),

@@ -7,7 +7,7 @@ use std::cell::Cell;
 use rusqlite::{ffi, Connection, Statement, StatementStatus};
 
 use crate::hooks::Hooks;
-use crate::rules::{self, MAX_VALUE};
+use crate::rules::{self, MAX_MEMORY, MAX_VALUE};
 use crate::stop::{self, Stop};
 use crate::{interrupted, storage_failed, vfs, Database};
 
@@ -76,6 +76,8 @@ impl QueryError {
 
 /// SQLite only says "string or blob too big".
 const TOO_BIG: &str = "a value, or a row that is stored, can have at most 2 MB";
+const NO_MEMORY: &str = "out of memory: SQL that runs at the same time can use 64 MB in all";
+const _: () = assert!(MAX_MEMORY == 64 * 1024 * 1024);
 
 impl From<Refused> for QueryError {
     fn from(_: Refused) -> Self {
@@ -97,6 +99,7 @@ impl From<rusqlite::Error> for QueryError {
         };
         let message = message.map(|text| match text.as_str() {
             "string or blob too big" => TOO_BIG.to_owned(),
+            "out of memory" => NO_MEMORY.to_owned(),
             _ => text,
         });
         Self::Failed {
@@ -130,7 +133,9 @@ impl Database {
         unsafe {
             ffi::sqlite3_set_last_insert_rowid(self.connection.handle(), of.last_rowid.get());
         }
-        let counters = run(&self.connection, &self.hooks, sql, params, output).map_err(|e| {
+        let done = run(&self.connection, &self.hooks, sql, params, output);
+        self.share_memory();
+        let counters = done.map_err(|e| {
             match self.hooks.refused() {
                 Some(why) => QueryError::Blocked(why),
                 // SQLite may call it something else, such as out of memory.
@@ -143,6 +148,17 @@ impl Database {
         }
         of.last_rowid.set(self.connection.last_insert_rowid());
         Ok(counters)
+    }
+
+    /// Idle databases keep no cache once all together use half of what they may,
+    /// so that the other half is there for whoever runs something.
+    fn share_memory(&self) {
+        // SAFETY: the first reads a counter; the connection is open.
+        unsafe {
+            if ffi::sqlite3_memory_used() > MAX_MEMORY / 2 {
+                ffi::sqlite3_db_release_memory(self.connection.handle());
+            }
+        }
     }
 }
 

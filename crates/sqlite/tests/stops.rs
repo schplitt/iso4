@@ -69,6 +69,9 @@ fn with_database(name: &str, test: impl FnOnce(&Database)) {
     let worker = storage.create_worker().unwrap();
     let store = storage.create_store(worker).unwrap();
     let db = claim_and_open(&storage, worker, store).unwrap();
+    // The tests run side by side, and the limit is one for the whole process.
+    // SAFETY: takes a number.
+    unsafe { rusqlite::ffi::sqlite3_hard_heap_limit64(0) };
     test(&db);
 }
 

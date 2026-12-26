@@ -19,7 +19,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags};
 
 pub use query::{Counters, Output, QueryError, Refused, Run};
-pub use rules::MAX_VALUE;
+pub use rules::{MAX_MEMORY, MAX_VALUE};
 pub use rusqlite::types::ValueRef;
 pub use rusqlite::InterruptHandle;
 
@@ -97,6 +97,12 @@ impl Database {
     /// Ends, from any thread, the statement that runs now, before its next row.
     pub fn interrupter(&self) -> InterruptHandle {
         self.connection.get_interrupt_handle()
+    }
+
+    /// A statement failed and could not be taken back, which needs memory too.
+    /// What comes next would belong to it, so this database is of no more use.
+    pub fn is_stuck(&self) -> bool {
+        !self.connection.is_autocommit()
     }
 
     /// The storage failure that ended this database, if one did: SQLite only

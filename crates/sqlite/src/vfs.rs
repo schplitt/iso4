@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use iso4_storage::{Error, OpenStore, Page, Save, PAGE_SIZE};
 use rusqlite::ffi;
 
+use crate::rules::MAX_MEMORY;
 use crate::stop;
 
 pub const NAME: &CStr = c"iso4";
@@ -96,6 +97,8 @@ fn register() -> c_int {
         xGetSystemCall: None,
         xNextSystemCall: None,
     }));
+    // SAFETY: takes a number.
+    unsafe { ffi::sqlite3_hard_heap_limit64(MAX_MEMORY) };
     // SAFETY: find initialises SQLite and returns registered file layers, which
     // live as long as the process; ours is leaked and fully set.
     unsafe {

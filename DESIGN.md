@@ -3490,6 +3490,13 @@ thread that runs the statement, so no other database in the process is touched.
 that need no memory. All of this ends as `SQLITE_INTERRUPT`, and nothing of the statement is
 saved. It takes at most 100 ms, or 1 s inside one function call with very many large values.
 
+**Memory.** SQLite may use 64 MB in the whole process; it has one limit for all databases.
+A statement that needs more ends with `SQLITE_NOMEM` and nothing of it is saved: a large
+sort, a write that changes more than that, a `VACUUM` of a larger database. So one program
+can take memory from another one of the same process for the moment its statement runs. Once
+more than half is in use, a database gives its cache back after each statement. The pages of
+a save lie beside this limit; they are at most as many again.
+
 SQLite's own `instr`, `replace`, `trim`, `ltrim`, `rtrim`, `unhex`, `LIKE` and `GLOB` can
 take up to minutes in one step without asking for memory. `functions.rs` has them again,
 with the same results and a check. `json_patch` and `jsonb_patch` are refused for the same
@@ -3587,8 +3594,7 @@ const { rows } = await env.db.query('SELECT x FROM t WHERE id = ?', [7])
 **Internal for now.** `--storage-socket <path>` lets the storage program connect to
 the sandbox process there; the path must lie in the directory of `--socket`.
 Without the flag nothing is bound and a `Precompile` with a database fails. The
-flag is for tests. It is not ready for release: the memory SQL uses and the size of a
-result have no limits yet.
+flag is for tests. It is not ready for release: the size of a result has no limit yet.
 
 **The prefix names its database.** `Precompile` carries the worker, the store and
 the owner number (`docs/protocol.md` §5.2). They are not part of the code hash, but
