@@ -704,3 +704,52 @@ fn a_value_has_at_most_two_megabytes() {
         );
     });
 }
+
+/// The commit and its save are two steps, also on two threads. Storage knows
+/// nothing in between.
+#[test]
+fn a_commit_can_be_saved_later() {
+    let dir = TempDir::new("later");
+    let storage = Storage::open(&dir.0).unwrap();
+    let worker = storage.create_worker().unwrap();
+    let store = storage.create_store(worker).unwrap();
+    let owner = storage.claim(worker, store).unwrap();
+    let open = || Database::open(storage.open_store(worker, store, owner).unwrap()).unwrap();
+    let db = open();
+    let run_unsaved = |db: &Database, sql: &str| {
+        let last_rowid = Cell::new(0);
+        db.query_unsaved(&run(NOW, &last_rowid), sql, &[], &mut Table::default())
+            .unwrap();
+    };
+    exec(&db, "CREATE TABLE t (x)").unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t VALUES (2) RETURNING x",
+        "CREATE TABLE other (x)",
+    ] {
+        run_unsaved(&db, sql);
+        assert!(db.is_unsaved(), "{sql}");
+        let known = "SELECT count(*) + (SELECT count(*) FROM sqlite_schema) FROM t";
+        let before = count(&open(), known);
+        db.save().unwrap();
+        assert!(!db.is_unsaved(), "{sql}");
+        assert_eq!(count(&open(), known), before + 1, "{sql}");
+    }
+    run_unsaved(&db, "SELECT x FROM t");
+    assert!(!db.is_unsaved(), "nothing to save");
+    db.save().unwrap();
+
+    // A refused save: SQLite is ahead, so the connection answers nothing more.
+    run_unsaved(&db, "INSERT INTO t VALUES (3)");
+    storage.claim(worker, store).unwrap();
+    let db = std::thread::spawn(move || {
+        db.save().unwrap_err();
+        db
+    })
+    .join()
+    .unwrap();
+    assert!(db.failure().is_some() && !db.outcome_unknown());
+    exec(&db, "SELECT x FROM t").unwrap_err();
+    let db = claim_and_open(&storage, worker, store).unwrap();
+    assert_eq!(count(&db, "SELECT count(*) FROM t"), 2);
+}

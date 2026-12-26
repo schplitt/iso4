@@ -1,7 +1,7 @@
 //! SQLite's file layer (VFS) over a storage session. The only file it opens is
 //! the database handed over by [`with_file`]; there are no journal, temporary
 //! or attached files. Writes stay here until SQLite commits, then leave as one
-//! save.
+//! save: at once, or with [`Later`] when [`SAVE`] asks for it.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -17,6 +17,16 @@ use crate::rules::MAX_MEMORY;
 use crate::stop;
 
 pub const NAME: &CStr = c"iso4";
+
+/// Our own requests to an open file, for `sqlite3_file_control`. SQL has no way
+/// to make them.
+///
+/// Sends the save that waits, if one does.
+pub const SAVE: c_int = 0x6973_6f34;
+/// `SQLITE_ROW` if a save waits.
+pub const UNSAVED: c_int = SAVE + 1;
+/// Drops the save that waits, and the file fails from then on.
+pub const DISCARD: c_int = SAVE + 2;
 
 /// The Unix epoch as SQLite counts time: milliseconds of the Julian day.
 const EPOCH_JULIAN_MS: i64 = 210_866_760_000_000;
@@ -34,6 +44,25 @@ thread_local! {
     /// What SQL on this thread sees as now, in Unix milliseconds; without it,
     /// the system's clock.
     static NOW: Cell<Option<i64>> = const { Cell::new(None) };
+
+    /// A commit on this thread does not save by itself.
+    static LATER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until dropped, what this thread commits waits for [`SAVE`].
+pub struct Later(());
+
+impl Later {
+    pub fn set() -> Self {
+        LATER.set(true);
+        Self(())
+    }
+}
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        LATER.set(false);
+    }
 }
 
 /// Stops SQL's clock on this thread until dropped.
@@ -132,6 +161,8 @@ pub struct File {
     stored: u32,
     size: u32,
     written: BTreeMap<u32, Box<Page>>,
+    /// What was written is committed but not saved.
+    unsaved: bool,
     /// The first storage failure. Nothing is read or saved after it.
     failure: Arc<OnceLock<Failure>>,
 }
@@ -157,6 +188,7 @@ impl File {
             size: session.size(),
             session,
             written: BTreeMap::new(),
+            unsaved: false,
             failure,
         }
     }
@@ -243,8 +275,30 @@ impl File {
         ffi::SQLITE_OK
     }
 
+    /// SQLite is done with a transaction.
+    fn commit(&mut self) -> c_int {
+        if !LATER.get() {
+            return self.save();
+        }
+        if self.failure.get().is_some() {
+            return ffi::SQLITE_IOERR_FSYNC;
+        }
+        // For SQLite it is committed, so nothing may end the statement now.
+        stop::end();
+        self.unsaved = !self.written.is_empty() || self.size != self.stored;
+        ffi::SQLITE_OK
+    }
+
+    /// SQLite's cache is ahead of storage after it.
+    fn discard(&mut self) {
+        self.unsaved = false;
+        self.written.clear();
+        self.fail(Error::Broken, false);
+    }
+
     /// Sends what was written as one save.
     fn save(&mut self) -> c_int {
+        self.unsaved = false;
         if self.failure.get().is_some() {
             return ffi::SQLITE_IOERR_FSYNC;
         }
@@ -412,11 +466,19 @@ unsafe extern "C" fn file_control(
     op: c_int,
     _: *mut c_void,
 ) -> c_int {
-    if op != ffi::SQLITE_FCNTL_COMMIT_PHASETWO {
-        return ffi::SQLITE_NOTFOUND;
-    }
     // SAFETY: SQLite passes an open file.
-    unsafe { file(handle) }.save()
+    let file = unsafe { file(handle) };
+    match op {
+        ffi::SQLITE_FCNTL_COMMIT_PHASETWO => file.commit(),
+        SAVE if file.unsaved => file.save(),
+        UNSAVED if file.unsaved => ffi::SQLITE_ROW,
+        DISCARD => {
+            file.discard();
+            ffi::SQLITE_OK
+        }
+        SAVE | UNSAVED => ffi::SQLITE_OK,
+        _ => ffi::SQLITE_NOTFOUND,
+    }
 }
 
 unsafe extern "C" fn sector_size(_: *mut ffi::sqlite3_file) -> c_int {
