@@ -1398,7 +1398,10 @@ The sandbox outlives its process; `alive` is `true` until `dispose()`. Only
 what was sent to the process fails. A run that still waits in the host, for a
 slot, a connection or the next process, goes to the next one; an abort or a
 `dispose()` ends the wait. A sent run is never repeated, not even one that is
-proven not started: that is the caller's choice. The host keeps the bytes of
+proven not started: that is the caller's choice. The one exception is a process
+that ends on purpose (a drain, §17): its refusal says that it was idle and runs
+nothing, so the host asks once more, on the next process. A run with a streamed
+body is not asked again, since its start may be read already. The host keeps the bytes of
 every `Precompile` whose prefix it holds and sends them again on the first call
 in a new process (§11.3). A prefix that broke stays broken there. What an
 explicit `maxConcurrentRuns` does not pin starts over with the new process.
