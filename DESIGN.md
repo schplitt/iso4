@@ -1897,6 +1897,8 @@ iso4/
     server/                         ← iso4-server (bin iso4-v8): socket frontend for Node
       src/
     pool/                           ← iso4-pool (lib, no V8): the pool supervisor's logic (§17)
+    storage/                        ← iso4-storage (lib, no SQLite, no V8): the files of databases (§18)
+    sqlite/                         ← iso4-sqlite (lib, no V8): SQLite on a storage session (§18)
   scripts/
     prepare-v8.ts                   ← unpacks + patches the v8 crate into crates/vendor
     build-native.ts                 ← cargo build + copy the binary into the platform package
@@ -1904,7 +1906,8 @@ iso4/
 
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
 depends on `types`; `wire` depends on `types`; `types` depends on nothing in
-the repository; `pool` never depends on `core`. What each crate owns:
+the repository; `pool` never depends on `core`; `sqlite` depends on
+`storage`, which depends on nothing in the repository. What each crate owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
   prefix store, web globals, console, the value codec, the memory meter, the
@@ -1919,6 +1922,9 @@ the repository; `pool` never depends on `core`. What each crate owns:
   demux and writer, and the encoders that take engine types.
 - `iso4-pool` owns the pool supervisor's logic: its children and their
   records on disk (§17). It never links V8.
+- `iso4-storage` owns the files of databases and the check of every save
+  (§18). It knows pages, not SQL.
+- `iso4-sqlite` owns SQLite and its file layer (§18). It opens no file.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
 
@@ -3327,3 +3333,101 @@ are the pool directory helpers and the memory decider.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
   (`docs/protocol.md` §5.1 and §5.10).
+
+---
+
+## 18. Databases (`iso4-storage`, `iso4-sqlite`)
+
+Two libraries; nothing uses them yet. SQLite does not open files itself. It
+gets its pages through a file layer (a custom VFS) in `iso4-sqlite`, and the
+other side of that layer, `iso4-storage`, holds the files and checks every
+save. The two meet at `Session`: read a page, save a set of pages.
+
+### 18.1 Stores and owners
+
+- A store is one database. It lies under `data/<worker id>/<store id>/`. Both
+  ids are made by the storage side, random and never used again. A name is the
+  caller's business and appears in no path.
+- A store has an **owner number**. `claim` raises it by one; `open_store` needs
+  the current one. Sessions of an earlier number can neither save nor read.
+  Who may claim is up to the caller.
+- A save names the store, the owner number and the last save it follows. Those
+  and what the session was opened with must both be right. Otherwise nothing
+  is written and the refusal says which one was wrong.
+- Deleting sets a mark and raises the owner number in one step. A deleted
+  store can never be claimed or opened again. Its data stays on disk.
+- One `Storage` at a time holds a data directory (a lock on the directory).
+
+### 18.2 Files
+
+Every file starts with a format version (now 1), its kind and the ids of its
+worker and store. A version this build does not know is refused and the files
+stay as they are.
+
+| File    | Holds                                                                                        | Written                                                        |
+| ------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `owner` | owner number, deleted or not, checksum                                                       | only as a whole: new file, flush, rename, flush the directory  |
+| `pages` | a 4096-byte head, then the database's pages of 4096 bytes                                    | after the save is in the log; flushed when the log starts over |
+| `log`   | a head, two slots (up to which save `pages` is flushed), then one checksummed record per save | one flush per save                                             |
+
+The pages in `pages` have no checksum of their own.
+
+### 18.3 Order of a save
+
+1. Check the save. Make `pages` longer if the database grows, so a length the
+   file system refuses fails before the save exists. This takes no room on disk
+   yet.
+2. Write the record to the log and flush the log. From here on the save
+   counts.
+3. Write the pages to `pages`, without a flush.
+4. Once the log has more than 4 MB of records: flush `pages`, write the older
+   slot, flush the log, and start over at its front.
+5. Answer.
+
+Opening a store checks everything first and writes only then. It writes the
+newest slot and the last record again and flushes them, because after a failed
+flush they may be readable without being on disk. Then it brings `pages` up to
+date from the log and starts the log over as in step 4.
+
+A record with a wrong checksum is a save that never happened, but only at the
+end of the log. If a whole record of the same round follows it, the store is
+refused as damaged.
+
+**What a flush guarantees.** A confirmed save is on disk as far as the drive
+keeps its word about flushes, so it survives a killed process and a power
+loss. A save cut off at any point is there whole or not at all. The order
+matters for a power loss only: the record is on disk before `pages` changes,
+`pages` before the slot that makes the record superfluous, the slot before the
+record is overwritten.
+
+After any failed write or flush the store refuses everything until it is
+opened again; a failed flush is never retried. A save answered with an error
+may exist, whole, at the next opening. Opening flushes the owner file and its
+directory again before it relies on them, also when it then refuses; their
+contents stay as they are.
+
+**A full disk** loses nothing confirmed. Step 1 does not notice it. Step 2 is
+the first to fail: the save does not exist, or shows up whole at the next
+opening. In steps 3 and 4 a write or flush can still fail; the save then exists
+although it was answered with an error. Opening writes too and may fail until
+there is room.
+
+### 18.4 SQLite
+
+- SQLite (rusqlite, compiled in) sends each commit as one save, also with
+  `PRAGMA synchronous=OFF`. Writes wait in the file layer until then. The save
+  goes out at `SQLITE_FCNTL_COMMIT_PHASETWO`: once per commit, after the file
+  got its final size, and never for a rollback. If it fails, the statement that
+  commits reports the error.
+- The journal and temporary data are in memory and locking is exclusive. SQL
+  cannot turn the journal off (`SQLITE_DBCONFIG_DEFENSIVE`): a rollback could
+  then not take back pages written early. The layer offers no mapped files, no
+  WAL and no second file, so `ATTACH` of a file and `VACUUM INTO` fail.
+- **The first open removes SQLite's own file layers for the whole process.**
+  Otherwise `ATTACH 'file:x?vfs=unix'` would open a real file.
+- The page size is 4096. A change to another one, or to WAL mode, is refused at
+  the commit and SQLite rolls it back; stored, it would keep the database from
+  opening.
+- After the first storage error nothing more is read from storage or saved.
+  Pages in SQLite's cache may still answer, so drop the connection.
+  `Database::failure` tells the reason, since SQLite only reports an I/O error.

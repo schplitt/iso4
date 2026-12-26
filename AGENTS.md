@@ -119,12 +119,26 @@ iso4/                              ← workspace root
         lib.rs                     ← the export list
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
+    storage/                       ← iso4-storage (lib, no SQLite, no V8): the files of databases, the check of every save
+      src/
+        lib.rs                     ← the export list; what is on disk and what a failed write means
+        storage.rs                 ← Storage (create, claim, open, delete a store) and Session (read a page, save)
+        store.rs                   ← one store's files and the order they are written in, replay at opening
+        format.rs                  ← the bytes of the owner file, the heads, the log's slots and records
+        disk.rs                    ← every change on disk goes through here
+        faults.rs                  ← feature `faults`, tests only: a hook that sees those changes and fails them
+        id.rs, error.rs            ← random worker and store ids; Error, Refusal
+    sqlite/                        ← iso4-sqlite (lib, no V8): SQLite on a storage session
+      src/
+        lib.rs                     ← Database: opens SQLite on a session
+        vfs.rs                     ← SQLite's file layer: pages from the session, one save per commit
 ```
 
 ### `crates/`
 
-Five crates. `server` → `core` → `types`; `server` → `wire` → `types`;
-`pool` stands apart (no V8).
+Seven crates. `server` → `core` → `types`; `server` → `wire` → `types`;
+`sqlite` → `storage`; `pool` stands apart. Only `core` and `server` link V8.
+Nothing uses `sqlite` and `storage` yet.
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,
@@ -144,6 +158,13 @@ Five crates. `server` → `core` → `types`; `server` → `wire` → `types`;
 - **`iso4-pool`** owns the pool supervisor's logic (DESIGN §17): its
   children and their records on disk. It never links V8, so it never
   depends on `core`.
+- **`iso4-storage`** owns the files of databases (DESIGN §18): their format,
+  the order of writes and flushes, owner numbers, deletion, and the check of
+  every save. It knows pages, not SQL. Every change on disk goes through
+  `disk.rs`, so the tests can fail and record it.
+- **`iso4-sqlite`** owns SQLite and its file layer. It opens no file: pages
+  come from an `iso4-storage` session. The first open removes SQLite's own
+  file layers for the whole process.
 
 ### `packages/iso4-sandbox`
 

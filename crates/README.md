@@ -5,20 +5,23 @@ the TypeScript package spawns and talks to over a Unix socket. The binary is
 shipped inside the `@iso4/v8-<platform>` npm packages and is never published
 to crates.io.
 
-## The five crates
+## The seven crates
 
-| Crate                 | What It Is                                                                                                                                                | Depends On              |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
-| [`types/`](./types)   | The plain Rust types every side agrees on: limits, the shape of a prefix, bridge records, error payloads. No V8, no sockets.                              | nothing                 |
-| [`wire/`](./wire)     | The child's frame codec: the envelope, the message types, the handshake and the payloads that need no V8. No V8, no sockets.                              | `types`                 |
-| [`core/`](./core)     | The engine. Isolates, limits, warm instances, the prefix store, the web globals, the value codec, the startup snapshot. It never sees a byte of the wire. | `types`                 |
-| [`server/`](./server) | The binary. Opens the socket, speaks the frame protocol in `docs/protocol.md` through `wire`, and drives the engine.                                      | `core`, `wire`, `types` |
-| [`pool/`](./pool)     | The pool supervisor's logic (`DESIGN.md` §17): its children and their records on disk. Never links V8.                                                    | nothing                 |
+| Crate                   | What It Is                                                                                                                                                | Depends On              |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
+| [`types/`](./types)     | The plain Rust types every side agrees on: limits, the shape of a prefix, bridge records, error payloads. No V8, no sockets.                              | nothing                 |
+| [`wire/`](./wire)       | The child's frame codec: the envelope, the message types, the handshake and the payloads that need no V8. No V8, no sockets.                              | `types`                 |
+| [`core/`](./core)       | The engine. Isolates, limits, warm instances, the prefix store, the web globals, the value codec, the startup snapshot. It never sees a byte of the wire. | `types`                 |
+| [`server/`](./server)   | The binary. Opens the socket, speaks the frame protocol in `docs/protocol.md` through `wire`, and drives the engine.                                      | `core`, `wire`, `types` |
+| [`pool/`](./pool)       | The pool supervisor's logic (`DESIGN.md` §17): its children and their records on disk. Never links V8.                                                    | nothing                 |
+| [`storage/`](./storage) | The files of databases (`DESIGN.md` §18): pages, owner numbers, deletion, the check of every save. No SQLite.                                             | nothing                 |
+| [`sqlite/`](./sqlite)   | SQLite, reading and saving its pages through `storage`. Opens no file.                                                                                    | `storage`               |
 
 Why the split: the engine and the wire change for different reasons. A new
 frontend (a standalone service, a different transport) links `core` and
 never touches `server`. The pool supervisor runs no V8, so `pool` links
-neither. See `DESIGN.md` §8.
+neither. `storage` and `sqlite` are not part of the binary yet. See
+`DESIGN.md` §8.
 
 ## Also here
 
@@ -36,7 +39,7 @@ Always from the repo root, so the scripts can prepare `vendor/` first:
 ```sh
 pnpm build:native:dev    # debug binary, copied into the platform package
 pnpm build:native        # release binary
-pnpm test:native         # cargo test for all five crates
+pnpm test:native         # cargo test for all seven crates
 pnpm check:native        # cargo check --all-targets
 pnpm lint:native         # clippy with warnings denied
 pnpm fmt:native          # rustfmt
