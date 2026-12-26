@@ -7,8 +7,9 @@ import type { ChildProcess } from 'node:child_process'
 import type { Socket } from 'node:net'
 import { spawn } from 'node:child_process'
 import { existsSync, rmSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { createConnection } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { HandshakeError } from './client'
@@ -54,13 +55,20 @@ export interface SupervisorOptions {
 }
 
 /**
- * An error for a sandbox process that cannot be started or reached.
- * @param reason
- * @param cause
+ * There is no sandbox process, or none that can be reached.
  */
-export function unreachable(reason: string, cause?: unknown): Error & { code: 'ERR_CHILD_UNREACHABLE' } {
-  const error = new Error(`[@iso4/sandbox] ${reason}`, cause === undefined ? undefined : { cause })
-  return Object.assign(error, { code: 'ERR_CHILD_UNREACHABLE' as const })
+export class ProcessUnavailableError extends Error {
+  readonly code: 'ERR_CHILD_UNREACHABLE' | 'ERR_CAPACITY_MEMORY'
+  /**
+   * The message without the package's name in front.
+   */
+  readonly reason: string
+
+  constructor(reason: string, cause?: unknown, noMemory: boolean = (cause as { code?: string } | undefined)?.code === 'ENOMEM') {
+    super(`[@iso4/sandbox] ${reason}`, cause === undefined ? undefined : { cause })
+    this.code = noMemory ? 'ERR_CAPACITY_MEMORY' : 'ERR_CHILD_UNREACHABLE'
+    this.reason = reason
+  }
 }
 
 /**
@@ -92,7 +100,7 @@ async function launch(options: SupervisorOptions): Promise<string> {
   if (version !== VERSION && version !== '' && answer !== undefined && answer !== 'ready')
     throw versionMismatch(version!)
   if (answer !== 'ready') {
-    throw unreachable(`the iso4-supervisor program did not start: ${
+    throw new ProcessUnavailableError(`the iso4-supervisor program did not start: ${
       answer?.replace(/^error: /, '') || 'it ended without saying why'} (${options.path})`)
   }
   return version!
@@ -119,11 +127,11 @@ function startLines(proc: ChildProcess, path: string): Promise<string> {
     const timer = setTimeout(() => {
       proc.kill('SIGKILL')
       stdout.destroy()
-      reject(unreachable(`the iso4-supervisor program did not start within ${START_WAIT_MS} ms (${path})`))
+      reject(new ProcessUnavailableError(`the iso4-supervisor program did not start within ${START_WAIT_MS} ms (${path})`))
     }, START_WAIT_MS)
     proc.once('error', (error) => {
       clearTimeout(timer)
-      reject(unreachable(`the iso4-supervisor program cannot be started: ${error.message}`, error))
+      reject(new ProcessUnavailableError(`the iso4-supervisor program cannot be started: ${error.message}`, error))
     })
     stdout.setEncoding('utf8')
     stdout.on('data', (chunk: string) => {
@@ -141,7 +149,7 @@ function openControl(options: SupervisorOptions): Promise<Socket> {
     // Half open: `leave()` ends this side and waits for the other.
     const opening = createConnection({ path: join(options.dir, 'ctl.sock'), allowHalfOpen: true })
     opening.once('error', (error) =>
-      reject(unreachable(`cannot connect to the iso4-supervisor program: ${error.message}`, error)))
+      reject(new ProcessUnavailableError(`cannot connect to the iso4-supervisor program: ${error.message}`, error)))
     opening.once('connect', () => resolve(opening))
   })
 }
@@ -221,12 +229,21 @@ export class Supervisor {
 }
 
 /**
+ * Access control on the sockets is the directory they live in: a fresh
+ * owner-only (0700) one, so the kernel refuses any other local user at connect
+ * time. Same model as workerd, postgres and ssh-agent.
+ */
+export async function makePoolDir(): Promise<string> {
+  return mkdtemp(join(tmpdir(), 'iso4-v8-'))
+}
+
+/**
  * Keeps one supervisor on the pool directory for as long as the sandbox lives.
  * A supervisor that dies leaves the process running; the next one takes the
  * process over.
  */
 export class Supervision {
-  private readonly options: SupervisorOptions
+  private options: SupervisorOptions
   private readonly onEvent: (event: SupervisorEvent) => void
   private readonly onFailure: (error: Error) => void
   private supervisor: Supervisor | undefined
@@ -298,6 +315,9 @@ export class Supervision {
       }
       this.nextWaitMs = Math.min(this.nextWaitMs * 2 || RETRY_FIRST_MS, RETRY_MAX_MS)
       try {
+        // A supervisor that nobody joined in time ended all and removed it.
+        if (!this.stopped && !existsSync(this.options.dir))
+          this.options = { ...this.options, dir: await makePoolDir() }
         await this.start()
       } catch (error) {
         this.failing = true

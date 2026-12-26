@@ -68,6 +68,46 @@ export class QueueFullError extends Error {
 }
 
 /**
+ * `work`, unless a signal fires first: then a {@link RunAbortedError}. The
+ * work itself goes on.
+ * @param work
+ * @param signal
+ * @param hardAbortSignal
+ */
+export function untilAborted<T>(work: Promise<T>, signal?: AbortSignal, hardAbortSignal?: AbortSignal): Promise<T> {
+  const signals = [signal, hardAbortSignal].filter((one) => one !== undefined)
+  if (signals.length === 0)
+    return work
+  return new Promise((resolve, reject) => {
+    const settle = (): void => {
+      for (const one of signals)
+        one.removeEventListener('abort', onAbort)
+    }
+    function onAbort(): void {
+      settle()
+      reject(new RunAbortedError(signals.find((one) => one.aborted)?.reason))
+    }
+    for (const one of signals)
+      one.addEventListener('abort', onAbort)
+    work.then(resolve, reject).finally(settle)
+    if (signals.some((one) => one.aborted))
+      onAbort()
+  })
+}
+
+/**
+ * Where {@link RunPool} gets the connection of an admitted run.
+ */
+export interface Connections {
+  readonly openConnections: number
+  /**
+   * One with room, or `undefined`. Synchronous: see {@link ConnectionRegistry.tryAcquire}.
+   */
+  tryAcquire: () => RuntimeIpcClient | undefined
+  openOrWait: (signal?: AbortSignal, hardAbortSignal?: AbortSignal) => Promise<RuntimeIpcClient>
+}
+
+/**
  * Opens a fresh connection. Supplied by `createSandbox`, which holds the socket
  * path.
  */
@@ -244,7 +284,7 @@ interface PooledConnection {
  * lazily when every open connection is at the cap, and a broken one is
  * dropped when observed so the next caller opens a replacement.
  */
-export class ConnectionRegistry {
+export class ConnectionRegistry implements Connections {
   /**
    * Every open connection — `stats()` reports this (plus in-flight opens)
    * as `openConnections`. A connection that died stays counted until the
@@ -401,13 +441,21 @@ export class ConnectionRegistry {
     }
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed)
-      return
+  /**
+   * Hand out nothing more. Open connections stay: a dead process may have
+   * left answers in them, and their other end is closed already.
+   */
+  retire(): void {
     this.disposed = true
     this.stopSweep()
     for (const settle of this.waiters.splice(0))
       settle(undefined)
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed)
+      return
+    this.retire()
     // Abrupt by design: the sandbox kills the child right after, so there
     // is nothing to drain for.
     await Promise.all(this.connections.splice(0).map(({ client }) => client.dispose()))
@@ -420,14 +468,14 @@ export class ConnectionRegistry {
  */
 export class RunPool {
   private readonly slots: SlotPool
-  private readonly connections: ConnectionRegistry
+  private readonly connections: Connections
 
   /**
    * @param maxConcurrentRuns
    * @param maxQueuedRuns
-   * @param connections of the process the runs go to, which ends them
+   * @param connections of the process the runs go to; not ended here
    */
-  constructor(maxConcurrentRuns: number, maxQueuedRuns: number, connections: ConnectionRegistry) {
+  constructor(maxConcurrentRuns: number, maxQueuedRuns: number, connections: Connections) {
     this.slots = new SlotPool(maxConcurrentRuns, maxQueuedRuns)
     this.connections = connections
   }
@@ -465,17 +513,27 @@ export class RunPool {
    * @param signal the caller's abort signal, honoured while queued
    * @param hardAbortSignal the caller's hard-abort signal — while queued it
    * dequeues exactly like `signal`
+   * @param before
+   * what the connection's process still needs before `fn`, if anything. The
+   * connection is chosen anew after it: other runs took places meanwhile
    */
   async withClient<T>(
     fn: (client: RuntimeIpcClient, queueWaitMs: number | undefined) => Promise<T>,
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
+    before?: (client: RuntimeIpcClient) => Promise<void> | undefined,
   ): Promise<T> {
     const queueWaitMs = await this.slots.acquire(signal, hardAbortSignal)
 
     let client: RuntimeIpcClient
     try {
-      client = this.connections.tryAcquire() ?? await this.connections.openOrWait()
+      for (;;) {
+        client = this.connections.tryAcquire() ?? await this.connections.openOrWait(signal, hardAbortSignal)
+        const pending = before?.(client)
+        if (pending === undefined)
+          break
+        await untilAborted(pending, signal, hardAbortSignal)
+      }
     } catch (error) {
       this.slots.release()
       throw error

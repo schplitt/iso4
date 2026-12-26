@@ -48,6 +48,7 @@ iso4/                              ← workspace root
         client.ts, pool.ts, ipc.ts ← IPC client, connection pool, frame codec
         runtime-process.ts         ← everything that belongs to one sandbox process
         supervisor.ts              ← starts iso4-supervisor and reads its control socket
+        process-keeper.ts          ← the one process across crashes: who waits for the next, why there is none
         utils.ts                   ← @iso4/sandbox/utils entry; re-exports names.ts
         names.ts                   ← name rules; imports nothing (no client/binary)
       tests/

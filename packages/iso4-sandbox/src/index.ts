@@ -6,9 +6,8 @@
  */
 
 import { Buffer } from 'node:buffer'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { availableParallelism, tmpdir, totalmem } from 'node:os'
-import { join } from 'node:path'
+import { rm } from 'node:fs/promises'
+import { availableParallelism, totalmem } from 'node:os'
 import process from 'node:process'
 import { randomBytes } from 'node:crypto'
 
@@ -17,15 +16,15 @@ import type { RunIdCounter, RunProgress } from './client'
 import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
 import { QueueFullError, RunPool } from './pool'
-import { RuntimeProcess, endText } from './runtime-process'
-import { Supervision, unreachable } from './supervisor'
+import { ProcessKeeper } from './process-keeper'
+import type { RuntimeProcess } from './runtime-process'
+import { ProcessUnavailableError, makePoolDir } from './supervisor'
 import {
   PayloadDecodeError,
-  VERSION,
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
 } from './ipc'
-import type { CallPayload, DecodedRunComplete, ImportBindingPayload, SupervisorEvent, WireHeapLimits } from './ipc'
+import type { CallPayload, DecodedRunComplete, ImportBindingPayload, WireHeapLimits } from './ipc'
 import type {
   CallResult,
   HostGlobals,
@@ -167,11 +166,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     )
   }
 
-  // Access control on the socket is the directory it lives in: a fresh
-  // owner-only (0700) directory per sandbox, so the kernel refuses any other
-  // local user at connect time. Same model as workerd, postgres and
-  // ssh-agent — the filesystem is the ACL, no application-level secret.
-  const dir = await mkdtemp(join(tmpdir(), 'iso4-v8-'))
+  const dir = await makePoolDir()
 
   // Random per-sandbox descriptor token (docs/protocol.md §5.1): every
   // connection sends it at handshake, and host-type descriptors are stamped
@@ -180,13 +175,10 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   const descriptorToken = randomBytes(DESCRIPTOR_TOKEN_LEN)
   const brandKey = brandKeyForToken(descriptorToken)
 
-  // From here to the `return`, this function is the only owner of the
-  // supervisor and its process: a caller that gets an exception has nothing to
-  // call `dispose()` on.
-  let runtime: RuntimeProcess | undefined
-  let onGone: (() => void) | undefined
-  const first = Promise.withResolvers<SupervisorEvent>()
-  const supervision = new Supervision({
+  let pool: RunPool | undefined
+  // One counter for every connection, so `run=N` names one run.
+  const runIds: RunIdCounter = { last: 0 }
+  const processes = new ProcessKeeper({
     path: supervisorPath,
     binaryPath,
     dir,
@@ -198,88 +190,34 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // ceiling defaults to unlimited).
     warmBudgetBytes,
     hostReserveBytes: hostReserveMb * 1024 * 1024,
-  }, (event) => {
-    first.resolve(event)
-    // A later id is proof that every earlier process is gone.
-    if (event.type === 'unavailable' || runtime === undefined || runtime.exited || (event.type === 'ready' && event.id === runtime.id))
-      return
-    runtime.ended(event.type === 'gone' && event.id === runtime.id ? endText(event) : 'its end was not seen')
-    onGone?.()
-  }, (error) => first.resolve({ type: 'unavailable', text: error.message }))
+  }, (process) => RuntimeIpcClient.connect({
+    socketPath: process.socketPath,
+    descriptorToken,
+    runIds,
+    // Every Result carries the runtime's current allowance; an explicit
+    // maxConcurrentRuns pins the number and ignores it. So does one of a
+    // process that is gone.
+    onSlotAllowance: pinnedConcurrency === undefined
+      ? (allowance) => {
+          if (process === processes.process)
+            pool?.setSlotLimit(allowance)
+        }
+      : undefined,
+  }), () => {
+    // A new process has learned nothing yet.
+    if (pinnedConcurrency === undefined)
+      pool?.setSlotLimit(maxConcurrentRuns)
+  })
+  // Run connections open lazily, on demand, and are reused — capacity is the
+  // slot pool's admission number, not a set of sockets (see `pool.ts`).
+  pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, processes)
   try {
-    await supervision.start()
+    await processes.start()
   } catch (error) {
     await rm(dir, { recursive: true, force: true }).catch(() => {})
     throw error
   }
-  try {
-    const ready = await first.promise
-    if (ready.type !== 'ready')
-      throw startError(ready)
-
-    // Run connections open lazily, on demand, and are reused for the process
-    // lifetime — capacity is the slot pool's admission number, not a set of
-    // sockets (see `pool.ts`). Nothing connects eagerly here except the
-    // control connection below.
-    let pool: RunPool
-    // One counter for every connection to this child, so `run=N` names one run.
-    const runIds: RunIdCounter = { last: 0 }
-    const connect = (): Promise<RuntimeIpcClient> =>
-      RuntimeIpcClient.connect({
-        socketPath: ready.socketPath,
-        descriptorToken,
-        runIds,
-        // Every Result carries the runtime's current allowance; an explicit
-        // maxConcurrentRuns pins the number and ignores it.
-        onSlotAllowance: pinnedConcurrency === undefined
-          ? (allowance) => pool.setSlotLimit(allowance)
-          : undefined,
-      })
-    runtime = new RuntimeProcess(ready, connect, supervision)
-    pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, runtime.connections)
-
-    // Dedicated control connection for `stats()`: it never enters the
-    // pool, so a capacity snapshot answers even while every run slot is busy —
-    // exactly when it is most wanted. Opened eagerly, it is also the one
-    // handshake `createSandbox` performs — a V8-format mismatch
-    // still fails here, at creation, instead of at the first run.
-    const statsClient = await connect().catch((error: Error) => {
-      throw error instanceof ConnectionLostError
-        ? unreachable(`cannot connect to the V8 process: ${error.message}`, error)
-        : error
-    })
-
-    const sandbox = new SandboxImpl(runtime, pool, statsClient, supervision, brandKey, options?.memoryMb)
-    onGone = () => sandbox.lost()
-    if (runtime.exited)
-      sandbox.lost()
-    return sandbox
-  } catch (error) {
-    await supervision.stop(async () => {})
-    throw error
-  }
-}
-
-/**
- * Why the first process could not be used.
- * @param event
- */
-function startError(event: Exclude<SupervisorEvent, { type: 'ready' }>): Error {
-  if (event.type === 'unavailable')
-    return unreachable(`the V8 process cannot be started: ${event.text}`)
-  if (event.otherVersion) {
-    return new HandshakeError(
-      `version mismatch: @iso4/sandbox is ${VERSION}, the iso4-v8 binary is of another version (${event.text}). `
-      + 'Install @iso4/sandbox and @iso4/v8-* at the same version.',
-      'ERR_VERSION_MISMATCH',
-    )
-  }
-  if (event.exit === undefined)
-    return unreachable(`the V8 process cannot be started: ${event.text}`)
-  return unreachable(
-    `the V8 process exited before its socket appeared (${endText(event)}). `
-    + 'Its own diagnostics are on this process\'s stderr.',
-  )
+  return new SandboxImpl(processes, pool, brandKey, options?.memoryMb)
 }
 
 /**
@@ -663,13 +601,13 @@ function withQueueWait<T extends RunResult | CallResult>(
  * error is one to throw.
  * @param error
  * @param progress what the client learned about the run
- * @param runtime the process the run was for
+ * @param processes
  * @param connection the connection the run was sent on, if it got that far
  */
 async function resultForError(
   error: unknown,
   progress: RunProgress,
-  runtime: RuntimeProcess,
+  processes: ProcessKeeper,
   connection: object | undefined,
 ): Promise<RunFailure | RunAborted | undefined> {
   if (error instanceof RunAbortedError)
@@ -678,10 +616,16 @@ async function resultForError(
     return queueFullResult(error)
   if (error instanceof ProtocolDesyncError)
     return hostFailure({ code: 'ERR_PROTOCOL_DESYNC', name: error.name, message: error.message }, progress.started)
+  if (error instanceof ProcessUnavailableError)
+    return hostFailure({ code: error.code, name: 'Error', message: error.reason }, false)
+  if (error instanceof PrefixNotRestoredError)
+    return hostFailure(error.reported, false)
   if (error instanceof ConnectionLostError || error instanceof HandshakeError) {
-    const crashed = error instanceof ConnectionLostError && error.givenUp
+    // Without a connection the wait for the exit is over already.
+    const runtime = connection && processes.ownerOf(connection)
+    const crashed = runtime !== undefined && (error instanceof ConnectionLostError && error.givenUp
       ? runtime.exited
-      : await runtime.exitedAfterLoss(connection ?? error)
+      : await runtime.exitedAfterLoss(connection!))
     return hostFailure(crashed
       ? {
           code: 'ERR_CHILD_CRASHED',
@@ -771,16 +715,87 @@ function abortedResult(reason: unknown, started: boolean, from?: RunResult | Cal
   }
 }
 
+/**
+ * What the handles of one prefix id share. The runtime drops the prefix when
+ * the last handle is disposed.
+ */
+class PrefixHold {
+  holders = 0
+  /**
+   * The request that stored the prefix, for a process that does not have it.
+   */
+  payload: Buffer | undefined
+  /**
+   * The cold-start failure a handle saw since the last `prepare()`, and the
+   * process it was in, which knows it. The next one does not, and would
+   * evaluate the code again.
+   */
+  broken: { error: RunError, process: RuntimeProcess | undefined } | undefined
+  /**
+   * Processes that have the prefix, or the request on its way to them.
+   */
+  readonly stored = new WeakMap<RuntimeProcess, true | Promise<void>>()
+  /**
+   * Processes a request was sent to. A lost reply must still dispose what was stored.
+   */
+  readonly sent = new WeakSet<RuntimeProcess>()
+}
+
+/**
+ * The runtime refused a prefix it had accepted before.
+ */
+class PrefixNotRestoredError extends Error {
+  readonly reported: RunError
+
+  constructor(reported: RunError) {
+    super(reported.message)
+    this.reported = reported
+  }
+}
+
+/**
+ * Another handle saw the prefix break. `cause` is its {@link RunError}.
+ */
+class PrefixAlreadyBrokenError extends Error {}
+
+/**
+ * Give the process of `client` a prefix that an earlier one had. `undefined`
+ * if it has it. Settles as well when the process ends meanwhile.
+ * @param hold
+ * @param client
+ * @param processes
+ */
+function restorePrefix(hold: PrefixHold, client: RuntimeIpcClient, processes: ProcessKeeper): Promise<void> | undefined {
+  const process = processes.ownerOf(client)
+  const { payload } = hold
+  if (process === undefined || payload === undefined)
+    return undefined
+  const stored = hold.stored.get(process)
+  if (stored !== undefined)
+    return stored === true ? undefined : stored
+  hold.sent.add(process)
+  const restored = (async () => {
+    try {
+      const result = decodePrecompileResultPayload(await client.precompileAgain(payload))
+      if (!result.ok)
+        throw new PrefixNotRestoredError(result.error as RunError)
+      hold.stored.set(process, true)
+    } catch (error) {
+      hold.stored.delete(process)
+      const lost = error instanceof ConnectionLostError
+      if (!lost || !await process.exitedAfterLoss(client))
+        throw error
+    }
+  })()
+  hold.stored.set(process, restored)
+  return restored
+}
+
 // ── SandboxImpl ─────────────────────────────────────────────────────────────
 
 class SandboxImpl implements Sandbox {
-  private readonly runtime: RuntimeProcess
+  private readonly processes: ProcessKeeper
   private readonly pool: RunPool
-  /**
-   * Control connection for `stats()` — outside the pool so a snapshot
-   * answers even when every run slot is busy.
-   */
-  private readonly statsClient: RuntimeIpcClient
   /**
    * Uniform per-isolate heap cap, set once at `createSandbox` and sent in
    * the heap block of every one-off `Run` and `Precompile` unless overridden.
@@ -788,57 +803,35 @@ class SandboxImpl implements Sandbox {
    */
   private readonly memoryMb: number | MemoryLimit | undefined
   /**
-   * Keeps the process and ends it with this host: on `dispose()`, on an exit
-   * without one, and when the host is killed.
-   */
-  private readonly supervision: Supervision
-  /**
    * Session brand key for host-type descriptors (see `web-codec.ts`) —
    * derived from the sandbox's random descriptor token, stamped onto every
    * descriptor this host emits.
    */
   private readonly brandKey: string
-  /**
-   * Live handles per prefix id; the runtime drops the prefix when the last
-   * one is disposed. `stored`: a prepare under this hold reached the runtime.
-   */
-  private readonly prefixHolds = new Map<string, { holders: number, stored: boolean }>()
+  private readonly prefixHolds = new Map<string, PrefixHold>()
   /**
    * Disposes still waiting for the runtime's answer, by id; a prepare of the id waits for it.
    */
   private readonly prefixDisposes = new Map<string, Promise<void>>()
-  private _alive = true
   /**
-   * Set once the process is being ended.
+   * Set by the first `dispose()`.
    */
   private end: Promise<void> | undefined
 
   constructor(
-    runtime: RuntimeProcess,
+    processes: ProcessKeeper,
     pool: RunPool,
-    statsClient: RuntimeIpcClient,
-    supervision: Supervision,
     brandKey: string,
     memoryMb?: number | MemoryLimit,
   ) {
-    this.runtime = runtime
+    this.processes = processes
     this.pool = pool
-    this.statsClient = statsClient
-    this.supervision = supervision
     this.brandKey = brandKey
     this.memoryMb = memoryMb
   }
 
-  /**
-   * The process is gone, and with it this sandbox.
-   */
-  lost(): void {
-    this._alive = false
-    this.end ??= this.supervision.stop(async () => {})
-  }
-
   get alive(): boolean {
-    return this._alive
+    return this.end === undefined
   }
 
   async run(options: RunCallOptions): Promise<CallResult>
@@ -940,7 +933,7 @@ class SandboxImpl implements Sandbox {
       // sources anymore; release them (idempotent with the client's own
       // terminal cleanup on the success paths).
       streams.releaseAll()
-      const result = await resultForError(error, progress, this.runtime, connection)
+      const result = await resultForError(error, progress, this.processes, connection)
       if (result === undefined)
         throw error
       return result
@@ -952,7 +945,7 @@ class SandboxImpl implements Sandbox {
    * host pool's queue counter. See {@link Sandbox.stats}.
    */
   async stats(): Promise<SandboxStats> {
-    const raw = await this.statsClient.stats()
+    const raw = await this.processes.stats()
     return {
       activeRuns: raw.oneoffRunning + raw.warmRuns,
       slotLimit: this.pool.slotLimit,
@@ -1041,7 +1034,7 @@ class SandboxImpl implements Sandbox {
     for (let pending = this.prefixDisposes.get(id); pending !== undefined; pending = this.prefixDisposes.get(id))
       await pending.catch(() => {})
     // Held from the request on, so a concurrent dispose of the same id cannot drop it.
-    const hold = this.prefixHolds.get(id) ?? { holders: 0, stored: false }
+    const hold = this.prefixHolds.get(id) ?? new PrefixHold()
     hold.holders++
     this.prefixHolds.set(id, hold)
     const release = async (): Promise<void> => {
@@ -1049,10 +1042,10 @@ class SandboxImpl implements Sandbox {
         return
       if (this.prefixHolds.get(id) === hold)
         this.prefixHolds.delete(id)
-      if (hold.stored)
-        await this.dropPrefix(id)
+      await this.dropPrefix(id, hold)
     }
     let prefix: Prefix<G, M>
+    let connection: RuntimeIpcClient | undefined
     try {
       prefix = await this.pool.withClient(async (client) => {
         await materializeHostTypesInGlobals(defs, this.brandKey)
@@ -1061,9 +1054,10 @@ class SandboxImpl implements Sandbox {
         // the modules on every run and for validating rebind attempts. The
         // handler map is kept here as the per-run dispatch defaults.
         const { bindings, handlers } = processImports(options.imports)
-        // Set before sending: a lost reply must still dispose what the runtime stored.
-        hold.stored = true
-        const { reply, hash } = await client.precompile({
+        connection = client
+        const process = this.processes.ownerOf(client)!
+        hold.sent.add(process)
+        const { reply, hash, payload } = await client.precompile({
           id,
           code: options.code,
           filename: options.filename,
@@ -1076,28 +1070,45 @@ class SandboxImpl implements Sandbox {
         if (!result.ok)
           throw thrownRunError(result.error)
 
-        return new PrefixImpl<G, M>(id, hash, this.pool, this.runtime, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
-      })
+        hold.payload = payload
+        hold.broken = undefined
+        hold.stored.set(process, true)
+        return new PrefixImpl<G, M>(id, hash, this.pool, this.processes, hold, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
+        // The runtime compares the code with what the other handles hold.
+      }, undefined, undefined, (client) => restorePrefix(hold, client, this.processes))
     } catch (error) {
       await release().catch(() => {})
-      throw error
+      const lost = error instanceof ConnectionLostError || error instanceof HandshakeError || error instanceof PrefixNotRestoredError
+      const result = lost ? await resultForError(error, { started: false }, this.processes, connection) : undefined
+      if (result === undefined)
+        throw error
+      throw Object.assign(thrownRunError(result.error), { cause: error })
     }
     return prefix
   }
 
   /**
-   * Send `DisposePrefix` and wait for the answer. If the connection ended
-   * first and the sandbox is still alive, send it once more and ignore how
-   * that ends. Rejects only when the first request could not be sent.
+   * Send `DisposePrefix` to the process that holds the prefix, and wait for
+   * the answer or the process's end. If the connection ended first and the
+   * process still runs, send it once more and ignore how that ends. Rejects
+   * only when the first request could not be sent.
    * @param id the prefix id
+   * @param hold
    */
-  private async dropPrefix(id: string): Promise<void> {
-    const send = (): Promise<boolean> => this.pool.withClient((client) => client.disposePrefix(id))
-    const disposed = (async () => {
-      if (await send() || !this._alive)
+  private async dropPrefix(id: string, hold: PrefixHold): Promise<void> {
+    const { process } = this.processes
+    if (process === undefined || !hold.sent.has(process))
+      return
+    const send = (): Promise<boolean> => this.pool.withClient(async (client) =>
+      this.processes.ownerOf(client) !== process || client.disposePrefix(id))
+    const disposed = Promise.race([process.gone, (async () => {
+      const stored = hold.stored.get(process)
+      if (stored !== true)
+        await stored?.catch(() => {})
+      if (await send() || !this.alive)
         return
       await send().catch(() => false)
-    })()
+    })()])
     this.prefixDisposes.set(id, disposed)
     try {
       await disposed
@@ -1108,17 +1119,11 @@ class SandboxImpl implements Sandbox {
   }
 
   dispose(): Promise<void> {
-    if (this._alive) {
-      this._alive = false
-      this.end = (async () => {
-        this.runtime.endWaits()
-        this.pool.dispose()
-        await this.runtime.connections.dispose()
-        await this.supervision.stop(() => this.runtime.kill())
-        await this.statsClient.dispose()
-      })()
+    if (this.end === undefined) {
+      this.pool.dispose()
+      this.end = this.processes.dispose()
     }
-    return this.end ?? Promise.resolve()
+    return this.end
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -1137,7 +1142,8 @@ implements Prefix<G, M> {
    */
   private readonly hash: Uint8Array
   private readonly pool: RunPool
-  private readonly runtime: RuntimeProcess
+  private readonly processes: ProcessKeeper
+  private readonly hold: PrefixHold
   /**
    * Gives up this handle's hold on the id; the last one disposes the prefix.
    */
@@ -1180,7 +1186,8 @@ implements Prefix<G, M> {
     id: string,
     hash: Uint8Array,
     pool: RunPool,
-    runtime: RuntimeProcess,
+    processes: ProcessKeeper,
+    hold: PrefixHold,
     release: () => Promise<void>,
     declaredGlobals: ReadonlyMap<string, DeclaredGlobal>,
     defaultImportHandlers: ImportHandlerMap,
@@ -1191,7 +1198,8 @@ implements Prefix<G, M> {
     this.id = id
     this.hash = hash
     this.pool = pool
-    this.runtime = runtime
+    this.processes = processes
+    this.hold = hold
     this.release = release
     this.declaredGlobals = declaredGlobals
     this.defaultImportHandlers = defaultImportHandlers
@@ -1215,8 +1223,11 @@ implements Prefix<G, M> {
   /**
    * Remember the prefix-stage failure that broke this prefix. Disposal wins.
    * @param error the stored cold-start failure
+   * @param client the connection of the call that learned it
    */
-  private markBroken(error: RunError): void {
+  private markBroken(error: RunError, client?: RuntimeIpcClient): void {
+    if (client !== undefined)
+      this.hold.broken = { error, process: this.processes.ownerOf(client) }
     if (this._status !== 'ready')
       return
     this._status = 'broken'
@@ -1338,11 +1349,11 @@ implements Prefix<G, M> {
         if (decoded.status === 'failed' && (decoded.error.code as string) === 'ERR_PREFIX_BROKEN') {
           // The runtime remembered a cold start this client did not see.
           if (completion.prefixCause !== undefined)
-            this.markBroken(completion.prefixCause)
+            this.markBroken(completion.prefixCause, client)
           throw this.brokenError(completion.prefixCause ?? this._error)
         }
         if (decoded.status === 'failed' && decoded.error.stage === 'prefix')
-          this.markBroken(decoded.error)
+          this.markBroken(decoded.error, client)
         if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
           throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
         // waitUntil — see the note in SandboxImpl.run.
@@ -1359,13 +1370,22 @@ implements Prefix<G, M> {
             return abortedResult(hardAbortSignal.reason, progress.started, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, hardAbortSignal)
+      }, options.signal, hardAbortSignal, (client) => {
+        const { broken } = this.hold
+        return broken === undefined || broken.process === this.processes.ownerOf(client)
+          ? restorePrefix(this.hold, client, this.processes)
+          : Promise.reject(new PrefixAlreadyBrokenError('the prefix is broken', { cause: broken.error }))
+      })
     } catch (error) {
       streams.releaseAll()
       // Disposed before the send: the same refusal as a call after dispose.
       if (!open.sent && open.controller.signal.aborted)
         throw open.controller.signal.reason
-      const result = await resultForError(error, progress, this.runtime, connection)
+      if (error instanceof PrefixAlreadyBrokenError) {
+        this.markBroken(error.cause as RunError)
+        throw this.brokenError()
+      }
+      const result = await resultForError(error, progress, this.processes, connection)
       if (result === undefined)
         throw error
       return result
