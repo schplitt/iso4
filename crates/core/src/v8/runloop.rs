@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::blob;
-use crate::errors::{codec_error_to_run_error, failure, reason_error, termination_or};
+use crate::errors::{
+    codec_error_to_run_error, failure, reason_error, termination_or, DbOutcomeUnknown,
+};
 use crate::link::{Addr, HostLink, Inbound, Observer, Outbound};
 use crate::types;
 use crate::types::{HostGlobalDef, ImportBinding};
@@ -1263,6 +1265,23 @@ pub(super) struct GraceState {
     run_record_count: usize,
 }
 
+impl GraceState {
+    /// The report names what ended the work if no limit did. It has no field
+    /// for a code.
+    fn killed_by(&mut self, error: &RunError) {
+        let text = |message| capped_grace_error("Error".to_string(), message);
+        match error {
+            RunError::Import(message) => {
+                self.error.get_or_insert_with(|| text(message.clone()));
+            }
+            RunError::DbOutcomeUnknown(_) => {
+                self.error = Some(text(format!("{}: {}", error.code(), error.message())));
+            }
+            _ => {}
+        }
+    }
+}
+
 impl RunState {
     /// The instance's run table.
     pub(super) fn table(&self) -> &RunTable {
@@ -1279,10 +1298,11 @@ impl RunState {
     /// The end of a run that something else ends. One whose result is out keeps
     /// it: only its background work ends here.
     pub(super) fn end_with(&mut self, error: RunError) -> Result<Output, FailureOutput> {
-        if matches!(self.phase, RunPhase::Grace(_)) {
-            return Ok(finish_post_phase(self));
-        }
-        Err(self.fail(error))
+        let RunPhase::Grace(grace) = &mut self.phase else {
+            return Err(self.fail(error));
+        };
+        grace.killed_by(&error);
+        Ok(finish_post_phase(self))
     }
 
     /// The failure a parked run ends with when a Terminate or a lost
@@ -2135,12 +2155,7 @@ fn start_turn(
                         ));
                     }
                     let error = match facts.reason.get() {
-                        Some(TerminationReason::Wall) => RunError::WallTimeout,
-                        Some(TerminationReason::Cpu) => RunError::CpuTimeout,
-                        Some(TerminationReason::Memory) => RunError::MemoryLimit,
-                        // A hard abort's mid-turn kill (`GuardCtl::abort_executing`).
-                        Some(TerminationReason::Abort) => RunError::Aborted,
-                        Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+                        Some(reason) => reason.error(),
                         // Belt-and-suspenders: a terminate with no reason at all.
                         None if facts.cancel_handle.is_execution_terminating() => RunError::Aborted,
                         None => RunError::RuntimeError(Box::new(RuntimeErrorData {
@@ -2360,14 +2375,7 @@ pub(super) fn finish_turn(
             // wall — the slot frees immediately.
             return finished(Ok(finish_killed_grace(facts, rs)));
         }
-        let error = match r {
-            TerminationReason::Wall => RunError::WallTimeout,
-            TerminationReason::Cpu => RunError::CpuTimeout,
-            TerminationReason::Memory => RunError::MemoryLimit,
-            TerminationReason::Abort => RunError::Aborted,
-            TerminationReason::Import(m) => RunError::Import(m.to_string()),
-        };
-        return finished(Err(rs.fail(error)));
+        return finished(Err(rs.fail(r.error())));
     }
     if let Some(err) = rs.bridge_error.get() {
         if in_grace {
@@ -2425,11 +2433,7 @@ fn scan(
                     // Pending with no socket and no pending timer —
                     // nothing in the isolate can ever resolve it.
                     let error = match facts.reason.get() {
-                        Some(TerminationReason::Wall) => RunError::WallTimeout,
-                        Some(TerminationReason::Cpu) => RunError::CpuTimeout,
-                        Some(TerminationReason::Memory) => RunError::MemoryLimit,
-                        Some(TerminationReason::Abort) => RunError::Aborted,
-                        Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+                        Some(reason) => reason.error(),
                         None => {
                             if root_is_call_result {
                                 let path = facts
@@ -2598,14 +2602,15 @@ pub(super) fn build_output_and_maybe_grace(
     // is Rust bookkeeping — no JS ran, and the terminate is cancelled
     // before any could — so nothing was interrupted: clear the reason
     // (this run's guard was the only one armed). A raced ABORT is honored
-    // as a boundary abandon (silently un-aborting the run would be wrong);
+    // as a boundary abandon (silently un-aborting the run would be wrong),
+    // and so is a database whose last save is unknown;
     // a raced limit fire returns the clean success without grace, instead
     // of letting the stale reason truncate grace instantly and name a
     // successful run as an instance-reset culprit.
     if let Some(r) = facts.reason.get() {
         facts.reason.reset();
-        if r == TerminationReason::Abort {
-            return finished(Err(rs.fail(RunError::Aborted)));
+        if matches!(r, TerminationReason::Abort | TerminationReason::Database(_)) {
+            return finished(Err(rs.fail(r.error())));
         }
         return finished(Ok(output));
     }
@@ -2642,6 +2647,10 @@ pub(super) fn build_output_and_maybe_grace(
         l.stderr.clear();
     }
 
+    if rs.table().database_lost() {
+        let error = RunError::DbOutcomeUnknown(DbOutcomeUnknown::OfAnotherRun);
+        return finished(Err(rs.fail(error)));
+    }
     let early_result_sent = match (rs.epilogue, &rs.link) {
         (Some(spec), Some(link)) => {
             let memory_bytes = spec.report_memory.then(|| {
@@ -2805,11 +2814,8 @@ fn grace_scan(
 /// [`finish_post_phase`] after a mid-turn kill; a dynamic `import()` keeps
 /// its message on the grace report.
 fn finish_killed_grace(facts: &RunFacts<'_>, rs: &mut RunState) -> Output {
-    if let (Some(TerminationReason::Import(message)), RunPhase::Grace(g)) =
-        (facts.reason.get(), &mut rs.phase)
-    {
-        g.error
-            .get_or_insert_with(|| capped_grace_error("Error".to_string(), message.to_string()));
+    if let (Some(reason), RunPhase::Grace(grace)) = (facts.reason.get(), &mut rs.phase) {
+        grace.killed_by(&reason.error());
     }
     finish_post_phase(rs)
 }

@@ -46,7 +46,7 @@ pub struct Database {
     connection: Connection,
     /// Behind the connection, which uses them until it is dropped.
     hooks: Arc<hooks::Hooks>,
-    failure: Arc<OnceLock<iso4_storage::Error>>,
+    failure: Arc<OnceLock<vfs::Failure>>,
 }
 
 impl Database {
@@ -73,7 +73,7 @@ impl Database {
             // The connection is gone, so this is the last reference.
             Err(e) => Err(Arc::into_inner(failure)
                 .and_then(OnceLock::into_inner)
-                .map_or(e, Error::Storage)),
+                .map_or(e, |failure| Error::Storage(failure.error))),
         }
     }
 
@@ -81,7 +81,7 @@ impl Database {
     /// nothing: a statement with `RETURNING` that is not read to its end saves
     /// when it is dropped, and nobody sees the error of that.
     ///
-    /// If [`Database::failure`] is set after an error, the commit may exist all
+    /// If [`Database::outcome_unknown`] after an error, the commit may exist all
     /// the same.
     pub fn run<T>(
         &self,
@@ -107,12 +107,17 @@ impl Database {
 
     /// The storage failure that ended this database, if one did: SQLite only
     /// reports an I/O error. Every later read from storage and save fails too.
-    ///
-    /// After `Io` or `Unconfirmed` the last commit may exist or not; see
+    pub fn failure(&self) -> Option<&iso4_storage::Error> {
+        self.failure.get().map(|failure| &failure.error)
+    }
+
+    /// The failure ended a commit that may exist or not. See
     /// [`iso4_storage::LinkError::Unconfirmed`] for what opening the store again
     /// can tell.
-    pub fn failure(&self) -> Option<&iso4_storage::Error> {
-        self.failure.get()
+    pub fn outcome_unknown(&self) -> bool {
+        self.failure
+            .get()
+            .is_some_and(|failure| failure.outcome_unknown)
     }
 }
 

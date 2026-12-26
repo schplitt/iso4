@@ -3634,7 +3634,8 @@ finds through an index and then drops.
 
 Errors are `Error`s with a `code`: `ERR_DB_QUERY`, with SQLite's own code as
 `sqliteCode` if it comes from there, `ERR_DB_BLOCKED` for SQL that is not allowed
-(§18.4), `ERR_DB_RESULT_TOO_LARGE`, or `ERR_DB_INT_PRECISION`. While the prefix
+(§18.4), `ERR_DB_RESULT_TOO_LARGE`, or `ERR_DB_INT_PRECISION`. (`ERR_DB_OUTCOME_UNKNOWN`,
+below, is no error of the call but of the run.) While the prefix
 evaluates the call is refused like one to the host (`ERR_PREFIX_BRIDGE_CALL`). It is
 no bridge call and does not count as one.
 
@@ -3656,8 +3657,8 @@ before the first is copied, because reading one can run customer code that queri
 **It runs in the turn.** SQLite runs on the thread of the customer code, inside the
 call: its CPU time is the run's. Waiting for storage counts as wall time only, and
 a save holds the thread until it is on disk. When the run reaches a limit, also the
-grace limit, or is aborted, the statement is stopped (§18.4) and the call stays open, so the run always
-ends with that limit and never with an error of the query.
+grace limit, or is aborted, the statement is stopped (§18.4) and the call stays open,
+so the run always ends with that limit and never with an error of the query.
 
 **One connection per database and process**, for all copies of all prefixes with
 that database. Who comes first is served first. A copy waits at most until its own
@@ -3665,8 +3666,23 @@ limit; then it leaves the line, also if the one that holds the database still wa
 for storage. The limit is what is left of the run's wall limit, or in the grace phase
 what is left of the grace limit. After that, while a body still streams, it is the
 run's wall limit anew for each turn.
-A storage error ends the connection and fails that call. The next query opens the
-database again; nothing is repeated.
+Waiting also ends within about 0.2 s when the run is aborted.
+
+**When storage fails** the connection ends, nothing is repeated, and the next query
+opens the database again. What happens to the run depends on what is known:
+
+- *The save is surely not there*, or none was sent: the call fails with `ERR_DB_QUERY`
+  and says that nothing is saved. The run goes on.
+- *Nobody knows*: a save was sent whole, and until the run's limit or its abort storage
+  did not answer, went away, or reported a disk error. Then every run on every copy that
+  uses the database ends at once with `ERR_DB_OUTCOME_UNKNOWN`, the one that saved, runs
+  that never touched the database and work after a result included. Customer code cannot
+  catch it: a copy may remember what it was about to save, and would write that again.
+  Programs with other databases go on. The next call gets a fresh copy.
+
+The copies are ended before anyone else gets a turn with the database (`Copies` in
+`core/src/database.rs`), so none of them can still read or write. After an abort storage
+has 0.1 s for its answer, so that aborting a run seldom makes a save unknown.
 
 **No customer code while the database is held**, since it could wait for itself.
 Parameters are read before, getters included. Rows become arrays through calls that

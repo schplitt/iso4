@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::database::Database;
+use crate::database::{Copies, Database};
 use crate::link::{Addr, Observer};
 use crate::v8::bridge::GlobalCallbackData;
 use crate::v8::isolate::LogBuffers;
@@ -193,6 +193,8 @@ pub struct RunTable {
     pub(super) call_concluded: Cell<bool>,
     /// The database behind `env.db`, if the prefix has one.
     pub(super) database: Option<Arc<dyn Database>>,
+    /// The copies of the code this one belongs to; there with `database`.
+    pub(super) copies: RefCell<Option<Arc<Copies>>>,
     /// Until when the current turn may wait in a native call. `None` without
     /// a limit.
     pub(super) wait_deadline: Cell<Option<Instant>>,
@@ -207,8 +209,17 @@ impl RunTable {
             setup_logs: RefCell::new(LogBuffers::default()),
             call_concluded: Cell::new(false),
             database: None,
+            copies: RefCell::new(None),
             wait_deadline: Cell::new(None),
         })
+    }
+
+    /// The copy may remember what is not in the database: nothing of it goes on.
+    pub(super) fn database_lost(&self) -> bool {
+        self.copies
+            .borrow()
+            .as_ref()
+            .is_some_and(|copies| copies.over())
     }
 
     /// Pointer to a live run's state, or null. The pointer is valid for the

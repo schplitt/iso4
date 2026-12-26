@@ -8,16 +8,22 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iso4_core::{
-    Database, DatabaseBinding, Query, QueryCounters, QueryError, QueryLimits, QueryRows,
-    RowsRefused, RunError, SqlValue, Statement,
+    Copies, Database, DatabaseBinding, Query, QueryCounters, QueryError, QueryLimits, QueryRows,
+    RowsRefused, RunEnd, RunError, SqlValue, Statement,
 };
-use iso4_sqlite::ValueRef;
+use iso4_sqlite::{InterruptHandle, ValueRef};
 use iso4_storage::{Error, LinkError, Refusal, StoreId, WorkerId};
 use iso4_storage_link::{Deadline, Endpoint};
 use iso4_types::DatabaseId;
+
+/// How often someone in the line looks whether their run is over.
+const LOOK: Duration = Duration::from_millis(100);
+/// How long storage may still answer once the run is over. An aborted run must
+/// not make a save unknown that is about to be confirmed.
+const LAST_ANSWER: Duration = Duration::from_millis(100);
 
 /// Without an endpoint, no prefix can have a database.
 #[derive(Default)]
@@ -78,6 +84,8 @@ struct Line {
     /// Someone uses the connection, or opens it.
     taken: bool,
     connection: Option<Connection>,
+    /// The copies that may use it.
+    copies: Arc<Copies>,
 }
 
 struct Connection {
@@ -106,16 +114,16 @@ impl Stored {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// First come, first served. `None` once `deadline` has passed, also if the
-    /// database is free.
-    fn turn(&self, deadline: Instant) -> Option<Turn<'_>> {
+    /// First come, first served. `None` once `deadline` has passed or the caller
+    /// is `over`, also if the database is free.
+    fn turn(&self, deadline: Instant, over: &dyn Fn() -> bool) -> Option<Turn<'_>> {
         let mut line = self.line();
         let me = line.next;
         line.next += 1;
         line.waiting.push_back(me);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if left.is_zero() || over() {
                 line.waiting.retain(|other| *other != me);
                 self.moved.notify_all();
                 return None;
@@ -125,7 +133,7 @@ impl Stored {
             }
             line = self
                 .moved
-                .wait_timeout(line, left)
+                .wait_timeout(line, left.min(LOOK))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -137,8 +145,7 @@ impl Stored {
         })
     }
 
-    fn open(&self, until: Instant) -> Result<Connection, iso4_sqlite::Error> {
-        let deadline = Deadline::new(until);
+    fn open(&self, deadline: Deadline) -> Result<Connection, iso4_sqlite::Error> {
         let session = self
             .endpoint
             .open_store(
@@ -161,52 +168,59 @@ impl Stored {
         statement: &Statement<'_>,
         rows: &mut dyn QueryRows,
     ) -> Result<QueryCounters, QueryError> {
-        let connection = match turn.connection.take() {
-            Some(connection) => {
-                connection.deadline.set(query.deadline);
-                connection
-            }
-            None => self.open(query.deadline).map_err(|e| {
-                let why = match &e {
-                    iso4_sqlite::Error::Storage(e) => why(e),
-                    iso4_sqlite::Error::Sqlite(_) => "SQLite cannot read it",
-                };
-                iso4_core::log!("[iso4-v8] a database could not be opened: {why}");
-                failed(format!("the database could not be opened: {why}"))
-            })?,
+        let held = turn.connection.take();
+        let deadline = match &held {
+            Some(connection) => connection.deadline.clone(),
+            None => Deadline::new(query.deadline),
         };
+        deadline.set(query.deadline);
+        let opened = match held {
+            Some(connection) => Ok(connection),
+            None => {
+                let _waiting = EndWithRun::new(query, &deadline, None);
+                self.open(deadline.clone())
+            }
+        };
+        let connection = opened.map_err(|e| {
+            let why = match &e {
+                iso4_sqlite::Error::Storage(e) => why(e),
+                iso4_sqlite::Error::Sqlite(_) => "SQLite cannot read it",
+            };
+            iso4_core::log!("[iso4-v8] a database could not be opened: {why}");
+            failed(format!("the database could not be opened: {why}"))
+        })?;
+        let database = &connection.database;
         let params: Vec<ValueRef<'_>> = statement.params.iter().map(to_sqlite).collect();
-        let interrupter = connection.database.interrupter();
-        query
-            .run
-            .on_end(Some(Box::new(move || interrupter.interrupt())));
-        let done = connection.database.query(
-            &iso4_sqlite::Run {
-                now_ms: query.now_ms,
-                stop: &|| query.run.over() || Instant::now() >= query.deadline,
-                last_rowid: query.last_rowid,
-            },
-            statement.sql,
-            &params,
-            &mut Output(rows),
-        );
-        query.run.on_end(None);
+        let done = {
+            let _running = EndWithRun::new(query, &deadline, Some(database.interrupter()));
+            database.query(
+                &iso4_sqlite::Run {
+                    now_ms: query.now_ms,
+                    stop: &|| query.run.over() || Instant::now() >= query.deadline,
+                    last_rowid: query.last_rowid,
+                },
+                statement.sql,
+                &params,
+                &mut Output(rows),
+            )
+        };
         // Whatever SQLite says, this connection is of no more use. Without it,
         // the next query opens the database again.
-        if let Some(e) = connection.database.failure() {
+        if let Some(e) = database.failure() {
             let why = why(e);
-            let saved = match e {
-                Error::Io(_) | Error::Link(LinkError::Unconfirmed { .. }) => {
-                    "what the statement was to save may be saved or not"
-                }
-                _ => "nothing of the statement is saved",
-            };
+            if database.outcome_unknown() {
+                iso4_core::log!("[iso4-v8] nobody knows whether a save is there: {why}");
+                let run_over = query.run.over() || Instant::now() >= query.deadline;
+                // Before this turn ends, so that none of them gets another one.
+                std::mem::take(&mut self.line().copies).end();
+                return Err(QueryError::OutcomeUnknown { run_over });
+            }
             iso4_core::log!("[iso4-v8] a database failed during a query: {why}");
             return Err(failed(format!(
-                "the database failed during the query: {why}; {saved}"
+                "the database failed during the query: {why}; nothing of the statement is saved"
             )));
         }
-        if !connection.database.is_stuck() {
+        if !database.is_stuck() {
             turn.connection = Some(connection);
         }
         done.map(|counters| QueryCounters {
@@ -227,6 +241,35 @@ impl Stored {
     }
 }
 
+/// While it lives, the end of the run also ends the waiting for storage and
+/// what SQLite does.
+struct EndWithRun<'a>(&'a dyn RunEnd);
+
+impl<'a> EndWithRun<'a> {
+    fn new(query: &Query<'a>, deadline: &Deadline, sql: Option<InterruptHandle>) -> Self {
+        let (deadline, until) = (deadline.clone(), query.deadline);
+        let end = Arc::new(move || {
+            deadline.set(until.min(Instant::now() + LAST_ANSWER));
+            if let Some(sql) = &sql {
+                sql.interrupt();
+            }
+        });
+        let on_end = Arc::clone(&end);
+        query.run.on_end(Some(Box::new(move || on_end())));
+        // It may have been over before.
+        if query.run.over() {
+            end();
+        }
+        Self(query.run)
+    }
+}
+
+impl Drop for EndWithRun<'_> {
+    fn drop(&mut self) {
+        self.0.on_end(None);
+    }
+}
+
 impl Database for Stored {
     fn query(
         &self,
@@ -240,7 +283,7 @@ impl Database for Stored {
             )));
         };
         let mut turn = self
-            .turn(query.deadline)
+            .turn(query.deadline, &|| query.run.over() || query.copies.over())
             .ok_or_else(|| failed("other queries kept the database busy for too long".into()))?;
         self.run(&mut turn, query, statement, rows)
             .map(|counters| vec![counters])
@@ -253,6 +296,10 @@ impl Database for Stored {
             bytes: iso4_sqlite::MAX_VALUE,
             bytes_together: iso4_sqlite::MAX_MEMORY as usize,
         }
+    }
+
+    fn copies(&self) -> Arc<Copies> {
+        Arc::clone(&self.line().copies)
     }
 }
 
@@ -355,24 +402,24 @@ mod tests {
     #[test]
     fn a_caller_past_its_deadline_gets_no_free_database() {
         with_stored("turn-free", |stored| {
-            assert!(stored.turn(Instant::now()).is_none());
+            assert!(stored.turn(Instant::now(), &|| false).is_none());
             assert!(stored.line().waiting.is_empty());
-            assert!(stored.turn(soon()).is_some());
+            assert!(stored.turn(soon(), &|| false).is_some());
         });
     }
 
     #[test]
     fn a_waiter_past_its_deadline_leaves_a_database_that_got_free() {
         with_stored("turn-waiter", |stored| {
-            let first = stored.turn(soon()).unwrap();
+            let first = stored.turn(soon(), &|| false).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             std::thread::scope(|scope| {
-                let late = scope.spawn(|| stored.turn(deadline).is_none());
+                let late = scope.spawn(|| stored.turn(deadline, &|| false).is_none());
                 let next = scope.spawn(|| {
                     while stored.line().next < 2 {
                         std::thread::yield_now();
                     }
-                    stored.turn(soon()).is_some()
+                    stored.turn(soon(), &|| false).is_some()
                 });
                 // The database gets free after the deadline, but before the
                 // waiter can look.

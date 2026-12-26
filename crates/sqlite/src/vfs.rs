@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iso4_storage::{Error, OpenStore, Page, Save, PAGE_SIZE};
+use iso4_storage::{Error, LinkError, OpenStore, Page, Save, PAGE_SIZE};
 use rusqlite::ffi;
 
 use crate::rules::MAX_MEMORY;
@@ -133,7 +133,14 @@ pub struct File {
     size: u32,
     written: BTreeMap<u32, Box<Page>>,
     /// The first storage failure. Nothing is read or saved after it.
-    failure: Arc<OnceLock<Error>>,
+    failure: Arc<OnceLock<Failure>>,
+}
+
+#[derive(Debug)]
+pub struct Failure {
+    pub error: Error,
+    /// It ended a save, which may exist or not.
+    pub outcome_unknown: bool,
 }
 
 /// A connection may move to another thread, and its file with it.
@@ -143,7 +150,7 @@ const _: () = {
 };
 
 impl File {
-    pub fn new(session: Box<dyn OpenStore>, failure: Arc<OnceLock<Error>>) -> Self {
+    pub fn new(session: Box<dyn OpenStore>, failure: Arc<OnceLock<Failure>>) -> Self {
         Self {
             last: session.last(),
             stored: session.size(),
@@ -154,9 +161,12 @@ impl File {
         }
     }
 
-    fn fail(&self, e: Error) {
+    fn fail(&self, error: Error, outcome_unknown: bool) {
         // A second failure changes nothing: the first one is the reason.
-        let _ = self.failure.set(e);
+        let _ = self.failure.set(Failure {
+            error,
+            outcome_unknown,
+        });
     }
 
     /// Reads `out` at `offset`, which SQLite keeps inside one page.
@@ -196,7 +206,7 @@ impl File {
         match read {
             Ok(()) => ffi::SQLITE_OK,
             Err(e) => {
-                self.fail(e);
+                self.fail(e, false);
                 ffi::SQLITE_IOERR_READ
             }
         }
@@ -260,7 +270,9 @@ impl File {
                 ffi::SQLITE_OK
             }
             Err(e) => {
-                self.fail(e);
+                let unknown =
+                    matches!(e, Error::Io(_) | Error::Link(LinkError::Unconfirmed { .. }));
+                self.fail(e, unknown);
                 ffi::SQLITE_IOERR_FSYNC
             }
         }

@@ -1950,6 +1950,15 @@ export type RunErrorCode =
      */
   | 'ERR_PREFIX_UNKNOWN'
     /**
+     * A save to the program's database was sent and nobody knows whether it is
+     * there. Every run on every running copy of the program ends with this
+     * error, because the copies may remember what is not in the database;
+     * background work reports it in its `error`. Nothing is repeated; the next
+     * call starts a fresh copy and reads what is really there. The message says
+     * whether it was a save of this run.
+     */
+  | 'ERR_DB_OUTCOME_UNKNOWN'
+    /**
      * The runtime answered with a `Result` belonging to a different run, or
      * sent a frame that has no place in the run protocol. Host-detected, never
      * reported by the runtime: the two sides lost frame alignment on that

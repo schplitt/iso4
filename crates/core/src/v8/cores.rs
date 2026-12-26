@@ -182,6 +182,14 @@ impl Loops {
             closed: OnceLock::new(),
             sweep: AtomicBool::new(false),
         });
+        let weak = Arc::downgrade(&unit);
+        if let Some(body) = unit.body.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            body.set_wake(Arc::new(move || {
+                if let Some(unit) = weak.upgrade() {
+                    unit.wake(Instant::now());
+                }
+            }));
+        }
         RunEventSender {
             tx,
             close: Arc::new(WarmClose(unit)),
