@@ -464,6 +464,153 @@ fn a_value_ends_before_the_bytes_that_follow() {
     );
 }
 
+/// SQL without an end.
+const FOREVER: &str =
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+
+fn wall(ms: u32) -> Times {
+    Times {
+        wall: Some(ms),
+        ..Times::default()
+    }
+}
+
+/// More copies wait than there are threads. Another program does not notice, and
+/// what they gave with the query is what it was then.
+#[test]
+fn a_run_in_the_line_holds_no_thread() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.program("other", None);
+    host.json("p", "await env.db.query('CREATE TABLE t (copy, x)')");
+    let bodies: Vec<String> = (0..12)
+        .map(|copy| {
+            format!(
+                "const bytes = new Uint8Array([{copy}, 1]); const list = [{copy}, bytes]; \
+                 const first = env.db.query('INSERT INTO t VALUES (?, ?)', list); \
+                 bytes.fill(9); list.length = 0; \
+                 const second = env.db.query('SELECT count(*) FROM t WHERE copy = {copy}'); \
+                 return [(await second).raw[0][0], (await first).meta.changes]"
+            )
+        })
+        .collect();
+    // These have started before, so what follows is no start.
+    for body in &bodies {
+        host.json("p", body);
+    }
+    host.json("p", "await env.db.query('DELETE FROM t')");
+    host.json("other", "return 'free'");
+
+    let forever = format!("await env.db.query('{FOREVER}')");
+    let holder = host.start("p", &forever, wall(4000));
+    std::thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    let runs: Vec<u32> = bodies
+        .iter()
+        .map(|body| host.start("p", body, Times::default()))
+        .collect();
+    for _ in 0..20 {
+        host.json("other", "return 'free'");
+    }
+    let took = started.elapsed();
+    println!("20 calls of another program took {took:?}");
+    assert!(took < Duration::from_millis(2500), "{took:?}");
+    assert!(host.finish(holder).contains("ERR_WALL_TIMEOUT"));
+    for run in runs {
+        assert_eq!(json_in(&host.finish(run)), "[1,1]");
+        let [wall, cpu] = host.took(run);
+        assert!(wall > 300.0 && cpu < 200.0, "{wall} ms, {cpu} ms of CPU");
+    }
+    let wrong = "SELECT count(*) FROM t WHERE hex(x) <> printf('%02X01', copy)";
+    let wrong = host.json(
+        "p",
+        &format!("return (await env.db.query(\"{wrong}\")).raw[0][0]"),
+    );
+    assert_eq!(wrong, "0");
+}
+
+/// However a run in the line ends, the one behind it gets the database.
+#[test]
+fn a_run_that_ends_in_the_line_holds_nobody_back() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let insert = |x: &str| format!("env.db.query(\"INSERT INTO t VALUES ('{x}')\")");
+    let aborted = format!("await {}", insert("aborted"));
+    let late = format!("await {}", insert("late"));
+    let after = format!(
+        "waitUntil(new Promise((r) => setTimeout(r, 5)).then(() => {})); return 0",
+        insert("after its result")
+    );
+    let spins = format!("{}; while (true) {{}}", insert("spins"));
+    let last = format!("await {}; return 'saved'", insert("last"));
+    let forever = format!("await env.db.query('{FOREVER}')");
+    let holder = host.start("p", &forever, wall(4000));
+    std::thread::sleep(Duration::from_millis(500));
+    let grace = Times {
+        grace: Some(200),
+        ..Times::default()
+    };
+    let cpu = Times {
+        cpu: Some(100),
+        ..Times::default()
+    };
+    let aborted = host.start("p", &aborted, Times::default());
+    let late = host.start("p", &late, wall(600));
+    let after = host.start("p", &after, grace);
+    let spins = host.start("p", &spins, cpu);
+    let last = host.start("p", &last, Times::default());
+    std::thread::sleep(Duration::from_millis(300));
+    host.abort(aborted);
+    for (run, code) in [
+        (aborted, "ERR_ABORTED"),
+        (late, "ERR_WALL_TIMEOUT"),
+        (spins, "ERR_CPU_TIMEOUT"),
+    ] {
+        let answer = host.finish(run);
+        assert!(answer.contains(code), "{answer}");
+    }
+    host.finish(after);
+    host.report(after);
+    assert!(host.finish(holder).contains("ERR_WALL_TIMEOUT"));
+    assert_eq!(json_in(&host.finish(last)), r#""saved""#);
+    let there = "return (await env.db.query('SELECT x FROM t')).raw";
+    assert_eq!(host.json("p", there), r#"[["last"]]"#);
+}
+
+/// What a waiting query was given is memory of the sandbox.
+#[test]
+fn waiting_queries_count_as_memory() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('SELECT 1')");
+    let forever = format!("await env.db.query('{FOREVER}')");
+    let holder = host.start("p", &forever, wall(4000));
+    std::thread::sleep(Duration::from_millis(500));
+    let body = "const bytes = new Uint8Array(1 << 20); let refused = 0; \
+        for (let i = 0; i < 1000; i++) env.db.query('SELECT ?', [bytes]).catch(() => refused++); \
+        await null; await null; return refused";
+    let started = Instant::now();
+    let run = host.start("p", body, Times::default());
+    let answer = host.finish(run);
+    println!("ended after {:?}", started.elapsed());
+    assert!(answer.contains("ERR_MEMORY_LIMIT"), "{answer}");
+    host.finish(holder);
+    println!("holder after {:?}", started.elapsed());
+}
+
 #[test]
 fn a_new_storage_program_costs_one_failed_call() {
     let storage = Storage::start();

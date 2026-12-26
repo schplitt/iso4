@@ -1,26 +1,24 @@
 //! The databases of this process: SQLite here, the files in the storage
 //! program. One connection per database, which all copies of the code using it
-//! share. A copy waits in line for it at most until its own deadline.
+//! share. They stand in line for it; none of them holds a thread for that.
 //!
 //! What customer code gets to read says nothing about ids, paths or owner
 //! numbers, and neither do the log lines.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use iso4_core::{
-    Copies, Database, DatabaseBinding, Query, QueryCounters, QueryError, QueryLimits, QueryRows,
-    RowsRefused, RunEnd, RunError, SqlValue, Statement,
+    Copies, Database, DatabaseBinding, Place, Query, QueryCounters, QueryError, QueryLimits,
+    QueryRows, RowsRefused, RunEnd, RunError, SqlValue, Statement, Wake,
 };
 use iso4_sqlite::{InterruptHandle, ValueRef};
 use iso4_storage::{Error, LinkError, Refusal, StoreId, WorkerId};
 use iso4_storage_link::{Deadline, Endpoint};
 use iso4_types::DatabaseId;
 
-/// How often someone in the line looks whether their run is over.
-const LOOK: Duration = Duration::from_millis(100);
 /// How long storage may still answer once the run is over. An aborted run must
 /// not make a save unknown that is about to be confirmed.
 const LAST_ANSWER: Duration = Duration::from_millis(100);
@@ -60,7 +58,6 @@ impl Databases {
                 endpoint: Arc::clone(endpoint),
                 id,
                 line: Mutex::default(),
-                moved: Condvar::new(),
             });
             open.insert(id, Arc::downgrade(&database));
             database
@@ -73,16 +70,15 @@ struct Stored {
     endpoint: Arc<Endpoint>,
     id: DatabaseId,
     line: Mutex<Line>,
-    /// Someone left the line, or the connection is free again.
-    moved: Condvar,
 }
 
 #[derive(Default)]
 struct Line {
     next: u64,
-    waiting: VecDeque<u64>,
-    /// Someone uses the connection, or opens it.
-    taken: bool,
+    waiting: VecDeque<(u64, Wake)>,
+    /// Whose turn it is.
+    turn: Option<u64>,
+    /// There while nobody uses it, once it is open.
     connection: Option<Connection>,
     /// The copies that may use it.
     copies: Arc<Copies>,
@@ -94,55 +90,61 @@ struct Connection {
     deadline: Deadline,
 }
 
-/// One caller's time with the database. Ends when dropped.
-struct Turn<'a> {
-    stored: &'a Stored,
-    connection: Option<Connection>,
+/// One caller in the line.
+struct InLine {
+    stored: Arc<Stored>,
+    me: u64,
 }
 
-impl Drop for Turn<'_> {
+impl Drop for InLine {
     fn drop(&mut self) {
-        let mut line = self.stored.line();
-        line.connection = self.connection.take();
-        line.taken = false;
-        self.stored.moved.notify_all();
+        let next = {
+            let mut line = self.stored.line();
+            if line.turn == Some(self.me) {
+                // First come, first served.
+                let next = line.waiting.pop_front();
+                line.turn = next.as_ref().map(|(other, _)| *other);
+                next
+            } else {
+                line.waiting.retain(|(other, _)| *other != self.me);
+                None
+            }
+        };
+        if let Some((_, wake)) = next {
+            wake();
+        }
+    }
+}
+
+impl Place for InLine {
+    fn ready(&self) -> bool {
+        self.stored.line().turn == Some(self.me)
+    }
+
+    fn query(
+        &mut self,
+        query: &Query<'_>,
+        rows: &mut dyn QueryRows,
+    ) -> Result<Vec<QueryCounters>, QueryError> {
+        let [statement] = query.statements else {
+            return Err(failed(format!(
+                "internal error: a query has one statement, got {}",
+                query.statements.len()
+            )));
+        };
+        // Not for someone who is over, also if the database is free.
+        if query.run.over() || query.copies.over() || Instant::now() >= query.deadline {
+            return Err(failed("the run ended before its turn".into()));
+        }
+        self.stored
+            .run(query, statement, rows)
+            .map(|counters| vec![counters])
     }
 }
 
 impl Stored {
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// First come, first served. `None` once `deadline` has passed or the caller
-    /// is `over`, also if the database is free.
-    fn turn(&self, deadline: Instant, over: &dyn Fn() -> bool) -> Option<Turn<'_>> {
-        let mut line = self.line();
-        let me = line.next;
-        line.next += 1;
-        line.waiting.push_back(me);
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || over() {
-                line.waiting.retain(|other| *other != me);
-                self.moved.notify_all();
-                return None;
-            }
-            if !line.taken && line.waiting.front() == Some(&me) {
-                break;
-            }
-            line = self
-                .moved
-                .wait_timeout(line, left.min(LOOK))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        line.waiting.pop_front();
-        line.taken = true;
-        Some(Turn {
-            stored: self,
-            connection: line.connection.take(),
-        })
     }
 
     fn open(&self, deadline: Deadline) -> Result<Connection, iso4_sqlite::Error> {
@@ -161,14 +163,14 @@ impl Stored {
         })
     }
 
+    /// For the one whose turn it is.
     fn run(
         &self,
-        turn: &mut Turn<'_>,
         query: &Query<'_>,
         statement: &Statement<'_>,
         rows: &mut dyn QueryRows,
     ) -> Result<QueryCounters, QueryError> {
-        let held = turn.connection.take();
+        let held = self.line().connection.take();
         let deadline = match &held {
             Some(connection) => connection.deadline.clone(),
             None => Deadline::new(query.deadline),
@@ -221,7 +223,7 @@ impl Stored {
             )));
         }
         if !database.is_stuck() {
-            turn.connection = Some(connection);
+            self.line().connection = Some(connection);
         }
         done.map(|counters| QueryCounters {
             changes: counters.changes,
@@ -271,22 +273,18 @@ impl Drop for EndWithRun<'_> {
 }
 
 impl Database for Stored {
-    fn query(
-        &self,
-        query: &Query<'_>,
-        rows: &mut dyn QueryRows,
-    ) -> Result<Vec<QueryCounters>, QueryError> {
-        let [statement] = query.statements else {
-            return Err(failed(format!(
-                "internal error: a query has one statement, got {}",
-                query.statements.len()
-            )));
+    fn line_up(self: Arc<Self>, wake: Wake) -> Box<dyn Place> {
+        let me = {
+            let mut line = self.line();
+            let me = line.next;
+            line.next += 1;
+            match line.turn {
+                None => line.turn = Some(me),
+                Some(_) => line.waiting.push_back((me, wake)),
+            }
+            me
         };
-        let mut turn = self
-            .turn(query.deadline, &|| query.run.over() || query.copies.over())
-            .ok_or_else(|| failed("other queries kept the database busy for too long".into()))?;
-        self.run(&mut turn, query, statement, rows)
-            .map(|counters| vec![counters])
+        Box::new(InLine { stored: self, me })
     }
 
     fn limits(&self) -> QueryLimits {
@@ -375,14 +373,14 @@ impl iso4_sqlite::Output for Output<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
     use super::*;
 
-    fn with_stored(name: &str, test: impl FnOnce(&Stored)) {
+    fn with_stored(name: &str, test: impl FnOnce(&Arc<Stored>)) {
         let path = std::env::temp_dir().join(format!("iso4-{name}-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        test(&Stored {
+        test(&Arc::new(Stored {
             endpoint: Arc::new(Endpoint::bind(&path).unwrap()),
             id: DatabaseId {
                 worker: [1; 16],
@@ -390,57 +388,106 @@ mod tests {
                 owner: 1,
             },
             line: Mutex::default(),
-            moved: Condvar::new(),
-        });
+        }));
         let _ = std::fs::remove_file(&path);
     }
 
-    fn soon() -> Instant {
-        Instant::now() + Duration::from_secs(20)
+    /// A place, and what tells that it was woken.
+    fn line_up(stored: &Arc<Stored>) -> (Box<dyn Place>, Receiver<()>) {
+        let (woken, wakes) = channel();
+        let wake = Arc::new(move || woken.send(()).unwrap());
+        (Arc::clone(stored).line_up(wake), wakes)
     }
 
     #[test]
-    fn a_caller_past_its_deadline_gets_no_free_database() {
-        with_stored("turn-free", |stored| {
-            assert!(stored.turn(Instant::now(), &|| false).is_none());
-            assert!(stored.line().waiting.is_empty());
-            assert!(stored.turn(soon(), &|| false).is_some());
+    fn the_line_keeps_its_order() {
+        with_stored("line-order", |stored| {
+            let (first, first_wakes) = line_up(stored);
+            let (second, second_wakes) = line_up(stored);
+            let (third, third_wakes) = line_up(stored);
+            assert!(first.ready() && !second.ready() && !third.ready());
+            drop(first);
+            assert!(second.ready() && !third.ready());
+            // Someone new comes last, also while the first one has not begun.
+            let (last, last_wakes) = line_up(stored);
+            drop(second);
+            assert!(third.ready() && !last.ready());
+            drop(third);
+            assert!(last.ready());
+            // Whoever comes first is not woken, everybody else once.
+            assert_eq!(first_wakes.try_recv(), Err(TryRecvError::Disconnected));
+            for wakes in [second_wakes, third_wakes, last_wakes] {
+                assert_eq!(wakes.try_recv(), Ok(()));
+                assert_eq!(wakes.try_recv(), Err(TryRecvError::Disconnected));
+            }
         });
     }
 
     #[test]
-    fn a_waiter_past_its_deadline_leaves_a_database_that_got_free() {
-        with_stored("turn-waiter", |stored| {
-            let first = stored.turn(soon(), &|| false).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            std::thread::scope(|scope| {
-                let late = scope.spawn(|| stored.turn(deadline, &|| false).is_none());
-                let next = scope.spawn(|| {
-                    while stored.line().next < 2 {
-                        std::thread::yield_now();
-                    }
-                    stored.turn(soon(), &|| false).is_some()
-                });
-                // The database gets free after the deadline, but before the
-                // waiter can look.
-                let mut line = loop {
-                    let line = stored.line();
-                    if line.waiting.len() == 2 {
-                        break line;
-                    }
-                    drop(line);
-                    assert!(Instant::now() < deadline, "the waiters came too late");
-                    std::thread::yield_now();
-                };
-                std::thread::sleep(
-                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
-                );
-                line.taken = false;
-                drop(line);
-                assert!(late.join().unwrap());
-                assert!(next.join().unwrap());
-            });
+    fn whoever_leaves_the_line_holds_nobody_back() {
+        with_stored("line-leave", |stored| {
+            let (first, _) = line_up(stored);
+            let (gone, gone_wakes) = line_up(stored);
+            let (next, next_wakes) = line_up(stored);
+            drop(gone);
+            assert!(first.ready() && !next.ready());
             drop(first);
+            assert!(next.ready());
+            assert_eq!(next_wakes.try_recv(), Ok(()));
+            assert_eq!(gone_wakes.try_recv(), Err(TryRecvError::Disconnected));
+            drop(next);
+            assert!(stored.line().turn.is_none() && stored.line().waiting.is_empty());
+        });
+    }
+
+    struct Over;
+
+    impl RunEnd for Over {
+        fn over(&self) -> bool {
+            true
+        }
+        fn on_end(&self, _: Option<iso4_core::Interrupt>) {}
+    }
+
+    struct NoRows;
+
+    impl QueryRows for NoRows {
+        fn columns(
+            &mut self,
+            _: &mut dyn ExactSizeIterator<Item = &str>,
+        ) -> Result<(), RowsRefused> {
+            Ok(())
+        }
+        fn row(
+            &mut self,
+            _: &mut dyn ExactSizeIterator<Item = SqlValue<'_>>,
+        ) -> Result<(), RowsRefused> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_run_that_is_over_gets_no_free_database() {
+        with_stored("line-over", |stored| {
+            let (mut place, _) = line_up(stored);
+            let start = Instant::now();
+            let done = place.query(
+                &Query {
+                    statements: &[Statement {
+                        sql: "SELECT 1",
+                        params: &[],
+                    }],
+                    now_ms: 0,
+                    deadline: start + Duration::from_secs(20),
+                    run: &Over,
+                    copies: &Copies::default(),
+                    last_rowid: &std::cell::Cell::new(0),
+                },
+                &mut NoRows,
+            );
+            assert!(matches!(done, Err(QueryError::Failed { .. })), "{done:?}");
+            // It did not wait for a storage program, which does not exist here.
+            assert!(start.elapsed() < Duration::from_secs(10));
         });
     }
 }

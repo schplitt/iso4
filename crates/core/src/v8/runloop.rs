@@ -29,6 +29,7 @@ use crate::v8::bridge::{
     StubSlots, BRIDGE_DISPATCH_GLOBAL,
 };
 use crate::v8::cores::OneoffReceiver;
+use crate::v8::database::ready_query;
 use crate::v8::exceptions::{
     error_message_from_value, error_name_from_value, exception_fields, exception_message,
     exception_name, exception_stack, runtime_error_from_value, syntax_error,
@@ -1911,10 +1912,14 @@ fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
 }
 
 /// The run's earliest pending-timer deadline, if any. Skips keys an id wrap
-/// left behind on the way.
+/// left behind on the way. A query that can go on counts as a timer due since then.
 pub(super) fn earliest_timer(rs: &RunState) -> Option<std::time::Instant> {
     // SAFETY: `timers` points into the run's live table entry.
-    unsafe { &*rs.timers.0 }.borrow_mut().peek_deadline()
+    let timer = unsafe { &*rs.timers.0 }.borrow_mut().peek_deadline();
+    match (timer, ready_query(rs)) {
+        (Some(timer), Some(query)) => Some(timer.min(query)),
+        (timer, query) => timer.or(query),
+    }
 }
 
 /// The instant the loop must next wake for this run: phase boundary or

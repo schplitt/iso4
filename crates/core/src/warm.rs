@@ -4230,14 +4230,24 @@ mod tests {
     #[derive(Default)]
     struct LostDatabase(Arc<crate::database::Copies>);
 
-    impl crate::database::Database for LostDatabase {
+    impl crate::database::Place for LostDatabase {
+        fn ready(&self) -> bool {
+            true
+        }
+
         fn query(
-            &self,
+            &mut self,
             _: &crate::database::Query<'_>,
             _: &mut dyn crate::database::QueryRows,
         ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
             self.0.end_untold();
             Ok(vec![crate::database::QueryCounters::default()])
+        }
+    }
+
+    impl crate::database::Database for LostDatabase {
+        fn line_up(self: Arc<Self>, _: crate::database::Wake) -> Box<dyn crate::database::Place> {
+            Box::new(Self(Arc::clone(&self.0)))
         }
 
         fn limits(&self) -> crate::database::QueryLimits {

@@ -1322,12 +1322,8 @@ mod tests {
     struct NoDatabase;
 
     impl crate::database::Database for NoDatabase {
-        fn query(
-            &self,
-            _: &crate::database::Query<'_>,
-            _: &mut dyn crate::database::QueryRows,
-        ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
-            Ok(Vec::new())
+        fn line_up(self: Arc<Self>, _: crate::database::Wake) -> Box<dyn crate::database::Place> {
+            unreachable!("nothing asks for it")
         }
 
         fn limits(&self) -> crate::database::QueryLimits {

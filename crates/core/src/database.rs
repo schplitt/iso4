@@ -114,19 +114,33 @@ pub enum QueryError {
     },
 }
 
+/// Called on any thread; must be quick.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 /// One database, shared by every copy of the code that uses it.
 pub trait Database: Send + Sync {
-    /// Runs the statements on the calling thread, which is the one that runs
-    /// customer code. Gives the counters of each.
-    fn query(
-        &self,
-        query: &Query<'_>,
-        rows: &mut dyn QueryRows,
-    ) -> Result<Vec<QueryCounters>, QueryError>;
+    /// Takes the next place in the line. If it is not this one's turn at once,
+    /// `wake` is called when it is.
+    fn line_up(self: Arc<Self>, wake: Wake) -> Box<dyn Place>;
     /// What the caller checks before it copies parameters.
     fn limits(&self) -> QueryLimits;
     /// What a copy that starts now belongs to.
     fn copies(&self) -> Arc<Copies>;
+}
+
+/// A place in the line for a database, for one [`Query`]. Dropped, it is free,
+/// and with it the database if it was this one's turn.
+pub trait Place: Send {
+    /// Whether it is this one's turn. It stays that until the place is dropped.
+    fn ready(&self) -> bool;
+    /// Runs the statements on the calling thread, which is the one that runs
+    /// customer code. Gives the counters of each. Only once it is
+    /// [`Place::ready`].
+    fn query(
+        &mut self,
+        query: &Query<'_>,
+        rows: &mut dyn QueryRows,
+    ) -> Result<Vec<QueryCounters>, QueryError>;
 }
 
 type End = Arc<dyn Fn() + Send + Sync>;

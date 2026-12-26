@@ -3647,25 +3647,30 @@ the run goes on after the error, and a statement that writes has saved nothing. 
 garbage as used; where that decides, it collects once first. `rows` is made later, by the
 customer's code, and counts like anything else that code makes.
 
-**The SQL text and the parameters** are checked before they are copied out of the sandbox:
+**The SQL text and the parameters** are checked before they are copied:
 their number, the size of each, and that all together fit into SQLite's memory. All are read
 before the first is copied, because reading one can run customer code that queries again.
 
 `env.db.transaction()` always fails with `ERR_DB_TRANSACTION_UNSUPPORTED` and points to
 `batch()`: customer code never holds the database.
 
-**It runs in the turn.** SQLite runs on the thread of the customer code, inside the
-call: its CPU time is the run's. Waiting for storage counts as wall time only, and
-a save holds the thread until it is on disk. When the run reaches a limit, also the
+**It runs on the thread of the customer code**, so its CPU time is the run's. If nobody
+else has the database, that is inside the call. Otherwise the run stands in the line and
+gives its thread back; it goes on in a turn of its own. Waiting counts as wall time only, and
+the run counts as a running one. Reading a page or opening the database holds the thread
+until storage answers, and a save until it is on disk. When the run reaches a limit, also the
 grace limit, or is aborted, the statement is stopped (§18.4) and the call stays open,
 so the run always ends with that limit and never with an error of the query.
+
+What a waiting query was given stays in the memory of its sandbox, as it was at the call.
 
 **One connection per database and process**, for all copies of all prefixes with
 that database. Who comes first is served first. A copy waits at most until its own
 limit; then it leaves the line, also if the one that holds the database still waits
 for storage. The limit is what is left of the run's wall limit, or in the grace phase
 what is left of the grace limit. After that, while a body still streams, it is the
-run's wall limit anew for each turn.
+run's wall limit anew for each turn. When the turn of a run comes, the database is its
+own from then on, also while its copy is still busy with other code.
 Waiting also ends within about 0.2 s when the run is aborted.
 
 **When storage fails** the connection ends, nothing is repeated, and the next query

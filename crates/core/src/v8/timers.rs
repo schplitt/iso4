@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
+use crate::v8::database::{query_turn, ready_query};
 use crate::v8::exceptions::runtime_error_from_value;
 use crate::v8::globals::{define_global, throw_v8_error};
 use crate::v8::runloop::{
-    capped_grace_error, finish_post_phase, finish_turn, finished, BudgetEpoch, RunFacts, RunPhase,
-    RunState, ScanOutcome, TurnGuard,
+    capped_grace_error, earliest_timer, finish_post_phase, finish_turn, finished, BudgetEpoch,
+    RunFacts, RunPhase, RunState, ScanOutcome, TurnGuard,
 };
 use crate::v8::runtable::{attributed_token_and_state, install_cped_rider, slot_table};
 use crate::v8::RunError;
@@ -75,8 +76,8 @@ impl TimerTable {
     }
 }
 
-/// One timer-driven turn: fire the run's earliest pending timer,
-/// checkpoint, scan. The clock advances to the timer's SCHEDULED time,
+/// One timer-driven turn: fire the run's earliest pending timer, or go on with
+/// a query ([`query_turn`]), checkpoint, scan. The clock advances to the timer's SCHEDULED time,
 /// never real wall (a timer must not reveal real elapsed time — S0).
 pub(super) fn timer_turn(
     isolate: &mut v8::Isolate,
@@ -84,6 +85,9 @@ pub(super) fn timer_turn(
     facts: &RunFacts<'_>,
     rs: &mut RunState,
 ) -> ScanOutcome {
+    if ready_query(rs).is_some_and(|at| earliest_timer(rs) == Some(at)) {
+        return query_turn(isolate, context, facts, rs);
+    }
     // SAFETY: `timers` points into the run's live table entry.
     let Some(entry) = unsafe { &*rs.timers.0 }.borrow_mut().pop_earliest() else {
         return ScanOutcome::Continue; // cleared in the meantime

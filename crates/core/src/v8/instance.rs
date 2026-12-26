@@ -20,6 +20,7 @@ use crate::prefix::PrefixData;
 use crate::types;
 use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog, StubSlots};
 use crate::v8::cores::WarmEvents;
+use crate::v8::database::{leave_line, note_ready_queries};
 use crate::v8::guard::{GuardTarget, InstanceGuard};
 use crate::v8::isolate::{
     elapsed_ms, finish_reading, idle_settle_after, memory_reading, set_soft_line, settle_heap,
@@ -583,6 +584,12 @@ impl WarmBody {
         let reason = Arc::clone(&core.reason);
         let handle = core.guard.handle().clone();
         let wake = self.wake.clone();
+        if let Some(wake) = &wake {
+            core.run_table
+                .ready_queries
+                .wake
+                .get_or_init(|| Arc::clone(wake));
+        }
         let end: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             load.mark_retired();
             let why = DbOutcomeUnknown::OfAnotherRun;
@@ -654,6 +661,7 @@ impl WarmBody {
                 started: true,
                 swept: true,
             };
+            leave_line(&l.rs);
             let link = l.rs.link.take();
             finish_job(&mut l.job, link, outcome);
         }
@@ -933,6 +941,8 @@ fn serve_message(
         taint_sweep(t, live, events);
         return true;
     }
+    note_ready_queries(t.run_table);
+    drain_touched_timers(t.run_table, live, deadlines);
     match received {
         Err(crossbeam_channel::TryRecvError::Empty) if live.is_empty() => {
             let due = !*settled

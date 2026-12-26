@@ -1,5 +1,6 @@
 //! `env.db`: the global `env` of a prefix prepared with a database, and
-//! `env.db.query()`. A query runs inside the call, on the customer's thread.
+//! `env.db.query()`. A query runs on the customer's thread: inside the call if
+//! nobody else has the database, else in a turn of its own once it is its turn.
 //!
 //! No customer code may run while the database is held: it could wait for
 //! itself. So parameters are read before, promises settle after, and the
@@ -9,15 +10,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::database::{
-    Interrupt, Query, QueryCounters, QueryError, QueryLimits, QueryRows, RowsRefused, RunEnd,
-    SqlValue, Statement,
+    Copies, Interrupt, Place, Query, QueryCounters, QueryError, QueryLimits, QueryRows,
+    RowsRefused, RunEnd, SqlValue, Statement,
 };
 use crate::errors::{DbOutcomeUnknown, RunError};
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
 use crate::v8::globals::{data_global_value, define_global};
 use crate::v8::isolate::TerminationReason;
 use crate::v8::isolate::{free_memory, with_short_isolate};
-use crate::v8::runtable::{attributed_state, slot_table};
+use crate::v8::runloop::{
+    finish_turn, BudgetEpoch, RunFacts, RunPhase, RunState, ScanOutcome, TurnGuard,
+};
+use crate::v8::runtable::{
+    attributed_token_and_state, install_cped_rider, slot_table, RunCallState, RunTable,
+};
 use crate::v8::ReasonCell;
 
 const ENV: &str = "env";
@@ -31,6 +37,11 @@ const ERR_BLOCKED: &str = "ERR_DB_BLOCKED";
 const ERR_INT_PRECISION: &str = "ERR_DB_INT_PRECISION";
 const ERR_TOO_LARGE: &str = "ERR_DB_RESULT_TOO_LARGE";
 const ERR_TRANSACTION: &str = "ERR_DB_TRANSACTION_UNSUPPORTED";
+
+const NO_MEMORY: &str = "a value does not fit into memory";
+
+/// About what one waiting query takes outside the isolate, in bytes.
+const WAITING_SIZE: usize = 512;
 
 /// A result up to this size is not measured against the free memory.
 const SMALL_RESULT: u64 = 64 << 10;
@@ -164,20 +175,152 @@ impl RunEnd for ReasonCell {
     }
 }
 
+/// A run's queries that are not done, in the order of the calls.
+#[derive(Default)]
+pub(super) struct Queries(Vec<Waiting>);
+
+/// A query that is not first in the line. Everything customer code gave is kept
+/// in the isolate, so that it counts as its memory.
+struct Waiting {
+    /// `None` once the query may not run any more; the run ends then.
+    place: Option<Box<dyn Place>>,
+    /// Since when it is its turn.
+    ready_at: Option<Instant>,
+    asked: Asked,
+}
+
+/// What a query needs until it is done.
+struct Asked {
+    resolver: v8::Global<v8::PromiseResolver>,
+    sql: v8::Global<v8::String>,
+    /// An array nobody else has.
+    params: v8::Global<v8::Array>,
+    started_ms: f64,
+}
+
+/// Since when a query of the run can go on, if one can.
+pub(super) fn ready_query(rs: &RunState) -> Option<Instant> {
+    let table = rs.table();
+    table.database.as_ref()?;
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    let state = unsafe { table.state_ptr(rs.token).as_ref() }?;
+    let queries = state.queries.borrow();
+    queries.0.iter().filter_map(|query| query.ready_at).min()
+}
+
+/// Notes whose turn it has become. Their runs then count as touched, like one
+/// whose timers changed.
+pub(super) fn note_ready_queries(table: &RunTable) {
+    if table.database.is_none() {
+        return;
+    }
+    for (token, at) in table.ready_queries.take() {
+        let runs = table.runs.borrow();
+        let Some(state) = runs.get(&token) else {
+            continue;
+        };
+        // The line keeps the order of the calls.
+        let mut queries = state.queries.borrow_mut();
+        let next = queries
+            .0
+            .iter_mut()
+            .find(|query| query.place.is_some() && query.ready_at.is_none());
+        if let Some(query) = next {
+            if query.place.as_ref().is_some_and(|place| place.ready()) {
+                query.ready_at = Some(at);
+                table.timers_touched.borrow_mut().insert(token);
+            }
+        }
+    }
+}
+
+/// The run is over, but its state stays until its isolate has a turn. Nobody
+/// waits for it that long.
+pub(super) fn leave_line(rs: &RunState) {
+    // SAFETY: the pointer is null or valid until the next turn.
+    if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
+        for query in &mut state.queries.borrow_mut().0 {
+            query.place = None;
+            query.ready_at = None;
+        }
+    }
+}
+
+/// One turn for the run's query whose turn with the database it is.
+pub(super) fn query_turn(
+    isolate: &mut v8::Isolate,
+    context: &v8::Global<v8::Context>,
+    facts: &RunFacts<'_>,
+    rs: &mut RunState,
+) -> ScanOutcome {
+    let in_grace = matches!(rs.phase, RunPhase::Grace(_));
+    let _turn = TurnGuard::begin(facts.guard, rs);
+    let _epoch = BudgetEpoch::enter(rs.active_budget());
+
+    v8::scope!(let scope, isolate);
+    let context_local = v8::Local::new(scope, context);
+    let scope = &mut v8::ContextScope::new(scope, context_local);
+
+    crate::webtypes::advance_frozen_clock(scope);
+    rs.table().current_token.set(rs.token);
+    install_cped_rider(scope, rs.token);
+
+    v8::tc_scope!(let scope, scope);
+    query_on(scope, rs.table(), rs.token);
+    scope.perform_microtask_checkpoint();
+    finish_turn(scope, facts, rs, in_grace)
+}
+
+/// Runs the query that is ready.
+fn query_on(scope: &mut v8::PinScope, table: &RunTable, token: u64) {
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    let Some(state) = (unsafe { table.state_ptr(token).as_ref() }) else {
+        return;
+    };
+    let Some(copies) = table.copies.borrow().clone() else {
+        return;
+    };
+    let ready = {
+        let mut queries = state.queries.borrow_mut();
+        let at = queries.0.iter().position(|query| query.ready_at.is_some());
+        at.map(|at| queries.0.remove(at))
+    };
+    let Some(Waiting {
+        place: Some(place),
+        asked,
+        ..
+    }) = ready
+    else {
+        return;
+    };
+    let kept = v8::Local::new(scope, &asked.params);
+    let mut params = Vec::new();
+    for i in 0..kept.length().saturating_sub(1) {
+        let param = kept
+            .get_index(scope, i)
+            .and_then(|value| check_param(value).ok());
+        let Some(param) = param else {
+            return;
+        };
+        params.push(param.copy(scope));
+    }
+    run_query(scope, table, state, place, &copies, &params, asked);
+}
+
 /// `env.db.query(sql, params?)`.
-fn query_callback(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
+fn query_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue,
 ) {
     let Some(table) = slot_table(scope) else {
         return;
     };
-    let (Some(database), Some(copies)) = (table.database.as_deref(), table.copies.borrow().clone())
+    let (Some(database), Some(copies)) = (table.database.as_ref(), table.copies.borrow().clone())
     else {
         return;
     };
-    let state = attributed_state(scope, table);
+    let (token, state) = attributed_token_and_state(scope, table);
     // SAFETY: the pointer is null or valid for the rest of the turn.
     let Some(state) = (unsafe { state.as_ref() }) else {
         refuse_outside_a_run(scope);
@@ -188,36 +331,83 @@ fn query_callback(
     };
     rv.set(resolver.get_promise(scope).into());
 
-    let params = match read_params(scope, &args, database.limits()) {
-        Ok(params) => params,
-        Err(NoParams::TooLarge(message, sqlite_code)) => {
+    let (sql, params) = match read_arguments(scope, &args, database.limits()) {
+        Ok(read) => read,
+        Err(Unusable::TooLarge(message, sqlite_code)) => {
             let error = db_error(scope, ERR_QUERY, &message, Some(sqlite_code));
             resolver.reject(scope, error);
             return;
         }
-        Err(NoParams::Wrong(message)) => {
+        Err(Unusable::Wrong(message)) => {
             let error = db_error(scope, ERR_QUERY, &message, None);
             resolver.reject(scope, error);
             return;
         }
-        Err(NoParams::Thrown(error)) => {
+        Err(Unusable::Thrown(error)) => {
             let error = v8::Local::new(scope, error);
             resolver.reject(scope, error);
             return;
         }
-        Err(NoParams::RunEnds) => return,
+        Err(Unusable::RunEnds) => return,
     };
-    let sql = args.get(0).to_rust_string_lossy(scope);
-    let params: Vec<SqlValue<'_>> = params.iter().map(Param::borrow).collect();
-    let started = Instant::now();
+    // Nothing of customer code runs from here on until the query runs or waits,
+    // so the line has the order of the calls.
+    let ready = Arc::clone(&table.ready_queries);
+    let place = Arc::clone(database).line_up(Arc::new(move || ready.tell(token)));
     let started_ms = crate::webtypes::wall_now_ms();
-    let deadline = table
-        .wait_deadline
-        .get()
-        .unwrap_or_else(|| started + Duration::from_millis(u64::from(DEFAULT_WALL_TIME_MS)));
+    let first = place.ready();
+    let kept = if first {
+        Some(v8::Array::new(scope, 0))
+    } else {
+        keep_params(scope, &params)
+    };
+    let Some(kept) = kept else {
+        drop(place);
+        let error = db_error(scope, ERR_QUERY, NO_MEMORY, None);
+        resolver.reject(scope, error);
+        return;
+    };
+    let asked = Asked {
+        resolver: v8::Global::new(scope, resolver),
+        sql: v8::Global::new(scope, sql),
+        params: v8::Global::new(scope, kept),
+        started_ms,
+    };
+    if first {
+        let params: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
+        run_query(scope, table, state, place, &copies, &params, asked);
+    } else {
+        state.queries.borrow_mut().0.push(Waiting {
+            place: Some(place),
+            ready_at: None,
+            asked,
+        });
+    }
+}
+
+/// Runs a query whose turn it is, and settles its promise.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the instance's state, borrowed piecewise"
+)]
+fn run_query(
+    scope: &mut v8::PinScope,
+    table: &RunTable,
+    state: &RunCallState,
+    mut place: Box<dyn Place>,
+    copies: &Copies,
+    params: &[Copied],
+    asked: Asked,
+) {
     let Some(reason) = scope.get_slot::<Arc<ReasonCell>>().cloned() else {
         return;
     };
+    let sql = v8::Local::new(scope, &asked.sql).to_rust_string_lossy(scope);
+    let params: Vec<SqlValue<'_>> = params.iter().map(Copied::borrow).collect();
+    let deadline = table
+        .wait_deadline
+        .get()
+        .unwrap_or_else(|| Instant::now() + Duration::from_millis(u64::from(DEFAULT_WALL_TIME_MS)));
     let query = Query {
         statements: &[Statement {
             sql: &sql,
@@ -227,7 +417,7 @@ fn query_callback(
             as i64,
         deadline,
         run: &*reason,
-        copies: &copies,
+        copies,
         last_rowid: &state.last_rowid,
     };
     let mut rows = Rows {
@@ -241,8 +431,9 @@ fn query_callback(
             measured: Measured::No,
         },
     };
-    let done = database.query(&query, &mut rows);
+    let done = place.query(&query, &mut rows);
     // From here on the database is free, and customer code may run.
+    drop(place);
     let Rows {
         scope,
         names,
@@ -250,9 +441,10 @@ fn query_callback(
         refused,
         size,
     } = rows;
+    let resolver = v8::Local::new(scope, &asked.resolver);
     // The milliseconds that `Date.now()` counts, not some from here on: a query
     // is no finer clock than others.
-    let duration_ms = (crate::webtypes::wall_now_ms() - started_ms).max(0.0);
+    let duration_ms = (crate::webtypes::wall_now_ms() - asked.started_ms).max(0.0);
     let error = match done {
         Ok(counters) => {
             // One statement, so one entry.
@@ -264,7 +456,14 @@ fn query_callback(
         }
         // The run is at a limit or aborted, which ends it in a moment. Until
         // then the call stays open, so that this is always how the run ends.
-        Err(QueryError::Failed { .. }) if reason.over() || Instant::now() >= deadline => return,
+        Err(QueryError::Failed { .. }) if reason.over() || Instant::now() >= deadline => {
+            state.queries.borrow_mut().0.push(Waiting {
+                place: None,
+                ready_at: None,
+                asked,
+            });
+            return;
+        }
         Err(QueryError::Failed {
             message,
             sqlite_code,
@@ -294,9 +493,7 @@ fn query_callback(
                 );
                 db_error(scope, ERR_INT_PRECISION, &message, None)
             }
-            Some(Unfit::NoMemory) => {
-                db_error(scope, ERR_QUERY, "a value does not fit into memory", None)
-            }
+            Some(Unfit::NoMemory) => db_error(scope, ERR_QUERY, NO_MEMORY, None),
             Some(Unfit::TooLarge) => {
                 let message = format!(
                     "the result is larger than {:.1} MB, half of the memory the sandbox has left; \
@@ -328,8 +525,34 @@ fn refuse_outside_a_run(scope: &mut v8::PinScope) {
     scope.throw_exception(error);
 }
 
+/// A parameter that SQL can take.
+enum Param<'s> {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(v8::Local<'s, v8::String>),
+    Blob(v8::Local<'s, v8::Uint8Array>),
+}
+
+impl Param<'_> {
+    fn copy(&self, scope: &mut v8::PinScope) -> Copied {
+        match self {
+            Self::Null => Copied::Null,
+            Self::Integer(n) => Copied::Integer(*n),
+            Self::Real(n) => Copied::Real(*n),
+            Self::Text(text) => Copied::Text(text.to_rust_string_lossy(scope)),
+            Self::Blob(bytes) => {
+                let mut copy = vec![0; bytes.byte_length()];
+                let copied = bytes.copy_contents(&mut copy);
+                copy.truncate(copied);
+                Copied::Blob(copy)
+            }
+        }
+    }
+}
+
 /// A parameter, copied out of JavaScript.
-enum Param {
+enum Copied {
     Null,
     Integer(i64),
     Real(f64),
@@ -337,7 +560,7 @@ enum Param {
     Blob(Vec<u8>),
 }
 
-impl Param {
+impl Copied {
     fn borrow(&self) -> SqlValue<'_> {
         match self {
             Self::Null => SqlValue::Null,
@@ -349,7 +572,31 @@ impl Param {
     }
 }
 
-enum NoParams {
+/// The parameters as they are now, for later, and one more value for what the
+/// waiting takes. `None` without memory for it.
+fn keep_params<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    params: &[Param<'s>],
+) -> Option<v8::Local<'s, v8::Array>> {
+    let mut kept: Vec<v8::Local<v8::Value>> = Vec::with_capacity(params.len());
+    for param in params {
+        kept.push(match param {
+            Param::Null => v8::null(scope).into(),
+            Param::Integer(n) => v8::BigInt::new_from_i64(scope, *n).into(),
+            Param::Real(n) => v8::Number::new(scope, *n).into(),
+            // Nobody can change a string.
+            Param::Text(text) => (*text).into(),
+            Param::Blob(bytes) => {
+                let copy = |to: &mut [u8]| _ = bytes.copy_contents(to);
+                new_bytes(scope, bytes.byte_length(), copy)?.into()
+            }
+        });
+    }
+    kept.push(new_bytes(scope, WAITING_SIZE, |_| {})?.into());
+    Some(v8::Array::new_with_elements(scope, &kept))
+}
+
+enum Unusable {
     Wrong(String),
     /// With the code SQLite has for it.
     TooLarge(String, &'static str),
@@ -359,26 +606,26 @@ enum NoParams {
 }
 
 /// Checks both arguments and reads the parameters. Elements can be getters.
-fn read_params(
-    scope: &mut v8::PinScope,
-    args: &v8::FunctionCallbackArguments,
+fn read_arguments<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
     limits: QueryLimits,
-) -> Result<Vec<Param>, NoParams> {
+) -> Result<(v8::Local<'s, v8::String>, Vec<Param<'s>>), Unusable> {
     let sql = v8::Local::<v8::String>::try_from(args.get(0))
-        .map_err(|_| NoParams::Wrong("the SQL must be a string".into()))?;
+        .map_err(|_| Unusable::Wrong("the SQL must be a string".into()))?;
     if sql.length() > limits.sql {
         let message = format!("the SQL can have at most {} bytes", limits.sql);
-        return Err(NoParams::TooLarge(message, "SQLITE_TOOBIG"));
+        return Err(Unusable::TooLarge(message, "SQLITE_TOOBIG"));
     }
     let list = args.get(1);
     if list.is_undefined() {
-        return Ok(Vec::new());
+        return Ok((sql, Vec::new()));
     }
     let list = v8::Local::<v8::Array>::try_from(list)
-        .map_err(|_| NoParams::Wrong("the parameters must be an array".into()))?;
+        .map_err(|_| Unusable::Wrong("the parameters must be an array".into()))?;
     // Many entries can be one large value, which the sandbox holds only once.
     if list.length() as usize > limits.params {
-        return Err(NoParams::Wrong(format!(
+        return Err(Unusable::Wrong(format!(
             "a statement takes at most {} parameters, {} were given",
             limits.params,
             list.length()
@@ -389,8 +636,8 @@ fn read_params(
     for i in 0..list.length() {
         let Some(value) = list.get_index(tc, i) else {
             return Err(match tc.exception() {
-                Some(error) if !tc.has_terminated() => NoParams::Thrown(v8::Global::new(tc, error)),
-                _ => NoParams::RunEnds,
+                Some(error) if !tc.has_terminated() => Unusable::Thrown(v8::Global::new(tc, error)),
+                _ => Unusable::RunEnds,
             });
         };
         values.push(value);
@@ -407,7 +654,7 @@ fn read_params(
                 i + 1,
                 limits.bytes >> 20
             );
-            return Err(NoParams::TooLarge(message, "SQLITE_TOOBIG"));
+            return Err(Unusable::TooLarge(message, "SQLITE_TOOBIG"));
         }
         together += bytes;
         if together > limits.bytes_together {
@@ -415,17 +662,17 @@ fn read_params(
                 "the parameters together are larger than {} MB",
                 limits.bytes_together >> 20
             );
-            return Err(NoParams::TooLarge(message, "SQLITE_NOMEM"));
+            return Err(Unusable::TooLarge(message, "SQLITE_NOMEM"));
         }
         params.push(
-            read_param(tc, value)
-                .map_err(|what| NoParams::Wrong(format!("parameter {}: {what}", i + 1)))?,
+            check_param(value)
+                .map_err(|what| Unusable::Wrong(format!("parameter {}: {what}", i + 1)))?,
         );
     }
-    Ok(params)
+    Ok((sql, params))
 }
 
-/// How many bytes [`read_param`] copies, or some number above `limit`.
+/// How many bytes [`Param::copy`] copies, or some number above `limit`.
 fn size_of_param(scope: &mut v8::PinScope, value: v8::Local<v8::Value>, limit: usize) -> usize {
     if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
         // Counting bytes first makes one piece of a text put together from many.
@@ -441,7 +688,7 @@ fn size_of_param(scope: &mut v8::PinScope, value: v8::Local<v8::Value>, limit: u
 }
 
 /// Converts nothing that would call customer code, such as `toString`.
-fn read_param(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Result<Param, String> {
+fn check_param(value: v8::Local<'_, v8::Value>) -> Result<Param<'_>, String> {
     if value.is_null() {
         return Ok(Param::Null);
     }
@@ -464,14 +711,11 @@ fn read_param(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Result<P
             _ => Err("the bigint does not fit into 64 bits".into()),
         };
     }
-    if value.is_string() {
-        return Ok(Param::Text(value.to_rust_string_lossy(scope)));
+    if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+        return Ok(Param::Text(text));
     }
     if let Ok(bytes) = v8::Local::<v8::Uint8Array>::try_from(value) {
-        let mut copy = vec![0; bytes.byte_length()];
-        let copied = bytes.copy_contents(&mut copy);
-        copy.truncate(copied);
-        return Ok(Param::Blob(copy));
+        return Ok(Param::Blob(bytes));
     }
     Err(if value.is_undefined() {
         "undefined is no value; use null".into()
@@ -634,23 +878,27 @@ fn to_js<'s>(
             .ok_or(Unfit::NoMemory)?
             .into(),
         SqlValue::Blob(bytes) => {
-            // Through the isolate's allocator, so that it counts as its memory.
-            let buffer = v8::ArrayBuffer::maybe_new(scope, bytes.len()).ok_or(Unfit::NoMemory)?;
-            if let Some(data) = buffer.data() {
-                // SAFETY: the buffer is new and has `bytes.len()` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        data.as_ptr().cast::<u8>(),
-                        bytes.len(),
-                    );
-                }
-            }
-            v8::Uint8Array::new(scope, buffer, 0, bytes.len())
+            let copy = |to: &mut [u8]| to.copy_from_slice(bytes);
+            new_bytes(scope, bytes.len(), copy)
                 .ok_or(Unfit::NoMemory)?
                 .into()
         }
     })
+}
+
+/// Through the isolate's allocator, so that it counts as its memory.
+fn new_bytes<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    len: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    let buffer = v8::ArrayBuffer::maybe_new(scope, len)?;
+    if let Some(data) = buffer.data() {
+        // SAFETY: the buffer is new, so it is initialized, has `len` bytes and
+        // nobody else sees it.
+        fill(unsafe { std::slice::from_raw_parts_mut(data.as_ptr().cast::<u8>(), len) });
+    }
+    v8::Uint8Array::new(scope, buffer, 0, len)
 }
 
 fn safe_integer<'s>(scope: &mut v8::PinScope<'s, '_>, n: i64) -> Option<v8::Local<'s, v8::Value>> {
@@ -808,7 +1056,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::database::{Copies, Database};
+    use crate::database::{Database, Wake};
     use crate::testval::{to_blob, TestValue as WireValue};
     use crate::v8::testsupport::{call_spec, grace_limits, value_of};
     use crate::v8::{
@@ -831,7 +1079,24 @@ mod tests {
         answer: Box<Answer>,
     }
 
-    impl Database for StandIn {
+    /// It is always everybody's turn.
+    struct FirstInLine(Arc<StandIn>);
+
+    impl Place for FirstInLine {
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn query(
+            &mut self,
+            query: &Query<'_>,
+            rows: &mut dyn QueryRows,
+        ) -> Result<Vec<QueryCounters>, QueryError> {
+            self.0.query(query, rows)
+        }
+    }
+
+    impl StandIn {
         fn query(
             &self,
             query: &Query<'_>,
@@ -857,6 +1122,12 @@ mod tests {
             }
             self.held.store(false, Ordering::SeqCst);
             answer
+        }
+    }
+
+    impl Database for StandIn {
+        fn line_up(self: Arc<Self>, _: Wake) -> Box<dyn Place> {
+            Box::new(FirstInLine(self))
         }
 
         fn limits(&self) -> QueryLimits {
