@@ -96,17 +96,7 @@ pub(super) fn install_value_globals(
                 enumerable,
             } => {
                 check_not_reserved(name)?;
-                // Web-aware: a data global is one of the two ways a host
-                // Request/Response reaches the sandbox.
-                let v8_value =
-                    crate::v8::isolate::deserialize_host_value(scope, blob).ok_or_else(|| {
-                        match blob::take_codec_error() {
-                            Some(e) => codec_error_to_run_error(e),
-                            None => RunError::Internal(format!(
-                                "failed to materialise data global '{name}'"
-                            )),
-                        }
-                    })?;
+                let v8_value = data_global_value(scope, name, blob)?;
                 install_public_global(scope, name, v8_value, *enumerable)?;
             }
             HostGlobalDef::Shim {
@@ -139,6 +129,21 @@ pub(super) fn install_value_globals(
         }
     }
     Ok(())
+}
+
+/// The value of a data global. Web-aware: a data global is one of the two ways
+/// a host Request/Response reaches the sandbox.
+pub(super) fn data_global_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    blob: &[u8],
+) -> Result<v8::Local<'s, v8::Value>, RunError> {
+    crate::v8::isolate::deserialize_host_value(scope, blob).ok_or_else(|| {
+        match blob::take_codec_error() {
+            Some(e) => codec_error_to_run_error(e),
+            None => RunError::Internal(format!("failed to materialise data global '{name}'")),
+        }
+    })
 }
 
 /// Install a host-declared value global, honoring its `enumerable` flag.

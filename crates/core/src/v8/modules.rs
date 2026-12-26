@@ -12,6 +12,7 @@ use crate::v8::bridge::{
     host_module_base_id, install_prefix_bridge_placeholders, owned_bridge_error,
     prefix_bridge_call_from_value,
 };
+use crate::v8::database::install_env_db;
 use crate::v8::exceptions::{
     exception_fields, exception_message, exception_name, exception_stack, runtime_error_from_value,
     syntax_error,
@@ -210,6 +211,7 @@ pub(super) fn evaluate_prefix_module(
         filename,
         globals,
         code_cache,
+        database,
     } = prefix;
     // Install the value globals (string exprs, constants, shim wrappers)
     // before evaluating the prefix, so prefix code sees them. Bridge stubs
@@ -218,6 +220,9 @@ pub(super) fn evaluate_prefix_module(
     // so a prefix that calls one fails with ERR_PREFIX_BRIDGE_CALL rather
     // than an accidental ReferenceError/TypeError.
     install_value_globals(scope, globals)?;
+    if database.is_some() {
+        install_env_db(scope, globals)?;
+    }
     install_prefix_bridge_placeholders(scope, globals, imports)?;
 
     let source_string = v8::String::new(scope, code)
@@ -1587,6 +1592,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             Limits::default(),
             &[],
@@ -1628,6 +1634,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             Limits::default(),
             &[],

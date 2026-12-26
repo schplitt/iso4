@@ -69,6 +69,7 @@ iso4/                              ← workspace root
       src/
         lib.rs                     ← the export list
         native.rs                  ← SNAPSHOT_BLOB, new_platform, the OOM handler registration
+        database.rs                ← the Database trait a frontend implements for `env.db`; no SQLite here
         engine.rs                  ← Engine: prefix store + warm registry; prepare/run/prefix_run, RunHandle
         prefix.rs                  ← stored prefix shape, rebind validation
         v8/                        ← the engine core
@@ -86,6 +87,7 @@ iso4/                              ← workspace root
           globals.rs               ← host globals installed natively, reserved names, waitUntil + PendingWork, iso4:runtime
           modules.rs               ← prefix evaluation, module resolver, native host modules, export extraction
           bridge.rs                ← bridge globals and trampolines, stubs, bridge errors, host → sandbox calls
+          database.rs              ← the global `env` and `env.db.query`: values both ways, the result, no customer code while the database is held
           streams.rs               ← streamed bodies both ways: hydration, credit, pulls, delivery
           node/                    ← the node:* modules the sandbox mirrors, one file per specifier
             async_hooks.rs         ← node:async_hooks: AsyncLocalStorage over V8's CPED slot

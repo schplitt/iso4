@@ -19,6 +19,7 @@ pub use cores::{
     global as core_loops, oneoff_channel, Loops, OneoffSender, RunEventSender, Starting, Ticket,
     TurnStamp, MAX_WAITING,
 };
+pub(crate) use database::check_env_global;
 pub use globals::PendingWork;
 pub(crate) use globals::{install_wait_until, install_web_runtime, wait_until_callback};
 pub use guard::GuardCtl;
@@ -65,6 +66,7 @@ pub(crate) use timers::{clear_timeout_callback, install_timers, set_timeout_call
 mod bridge;
 mod console;
 mod cores;
+mod database;
 mod exceptions;
 mod globals;
 mod guard;

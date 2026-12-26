@@ -2901,6 +2901,20 @@ impl<'a> TurnGuard<'a> {
                 wall_deadline: None,
             },
         };
+        rs.table()
+            .wait_deadline
+            .set(Some(target.wall_deadline.unwrap_or_else(|| {
+                let left = match &rs.phase {
+                    // The wait before this turn is in `counted` already.
+                    RunPhase::Grace(g) if g.grace_status.is_none() => {
+                        g.wall_cap.map(|cap| cap.saturating_sub(g.counted))
+                    }
+                    _ => None,
+                };
+                // A body that still streams has no wall of its own.
+                let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
+                std::time::Instant::now() + left.unwrap_or(cap)
+            })));
         guard.set_for(target, token);
         Self { guard }
     }
@@ -3070,12 +3084,14 @@ pub fn run_call_on_core(
     // (run_call_phase re-arms this target per turn and clears it while the
     // run is parked.)
     let cancel_handle = core.isolate.thread_safe_handle();
+    let wall_deadline = (limits.wall_time_ms > 0)
+        .then(|| start + Duration::from_millis(limits.wall_time_ms as u64));
+    core.run_table.wait_deadline.set(wall_deadline);
     core.guard.set_for(
         GuardTarget {
             budget: Arc::clone(&cpu_budget),
             cpu_cap_ms: limits.cpu_time_ms,
-            wall_deadline: (limits.wall_time_ms > 0)
-                .then(|| start + Duration::from_millis(limits.wall_time_ms as u64)),
+            wall_deadline,
         },
         token,
     );
@@ -4019,6 +4035,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -4437,6 +4454,7 @@ mod tests {
                     filename: "<prefix>",
                     globals: &[],
                     code_cache: None,
+                    database: None,
                 },
                 Limits::default(),
                 &[],
@@ -4670,6 +4688,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[HostGlobalDef::bridge("g")],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -4729,6 +4748,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[HostGlobalDef::bridge("g")],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -4784,6 +4804,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             8,
@@ -4812,6 +4833,7 @@ mod tests {
                     filename: "<prefix>",
                     globals: &[],
                     code_cache: None,
+                    database: None,
                 },
                 &[],
                 32,
@@ -4842,6 +4864,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -4909,6 +4932,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -5062,6 +5086,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &defs,
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -5144,6 +5169,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &defs,
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -5366,6 +5392,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -5386,6 +5413,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -5422,6 +5450,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -5468,6 +5497,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
