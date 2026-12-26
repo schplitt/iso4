@@ -1512,7 +1512,8 @@ export interface BridgeCallEntryBase {
 export interface WaitUntilResult {
   /**
    * `settled`: every registered promise finished within the grace budget.
-   * `truncated`: the budget (or a host abort) cut the work short.
+   * `truncated`: the budget, a host abort, or another run that ended the
+   * instance, cut the work short.
    * `failed`: at least one registered promise rejected — a normal outcome,
    * the code finished via its error path; the rest were still driven.
    */

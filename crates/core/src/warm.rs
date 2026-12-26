@@ -2851,6 +2851,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mid_turn_kill_truncates_background_work_whose_result_is_out() {
+        sandbox::init_platform();
+        let (link, server) = crate::link::channel_link();
+        let prefix = prefix_of(
+            "export function f() { waitUntil(new Promise(() => {})); return 1 }\n\
+             export function spin() { for (;;) {} }",
+        );
+        let handle = spawn_test(prefix, 0).expect("spawn instance");
+        let counter = Arc::new(AtomicU32::new(0));
+        let limits = sandbox::Limits {
+            cpu_time_ms: 50,
+            grace_ms: 30_000,
+            ..Default::default()
+        };
+        let submit = |run_id, export: &str| {
+            let link = Arc::clone(&link);
+            submit_session_job(&handle, run_id, export, vec![], link, &counter, limits)
+        };
+        let _background = submit(8, "f");
+        assert!(matches!(
+            read_frame(&server),
+            (Addr::Run(8), Outbound::Result { .. })
+        ));
+        let _culprit = submit(7, "spin");
+        assert!(matches!(
+            read_frame(&server),
+            (Addr::Run(7), Outbound::Result { .. })
+        ));
+        match read_frame(&server) {
+            (Addr::Run(8), Outbound::RunComplete { report }) => {
+                assert_eq!(report.status, sandbox::GraceStatus::Truncated);
+            }
+            other => panic!("expected the end of the background work, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_dynamic_import_resets_innocent_co_resident_runs() {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();

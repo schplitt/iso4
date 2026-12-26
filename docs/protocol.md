@@ -1240,7 +1240,7 @@ included in this frame's `cpuTimeMs` (it is post-Result execution).
 | Field         | Encoding                                | Notes                                                                                                             |
 | ------------- | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `runId`       | `u32`                                   | The run being completed; checked by the host like the Result's.                                                   |
-| `status`      | `u8`                                    | `0 = settled` (all work finished), `1 = truncated` (budget or host abort), `2 = failed` (a registered rejection). |
+| `status`      | `u8`                                    | `0 = settled` (all work finished), `1 = truncated` (budget, abort, reset), `2 = failed` (a registered rejection). |
 | `durationMs`  | `f64`                                   | Complete grace wall time (after the Result shipped).                                                              |
 | `wallTimeMs`  | `f64`                                   | The grace phase's own logic time — same rule as the run's `wallTimeMs`.                                           |
 | `cpuTimeMs`   | `f64`                                   | CPU burned during grace — metered separately from the run's.                                                      |
