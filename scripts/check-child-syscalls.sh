@@ -32,7 +32,8 @@ chmod +x "$bin"
 
 # A failing suite fails the script, after the scans below have printed.
 suite=0
-pnpm -r --no-bail --filter="./packages/*" test:run || suite=$?
+# Tells the tests that strace stands before the child's own process.
+ISO4_TRACED=1 pnpm -r --no-bail --filter="./packages/*" test:run || suite=$?
 
 # Join each child's stderr writes, so a line split across writes still matches.
 # No grep -q: an early exit would fail the pipe under pipefail.
