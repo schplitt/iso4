@@ -27,6 +27,26 @@ thread_local! {
     /// The file the next open on this thread gets. SQLite opens the main
     /// database inside `sqlite3_open_v2`, so any later open finds nothing.
     static HANDOVER: Cell<Option<Box<File>>> = const { Cell::new(None) };
+
+    /// What SQL on this thread sees as now, in Unix milliseconds; without it,
+    /// the system's clock.
+    static NOW: Cell<Option<i64>> = const { Cell::new(None) };
+}
+
+/// Stops SQL's clock on this thread until dropped.
+pub struct Clock(());
+
+impl Clock {
+    pub fn set(now_ms: i64) -> Self {
+        NOW.set(Some(now_ms));
+        Self(())
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        NOW.set(None);
+    }
 }
 
 /// Runs `open`, whose first database is `file`.
@@ -443,9 +463,11 @@ unsafe extern "C" fn sleep(_: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
 }
 
 unsafe extern "C" fn current_time(_: *mut ffi::sqlite3_vfs, out: *mut i64) -> c_int {
-    let since_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
+    let since_epoch = NOW.get().unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64)
+    });
     // SAFETY: SQLite passes a writable i64.
     unsafe { *out = EPOCH_JULIAN_MS + since_epoch };
     ffi::SQLITE_OK

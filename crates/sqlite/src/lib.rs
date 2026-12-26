@@ -4,6 +4,8 @@
 //! The first [`Database::open`] takes SQLite's own file layers out for the
 //! whole process: no other user of the same SQLite can open a file afterwards.
 
+mod hooks;
+mod query;
 mod vfs;
 
 use std::fmt;
@@ -12,6 +14,9 @@ use std::sync::{Arc, OnceLock};
 use iso4_storage::OpenStore;
 use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags};
+
+pub use query::{Counters, Output, QueryError, Refused};
+pub use rusqlite::types::ValueRef;
 
 #[derive(Debug)]
 pub enum Error {
@@ -34,6 +39,8 @@ impl std::error::Error for Error {}
 #[derive(Debug)]
 pub struct Database {
     connection: Connection,
+    /// Behind the connection, which uses them until it is dropped.
+    hooks: Arc<hooks::Hooks>,
     failure: Arc<OnceLock<iso4_storage::Error>>,
 }
 
@@ -54,6 +61,7 @@ impl Database {
         .map_err(Error::Sqlite);
         match opened {
             Ok(connection) => Ok(Self {
+                hooks: hooks::Hooks::install(&connection),
                 connection,
                 failure,
             }),
@@ -76,10 +84,7 @@ impl Database {
     ) -> rusqlite::Result<T> {
         let done = sql(&self.connection)?;
         if self.failure.get().is_some() {
-            return Err(rusqlite::Error::SqliteFailure(
-                ffi::Error::new(ffi::SQLITE_IOERR),
-                Some("storage failed".into()),
-            ));
+            return Err(storage_failed());
         }
         Ok(done)
     }
@@ -93,6 +98,13 @@ impl Database {
     pub fn failure(&self) -> Option<&iso4_storage::Error> {
         self.failure.get()
     }
+}
+
+fn storage_failed() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        ffi::Error::new(ffi::SQLITE_IOERR),
+        Some("storage failed".into()),
+    )
 }
 
 /// Mapped files need no setting: the file layer does not offer them.
