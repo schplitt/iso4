@@ -3594,7 +3594,7 @@ const { rows } = await env.db.query('SELECT x FROM t WHERE id = ?', [7])
 **Internal for now.** `--storage-socket <path>` lets the storage program connect to
 the sandbox process there; the path must lie in the directory of `--socket`.
 Without the flag nothing is bound and a `Precompile` with a database fails. The
-flag is for tests. It is not ready for release: the size of a result has no limit yet.
+flag is for tests.
 
 **The prefix names its database.** `Precompile` carries the worker, the store and
 the owner number (`docs/protocol.md` §5.2). They are not part of the code hash, but
@@ -3634,9 +3634,20 @@ finds through an index and then drops.
 
 Errors are `Error`s with a `code`: `ERR_DB_QUERY`, with SQLite's own code as
 `sqliteCode` if it comes from there, `ERR_DB_BLOCKED` for SQL that is not allowed
-(§18.4), or `ERR_DB_INT_PRECISION`. While the prefix
+(§18.4), `ERR_DB_RESULT_TOO_LARGE`, or `ERR_DB_INT_PRECISION`. While the prefix
 evaluates the call is refused like one to the host (`ERR_PREFIX_BRIDGE_CALL`). It is
 no bridge call and does not count as one.
+
+**The size of a result.** It may take half of the memory the sandbox has left when the
+query starts, 64 MB without a memory limit. Every value is counted before it is made, so
+the run goes on after the error, and a statement that writes has saved nothing. Below
+64 KB it is not checked and counts like anything else the code makes. (What
+`RETURNING` gives is first collected in SQLite's memory, so its limit can come first.) V8 counts
+garbage as used; where that decides, it collects once first. `rows` is made later, by the
+customer's code, and counts like anything else that code makes.
+
+`env.db.transaction()` always fails with `ERR_DB_TRANSACTION_UNSUPPORTED` and points to
+`batch()`: customer code never holds the database.
 
 **It runs in the turn.** SQLite runs on the thread of the customer code, inside the
 call: its CPU time is the run's. Waiting for storage counts as wall time only, and
