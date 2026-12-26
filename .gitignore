@@ -14,7 +14,7 @@ counted.json
 bench-results
 
 # Native binaries copied into platform packages — built in CI, never committed
-packages/iso4-v8-*/bin/iso4-v8
+packages/iso4-v8-*/bin/iso4-*
 
 # Local-only notes, never committed
 internal

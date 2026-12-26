@@ -163,7 +163,7 @@ jobs:
       # Node watch and crash lines, on cargo's debug binary with its sandbox on.
       - name: Server tests, sandbox on
         if: matrix.arch == 'arm64'
-        run: cargo test --manifest-path crates/Cargo.toml -p iso4-server --test '*'
+        run: cargo test --manifest-path crates/Cargo.toml -p iso4-server -p iso4-pool --test '*'
 
       - name: Record the child's syscalls
         run: bash scripts/check-child-syscalls.sh

@@ -38,7 +38,7 @@ iso4/                              ← workspace root
   package.json                     ← workspace root (private)
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
-  scripts/build-native.ts          ← cargo build + copy binary into the platform package
+  scripts/build-native.ts          ← cargo build + copy both programs into the platform package
   .github/workflows/               ← CI + release
   packages/
     iso4-sandbox/                  ← @iso4/sandbox (the runtime)
@@ -211,7 +211,7 @@ pnpm deny:native       # cargo deny: advisories, licenses, sources, bans (needs 
 
 **Important:** The TS integration tests (`integration.test.ts`, `e2e.test.ts`) spawn
 the native binary from the platform package (`packages/iso4-v8-<platform>/bin/iso4-v8`).
-That binary must be built and copied before running TS tests. `pnpm build:dev` (or
+That binary, and `iso4-supervisor` next to it, must be built and copied before running TS tests. `pnpm build:dev` (or
 `pnpm build`) does this. Running `pnpm test:run` without building first will use
 whatever binary was last installed/built.
 
@@ -236,7 +236,7 @@ Toolchain:
 - **mise** pins the Node version (`mise.toml`).
 - **cargo** (Rust stable) for the workspace under `crates/`. Every `pnpm
   *:native` script passes `--manifest-path crates/Cargo.toml`; the binary is
-  built with `--package iso4-server`. `crates/core/build.rs` also compiles
+  built with `--package iso4-server`, the supervisor with `--package iso4-pool`. `crates/core/build.rs` also compiles
   its `src/*.cc` files against the vendored V8
   headers and Chromium's libc++; on Linux that needs `clang++` (g++ cannot
   compile those headers). V8 calls missing from rusty_v8 go in core's C++
