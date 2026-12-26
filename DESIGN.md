@@ -3664,6 +3664,25 @@ so the run always ends with that limit and never with an error of the query.
 
 What a waiting query was given stays in the memory of its sandbox, as it was at the call.
 
+**A run ends after its queries.** When its code has returned or thrown, the result or the error
+waits until every query called by then is done, awaited or not. The result is serialized before
+the wait, so nothing changes it any more, and a query that a getter in it calls counts too.
+Until it goes out it counts as memory of the sandbox. Meanwhile the run's timers do not fire
+and its limits still hold: out of time, it ends with `ERR_WALL_TIMEOUT` in place of its result.
+Queries that work after the result calls hold back only the end of the run. Those count that
+are called by the moment the last work that keeps the run alive is over: registered `waitUntil`
+work and open bodies, or an error nobody catches, which ends both. They are counted once, at
+the end of the turn in which that happens, also while the result still waits. One called later,
+such as in a `then` nobody waits for, may never run, unless new `waitUntil` work came while the
+run still waited for that part: then the count is taken again when that work is over.
+`waitUntil` called when that part is decided keeps nothing alive. While a body streams, the
+part is decided as soon as its work is over; the queries are waited for at the end of the body,
+for at most one wall limit together. An abort or a CPU or memory limit during a wait that
+follows an error or the end of a body leaves the status of the work as it was; the time limit
+of that wait makes it truncated. A bridge violation ends the instance, so nothing waits after
+it. If `waitUntil` work is still open at the grace limit, or its queries are waited for with no
+body open, queries still in the line are dropped; those a body calls after it run.
+
 **One connection per database and process**, for all copies of all prefixes with
 that database. Who comes first is served first. A copy waits at most until its own
 limit; then it leaves the line, also if the one that holds the database still waits

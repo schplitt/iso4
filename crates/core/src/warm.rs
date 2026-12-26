@@ -1165,6 +1165,7 @@ mod tests {
     use crate::link::{Addr, HostLink, Inbound, NoopObserver, Outbound};
     use crate::testval::{self, TestValue};
     use crate::v8::CallJob;
+    use crate::{GraceStatus, RunError};
     use std::sync::atomic::AtomicU32;
 
     fn counter_prefix() -> Arc<PrefixData> {
@@ -3152,6 +3153,7 @@ mod tests {
     #[test]
     fn an_abandoned_stream_hits_the_idle_deadline_and_cleans_up() {
         sandbox::init_platform();
+        let _alone = IDLE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
         sandbox::OUT_IDLE_OVERRIDE_MS.store(300, Ordering::Relaxed);
         let _reset = scopeguard(|| {
             sandbox::OUT_IDLE_OVERRIDE_MS.store(0, Ordering::Relaxed);
@@ -3206,6 +3208,570 @@ mod tests {
             "finally ran via the cancel path"
         );
     }
+
+    /// A database whose queries get their turn one by one, when the test says so.
+    #[derive(Default)]
+    struct Late {
+        allowed: std::sync::atomic::AtomicUsize,
+        ran: std::sync::atomic::AtomicUsize,
+        /// One for each query that was called.
+        wakes: std::sync::Mutex<Vec<crate::database::Wake>>,
+        copies: Arc<crate::database::Copies>,
+    }
+
+    impl Late {
+        fn wait_for(&self, queries: usize) {
+            let until = Instant::now() + Duration::from_secs(20);
+            while self.wakes.lock().unwrap().len() < queries {
+                assert!(Instant::now() < until, "no query came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// The first `queries` can go on.
+        fn allow(&self, queries: usize) {
+            self.allowed.store(queries, Ordering::SeqCst);
+            for wake in self.wakes.lock().unwrap().iter() {
+                wake();
+            }
+        }
+    }
+
+    impl crate::database::Database for Late {
+        fn line_up(
+            self: Arc<Self>,
+            wake: crate::database::Wake,
+        ) -> Box<dyn crate::database::Place> {
+            let mut wakes = self.wakes.lock().unwrap();
+            wakes.push(wake);
+            let at = wakes.len();
+            drop(wakes);
+            Box::new(LatePlace(self, at))
+        }
+
+        fn limits(&self) -> crate::database::QueryLimits {
+            crate::database::QueryLimits {
+                sql: 1000,
+                params: 1,
+                bytes: 1000,
+                bytes_together: 1000,
+            }
+        }
+
+        fn copies(&self) -> Arc<crate::database::Copies> {
+            Arc::clone(&self.copies)
+        }
+    }
+
+    struct LatePlace(Arc<Late>, usize);
+
+    impl crate::database::Place for LatePlace {
+        fn ready(&self) -> bool {
+            self.1 <= self.0.allowed.load(Ordering::SeqCst)
+        }
+
+        fn query(
+            &mut self,
+            _: &crate::database::Query<'_>,
+            _: &mut dyn crate::database::QueryRows,
+        ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
+            self.0.ran.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![crate::database::QueryCounters::default()])
+        }
+    }
+
+    fn prefix_with(code: &str, database: &Arc<Late>) -> Arc<PrefixData> {
+        let prefix = Arc::try_unwrap(prefix_of(code)).ok().unwrap();
+        Arc::new(PrefixData {
+            database: Some(crate::database::DatabaseBinding {
+                id: crate::types::DatabaseId {
+                    worker: [0; 16],
+                    store: [0; 16],
+                    owner: 1,
+                },
+                database: Arc::clone(database) as Arc<dyn crate::database::Database>,
+            }),
+            ..prefix
+        })
+    }
+
+    /// A run of `f` with [`Late`], for tests of its end.
+    struct LateRun {
+        database: Arc<Late>,
+        run: SessionRun,
+        server: crossbeam_channel::Receiver<(Addr, Outbound)>,
+        _handle: InstanceHandle,
+    }
+
+    impl LateRun {
+        fn start(body: &str, grace_ms: u32, wall_time_ms: u32) -> Self {
+            sandbox::init_platform();
+            let code = format!(
+                "const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); \
+                 const query = () => env.db.query(''); \
+                 export function f() {{ {body} }}"
+            );
+            let database = Arc::new(Late::default());
+            let handle = spawn_test(prefix_with(&code, &database), 0).expect("spawn instance");
+            let (link, server) = crate::link::channel_link();
+            let run = submit_session_job(
+                &handle,
+                50,
+                "f",
+                vec![],
+                link,
+                &Arc::new(AtomicU32::new(0)),
+                sandbox::Limits {
+                    grace_ms,
+                    wall_time_ms,
+                    ..sandbox::Limits::default()
+                },
+            );
+            Self {
+                database,
+                run,
+                server,
+                _handle: handle,
+            }
+        }
+
+        /// The queries are counted in the turn that sends this.
+        fn wait_for_the_end_of_the_body(&self) {
+            while !matches!(
+                read_frame(&self.server),
+                (_, Outbound::StreamEnd { error: None, .. })
+            ) {}
+        }
+
+        fn still_waits(&self) -> bool {
+            let ended = self.run.outcome.recv_timeout(Duration::from_millis(400));
+            ended.is_err()
+        }
+
+        /// How it ended, and how many queries ran.
+        fn end(&self) -> (GraceStatus, usize) {
+            let outcome = self.run.outcome.recv_timeout(Duration::from_secs(10));
+            let output = outcome.expect("the run ends").result.unwrap();
+            let ran = self.database.ran.load(Ordering::SeqCst);
+            (output.background.unwrap().status, ran)
+        }
+    }
+
+    /// New `waitUntil` work makes the queries count again, also if it is over at once.
+    #[test]
+    fn the_queries_of_new_work_count_when_it_is_over_at_once() {
+        let more = "query().then(() => { \
+                    waitUntil(Promise.resolve().then(() => { query() })) })";
+        for body in [
+            format!("waitUntil(sleep(5).then(() => {{ {more} }})); return 1"),
+            // The result still waits when the work is registered.
+            format!("{more}; return 1"),
+        ] {
+            let late = LateRun::start(&body, 30_000, 30_000);
+            late.database.wait_for(1);
+            assert!(late.still_waits(), "{body}");
+            late.database.allow(1);
+            late.database.wait_for(2);
+            assert!(late.still_waits(), "{body}");
+            late.database.allow(2);
+            assert_eq!(late.end(), (GraceStatus::Settled, 2), "{body}");
+        }
+    }
+
+    /// Nothing waits for a query that is called when the last work is over, also if
+    /// that was over from the start.
+    #[test]
+    fn a_query_called_after_the_last_work_does_not_count() {
+        let late_one = "query().then(() => { query() })";
+        for (body, status) in [
+            (
+                format!("waitUntil(1); {late_one}; return 1"),
+                GraceStatus::Settled,
+            ),
+            (
+                format!("waitUntil(Promise.reject(Error('own'))); {late_one}; return 1"),
+                GraceStatus::Failed,
+            ),
+            (
+                format!("waitUntil(sleep(5).then(() => {{ {late_one} }})); return 1"),
+                GraceStatus::Settled,
+            ),
+        ] {
+            let late = LateRun::start(&body, 30_000, 30_000);
+            late.database.wait_for(1);
+            assert!(late.still_waits(), "{body}");
+            late.database.allow(1);
+            assert_eq!(late.end(), (status, 1), "{body}");
+            late.database.wait_for(2);
+        }
+    }
+
+    /// The work ends while the result still waits for a query of the code. The
+    /// queries called by then count, and with a body those until its end.
+    #[test]
+    fn work_that_ends_while_the_result_waits_counts_the_queries() {
+        for (body, queries) in [
+            (
+                "waitUntil(query()); query().then(() => { query() }); return 1",
+                2,
+            ),
+            // The third one is called by the work, the fourth one after it.
+            (
+                "waitUntil(query().then(() => { query() })); \
+                 query().then(() => { query() }); return 1",
+                3,
+            ),
+            (
+                "waitUntil(1); query().then(() => { query() }); \
+                 async function* g() { await sleep(50); yield 'x' } return new Response(g())",
+                2,
+            ),
+            // This body is over at once.
+            (
+                "waitUntil(1); query().then(() => { query() }); \
+                 async function* g() { yield 'x' } return new Response(g())",
+                2,
+            ),
+        ] {
+            let late = LateRun::start(body, 30_000, 30_000);
+            late.database.wait_for(1);
+            for n in 1..=queries {
+                late.database.wait_for(n);
+                assert!(late.still_waits(), "{n}: {body}");
+                late.database.allow(n);
+            }
+            assert_eq!(late.end(), (GraceStatus::Settled, queries), "{body}");
+        }
+    }
+
+    /// Work that is still open when the code ends counts its own queries.
+    #[test]
+    fn a_query_of_open_work_counts_beside_work_that_is_over() {
+        let late = LateRun::start(
+            "waitUntil(1); waitUntil(sleep(5).then(() => { query() })); query(); return 1",
+            30_000,
+            30_000,
+        );
+        late.database.wait_for(1);
+        late.database.allow(1);
+        late.database.wait_for(2);
+        assert!(late.still_waits());
+        late.database.allow(2);
+        assert_eq!(late.end(), (GraceStatus::Settled, 2));
+    }
+
+    /// An error ends new work as well. Without new work the count from before stands.
+    #[test]
+    fn an_error_counts_the_queries_again_only_after_new_work() {
+        for (work, ran) in [("waitUntil(1);", 2), ("", 1)] {
+            let body = format!(
+                "waitUntil(sleep(5).then(() => {{ query() }})); \
+                 setTimeout(() => {{ {work} query(); throw Error('own') }}, 600); return 1"
+            );
+            let late = LateRun::start(&body, 30_000, 30_000);
+            late.database.wait_for(2);
+            late.database.allow(1);
+            if ran == 2 {
+                assert!(late.still_waits());
+                late.database.allow(2);
+            }
+            assert_eq!(late.end(), (GraceStatus::Truncated, ran), "{work}");
+        }
+    }
+
+    /// The end of the body counts the queries, not the end of the work before it.
+    #[test]
+    fn a_query_called_after_the_body_ended_does_not_count() {
+        let late = LateRun::start(
+            "waitUntil(sleep(5).then(() => { query().then(() => { query() }) })); \
+             async function* g() { await sleep(100); yield 'x' } return new Response(g())",
+            30_000,
+            30_000,
+        );
+        late.wait_for_the_end_of_the_body();
+        assert!(late.still_waits());
+        late.database.allow(1);
+        assert_eq!(late.end(), (GraceStatus::Settled, 1));
+        late.database.wait_for(2);
+    }
+
+    /// `waitUntil` called by a body keeps nothing alive, but a query in it counts if
+    /// it was called before the body ended.
+    #[test]
+    fn a_query_in_work_of_a_body_counts() {
+        let late = LateRun::start(
+            "async function* g() { await sleep(50); \
+               waitUntil(Promise.resolve().then(() => { query() })); \
+               await sleep(50); yield 'x' } \
+             return new Response(g())",
+            30_000,
+            30_000,
+        );
+        late.wait_for_the_end_of_the_body();
+        assert!(late.still_waits());
+        late.database.allow(1);
+        assert_eq!(late.end(), (GraceStatus::Settled, 1));
+    }
+
+    /// All queries at the end of a body share one wall limit.
+    #[test]
+    fn the_wait_after_a_body_takes_one_wall_limit() {
+        let late = LateRun::start(
+            "async function* g() { for (let i = 0; i < 8; i++) query(); yield 'x' } \
+             return new Response(g())",
+            30_000,
+            2_000,
+        );
+        late.wait_for_the_end_of_the_body();
+        // Each gets its turn well within the limit, all of them take 4.8 s.
+        for n in 1..=8 {
+            std::thread::sleep(Duration::from_millis(600));
+            late.database.allow(n);
+        }
+        let (status, ran) = late.end();
+        assert_eq!(status, GraceStatus::Truncated);
+        assert!((1..8).contains(&ran), "{ran}");
+    }
+
+    #[test]
+    fn an_abort_ends_the_wait_after_a_body() {
+        let late = LateRun::start(
+            "waitUntil(sleep(5).then(() => { query() })); \
+             async function* g() { await sleep(100); query(); yield 'x' } \
+             return new Response(g())",
+            30_000,
+            30_000,
+        );
+        late.wait_for_the_end_of_the_body();
+        assert!(late.still_waits());
+        late.run.send(sandbox::RunEvent::Host(Inbound::Terminate {
+            mode: crate::types::TerminateMode::Soft,
+        }));
+        assert_eq!(late.end(), (GraceStatus::Settled, 0));
+    }
+
+    /// Work that is over has met the grace limit, also if its query still waits.
+    #[test]
+    fn the_grace_limit_drops_no_query_of_finished_work_while_a_body_streams() {
+        let late = LateRun::start(
+            "waitUntil(sleep(5).then(() => { query() })); \
+             async function* g() { await sleep(1500); yield 'x' } return new Response(g())",
+            500,
+            30_000,
+        );
+        late.wait_for_the_end_of_the_body();
+        assert!(late.still_waits());
+        late.database.allow(1);
+        assert_eq!(late.end(), (GraceStatus::Settled, 1));
+    }
+
+    /// An error waits for all queries of its run and comes out whole.
+    #[test]
+    fn an_error_that_waits_keeps_its_fields() {
+        let late = LateRun::start(
+            "query().then(() => { query() }); query(); query(); \
+             throw Object.assign(Error('own'), { code: 7 })",
+            30_000,
+            30_000,
+        );
+        late.database.wait_for(3);
+        for n in 1..=3 {
+            assert!(late.still_waits(), "{n}");
+            late.database.allow(n);
+        }
+        let outcome = late.run.outcome.recv_timeout(Duration::from_secs(10));
+        let failure = outcome.expect("the run ends").result.err().unwrap();
+        let RunError::RuntimeError(data) = failure.error else {
+            panic!("{:?}", failure.error);
+        };
+        assert_eq!(data.message, "own");
+        let fields = vec![("code".to_string(), TestValue::Number(7.0))];
+        let got = testval::from_blob(&data.fields.unwrap());
+        assert_eq!(got, TestValue::Object(fields));
+        assert_eq!(late.database.ran.load(Ordering::SeqCst), 3);
+    }
+
+    /// What a run returned or threw is memory of its sandbox while it waits for a query.
+    #[test]
+    fn a_result_that_waits_counts_as_memory() {
+        sandbox::init_platform();
+        let code = "const big = new Uint8Array(12 << 20); \
+                    export function large() { env.db.query(''); return big } \
+                    export function thrown() { \
+                      env.db.query(''); throw Object.assign(Error('own'), { big }) } \
+                    export function alone() { return big } \
+                    export function small() { env.db.query(''); return big.length }";
+        for (name, fits) in [
+            ("alone", true),
+            ("small", true),
+            ("large", false),
+            ("thrown", false),
+        ] {
+            let database = Arc::new(Late::default());
+            let handle = spawn_test(prefix_with(code, &database), 20).expect("spawn instance");
+            let (link, _server) = crate::link::channel_link();
+            let run = submit_session_job(
+                &handle,
+                47,
+                name,
+                vec![],
+                link,
+                &Arc::new(AtomicU32::new(0)),
+                sandbox::Limits::default(),
+            );
+            if name == "small" {
+                database.wait_for(1);
+                database.allow(1);
+            }
+            // Nobody lets the queries of the others go on.
+            let outcome = run.outcome.recv_timeout(Duration::from_secs(20)).unwrap();
+            match outcome.result {
+                Ok(_) => assert!(fits, "{name}"),
+                Err(failure) => {
+                    assert!(!fits, "{name}: {:?}", failure.error);
+                    assert!(
+                        matches!(failure.error, RunError::MemoryLimit),
+                        "{:?}",
+                        failure.error
+                    );
+                }
+            }
+        }
+    }
+
+    /// A bridge violation after the result ends the instance, so nothing waits for
+    /// the queries. The report names it.
+    #[test]
+    fn a_bridge_violation_after_the_result_waits_for_no_query() {
+        sandbox::init_platform();
+        for (rest, status) in [
+            (
+                "waitUntil(new Promise(() => {})); return 1",
+                GraceStatus::Truncated,
+            ),
+            (
+                "async function* g() { await new Promise(() => {}); yield 'x' } \
+                 return new Response(g())",
+                GraceStatus::Settled,
+            ),
+        ] {
+            let code = format!(
+                "export function f() {{ \
+                   setTimeout(() => {{ env.db.query(''); tool(); tool() }}, 5); {rest} }}"
+            );
+            let database = Arc::new(Late::default());
+            let handle = spawn_test(prefix_with(&code, &database), 0).expect("spawn instance");
+            let (link, _server) = crate::link::channel_link();
+            let run = submit_session_job(
+                &handle,
+                48,
+                "f",
+                vec![],
+                link,
+                &Arc::new(AtomicU32::new(0)),
+                sandbox::Limits {
+                    max_bridge_calls: 1,
+                    grace_ms: 15_000,
+                    ..sandbox::Limits::default()
+                },
+            );
+            let outcome = run.outcome.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(
+                outcome.tainted,
+                "{:?}",
+                outcome.result.map(|o| o.background)
+            );
+            let report = outcome.result.unwrap().background.unwrap();
+            assert_eq!(report.status, status);
+            let (_, message) = report.error.unwrap();
+            assert!(message.contains("BridgeCallLimitExceeded"), "{message}");
+            assert_eq!(database.wakes.lock().unwrap().len(), 1);
+        }
+    }
+
+    /// Before the result it ends the run with its own error, whatever stands in the
+    /// line.
+    #[test]
+    fn a_bridge_violation_with_a_query_in_the_line_keeps_its_error() {
+        sandbox::init_platform();
+        let code = "export async function f() { env.db.query(''); tool(); tool() }";
+        let database = Arc::new(Late::default());
+        let handle = spawn_test(prefix_with(code, &database), 0).expect("spawn instance");
+        let (link, _server) = crate::link::channel_link();
+        let run = submit_session_job(
+            &handle,
+            49,
+            "f",
+            vec![],
+            link,
+            &Arc::new(AtomicU32::new(0)),
+            sandbox::Limits {
+                max_bridge_calls: 1,
+                ..sandbox::Limits::default()
+            },
+        );
+        let outcome = run.outcome.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(outcome.tainted);
+        let error = outcome.result.err().unwrap().error;
+        assert!(
+            matches!(error, RunError::BridgeCallLimitExceeded),
+            "{error:?}"
+        );
+        assert_eq!(database.wakes.lock().unwrap().len(), 1);
+    }
+
+    /// A body in a result that waits for a query: the host could not read it yet,
+    /// and it is closed if the run fails meanwhile.
+    #[test]
+    fn a_body_loses_no_time_while_its_result_waits() {
+        sandbox::init_platform();
+        let _alone = IDLE_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        sandbox::OUT_IDLE_OVERRIDE_MS.store(300, Ordering::Relaxed);
+        let _reset = scopeguard(|| {
+            sandbox::OUT_IDLE_OVERRIDE_MS.store(0, Ordering::Relaxed);
+        });
+        for (goes, wall_time_ms) in [(true, 10_000), (false, 300)] {
+            let database = Arc::new(Late::default());
+            let code = "export function f() { env.db.query(''); async function* g() { \
+                        await new Promise((r) => setTimeout(r, 50)); yield 'x' } \
+                        return new Response(g()) }";
+            let prefix = prefix_with(code, &database);
+            let (link, server) = crate::link::channel_link();
+            let handle = spawn_test(prefix, 0).expect("spawn instance");
+            let run = submit_session_job(
+                &handle,
+                46,
+                "f",
+                vec![],
+                link,
+                &Arc::new(AtomicU32::new(0)),
+                sandbox::Limits {
+                    wall_time_ms,
+                    ..sandbox::Limits::default()
+                },
+            );
+            if goes {
+                database.wait_for(1);
+                std::thread::sleep(Duration::from_millis(600));
+                database.allow(1);
+                assert!(matches!(read_frame(&server), (_, Outbound::Result { .. })));
+                match read_frame(&server) {
+                    (_, Outbound::StreamChunk { data, .. }) => assert_eq!(data, b"x"),
+                    other => panic!("expected the chunk, got {other:?}"),
+                }
+            } else {
+                match read_frame(&server) {
+                    (_, Outbound::StreamEnd { error: Some(_), .. }) => {}
+                    other => panic!("expected a closed body, got {other:?}"),
+                }
+            }
+            let outcome = run.outcome.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(outcome.result.is_ok(), goes);
+        }
+    }
+
+    /// Held by the tests that change `OUT_IDLE_OVERRIDE_MS`.
+    static IDLE_OVERRIDE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Tiny drop guard for test-global overrides.
     fn scopeguard<F: FnMut()>(f: F) -> impl Drop {

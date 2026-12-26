@@ -9,8 +9,8 @@ use crate::v8::database::{query_turn, ready_query};
 use crate::v8::exceptions::runtime_error_from_value;
 use crate::v8::globals::{define_global, throw_v8_error};
 use crate::v8::runloop::{
-    capped_grace_error, earliest_timer, finish_post_phase, finish_turn, finished, BudgetEpoch,
-    RunFacts, RunPhase, RunState, ScanOutcome, TurnGuard,
+    capped_grace_error, earliest_timer, finish_turn, finished, grace_threw, BudgetEpoch, RunFacts,
+    RunPhase, RunState, ScanOutcome, TurnGuard,
 };
 use crate::v8::runtable::{attributed_token_and_state, install_cped_rider, slot_table};
 use crate::v8::RunError;
@@ -132,12 +132,7 @@ pub(super) fn timer_turn(
                     RunError::RuntimeError(d) => (d.name.clone(), d.message.clone()),
                     other => ("Error".to_string(), format!("{other:?}")),
                 };
-                if let RunPhase::Grace(g) = &mut rs.phase {
-                    if g.error.is_none() {
-                        g.error = Some(capped_grace_error(name, message));
-                    }
-                }
-                return finished(Ok(finish_post_phase(rs)));
+                return grace_threw(rs, capped_grace_error(name, message));
             }
             return finished(Err(rs.fail(err)));
         }

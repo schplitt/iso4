@@ -586,6 +586,114 @@ fn a_run_that_ends_in_the_line_holds_nobody_back() {
     assert_eq!(host.json("p", there), r#"[["last"]]"#);
 }
 
+/// The line is always full. Whatever a run called before its code ended is there
+/// once its caller has the answer, although the code did not wait for it.
+#[test]
+fn a_run_ends_after_the_queries_it_called() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let insert = |x: &str| format!("env.db.query(\"INSERT INTO t VALUES ('{x}')\")");
+    let there = |host: &mut database::Connection, x: &str| {
+        let count = format!("SELECT count(*) FROM t WHERE x = '{x}'");
+        let body = format!("return (await env.db.query(\"{count}\")).raw[0][0]");
+        host.json("p", &body)
+    };
+    // What `code` wraps is asynchronous, these are not.
+    let direct = |host: &mut database::Connection, name: &str, code: &str| {
+        assert_eq!(host.prepare(name, code, Some(id)), "");
+    };
+    let returns = format!(
+        "export function f() {{ {}; return '<<1>>' }}",
+        insert("sync")
+    );
+    let throws = format!(
+        "export function f() {{ {}; throw Error('own') }}",
+        insert("sync throw")
+    );
+    direct(&mut host, "returns", &returns);
+    direct(&mut host, "throws", &throws);
+    let busy = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20000) \
+                SELECT count(*) FROM c";
+    let busy = format!("for (let i = 0; i < 40; i++) await env.db.query('{busy}'); return 0");
+    let others: Vec<u32> = (0..6)
+        .map(|_| host.start("p", &busy, Times::default()))
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+
+    let timer = format!(
+        "setTimeout(() => {{ {}; throw Error('own') }}, 1); await new Promise(() => {{}})",
+        insert("timer")
+    );
+    for (x, body, error) in [
+        ("async", format!("{}; return 1", insert("async")), false),
+        (
+            "three",
+            format!("{0}; {0}; {0}; return 1", insert("three")),
+            false,
+        ),
+        (
+            "throw",
+            format!("{}; throw Error('own')", insert("throw")),
+            true,
+        ),
+        (
+            "throw three",
+            format!("{0}; {0}; {0}; throw Error('own')", insert("throw three")),
+            true,
+        ),
+        ("timer", timer, true),
+    ] {
+        let run = host.start("p", &body, Times::default());
+        let answer = host.finish(run);
+        if error {
+            assert!(answer.contains("own"), "{x}: {answer}");
+        } else {
+            assert_eq!(json_in(&answer), "1", "{x}");
+        }
+        assert_eq!(
+            there(&mut host, x),
+            if x.ends_with("three") { "3" } else { "1" },
+            "{x}"
+        );
+    }
+    for (prefix, x) in [("returns", "sync"), ("throws", "sync throw")] {
+        let run = host.start_prefix(prefix, Times::default());
+        let answer = host.finish(run);
+        assert!(
+            answer.contains(if x == "sync" { "<<1>>" } else { "own" }),
+            "{answer}"
+        );
+        assert_eq!(there(&mut host, x), "1", "{x}");
+    }
+
+    // The result does not wait for what work after it calls, the end does.
+    let work = format!(
+        "waitUntil(new Promise((r) => setTimeout(r, 5)).then(() => {{ {} }})); return 1",
+        insert("work")
+    );
+    let run = host.start("p", &work, Times::default());
+    assert_eq!(json_in(&host.finish(run)), "1");
+    host.report(run);
+    assert_eq!(there(&mut host, "work"), "1");
+
+    // Out of time in the line: the error of that, and no row.
+    let holder = host.start("p", &format!("await env.db.query('{FOREVER}')"), wall(4000));
+    std::thread::sleep(Duration::from_millis(1500));
+    let late = host.start("p", &format!("{}; return 2", insert("late")), wall(100));
+    let answer = host.finish(late);
+    assert!(answer.contains("ERR_WALL_TIMEOUT"), "{answer}");
+    host.finish(holder);
+    assert_eq!(there(&mut host, "late"), "0");
+    for run in others {
+        assert_eq!(json_in(&host.finish(run)), "0");
+    }
+}
+
 /// What a waiting query was given is memory of the sandbox.
 #[test]
 fn waiting_queries_count_as_memory() {
@@ -977,4 +1085,203 @@ fn without_the_switch_there_is_no_database() {
     let mut host = sandbox.connect();
     host.program("p", None);
     assert_eq!(host.json("p", "return typeof env"), r#""undefined""#);
+}
+
+/// A run of `code`, whose export `f` is called as it is.
+fn start_code(
+    host: &mut database::Connection,
+    id: iso4_types::DatabaseId,
+    name: &str,
+    code: &str,
+    times: Times,
+) -> u32 {
+    assert_eq!(host.prepare(name, code, Some(id)), "");
+    host.start_prefix(name, times)
+}
+
+/// The first byte of a report: how the work ended.
+const SETTLED: char = '\0';
+const TRUNCATED: char = '\u{1}';
+
+/// Starts a save that ends with `Storage::clear_fault`.
+fn hold_the_line(
+    storage: &Storage,
+    host: &mut database::Connection,
+    id: iso4_types::DatabaseId,
+) -> u32 {
+    storage.set_fault(Fault::Hang, id);
+    let held = host.start(
+        "p",
+        "await env.db.query('INSERT INTO t VALUES (0)')",
+        Times::default(),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    held
+}
+
+fn rows_of(host: &mut database::Connection, x: u32) -> String {
+    let count = format!("SELECT count(*) FROM t WHERE x = {x}");
+    host.json(
+        "p",
+        &format!("return (await env.db.query('{count}')).raw[0][0]"),
+    )
+}
+
+/// The result is what it was when the code ended, and reading it is still code of
+/// the run.
+#[test]
+fn a_result_is_taken_before_the_run_waits() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let insert = |x: u32| format!("env.db.query('INSERT INTO t VALUES ({x})')");
+    let getter = |x: u32| format!("{{ get x() {{ {}; return '<<1>>' }} }}", insert(x));
+    let changed = |x: u32| {
+        format!(
+            "const out = {{ x: '<<1>>' }}; {}.then(() => {{ out.x = '<<2>>' }}); return out",
+            insert(x)
+        )
+    };
+    let held = hold_the_line(&storage, &mut host, id);
+    let runs = [
+        (
+            "a",
+            format!("export function f() {{ return {} }}", getter(1)),
+        ),
+        (
+            "b",
+            format!("export async function f() {{ return {} }}", getter(2)),
+        ),
+        ("c", format!("export function f() {{ {} }}", changed(3))),
+        (
+            "d",
+            format!("export async function f() {{ {} }}", changed(4)),
+        ),
+    ]
+    .map(|(name, code)| start_code(&mut host, id, name, &code, Times::default()));
+    std::thread::sleep(Duration::from_millis(400));
+    storage.clear_fault();
+    for (run, x) in runs.into_iter().zip(1..) {
+        let answer = host.finish(run);
+        assert_eq!(rows_of(&mut host, x), "1", "{x}");
+        assert_eq!(json_in(&answer), "1", "{x}");
+    }
+    host.finish(held);
+}
+
+/// An error in the work after a result ends it, but not the queries it called.
+#[test]
+fn an_error_after_the_result_waits_for_the_queries() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let throws = |x: u32| {
+        format!(
+            "setTimeout(() => {{ env.db.query('INSERT INTO t VALUES ({x})'); \
+             setTimeout(() => env.db.query('INSERT INTO t VALUES (9)'), 1); \
+             throw Error('own') }}, 5);"
+        )
+    };
+    let works = format!(
+        "export function f() {{ {} waitUntil(new Promise(() => {{}})); return '<<1>>' }}",
+        throws(1)
+    );
+    let streams = format!(
+        "export function f() {{ {} async function* g() {{ yield '<<1>>'; await new Promise(() => {{}}) }} \
+         return new Response(g()) }}",
+        throws(2)
+    );
+    let held = hold_the_line(&storage, &mut host, id);
+    let runs = [("works", works), ("streams", streams)]
+        .map(|(name, code)| start_code(&mut host, id, name, &code, Times::default()));
+    for run in runs {
+        host.finish(run);
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    storage.clear_fault();
+    // Only a throw that ends open `waitUntil` work truncates it.
+    for ((run, x), status) in runs.into_iter().zip(1..).zip([TRUNCATED, SETTLED]) {
+        let report = host.report(run);
+        assert!(report.contains("own"), "{x}: {report}");
+        assert!(report.starts_with(status), "{x}: {report:?}");
+        assert_eq!(rows_of(&mut host, x), "1", "{x}");
+    }
+    host.finish(held);
+    assert_eq!(rows_of(&mut host, 9), "0", "a timer after the end");
+}
+
+/// The grace limit holds for the queries of open `waitUntil` work also while a body
+/// streams.
+#[test]
+fn at_the_grace_limit_a_run_that_streams_leaves_the_line() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let code = "const wait = (ms) => new Promise((r) => setTimeout(r, ms)); \
+                export function f() { \
+                  waitUntil(wait(5).then(() => env.db.query('INSERT INTO t VALUES (1)'))); \
+                  async function* g() { await wait(3000); yield 'x' } \
+                  return new Response(g()) }";
+    let grace = Times {
+        grace: Some(500),
+        ..Times::default()
+    };
+    let held = hold_the_line(&storage, &mut host, id);
+    let run = start_code(&mut host, id, "line", code, grace);
+    host.finish(run);
+    std::thread::sleep(Duration::from_millis(1200));
+    storage.clear_fault();
+    host.finish(held);
+    let started = Instant::now();
+    let report = host.report(run);
+    assert!(started.elapsed() < Duration::from_secs(15), "it waited");
+    assert!(report.starts_with(TRUNCATED), "{report:?}");
+    assert!(!report.contains("ERR_DB"), "{report}");
+    assert_eq!(rows_of(&mut host, 1), "0");
+}
+
+/// New work for `waitUntil` makes the run wait for the queries of that work too.
+#[test]
+fn a_query_of_work_that_a_query_started_counts() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let code = "const wait = (ms) => new Promise((r) => setTimeout(r, ms)); \
+                const insert = (x) => env.db.query(`INSERT INTO t VALUES (${x})`); \
+                export function f() { \
+                  waitUntil(wait(5).then(() => { \
+                    insert(1).then(() => { waitUntil(wait(5).then(() => { insert(2) })) }) \
+                  })); return 1 }";
+    let held = hold_the_line(&storage, &mut host, id);
+    let run = start_code(&mut host, id, "more work", code, Times::default());
+    host.finish(run);
+    std::thread::sleep(Duration::from_millis(600));
+    // It stands behind the first query, so the second one has to wait, unless this
+    // one is done by then.
+    let insert = "await env.db.query('INSERT INTO t VALUES (3)')";
+    let behind = host.start("p", insert, Times::default());
+    std::thread::sleep(Duration::from_millis(600));
+    storage.clear_fault();
+    let report = host.report(run);
+    assert!(report.starts_with(SETTLED), "{report:?}");
+    host.finish(held);
+    host.finish(behind);
+    assert_eq!(rows_of(&mut host, 1), "1");
+    assert_eq!(rows_of(&mut host, 2), "1");
 }

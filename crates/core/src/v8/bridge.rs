@@ -25,9 +25,7 @@ use crate::v8::exceptions::{
 };
 use crate::v8::globals::{check_not_reserved, define_global, eval_script, throw_v8_error};
 use crate::v8::isolate::{elapsed_ms, ReasonCell};
-use crate::v8::runloop::{
-    build_output_and_maybe_grace, RunFacts, RunPhase, RunState, ScanOutcome, TablePtr,
-};
+use crate::v8::runloop::{finish_call, RunFacts, RunPhase, RunState, ScanOutcome, TablePtr};
 use crate::v8::runtable::{attributed_state, RunTable};
 use crate::v8::streams::ResultStreamMode;
 use crate::v8::{FailureOutput, RunError, RuntimeErrorData};
@@ -340,14 +338,7 @@ pub(super) fn invoke_requested_call(
 
     // The call returned synchronously; the guards stay armed through
     // serialization of the return value (serialization is guest execution).
-    let exports = serialize_call_result(scope, facts, rs, result)?;
-    Ok(build_output_and_maybe_grace(
-        scope,
-        facts,
-        rs,
-        exports,
-        Vec::new(),
-    ))
+    Ok(finish_call(scope, facts, rs, result))
 }
 
 /// Serialize a call's return value under the run's budgets.

@@ -397,7 +397,7 @@ fn sweep_expired_deadlines(
                     cancel_handle: t.guard.handle(),
                 };
                 let outcome = timer_turn(t.isolate, t.context, &facts, &mut l.rs);
-                end_turn(t.isolate, &facts, &mut l.rs, outcome)
+                end_turn(t.isolate, t.context, &facts, &mut l.rs, outcome)
             };
             let tainted_now = instance_tainted(t.reason, t.isolate);
             match outcome {
@@ -444,7 +444,7 @@ fn sweep_expired_deadlines(
                         cancel_handle: t.guard.handle(),
                     };
                     let outcome = stream_idle_turn(t.isolate, t.context, &facts, &mut l.rs);
-                    end_turn(t.isolate, &facts, &mut l.rs, outcome)
+                    end_turn(t.isolate, t.context, &facts, &mut l.rs, outcome)
                 };
                 let tainted_now = instance_tainted(t.reason, t.isolate);
                 match outcome {
@@ -1269,6 +1269,7 @@ fn dispatch_job(
                     out_streams: TablePtr(out_streams_ptr),
                     timers: TablePtr(timers_ptr),
                     phase: RunPhase::Starting,
+                    work_over: 0,
                     counted: Duration::ZERO,
                     parked_at: start,
                     turn_began: (start, start),

@@ -29,7 +29,10 @@ use crate::v8::bridge::{
     StubSlots, BRIDGE_DISPATCH_GLOBAL,
 };
 use crate::v8::cores::OneoffReceiver;
-use crate::v8::database::ready_query;
+use crate::v8::database::{
+    code_ended, count_again, count_for_the_end, drop_unsent, end_waits, keep_bytes, kept_bytes,
+    ready_query, take_count_for_the_end,
+};
 use crate::v8::exceptions::{
     error_message_from_value, error_name_from_value, exception_fields, exception_message,
     exception_name, exception_stack, runtime_error_from_value, syntax_error,
@@ -1193,6 +1196,8 @@ pub(super) enum RunPhase {
         /// serialize it instead of walking module exports.
         root_is_call_result: bool,
     },
+    /// The code has ended, but not the queries it called before that.
+    Ended(CodeEnd),
     /// The value settled and (in session mode) the early Result shipped;
     /// the registered `waitUntil` work is being driven under grace budgets.
     /// Boxed: the settled Output rides in it, and most runs never grace.
@@ -1223,6 +1228,9 @@ pub(super) struct RunState {
     pub(super) out_streams: TablePtr<OutStreamTable>,
     pub(super) timers: TablePtr<RefCell<TimerTable>>,
     pub(super) phase: RunPhase,
+    /// How many `waitUntil` registrations there were when [`note_work_over`] last
+    /// saw all of them over, while the result still waited for queries.
+    pub(super) work_over: usize,
     /// Counted logic time of the current phase: own turns + waits-to-arrival.
     /// Frozen for the run phase once grace begins (grace bills its own).
     pub(super) counted: Duration,
@@ -1238,6 +1246,19 @@ pub(super) struct RunState {
     pub(super) turn_entered: Option<std::time::Instant>,
     /// The end-of-turn memory reading of the turn that finished the run.
     pub(super) finish_memory: Option<MemoryReading>,
+}
+
+/// How the code of a run ended.
+pub(super) enum CodeEnd {
+    /// What it returned, serialized. In the isolate, so that it counts as its
+    /// memory.
+    Returned(v8::Global<v8::Uint8Array>),
+    Threw {
+        /// Without its fields.
+        error: RunError,
+        /// Kept like what a run returned.
+        fields: Option<v8::Global<v8::Uint8Array>>,
+    },
 }
 
 /// Post-Result bookkeeping: the `waitUntil` grace part and the
@@ -1257,6 +1278,9 @@ pub(super) struct GraceState {
     /// The waitUntil part's outcome once decided; the phase outlives it
     /// while outbound streams are still open.
     grace_status: Option<GraceStatus>,
+    /// Set once the work is over and only its queries are waited for: the status
+    /// after them.
+    ends_as: Option<GraceStatus>,
     grace_cpu: Arc<CpuBudget>,
     grace_cpu_cap: u32,
     pub(super) error: Option<(String, String)>,
@@ -1425,7 +1449,9 @@ pub(super) fn wall_before_event(
     at: std::time::Instant,
 ) -> Option<std::time::Instant> {
     let remaining = match &rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } if rs.limits.wall_time_ms > 0 => {
+        RunPhase::Starting | RunPhase::Settling { .. } | RunPhase::Ended(_)
+            if rs.limits.wall_time_ms > 0 =>
+        {
             Duration::from_millis(rs.limits.wall_time_ms as u64).saturating_sub(rs.counted)
         }
         RunPhase::Grace(g) if g.grace_status.is_none() => g.wall_cap?.saturating_sub(g.counted),
@@ -1643,6 +1669,7 @@ pub(super) fn begin_call(
         out_streams: TablePtr(ctx.out_streams),
         timers: TablePtr(ctx.timers),
         phase: RunPhase::Starting,
+        work_over: 0,
         counted: Duration::ZERO,
         parked_at: ctx.start,
         turn_began: (ctx.start, ctx.start),
@@ -1654,7 +1681,7 @@ pub(super) fn begin_call(
     rs.cpu_budget.leave();
     guard.clear();
     // After the guard is down: a late fire cannot race the memory verdict.
-    let start_outcome = end_turn(isolate, &facts, &mut rs, start_outcome);
+    let start_outcome = end_turn(isolate, context, &facts, &mut rs, start_outcome);
     leave_turn(&mut rs);
     (rs, start_outcome)
 }
@@ -1670,7 +1697,7 @@ pub(super) fn handle_loop_event(
     match event {
         LoopEvent::Host(msg) => {
             let outcome = frame_turn(isolate, context, facts, rs, msg);
-            match end_turn(isolate, facts, rs, outcome) {
+            match end_turn(isolate, context, facts, rs, outcome) {
                 ScanOutcome::Finished(result) => Some(*result),
                 ScanOutcome::Continue => None,
             }
@@ -1679,7 +1706,7 @@ pub(super) fn handle_loop_event(
             if matches!(rs.phase, RunPhase::Grace(_)) && out_streams_open(rs) {
                 conn_lost_stream_turn(isolate, context, facts, rs);
                 if let ScanOutcome::Finished(result) =
-                    end_turn(isolate, facts, rs, ScanOutcome::Continue)
+                    end_turn(isolate, context, facts, rs, ScanOutcome::Continue)
                 {
                     return Some(*result);
                 }
@@ -1689,11 +1716,61 @@ pub(super) fn handle_loop_event(
     }
 }
 
+/// The one place where the error of a run waits for its queries. A limit, an
+/// abort or a bridge violation does not wait.
+fn hold_error(
+    isolate: &mut v8::Isolate,
+    context: &v8::Global<v8::Context>,
+    facts: &RunFacts<'_>,
+    rs: &mut RunState,
+    outcome: ScanOutcome,
+) -> ScanOutcome {
+    let ScanOutcome::Finished(result) = outcome else {
+        return ScanOutcome::Continue;
+    };
+    let mut error = match *result {
+        Err(failure)
+            if !matches!(failure.error, RunError::Aborted | RunError::WallTimeout)
+                && rs.bridge_error.get().is_none()
+                && !matches!(rs.phase, RunPhase::Grace(_))
+                // The queries are counted once: an error that has waited goes out.
+                && (!matches!(rs.phase, RunPhase::Ended(_)) || code_ended(rs))
+                && end_waits(rs) =>
+        {
+            failure.error
+        }
+        result => return finished(result),
+    };
+    let mut fields = None;
+    if let Some(bytes) = error_fields(&mut error).and_then(Option::take) {
+        v8::scope!(let scope, isolate);
+        let context = v8::Local::new(scope, context);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        fields = keep_bytes(scope, &bytes);
+        if fields.is_none() {
+            facts.reason.set(TerminationReason::Memory);
+            return finished(Err(rs.fail(RunError::MemoryLimit)));
+        }
+    }
+    rs.phase = RunPhase::Ended(CodeEnd::Threw { error, fields });
+    ScanOutcome::Continue
+}
+
+/// The part of an error that has no size limit of its own.
+fn error_fields(error: &mut RunError) -> Option<&mut Option<Vec<u8>>> {
+    match error {
+        RunError::RuntimeError(data) => Some(&mut data.fields),
+        RunError::HostBridge(payload) => Some(&mut payload.fields),
+        _ => None,
+    }
+}
+
 /// End of a turn: collects past the external step (capped or not); capped memory
 /// left over its line fails the run and taints the instance (V8 never size-checks
 /// a young large object).
 pub(super) fn end_turn(
     isolate: &mut v8::Isolate,
+    context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
     outcome: ScanOutcome,
@@ -1701,6 +1778,7 @@ pub(super) fn end_turn(
     if facts.reason.get().is_some() {
         return outcome;
     }
+    let outcome = hold_error(isolate, context, facts, rs, outcome);
     let Some((used, over)) = heap_check(isolate, facts.reason) else {
         return outcome;
     };
@@ -1737,7 +1815,7 @@ fn deadline_hit(
             // The wait ended at the timer's due instant, not its late fire.
             enter_turn(rs, at);
             let outcome = timer_turn(isolate, context, facts, rs);
-            let outcome = end_turn(isolate, facts, rs, outcome);
+            let outcome = end_turn(isolate, context, facts, rs, outcome);
             leave_turn(rs);
             match outcome {
                 ScanOutcome::Finished(result) => return Some(*result),
@@ -1756,7 +1834,7 @@ fn deadline_hit(
             {
                 enter_turn(rs, d);
                 let outcome = stream_idle_turn(isolate, context, facts, rs);
-                let outcome = end_turn(isolate, facts, rs, outcome);
+                let outcome = end_turn(isolate, context, facts, rs, outcome);
                 leave_turn(rs);
                 match outcome {
                     ScanOutcome::Finished(result) => return Some(*result),
@@ -1800,6 +1878,7 @@ pub(super) fn conclude_grace_wall(rs: &mut RunState) -> Option<Output> {
         g.grace_status = Some(GraceStatus::Truncated);
     }
     if out_streams_open(rs) {
+        drop_unsent(rs);
         return None;
     }
     Some(finish_post_phase(rs))
@@ -1862,7 +1941,9 @@ fn conn_lost_stream_turn(
 /// (it does not taint). A grace deadline instead ends the run as truncation.
 pub(super) fn boundary_deadline(rs: &mut RunState) -> Result<Output, FailureOutput> {
     match rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } => Err(rs.fail(RunError::WallTimeout)),
+        RunPhase::Starting | RunPhase::Settling { .. } | RunPhase::Ended(_) => {
+            Err(rs.fail(RunError::WallTimeout))
+        }
         RunPhase::Grace(_) => Ok(finish_post_phase(rs)),
     }
 }
@@ -1871,7 +1952,7 @@ pub(super) fn boundary_deadline(rs: &mut RunState) -> Result<Output, FailureOutp
 /// cleanly, without tainting the instance.
 pub(super) fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, FailureOutput> {
     match rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } => {
+        RunPhase::Starting | RunPhase::Settling { .. } | RunPhase::Ended(_) => {
             Err(rs.fail(RunError::Internal(format!("poll loop socket read: {e}"))))
         }
         RunPhase::Grace(_) => {
@@ -1894,7 +1975,7 @@ pub(super) fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, 
 /// heap entry is stale exactly when it no longer equals this value.
 fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
     match &rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } => {
+        RunPhase::Starting | RunPhase::Settling { .. } | RunPhase::Ended(_) => {
             let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
             Some(counted_reaches(rs, cap.saturating_sub(rs.counted)))
         }
@@ -1914,9 +1995,18 @@ fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
 /// The run's earliest pending-timer deadline, if any. Skips keys an id wrap
 /// left behind on the way. A query that can go on counts as a timer due since then.
 pub(super) fn earliest_timer(rs: &RunState) -> Option<std::time::Instant> {
+    let query = ready_query(rs);
+    // To customer code the run is over.
+    let over = match &rs.phase {
+        RunPhase::Grace(g) => g.ends_as.is_some(),
+        _ => code_ended(rs),
+    };
+    if over {
+        return query;
+    }
     // SAFETY: `timers` points into the run's live table entry.
     let timer = unsafe { &*rs.timers.0 }.borrow_mut().peek_deadline();
-    match (timer, ready_query(rs)) {
+    match (timer, query) {
         (Some(timer), Some(query)) => Some(timer.min(query)),
         (timer, query) => timer.or(query),
     }
@@ -2384,13 +2474,8 @@ pub(super) fn finish_turn(
     }
     if let Some(err) = rs.bridge_error.get() {
         if in_grace {
-            let msg = format!("{err:?}");
-            if let RunPhase::Grace(g) = &mut rs.phase {
-                if g.error.is_none() {
-                    g.error = Some(capped_grace_error("Error".to_string(), msg));
-                }
-            }
-            return finished(Ok(finish_post_phase(rs)));
+            let error = capped_grace_error("Error".to_string(), format!("{err:?}"));
+            return grace_threw(rs, error);
         }
         return finished(Err(
             rs.fail(termination_or(facts.reason, owned_bridge_error(err)))
@@ -2408,9 +2493,30 @@ fn scan(
     rs: &mut RunState,
 ) -> ScanOutcome {
     loop {
-        let (root, module, call_pending, root_is_call_result) = match &rs.phase {
+        if matches!(rs.phase, RunPhase::Ended(CodeEnd::Returned(_))) {
+            note_work_over(scope, rs);
+        }
+        if matches!(rs.phase, RunPhase::Ended(_)) && end_waits(rs) {
+            return ScanOutcome::Continue;
+        }
+        let (root, module, call_pending, root_is_call_result) = match &mut rs.phase {
             RunPhase::Grace(_) => return grace_scan(scope, facts, rs),
             RunPhase::Starting => unreachable!("scan before the start turn armed a phase"),
+            RunPhase::Ended(CodeEnd::Threw { error, fields }) => {
+                let mut error = error.clone();
+                if let (Some(to), Some(kept)) = (error_fields(&mut error), fields) {
+                    *to = Some(kept_bytes(scope, kept));
+                }
+                return finished(Err(rs.fail(error)));
+            }
+            RunPhase::Ended(CodeEnd::Returned(exports)) => {
+                let bytes = kept_bytes(scope, exports);
+                // Lets go of what was kept.
+                rs.phase = RunPhase::Starting;
+                // The host could not read a body before the result.
+                note_out_activity(rs);
+                return build_output_and_maybe_grace(scope, facts, rs, bytes, Vec::new());
+            }
             RunPhase::Settling {
                 root,
                 module,
@@ -2494,11 +2600,7 @@ fn scan(
                 }
                 if root_is_call_result {
                     let value = root_local.result(scope);
-                    let exports = match serialize_call_result(scope, facts, rs, value) {
-                        Ok(b) => b,
-                        Err(f) => return finished(Err(f)),
-                    };
-                    return build_output_and_maybe_grace(scope, facts, rs, exports, Vec::new());
+                    return finish_call(scope, facts, rs, value);
                 }
                 // Plain module run: walk the namespace exports.
                 let module_local =
@@ -2507,6 +2609,48 @@ fn scan(
             }
         }
     }
+}
+
+/// Ends a call with what it returned, once its queries are done.
+pub(super) fn finish_call(
+    scope: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    facts: &RunFacts<'_>,
+    rs: &mut RunState,
+    value: v8::Local<v8::Value>,
+) -> ScanOutcome {
+    match serialize_call_result(scope, facts, rs, value) {
+        // Reading the value can have called some.
+        Ok(exports) if !export_too_large(rs, &exports) && end_waits(rs) => {
+            let Some(kept) = keep_bytes(scope, &exports) else {
+                facts.reason.set(TerminationReason::Memory);
+                return finished(Err(rs.fail(RunError::MemoryLimit)));
+            };
+            rs.phase = RunPhase::Ended(CodeEnd::Returned(kept));
+            note_work_over(scope, rs);
+            ScanOutcome::Continue
+        }
+        Ok(exports) => build_output_and_maybe_grace(scope, facts, rs, exports, Vec::new()),
+        Err(failure) => finished(Err(failure)),
+    }
+}
+
+/// Work that ends while the result waits for the queries of the code: the queries
+/// that count for the end of the run are those called until now.
+fn note_work_over(scope: &v8::PinScope, rs: &mut RunState) {
+    // SAFETY: `pending` points at the run entry's PendingWork Box.
+    let slot = unsafe { (*rs.pending.0).slot.borrow() };
+    let work = slot.as_deref().unwrap_or_default();
+    let over = |work: &v8::Global<v8::Promise>| {
+        v8::Local::new(scope, work).state() != v8::PromiseState::Pending
+    };
+    if work.len() > rs.work_over && work.iter().all(over) {
+        rs.work_over = work.len();
+        count_for_the_end(rs);
+    }
+}
+
+fn export_too_large(rs: &RunState, exports: &[u8]) -> bool {
+    rs.limits.max_export_bytes > 0 && exports.len() > rs.limits.max_export_bytes as usize
 }
 
 /// The common tail of a settled run: the post-serialization termination
@@ -2536,7 +2680,7 @@ pub(super) fn build_output_and_maybe_grace(
     // ── Export size limit ────────────────────────────────────────────────
     // Measured on the blob itself — the payload that actually crosses the
     // socket. A call's return value is capped by the same limit.
-    if rs.limits.max_export_bytes > 0 && exports.len() > rs.limits.max_export_bytes as usize {
+    if export_too_large(rs, &exports) {
         return finished(Err(rs.fail(RunError::ExportTooLarge)));
     }
 
@@ -2706,6 +2850,7 @@ pub(super) fn build_output_and_maybe_grace(
         } else {
             Some(GraceStatus::Settled)
         },
+        ends_as: None,
         grace_cpu: Arc::new(CpuBudget::new()),
         grace_cpu_cap: rs.limits.cpu_time_ms,
         error: None,
@@ -2729,6 +2874,9 @@ fn grace_scan(
     facts: &RunFacts<'_>,
     rs: &mut RunState,
 ) -> ScanOutcome {
+    // Read here: a short body can end within this look.
+    let had_body = out_streams_open(rs);
+
     // Drive whatever the current microtask queue holds before looking.
     scope.perform_microtask_checkpoint();
 
@@ -2749,10 +2897,15 @@ fn grace_scan(
     }
 
     // ── The waitUntil part, while undecided ──────────────────────────────
-    let grace_undecided = matches!(&rs.phase, RunPhase::Grace(g) if g.grace_status.is_none());
+    let grace_undecided = matches!(
+        &rs.phase,
+        RunPhase::Grace(g) if g.grace_status.is_none() && g.ends_as.is_none()
+    );
     if grace_undecided {
         // SAFETY: `pending` points at the run entry's PendingWork Box.
         let taken = unsafe { (*rs.pending.0).slot.borrow_mut().take() };
+        let registered = taken.as_ref().map_or(0, Vec::len);
+        let work_over = std::mem::take(&mut rs.work_over);
         let mut still: Vec<v8::Global<v8::Promise>> = Vec::new();
         let mut first_error: Option<(String, String)> = None;
         for g in taken.unwrap_or_default() {
@@ -2782,6 +2935,16 @@ fn grace_scan(
             return finished(Ok(finish_killed_grace(facts, rs)));
         }
 
+        // An open body counts the queries at its own end.
+        let body = out_streams_open(rs);
+        if registered > work_over || had_body {
+            // Work can have come while the queries were waited for, and a body ends
+            // after the count.
+            count_again(rs);
+        } else if work_over > 0 {
+            take_count_for_the_end(rs);
+        }
+        let done = empty && (body || !end_waits(rs));
         let grace_ms = rs.limits.grace_ms;
         let RunPhase::Grace(g) = &mut rs.phase else {
             unreachable!("grace_scan outside grace");
@@ -2789,21 +2952,32 @@ fn grace_scan(
         if g.error.is_none() {
             g.error = first_error;
         }
-        if empty {
-            g.grace_status = Some(if g.error.is_some() {
+        if done {
+            let status = if g.error.is_some() {
                 GraceStatus::Failed
             } else {
                 GraceStatus::Settled
-            });
+            };
+            if !body {
+                return finished(Ok(finish_grace(rs, status)));
+            }
+            g.grace_status = Some(status);
         } else if g.grace_start.elapsed() >= Duration::from_millis(grace_ms as u64) {
-            g.grace_status = Some(GraceStatus::Truncated);
+            if let Some(output) = conclude_grace_wall(rs) {
+                return finished(Ok(output));
+            }
         }
     }
 
     // ── Phase end: both parts done ───────────────────────────────────────
-    let grace_done = matches!(&rs.phase, RunPhase::Grace(g) if g.grace_status.is_some());
+    let grace_done = matches!(
+        &rs.phase,
+        RunPhase::Grace(g) if g.grace_status.is_some() || g.ends_as.is_some()
+    );
     if grace_done && !out_streams_open(rs) {
-        return finished(Ok(finish_post_phase(rs)));
+        if let done @ ScanOutcome::Finished(_) = end_grace(rs) {
+            return done;
+        }
     }
     if rs.source.is_none() && earliest_timer(rs).is_none() {
         // No event source, no pending timer: nothing can resolve the rest
@@ -2814,6 +2988,41 @@ fn grace_scan(
         return finished(Ok(finish_post_phase(rs)));
     }
     ScanOutcome::Continue
+}
+
+/// Work after the result threw where nothing catches it, which ends the work.
+pub(super) fn grace_threw(rs: &mut RunState, error: (String, String)) -> ScanOutcome {
+    if let RunPhase::Grace(g) = &mut rs.phase {
+        g.error.get_or_insert(error);
+        // SAFETY: `pending` points at the run entry's PendingWork Box.
+        let work = unsafe { (*rs.pending.0).slot.borrow() };
+        if g.ends_as.is_none() && work.as_ref().is_some_and(|work| !work.is_empty()) {
+            // The error ends work that is newer than the count.
+            count_again(rs);
+        }
+    }
+    close_out_streams(rs.out_streams.0, "run ended");
+    end_grace(rs)
+}
+
+/// The work after the result is over. The phase ends once the queries that were
+/// called until now are done. A count from before stands.
+fn end_grace(rs: &mut RunState) -> ScanOutcome {
+    let waits = end_waits(rs);
+    let run_wall = Duration::from_millis(u64::from(rs.limits.wall_time_ms));
+    let RunPhase::Grace(g) = &mut rs.phase else {
+        unreachable!("end_grace outside grace");
+    };
+    if let Some(status) = g.grace_status.take() {
+        g.ends_as = Some(status);
+        // A body that streamed has no limit of its own, its queries need one.
+        g.wall_cap = Some(g.counted + run_wall);
+    }
+    let status = *g.ends_as.get_or_insert(GraceStatus::Truncated);
+    if waits {
+        return ScanOutcome::Continue;
+    }
+    finished(Ok(finish_grace(rs, status)))
 }
 
 /// [`finish_post_phase`] after a mid-turn kill; a dynamic `import()` keeps
@@ -2833,7 +3042,11 @@ fn finish_killed_grace(facts: &RunFacts<'_>, rs: &mut RunState) -> Output {
 pub(super) fn finish_post_phase(rs: &mut RunState) -> Output {
     close_out_streams(rs.out_streams.0, "run ended");
     let status = match &rs.phase {
-        RunPhase::Grace(g) => g.grace_status.unwrap_or(GraceStatus::Truncated),
+        // The limit of the wait for the queries comes before what was decided.
+        RunPhase::Grace(g) => g
+            .grace_status
+            .or(g.ends_as)
+            .unwrap_or(GraceStatus::Truncated),
         _ => GraceStatus::Truncated,
     };
     finish_grace(rs, status)
@@ -2904,7 +3117,7 @@ impl<'a> TurnGuard<'a> {
     pub(super) fn begin(guard: &'a InstanceGuard, rs: &RunState) -> Self {
         let token = rs.token;
         let target = match &rs.phase {
-            RunPhase::Starting | RunPhase::Settling { .. } => GuardTarget {
+            RunPhase::Starting | RunPhase::Settling { .. } | RunPhase::Ended(_) => GuardTarget {
                 budget: Arc::clone(&rs.cpu_budget),
                 cpu_cap_ms: rs.limits.cpu_time_ms,
                 // Enforced mid-turn too. Mid-turn the counted clock runs 1:1
