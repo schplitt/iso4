@@ -1928,16 +1928,17 @@ earlier process is gone.
 
 `Gone`:
 
-| Field          | Encoding | Notes                                                                             |
-| -------------- | -------- | --------------------------------------------------------------------------------- |
-| `id`           | `u64`    |                                                                                   |
-| `wasReady`     | `bool`   | This supervisor reported it `Ready` before.                                       |
-| `otherVersion` | `bool`   | The program is of another version than the supervisor.                            |
-| `noMemory`     | `bool`   | The system or the container has no memory left to start it.                       |
-| `exitKind`     | `u8`     | `0 = unknown`, `1 = exit code`, `2 = signal`. Unknown if the supervisor ended it. |
-| `exitValue`    | `u32`    | The code or the signal, else 0.                                                   |
-| `retryMs`      | `u32`    | How long the next start waits.                                                    |
-| `text`         | `String` | The reason, for people.                                                           |
+| Field           | Encoding | Notes                                                                                  |
+| --------------- | -------- | -------------------------------------------------------------------------------------- |
+| `id`            | `u64`    |                                                                                        |
+| `wasReady`      | `bool`   | This supervisor reported it `Ready` before.                                            |
+| `otherVersion`  | `bool`   | The program is of another version than the supervisor.                                 |
+| `noMemory`      | `bool`   | The system or the container has no memory left to start it.                            |
+| `containerFull` | `bool`   | The supervisor ended it: the container was nearly out of memory, and it held the most. |
+| `exitKind`      | `u8`     | `0 = unknown`, `1 = exit code`, `2 = signal`. Unknown if the supervisor ended it.      |
+| `exitValue`     | `u32`    | The code or the signal, else 0.                                                        |
+| `retryMs`       | `u32`    | How long the next start waits.                                                         |
+| `text`          | `String` | The reason, for people.                                                                |
 
 `Unavailable`:
 

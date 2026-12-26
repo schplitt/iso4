@@ -106,6 +106,11 @@ impl Decider {
         self.children.remove(&id);
     }
 
+    /// What this child last reported.
+    pub(crate) fn rss_of(&self, id: ChildId) -> Option<u64> {
+        self.children.get(&id).map(|c| c.stats.rss_bytes)
+    }
+
     /// The sum of what the children last reported.
     pub fn rss_bytes(&self) -> u64 {
         let rss = self.children.values().map(|c| c.stats.rss_bytes);

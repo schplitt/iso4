@@ -1148,6 +1148,10 @@ export type SupervisorEvent =
     otherVersion: boolean
     noMemory: boolean
     /**
+     * The supervisor ended it to keep the container from running out of memory.
+     */
+    containerFull: boolean
+    /**
      * Absent if the supervisor ended it or did not see how it ended.
      */
     exit?: ProcessExit
@@ -1172,9 +1176,10 @@ export function decodeSupervisorEvent(messageType: number, payload: Uint8Array):
     const wasReady = reader.readBool()
     const otherVersion = reader.readBool()
     const noMemory = reader.readBool()
+    const containerFull = reader.readBool()
     const exitKind = reader.readU8()
     const exitValue = reader.readU32()
-    event = { type: 'gone', id, wasReady, otherVersion, noMemory, retryMs: reader.readU32(), text: reader.readString() }
+    event = { type: 'gone', id, wasReady, otherVersion, noMemory, containerFull, retryMs: reader.readU32(), text: reader.readString() }
     if (exitKind !== 0)
       event.exit = exitKind === 1 ? { code: exitValue, signal: null } : { code: null, signal: exitValue }
   } else if (messageType === 3) {

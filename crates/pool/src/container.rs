@@ -22,6 +22,16 @@ pub struct ContainerMemory {
     /// Asked in this order; the first with a limit counts.
     cgroups: [Cgroup; 3],
     machine_bytes: Option<u64>,
+    /// The cgroup with the limit and that limit, of the last reading that found
+    /// out about it.
+    limited: Option<(usize, u64)>,
+}
+
+/// What a container with a limit holds, without the file cache that can be dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContainerUse {
+    pub(crate) used_bytes: u64,
+    pub(crate) limit_bytes: u64,
 }
 
 impl ContainerMemory {
@@ -55,6 +65,7 @@ impl ContainerMemory {
                 Cgroup::v1(&root.join("memory")),
             ],
             machine_bytes,
+            limited: None,
         }
     }
 
@@ -62,14 +73,11 @@ impl ContainerMemory {
     /// what the children report, is the use only when the container has no limit:
     /// it leaves out this process and counts shared pages once per child.
     pub fn read(&mut self, children_rss_bytes: u64) -> io::Result<PodReading> {
-        for cgroup in &mut self.cgroups {
-            if let Some(limit) = cgroup.limit_bytes()? {
-                let limit = self.machine_bytes.map_or(limit, |total| total.min(limit));
-                return Ok(PodReading {
-                    working_set_bytes: cgroup.working_set_bytes()?,
-                    line_bytes: line_from(limit),
-                });
-            }
+        if let Some((usage, limit_bytes)) = self.read_container()? {
+            return Ok(PodReading {
+                working_set_bytes: usage.at_most(),
+                line_bytes: line_from(limit_bytes),
+            });
         }
         let total = self
             .machine_bytes
@@ -79,11 +87,86 @@ impl ContainerMemory {
             line_bytes: line_from(total),
         })
     }
+
+    /// The use and the limit; `None` without a container limit.
+    fn read_container(&mut self) -> io::Result<Option<(Usage, u64)>> {
+        for (n, cgroup) in self.cgroups.iter_mut().enumerate() {
+            if let Some(limit) = cgroup.limit_bytes()? {
+                let limit_bytes = self.machine_bytes.map_or(limit, |total| total.min(limit));
+                self.limited = Some((n, limit_bytes));
+                return Ok(Some((cgroup.usage()?, limit_bytes)));
+            }
+        }
+        self.limited = None;
+        Ok(None)
+    }
+
+    /// The container's use without all file cache if it is at or over [`mark_from`]
+    /// its limit; rather too low than too high, since a child is ended for it. Reads
+    /// one number, and the rest only if that one, which counts all file cache, is over
+    /// the mark of the last reading. Always `None` without a container limit.
+    pub(crate) fn nearly_full(&mut self) -> io::Result<Option<ContainerUse>> {
+        let Some((n, limit_bytes)) = self.limited else {
+            return Ok(None);
+        };
+        let Some(cgroup) = self.cgroups.get_mut(n) else {
+            return Ok(None);
+        };
+        if cgroup.used_bytes()? < mark_from(limit_bytes) {
+            return Ok(None);
+        }
+        let Some((usage, limit_bytes)) = self.read_container()? else {
+            return Ok(None);
+        };
+        let used_bytes = usage.at_least()?;
+        Ok(
+            (used_bytes >= mark_from(limit_bytes)).then_some(ContainerUse {
+                used_bytes,
+                limit_bytes,
+            }),
+        )
+    }
 }
 
 /// No host reserve: the container's use already counts the host process.
 fn line_from(limit_bytes: u64) -> u64 {
     limit_bytes / 10 * 9
+}
+
+/// From here on a child is ended before the kernel ends the container.
+fn mark_from(limit_bytes: u64) -> u64 {
+    limit_bytes / 100 * 95
+}
+
+/// What a cgroup holds, read one number after the other while it changes.
+#[derive(Clone, Copy, Debug)]
+struct Usage {
+    /// With all file cache, read before and after the cache numbers.
+    before: u64,
+    after: u64,
+    /// The inactive file cache that is on disk.
+    inactive: u64,
+    /// All file cache that is on disk, also what is read again and again; `None` if
+    /// that cannot be read.
+    cache: Option<u64>,
+}
+
+impl Usage {
+    /// To hand out room: cache that came after the first look is in `inactive` and
+    /// must hide no other use.
+    fn at_most(self) -> u64 {
+        let used = self.before.max(self.after);
+        // More to drop than is used: the numbers do not fit together, so drop none.
+        used.checked_sub(self.inactive).unwrap_or(used)
+    }
+
+    /// To end a child: cache that came or went between the looks must not count, nor
+    /// any the kernel drops before it kills.
+    fn at_least(self) -> io::Result<u64> {
+        let unknown = || io::Error::other("the active file cache cannot be read");
+        let cache = self.cache.ok_or_else(unknown)?;
+        Ok(self.before.min(self.after).saturating_sub(cache))
+    }
 }
 
 /// The files of one cgroup version and the names in its `memory.stat`.
@@ -93,6 +176,7 @@ struct Cgroup {
     usage: Held,
     stat: Held,
     inactive_file: &'static str,
+    active_file: &'static str,
     /// File pages that must reach the disk before they can be dropped.
     unwritten: [&'static str; 2],
 }
@@ -104,6 +188,7 @@ impl Cgroup {
             usage: Held::new(dir.join("memory.current")),
             stat: Held::new(dir.join("memory.stat")),
             inactive_file: "inactive_file",
+            active_file: "active_file",
             unwritten: ["file_dirty", "file_writeback"],
         }
     }
@@ -114,6 +199,7 @@ impl Cgroup {
             usage: Held::new(dir.join("memory.usage_in_bytes")),
             stat: Held::new(dir.join("memory.stat")),
             inactive_file: "total_inactive_file",
+            active_file: "total_active_file",
             unwritten: ["total_dirty", "total_writeback"],
         }
     }
@@ -131,19 +217,24 @@ impl Cgroup {
         }
     }
 
-    /// The use without the file cache that can be dropped at once. Shared memory
-    /// stays in: the kernel does not count it as `inactive_file`.
-    fn working_set_bytes(&mut self) -> io::Result<u64> {
+    /// Shared memory and locked files cannot be dropped: the kernel counts them as
+    /// neither `inactive_file` nor `active_file`.
+    fn usage(&mut self) -> io::Result<Usage> {
         let before = self.used_bytes()?;
         let [dirty, writeback] = self.unwritten;
-        let droppable = self.stat.read(|text| {
+        let (inactive, cache) = self.stat.read(|text| {
             let unwritten = stat(text, dirty)?.saturating_add(stat(text, writeback)?);
-            Some(stat(text, self.inactive_file)?.saturating_sub(unwritten))
+            let inactive = stat(text, self.inactive_file)?;
+            let cache = stat(text, self.active_file)
+                .map(|active| active.saturating_add(inactive).saturating_sub(unwritten));
+            Some((inactive.saturating_sub(unwritten), cache))
         })?;
-        // Cache that came after the first look is in `droppable`, so look again.
-        let used = before.max(self.used_bytes()?);
-        // More to drop than is used: the numbers do not fit together, so drop none.
-        Ok(used.checked_sub(droppable).unwrap_or(used))
+        Ok(Usage {
+            before,
+            after: self.used_bytes()?,
+            inactive,
+            cache,
+        })
     }
 
     fn used_bytes(&mut self) -> io::Result<u64> {
@@ -260,24 +351,27 @@ mod tests {
         "memory/memory.stat",
     ];
 
-    fn v2_stat(inactive_mb: u64, dirty_mb: u64, writeback_mb: u64) -> String {
+    fn v2_stat(inactive_mb: u64, active_mb: u64, dirty_mb: u64, writeback_mb: u64) -> String {
         format!(
             "anon 5\nfile 6\nshmem 7\nfile_dirty {}\nfile_writeback {}\ninactive_anon 8\n\
-             active_anon 9\ninactive_file {}\nactive_file 10\n",
+             active_anon 9\ninactive_file {}\nactive_file {}\n",
             dirty_mb * MB,
             writeback_mb * MB,
-            inactive_mb * MB
+            inactive_mb * MB,
+            active_mb * MB
         )
     }
 
     /// With the values of the cgroup alone, which must not be taken.
-    fn v1_stat(inactive_mb: u64, dirty_mb: u64, writeback_mb: u64) -> String {
+    fn v1_stat(inactive_mb: u64, active_mb: u64, dirty_mb: u64, writeback_mb: u64) -> String {
         format!(
-            "cache 6\ndirty 1\nwriteback 2\ninactive_file 3\ntotal_cache 6\ntotal_dirty {}\n\
-             total_writeback {}\ntotal_inactive_file {}\n",
+            "cache 6\ndirty 1\nwriteback 2\ninactive_file 3\nactive_file 4\ntotal_cache 6\n\
+             total_dirty {}\ntotal_writeback {}\ntotal_inactive_file {}\n\
+             total_active_file {}\n",
             dirty_mb * MB,
             writeback_mb * MB,
-            inactive_mb * MB
+            inactive_mb * MB,
+            active_mb * MB
         )
     }
 
@@ -338,8 +432,9 @@ mod tests {
             (500, 600, 0, 0, 500),
         ] {
             for (names, stat) in [
-                (V2, v2_stat(inactive, dirty, writeback)),
-                (V1, v1_stat(inactive, dirty, writeback)),
+                // The active part counts.
+                (V2, v2_stat(inactive, 90, dirty, writeback)),
+                (V1, v1_stat(inactive, 90, dirty, writeback)),
             ] {
                 let texts = [Some(&*bytes(1000)), Some(&*bytes(used)), Some(&*stat)];
                 assert_eq!(
@@ -349,6 +444,150 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The container's use if it is nearly full, in MB.
+    fn full(use_mb: u64, limit_mb: u64) -> Option<ContainerUse> {
+        Some(ContainerUse {
+            used_bytes: use_mb * MB,
+            limit_bytes: limit_mb * MB,
+        })
+    }
+
+    #[test]
+    fn a_container_is_nearly_full_from_95_percent_without_its_file_cache() {
+        // use, inactive, active, dirty and writeback in MB of 1000 → nearly full.
+        for (used, [inactive, active, dirty, writeback], expected) in [
+            (0, [0; 4], None),
+            (949, [0; 4], None),
+            (950, [0; 4], full(950, 1000)),
+            (1000, [0; 4], full(1000, 1000)),
+            (1000, [50, 0, 0, 0], full(950, 1000)),
+            (1000, [51, 0, 0, 0], None),
+            (1000, [900, 0, 0, 0], None),
+            // Also what is read again and again can be dropped.
+            (970, [0, 650, 0, 0], None),
+            (1000, [20, 30, 0, 0], full(950, 1000)),
+            (1000, [20, 31, 0, 0], None),
+            // But not what is not on disk yet, on whichever list it is.
+            (1000, [0, 650, 600, 0], full(950, 1000)),
+            (1000, [0, 650, 0, 600], full(950, 1000)),
+            (1000, [300, 350, 400, 200], full(950, 1000)),
+            (1000, [300, 350, 400, 199], None),
+            (1000, [10, 10, 100, 0], full(1000, 1000)),
+            // The files do not fit together: the cache went between the readings.
+            (1000, [1100, 0, 0, 0], None),
+            (1000, [600, 500, 0, 0], None),
+        ] {
+            for (names, stat) in [
+                (V2, v2_stat(inactive, active, dirty, writeback)),
+                (V1, v1_stat(inactive, active, dirty, writeback)),
+            ] {
+                let texts = [Some(&*bytes(1000)), Some(&*bytes(used)), Some(&*stat)];
+                let dir = Dir::with(names, texts);
+                let mut memory = dir.memory();
+                // No limit is known yet.
+                assert_eq!(memory.nearly_full().unwrap(), None);
+                memory.read(CHILDREN).unwrap();
+                let found = memory.nearly_full().unwrap();
+                let cache = [inactive, active, dirty, writeback];
+                assert_eq!(found, expected, "{used} {cache:?} {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_the_active_file_cache_there_is_room_but_nobody_is_ended() {
+        let (limit, used) = (bytes(1000), bytes(1000));
+        for (names, stat) in [(V2, v2_stat(200, 0, 0, 0)), (V1, v1_stat(200, 0, 0, 0))] {
+            let line = if names == V2 {
+                "\nactive_file 0"
+            } else {
+                "\ntotal_active_file 0"
+            };
+            for without in ["", &format!("{line}x"), &line.replace('0', "many")] {
+                let stat = stat.replace(line, without);
+                let dir = Dir::with(names, [Some(&limit), Some(&used), Some(&stat)]);
+                let mut memory = dir.memory();
+                assert_eq!(memory.read(CHILDREN).unwrap(), reading(800, 1000));
+                assert!(memory.nearly_full().is_err(), "{stat}");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_that_changes_during_a_reading_takes_room_but_ends_nobody() {
+        // Before, cache, after → for room, to end a child; all in MB.
+        for (before, cache, after, at_most, at_least) in [
+            (970, 20, 970, 950, 950),
+            // 650 MB of cache dropped before it was read.
+            (970, 0, 320, 970, 320),
+            // Dropped after it was read.
+            (970, 650, 320, 320, 0),
+            // 300 MB of cache came before it was read, or after.
+            (600, 300, 900, 600, 300),
+            (600, 0, 960, 960, 600),
+            (960, 1000, 960, 960, 0),
+        ] {
+            let usage = Usage {
+                before,
+                after,
+                inactive: cache,
+                cache: Some(cache),
+            };
+            let found = (usage.at_most(), usage.at_least().unwrap());
+            assert_eq!(found, (at_most, at_least), "{usage:?}");
+        }
+    }
+
+    #[test]
+    fn a_look_reads_the_rest_only_if_the_first_number_is_over_the_mark() {
+        let (limit, stat) = (bytes(1000), v2_stat(0, 0, 0, 0));
+        let dir = Dir::with(V2, [Some(&limit), Some(&bytes(949)), Some(&stat)]);
+        let mut memory = dir.memory();
+        memory.read(CHILDREN).unwrap();
+        for broken in [V2[0], V2[2]] {
+            let good = fs::read(dir.0 .0.join(broken)).unwrap();
+            dir.write(broken, "lots");
+            dir.write(V2[1], bytes(949));
+            assert_eq!(memory.nearly_full().unwrap(), None, "{broken}");
+            dir.write(V2[1], bytes(960));
+            assert!(memory.nearly_full().is_err(), "{broken}");
+            dir.write(broken, good);
+            assert_eq!(memory.nearly_full().unwrap(), full(960, 1000), "{broken}");
+        }
+        dir.write(V2[1], "lots");
+        assert!(memory.nearly_full().is_err());
+        // A limit that was raised counts at once, a lowered one from the next reading.
+        dir.write(V2[1], bytes(960));
+        dir.write(V2[0], bytes(2000));
+        assert_eq!(memory.nearly_full().unwrap(), None);
+        dir.write(V2[0], bytes(500));
+        memory.read(CHILDREN).unwrap();
+        dir.write(V2[1], bytes(480));
+        assert_eq!(memory.nearly_full().unwrap(), full(480, 500));
+    }
+
+    #[test]
+    fn without_a_container_limit_nothing_is_nearly_full() {
+        let dir = Dir::with(
+            V2,
+            [
+                Some("max\n"),
+                Some(&bytes(16_000)),
+                Some(&v2_stat(0, 0, 0, 0)),
+            ],
+        );
+        let mut memory = dir.memory();
+        assert_eq!(memory.read(MACHINE).unwrap(), reading(16_000, 16_000));
+        assert_eq!(memory.nearly_full().unwrap(), None);
+        // Also once a limit is taken away.
+        dir.write(V2[0], bytes(16_000));
+        memory.read(MACHINE).unwrap();
+        assert_eq!(memory.nearly_full().unwrap(), full(16_000, 16_000));
+        dir.write(V2[0], "max\n");
+        assert_eq!(memory.nearly_full().unwrap(), None);
+        assert_eq!(memory.limited, None);
     }
 
     #[test]
@@ -372,11 +611,11 @@ mod tests {
             // A limit above the machine's total is cut to it.
             (Some(&*below), None, reading(300, 16_000)),
         ] {
-            let dir = Dir::with(V2, [v2, Some(&bytes(300)), Some(&v2_stat(0, 0, 0))]);
+            let dir = Dir::with(V2, [v2, Some(&bytes(300)), Some(&v2_stat(0, 0, 0, 0))]);
             for (name, text) in V1.iter().zip([
                 v1.map(str::to_string),
                 Some(bytes(200)),
-                Some(v1_stat(0, 0, 0)),
+                Some(v1_stat(0, 0, 0, 0)),
             ]) {
                 if let Some(text) = text {
                     dir.write(name, text);
@@ -406,13 +645,13 @@ mod tests {
             (v1, Some(&*small), None, machine),
             ("", Some(&*small), Some(&*smaller), reading(200, 1000)),
         ] {
-            let dir = Dir::with(V2, [root, Some(&bytes(200)), Some(&v2_stat(0, 0, 0))]);
+            let dir = Dir::with(V2, [root, Some(&bytes(200)), Some(&v2_stat(0, 0, 0, 0))]);
             let group_dir = "a.slice/b c.scope";
             fs::create_dir_all(dir.0 .0.join(group_dir)).unwrap();
             if let Some(limit) = group {
                 dir.write(&format!("{group_dir}/memory.max"), limit);
                 dir.write(&format!("{group_dir}/memory.current"), bytes(300));
-                dir.write(&format!("{group_dir}/memory.stat"), v2_stat(0, 0, 0));
+                dir.write(&format!("{group_dir}/memory.stat"), v2_stat(0, 0, 0, 0));
             }
             let mut memory = ContainerMemory::at(&dir.0 .0, process.as_bytes(), Some(MACHINE));
             let read = memory.read(CHILDREN).unwrap();
@@ -429,7 +668,7 @@ mod tests {
         fs::create_dir(&group).unwrap();
         fs::write(group.join(V2[0]), bytes(1000)).unwrap();
         fs::write(group.join(V2[1]), bytes(300)).unwrap();
-        fs::write(group.join(V2[2]), v2_stat(0, 0, 0)).unwrap();
+        fs::write(group.join(V2[2]), v2_stat(0, 0, 0, 0)).unwrap();
         let mut memory = ContainerMemory::at(&dir.0 .0, b"0::/caf\xe9.scope\n", Some(MACHINE));
         assert_eq!(memory.read(CHILDREN).unwrap(), reading(300, 1000));
     }
@@ -481,7 +720,7 @@ mod tests {
     #[test]
     fn without_a_machine_total_only_a_container_limit_gives_a_reading() {
         let (limit, used) = (bytes(1000), bytes(300));
-        let dir = Dir::with(V2, [Some(&limit), Some(&used), Some(&v2_stat(0, 0, 0))]);
+        let dir = Dir::with(V2, [Some(&limit), Some(&used), Some(&v2_stat(0, 0, 0, 0))]);
         let mut memory = ContainerMemory::at(&dir.0 .0, b"0::/\n", None);
         assert_eq!(memory.read(CHILDREN).unwrap(), reading(300, 1000));
         dir.write(V2[0], "max\n");
@@ -490,7 +729,7 @@ mod tests {
 
     #[test]
     fn a_container_that_cannot_be_read_is_an_error_not_a_guess() {
-        let good = v2_stat(400, 0, 0);
+        let good = v2_stat(400, 0, 0, 0);
         let without = |name: &str| -> String {
             let keep = |line: &&str| !line.starts_with(name);
             good.lines()
@@ -541,14 +780,17 @@ mod tests {
     #[test]
     fn limit_and_use_are_read_anew_each_time() {
         let (limit, used) = (bytes(1000), bytes(500));
-        let dir = Dir::with(V2, [Some(&limit), Some(&used), Some(&v2_stat(100, 0, 0))]);
+        let dir = Dir::with(
+            V2,
+            [Some(&limit), Some(&used), Some(&v2_stat(100, 0, 0, 0))],
+        );
         let mut memory = dir.memory();
         assert_eq!(memory.read(CHILDREN).unwrap(), reading(400, 1000));
         dir.write(V2[0], bytes(2000));
         assert_eq!(memory.read(CHILDREN).unwrap(), reading(400, 2000));
         dir.write(V2[0], bytes(800));
         dir.write(V2[1], bytes(600));
-        dir.write(V2[2], v2_stat(300, 0, 0));
+        dir.write(V2[2], v2_stat(300, 0, 0, 0));
         assert_eq!(memory.read(CHILDREN).unwrap(), reading(300, 800));
         dir.write(V2[0], "max\n");
         assert_eq!(memory.read(CHILDREN).unwrap(), reading(77, 16_000));
@@ -583,7 +825,7 @@ mod tests {
             let mut process = Sleeper(sleep.unwrap());
             let score = format!("/proc/{}/oom_score", process.0.id());
             let (limit, used) = (bytes(1000), bytes(500));
-            let dir = Dir::with(V2, [Some(&limit), Some(&used), Some(&v2_stat(0, 0, 0))]);
+            let dir = Dir::with(V2, [Some(&limit), Some(&used), Some(&v2_stat(0, 0, 0, 0))]);
             let path = dir.0 .0.join(vanishing);
             let mut memory = dir.memory();
             if vanishing == V2[2] {
@@ -604,7 +846,7 @@ mod tests {
             assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{vanishing}");
             dir.write(V2[0], bytes(1000));
             dir.write(V2[1], bytes(500));
-            dir.write(V2[2], v2_stat(0, 0, 0));
+            dir.write(V2[2], v2_stat(0, 0, 0, 0));
             assert_eq!(memory.read(CHILDREN).unwrap(), reading(500, 1000));
         }
     }

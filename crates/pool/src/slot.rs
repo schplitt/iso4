@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use iso4_types::DESCRIPTOR_TOKEN_LEN;
@@ -20,6 +20,7 @@ use iso4_wire::frame;
 use crate::hang::{Hang, HangDetector, PAUSE, TICK};
 use crate::layout::{is_absent, is_locked, open_file, read_process, ChildId};
 use crate::log::log;
+use crate::memory::Ender;
 use crate::peer::{self, HostProcess, Noted, Peer};
 use crate::pool::{PoolEvent, Shared};
 
@@ -147,6 +148,15 @@ pub enum GoneCause {
     ConnectionLost,
     /// It got stuck; ended with SIGABRT, then SIGKILL if it stayed.
     Hung(Hang),
+    /// The container was about to run out of memory, and this child held the most
+    /// of it; killed.
+    ContainerFull {
+        /// The container's use and limit.
+        used_bytes: u64,
+        limit_bytes: u64,
+        /// The child's own resident memory.
+        rss_bytes: u64,
+    },
     /// It was idle and confirmed that nothing runs; it exited, or was killed
     /// because it was still there 2 s later.
     Idle,
@@ -179,6 +189,18 @@ impl fmt::Display for GoneCause {
                  so it was ended and its runs are lost",
                 t.age_ms, t.wall_cap_ms
             ),
+            Self::ContainerFull {
+                used_bytes,
+                limit_bytes,
+                rss_bytes,
+            } => write!(
+                f,
+                "the container was almost out of memory ({} of {} MiB used) and this child \
+                 held the most, {} MiB, so it was killed and its runs are lost",
+                used_bytes >> 20,
+                limit_bytes >> 20,
+                rss_bytes >> 20
+            ),
             Self::Idle => f.write_str("ended after its idle time"),
             Self::Stopped => f.write_str("stopped"),
             Self::Surplus => f.write_str("surplus after a restart, killed"),
@@ -192,6 +214,8 @@ struct Running {
     /// Held from before the spawn or from the adoption: the child could put
     /// anything at the path later.
     crash: Option<File>,
+    /// Set when this child, once ready, is to be killed for this cause.
+    end: Arc<OnceLock<GoneCause>>,
     /// Dropped after the child is gone.
     dir: ChildDir,
 }
@@ -244,14 +268,18 @@ impl Running {
         }
     }
 
-    /// Whether both name one process; an ended child is none any more.
-    fn is_same(&self, other: &Self) -> io::Result<bool> {
-        let peer = |running: &Self| match &running.process {
+    /// `None` once it has ended and is this process's own.
+    fn peer(&self) -> io::Result<Option<Peer>> {
+        match &self.process {
             Process::Own(child) => Peer::of_child(child.id()),
             Process::Adopted(peer) => Ok(Some(peer.clone())),
-        };
-        let own = peer(self)?;
-        Ok(own.is_some() && own == peer(other)?)
+        }
+    }
+
+    /// Whether both name one process; an ended child is none any more.
+    fn is_same(&self, other: &Self) -> io::Result<bool> {
+        let own = self.peer()?;
+        Ok(own.is_some() && own == other.peer()?)
     }
 
     /// Leaves the process and its directory alone when this value is dropped.
@@ -458,6 +486,7 @@ fn start_over(restarts: &mut u32) -> bool {
 
 /// A ready child: its supervisor connection, and its prefixes if adopted.
 struct Connected {
+    /// Only this one keeps it open.
     stream: Arc<UnixStream>,
     /// The standstills before it was opened.
     since: u32,
@@ -605,7 +634,7 @@ impl Keeper {
                     return Some(());
                 }
             }
-            let (id, cause, ready_for, running) = match adopted {
+            let (id, cause, ready_for, mut running) = match adopted {
                 Some((earlier, mut running, connected)) => {
                     let id = earlier.id;
                     // Looking at the others may have outlasted the first grant.
@@ -695,8 +724,17 @@ impl Keeper {
                     }
                 }
             };
+            #[cfg(test)]
+            tests::stand_still(&self.pool.layout.child_dir(id), "over");
             // From here on, also before the event, a wake is noted.
             self.pool.ending(&self.key);
+            self.pool.memory.leaves(id);
+            // Its end may have been wanted at the same moment, but not any more now.
+            let wanted = running.as_mut().and_then(|running| {
+                let there = cause != GoneCause::Stopped && running.over().is_none();
+                running.end.get().filter(|_| there).cloned()
+            });
+            let cause = wanted.unwrap_or(cause);
             let (finish, running) = match running {
                 Some(mut running) => (self.finish(&mut running, &cause), Some(running)),
                 None => (Finish::Gone(CrashFile::Missing), None),
@@ -749,6 +787,7 @@ impl Keeper {
     /// its key.
     fn leave_refused(&self, mut old: Old, mut running: Running, e: &io::Error) {
         running.leave();
+        self.pool.memory.leaves(old.id);
         self.note_left(&mut old, &format!("it cannot be asked: {e}"));
         self.block(vec![old]);
         // The next look knows it by its files only, so its end is collected here.
@@ -885,7 +924,7 @@ impl Keeper {
     pub(crate) fn clean(self, keyless: Vec<ChildId>) {
         for id in keyless {
             let mut restarts = RESTARTS;
-            let end = match self.reach(id, self.pool.times.handshake, &mut restarts) {
+            let end = match self.reach(id, self.pool.times.handshake, &mut restarts, None) {
                 Found::Live(mut running, ..) | Found::Stuck(mut running, _) => {
                     match self.end(&mut running, EXIT_GRACE, KILL_WAIT) {
                         Finish::Gone(_) => "its process was ended".to_string(),
@@ -931,7 +970,13 @@ impl Keeper {
                 continue;
             }
             let id = next.id;
-            let found = self.reach(id, self.pool.times.handshake, restarts);
+            let found = self.reach(id, self.pool.times.handshake, restarts, None);
+            // Its `process` file may not have been readable at the start.
+            if let Found::Live(running, ..) | Found::Stuck(running, _) = &found {
+                if let Ok(Some(process)) = running.peer() {
+                    self.pool.memory.found(id, process);
+                }
+            }
             // It may have ended while this one was looked at.
             if let Some(cause) = adopted.as_mut().and_then(ended) {
                 others.extend(adopted.take().map(|(old, r, _)| (old, r, cause)));
@@ -1068,7 +1113,7 @@ impl Keeper {
                     Finish::TakenOver => return None,
                 }
             }
-            None => match self.reach(old.id, Duration::ZERO, &mut 0) {
+            None => match self.reach(old.id, Duration::ZERO, &mut 0, None) {
                 Found::Dead(crash) => (GoneCause::ReapedElsewhere, Culprit::Unknown, crash),
                 Found::Live(mut running, ..) | Found::Stuck(mut running, _) => {
                     running.leave();
@@ -1086,7 +1131,14 @@ impl Keeper {
     /// left. Any sign of life wins: the lock, the socket or the `process` file.
     /// An error that is not the child's doing is waited out, never held against it.
     /// A wait in which this process stood still starts over while `restarts` allows.
-    fn reach(&self, id: ChildId, wait: Duration, restarts: &mut u32) -> Found {
+    /// Once `wanted` is set it waits no longer, as after a stop.
+    fn reach(
+        &self,
+        id: ChildId,
+        wait: Duration,
+        restarts: &mut u32,
+        wanted: Option<&OnceLock<GoneCause>>,
+    ) -> Found {
         let crash = open_file(&self.pool.layout.crash(id)).ok();
         let path = self.pool.layout.child_dir(id);
         let mut since = self.clock.standstills();
@@ -1108,6 +1160,7 @@ impl Keeper {
             let running = |peer, crash| Running {
                 process: Process::Adopted(peer),
                 crash,
+                end: Arc::default(),
                 dir: ChildDir {
                     path: path.clone(),
                     keep: false,
@@ -1143,7 +1196,11 @@ impl Keeper {
                 error.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::Unsupported
             );
-            if !settled && self.clock.look() < end && !self.stopped_within(CONNECT_POLL) {
+            let go_on = || {
+                let stopped = self.stopped_within(CONNECT_POLL);
+                !stopped && wanted.is_none_or(|end| end.get().is_none())
+            };
+            if !settled && self.clock.look() < end && go_on() {
                 continue;
             }
             if !settled && self.clock.stood_still_since(since) && start_over(restarts) {
@@ -1212,7 +1269,8 @@ impl Keeper {
             if matches!(self.claim(), Claim::TakenOver) {
                 return Err(Failed::Child(GoneCause::ConnectionLost));
             }
-            let found = self.reach(id, self.pool.times.handshake, &mut restarts);
+            let wait = self.pool.times.handshake;
+            let found = self.reach(id, wait, &mut restarts, Some(&running.end));
             if let Some(cause) = self.ended(running) {
                 if let Found::Live(mut found, ..) | Found::Stuck(mut found, _) = found {
                     found.leave();
@@ -1347,6 +1405,16 @@ impl Keeper {
         false
     }
 
+    /// Lets a nearly full container end this child, connected like this.
+    fn endable(&self, id: ChildId, running: &Running, connected: &Connected) {
+        let ender = Ender {
+            cause: Arc::clone(&running.end),
+            connection: Arc::downgrade(&connected.stream),
+        };
+        let process = running.peer().ok().flatten();
+        self.pool.memory.ready(id, process, ender);
+    }
+
     /// Reports the child ready, then returns why it is over and how long it
     /// was ready; or the error of this side that keeps the pool from it.
     fn watch(
@@ -1357,6 +1425,7 @@ impl Keeper {
     ) -> io::Result<(GoneCause, Duration)> {
         let ready = Instant::now();
         let pid = running.pid();
+        self.endable(id, running, &connected);
         // Before the event: a wake that follows it finds the child ready.
         self.pool.ready(&self.key, connected.prefixes.is_none());
         self.send(match connected.prefixes.take() {
@@ -1380,6 +1449,7 @@ impl Keeper {
                         Err(Failed::Child(cause) | Failed::Paused(cause)) => break cause,
                         Err(Failed::Own(e)) => return Err(e),
                     };
+                    self.endable(id, running, &connected);
                     log(format_args!(
                         "child {id} is connected again after a standstill of the supervisor"
                     ));
@@ -1494,6 +1564,7 @@ impl Keeper {
         let running = Running {
             process: Process::Own(child),
             crash: Some(crash),
+            end: Arc::default(),
             dir,
         };
         Ok((running, noted))
@@ -1759,12 +1830,12 @@ impl Keeper {
         }
     }
 
-    /// Set once the pool is stopped or the process gone.
+    /// Set once the pool is stopped, the process gone or its end wanted.
     fn ended(&self, running: &mut Running) -> Option<GoneCause> {
         if let Err(TryRecvError::Disconnected) = self.stop.try_recv() {
             return Some(GoneCause::Stopped);
         }
-        running.over()
+        running.over().or_else(|| running.end.get().cloned())
     }
 
     /// Waits `wait`, or less if the pool is stopped meanwhile (true).
@@ -1828,6 +1899,12 @@ mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
     const CEILING: u64 = 123_456_789;
     const KEY: &str = "a key";
+    /// The use of a [`Container`] with this line: over it by a twentieth of the use but
+    /// not nearly full.
+    const OVER: u64 = CEILING + CEILING / 19 + 1;
+    /// All of its limit.
+    #[cfg(target_os = "linux")]
+    const FULL: u64 = CEILING / 9 * 10;
 
     /// The events of [`KEY`]; no other key has any.
     struct Events(Receiver<PoolEvent>);
@@ -2253,22 +2330,22 @@ mod tests {
         let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
         pool.wake();
         let (pool, mut stream) = ready_of(pool);
-        push_memory(&mut stream, 1000, 800);
+        push_memory(&mut stream, 10_000, 8000);
         container.uses(CEILING);
         assert_eq!(shed_comes(&mut stream, TICK * 4), None, "not over the line");
-        // Half of the use is over it.
-        container.uses(CEILING * 2);
+        // A twentieth of the use is over it.
+        container.uses(OVER);
         assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
         for _ in 0..3 {
-            push_memory(&mut stream, 1000, 800);
+            push_memory(&mut stream, 10_000, 8000);
         }
         assert_eq!(shed_comes(&mut stream, TICK * 4), None, "asked already");
-        push_memory(&mut stream, 1000, 800);
+        push_memory(&mut stream, 10_000, 8000);
         assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
         // Given back: still over the line, so its next part, but only what is idle.
-        push_memory(&mut stream, 500, 100);
+        push_memory(&mut stream, 5000, 100);
         assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(100));
-        push_memory(&mut stream, 400, 0);
+        push_memory(&mut stream, 4000, 0);
         assert_eq!(shed_comes(&mut stream, TICK * 4), None, "nothing is idle");
         pool.stop();
     }
@@ -2280,18 +2357,18 @@ mod tests {
         pool.wake();
         let (pool, mut stream) = ready_of(pool);
         container.uses(CEILING - 5000);
-        push_memory(&mut stream, 1000, 800);
+        push_memory(&mut stream, 10_000, 8000);
         // The push is read.
-        wait_for_ceiling(&mut stream, 6000);
+        wait_for_ceiling(&mut stream, 15_000);
         let path = pool.layout.child_dir(FIRST);
         // The thread stands still until this file is gone.
         let still = path.join("hang-up");
         stand_still_later(&path, "watch", "h");
         wait_until("it never stood still", || still.exists());
-        container.uses(CEILING * 2);
+        container.uses(OVER);
         wait_for_room(&pool, false);
         for _ in 0..4 {
-            push_memory(&mut stream, 1000, 800);
+            push_memory(&mut stream, 10_000, 8000);
         }
         // So that the next grant is due.
         std::thread::sleep(TICK);
@@ -2307,13 +2384,13 @@ mod tests {
         let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
         pool.wake();
         let (mut stream, _) = pool.accept();
-        container.uses(CEILING * 2);
+        container.uses(OVER);
         wait_for_room(&pool, false);
         let id = FIRST.to_wire().unwrap();
         say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
         assert_eq!(read_grant(&mut stream).unwrap().max_bytes, 0);
         let list = frame::read_ts_to_rust_frame(&mut stream).unwrap();
-        push_memory(&mut stream, 1000, 800);
+        push_memory(&mut stream, 10_000, 8000);
         stream.set_read_timeout(Some(TICK * 4)).unwrap();
         assert!(frame::read_ts_to_rust_frame(&mut stream).is_err());
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -2335,12 +2412,233 @@ mod tests {
         std::thread::sleep(IDLE);
         push_idle(&mut stream, IDLE);
         assert!(drain_comes(&mut stream, TIMEOUT));
-        push_memory(&mut stream, 1000, 800);
-        container.uses(CEILING * 2);
+        push_memory(&mut stream, 10_000, 8000);
+        container.uses(OVER);
         assert_eq!(shed_comes(&mut stream, TICK * 4), None);
         answer_drain(&mut stream, frame::DrainStatus::Busy);
         assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
         pool.stop();
+    }
+
+    /// Asserts that the child was killed for the memory of the container.
+    #[cfg(target_os = "linux")]
+    fn assert_killed_when_full(gone: &ChildGone) {
+        let GoneCause::ContainerFull {
+            used_bytes,
+            limit_bytes,
+            rss_bytes,
+        } = gone.cause
+        else {
+            panic!("{gone:?}");
+        };
+        assert_eq!((used_bytes, limit_bytes), (FULL, FULL));
+        let text = gone.cause.to_string();
+        assert!(
+            text.contains("out of memory (130 of 130 MiB used)"),
+            "{text}"
+        );
+        assert!(text.contains(&format!("{} MiB, so", rss_bytes >> 20)));
+        // Read from its process: it never pushed so much, and a shell holds some.
+        assert!((100_000..CEILING).contains(&rss_bytes), "{rss_bytes}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_is_killed_when_the_container_is_nearly_full_and_the_next_needs_room() {
+        let container = Container::new(CEILING);
+        let first_wait = Duration::from_millis(500);
+        let pool = pool_of(&container, "ignores-abort.sh", times(HOUR, first_wait));
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        push_memory(&mut stream, CEILING, 0);
+        container.uses(OVER);
+        quiet(&pool, TICK * 2);
+        let since = Instant::now();
+        container.uses(FULL);
+        let gone = pool.gone();
+        // Neither a drain nor an abort.
+        let quick = since.elapsed() < Duration::from_secs(1);
+        assert!(quick, "{:?}", since.elapsed());
+        assert_killed_when_full(&gone);
+        assert_eq!(gone.culprit, Culprit::Unknown);
+        assert_eq!(gone.retry_in, Some(first_wait));
+        assert!(!pool.layout.child_dir(FIRST).exists());
+        // The event comes first, and a wake before this is noted, not refused.
+        wait_until("it still has a child", || !pool.real.has_child(KEY));
+        assert_eq!(pool.real.wake(KEY), Err(WakeError::NoMemory));
+        container.uses(0);
+        wait_for_room(&pool, true);
+        pool.wake();
+        let (mut stream, _) = pool.accept_as(SECOND);
+        assert!(since.elapsed() >= first_wait);
+        let id = SECOND.to_wire().unwrap();
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        pool.stop();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_adopted_child_is_killed_too_when_the_container_is_nearly_full() {
+        let dir = TempDir::new("adopted");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        let second = layout.next_incarnation().unwrap();
+        let container = Container::new(CEILING);
+        let times = times(HOUR, HOUR);
+        let pool = pool_on(dir, second, "sleeps.sh", times, container.reader());
+        pool.adopted();
+        container.uses(FULL);
+        assert_killed_when_full(&pool.gone());
+        assert!(fake.killed());
+        pool.stop();
+    }
+
+    /// Not after the time for the handshake, which is an hour here.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_that_cannot_be_connected_again_is_killed_at_once_in_a_full_container() {
+        let dir = TempDir::new("reconnect");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut fake = Fake::start(&layout, &mut first, "answers");
+        let second = layout.next_incarnation().unwrap();
+        let container = Container::new(CEILING);
+        let times = times(HOUR, HOUR);
+        let pool = pool_on(dir, second, "sleeps.sh", times, container.reader());
+        pool.adopted();
+        // From now on one listens on its socket that accepts nobody.
+        let queue = pool.dir.0.join("queue");
+        let listener = UnixListener::bind(&queue).unwrap();
+        // SAFETY: plain syscall; a second listen only shortens the queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _first = peer::connect(&queue).unwrap();
+        std::fs::rename(&queue, pool.layout.socket(fake.id)).unwrap();
+        let path = pool.layout.child_dir(fake.id);
+        stand_still_later(&path, "reach", ".");
+        stand_still_later(&path, "watch", "h");
+        wait_until_gone(&path.join("stands-reach"));
+        let since = Instant::now();
+        container.uses(FULL);
+        let gone = pool.gone();
+        assert!(since.elapsed() < EXIT_GRACE, "{:?}", since.elapsed());
+        assert_killed_when_full(&gone);
+        assert!(fake.killed());
+        pool.stop();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_container_ends_no_child_of_a_newer_supervisor() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (pool, _stream) = ready_of(pool);
+        pool.layout.next_incarnation().unwrap();
+        container.uses(FULL);
+        let taken = pool.events.recv_timeout(TIMEOUT);
+        // It is there still, and the pool leaves it: the test ends it by its file.
+        let there = is_locked(&pool.layout.child_dir(FIRST)).unwrap();
+        let path = pool.layout.child_dir(FIRST);
+        std::fs::write(path.join("exit"), "").unwrap();
+        // Before its directory goes, or it never sees the file.
+        wait_until("it never ended", || !is_locked(&path).unwrap());
+        assert_eq!((taken, there), (Ok(ChildEvent::TakenOver), true));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_drained_child_killed_for_its_memory_is_a_failure_like_any_other() {
+        let container = Container::new(CEILING);
+        let idle = PoolTimes {
+            idle: IDLE,
+            ..times(HOUR, HOUR)
+        };
+        let pool = pool_of(&container, "sleeps.sh", idle);
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        std::thread::sleep(IDLE);
+        push_idle(&mut stream, IDLE);
+        assert!(drain_comes(&mut stream, TIMEOUT));
+        answer_drain(&mut stream, frame::DrainStatus::Drained);
+        let drained = pool.events.recv_timeout(TIMEOUT);
+        assert_eq!(drained, Ok(ChildEvent::Drained { id: FIRST }));
+        let since = Instant::now();
+        container.uses(FULL);
+        let gone = pool.gone();
+        assert!(since.elapsed() < EXIT_GRACE / 2, "{:?}", since.elapsed());
+        assert_killed_when_full(&gone);
+        assert_eq!(gone.culprit, Culprit::Unknown);
+        assert_eq!(gone.retry_in, Some(HOUR));
+        pool.stop();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_child_found_stuck_as_the_container_fills_is_killed_for_the_memory() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "ignores-abort.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (pool, stream) = ready_of(pool);
+        let path = pool.layout.child_dir(FIRST);
+        // Its thread stands still once it found the child stuck.
+        stand_still_later(&path, "over", "h");
+        let still = path.join("hang-up");
+        let turn = TurnAge {
+            age_ms: 60_000,
+            wall_cap_ms: 1,
+        };
+        wait_until("it never counted as stuck", || {
+            let _ = push(&mut stream.try_clone().unwrap(), &[turn]);
+            still.exists()
+        });
+        container.uses(FULL);
+        wait_until("its end is not wanted", || pool.real.away() == [FIRST]);
+        let since = Instant::now();
+        std::fs::remove_file(&still).unwrap();
+        let gone = pool.gone();
+        // An abort would come first, and this child ignores it.
+        assert!(since.elapsed() < EXIT_GRACE / 2, "{:?}", since.elapsed());
+        assert_killed_when_full(&gone);
+        pool.stop();
+    }
+
+    /// Else a small child that is ready first would be ended in place of a big one.
+    #[test]
+    fn an_earlier_child_is_known_before_any_is_adopted() {
+        let dir = TempDir::new("known");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let fake = Fake::start(&layout, &mut first, "silent");
+        let peer = Peer::of_child(fake.process.id()).unwrap().unwrap();
+        let place = Place::here().unwrap();
+        layout.write_process(fake.id, &peer, &place).unwrap();
+        let second = layout.next_incarnation().unwrap();
+        let (binary, times) = (script("sleeps.sh"), times(HOUR, HOUR));
+        let memory = Arc::new(Memory::default());
+        let of_pool = Arc::clone(&memory);
+        let _prepared =
+            crate::Pool::prepare(second, layout, binary, LIMITS, channel().0, times, of_pool);
+        assert_eq!(memory.away(), [fake.id]);
+    }
+
+    #[test]
+    fn an_earlier_child_without_a_process_file_is_known_while_it_is_adopted() {
+        let dir = TempDir::new("unknown");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let fake = Fake::start(&layout, &mut first, "silent");
+        let second = layout.next_incarnation().unwrap();
+        let (binary, times) = (script("sleeps.sh"), times(HOUR, HOUR));
+        let memory = Arc::new(Memory::default());
+        let reader = Reader::start(Arc::clone(&memory), machine).unwrap();
+        let of_pool = Arc::clone(&memory);
+        let prepared =
+            crate::Pool::prepare(second, layout, binary, LIMITS, channel().0, times, of_pool);
+        assert_eq!(memory.away(), []);
+        let _pool = crate::Pool::begin(prepared.unwrap(), reader);
+        // It never answers, so this is before the end of the handshake.
+        wait_until("it is not known", || memory.away() == [fake.id]);
     }
 
     /// Without a container limit the use is what the children report.
@@ -2899,6 +3197,7 @@ mod tests {
     fn a_child_reaped_elsewhere_is_over() {
         let dir = TempDir::new("reaped");
         let mut running = Running {
+            end: Arc::default(),
             process: Process::Own(Command::new("true").spawn().unwrap()),
             crash: None,
             dir: ChildDir {
@@ -3661,6 +3960,7 @@ mod tests {
             let peer = Peer::from_parts(std::process::id(), 1).unwrap();
             let stuck = Stuck {
                 running: Running {
+                    end: Arc::default(),
                     process: Process::Adopted(peer),
                     crash: None,
                     dir: ChildDir { path, keep: true },
@@ -3785,6 +4085,7 @@ mod tests {
         let mut old = Old {
             stuck: Some(Stuck {
                 running: Running {
+                    end: Arc::default(),
                     process: Process::Adopted(peer),
                     crash: None,
                     dir: ChildDir {
@@ -3860,6 +4161,7 @@ mod tests {
         let (_stop, stopped) = channel();
         let keeper = Keeper::new(Arc::new(shared), KEY.to_string(), stopped, Arc::default());
         let mut running = Running {
+            end: Arc::default(),
             process: Process::Own(Command::new("sleep").arg("60").spawn().unwrap()),
             crash: None,
             dir: ChildDir { path, keep: false },
@@ -4443,6 +4745,7 @@ mod tests {
             Arc::default(),
         );
         let mut running = Running {
+            end: Arc::default(),
             process: Process::Own(Command::new("sleep").arg("60").spawn().unwrap()),
             crash: None,
             dir: ChildDir { path, keep: false },
@@ -5352,6 +5655,7 @@ mod tests {
     fn an_adopted_child_is_not_over_while_its_lock_is_held() {
         let (dir, layout, mut process, id) = deaf("leader", false, |_, _, _, _| {});
         let mut running = Running {
+            end: Arc::default(),
             process: Process::Adopted(Peer::of_child(process.0.id()).unwrap().unwrap()),
             crash: None,
             dir: ChildDir {
