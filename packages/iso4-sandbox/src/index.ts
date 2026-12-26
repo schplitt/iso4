@@ -7,26 +7,25 @@
 
 import { Buffer } from 'node:buffer'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { rmSync } from 'node:fs'
 import { availableParallelism, tmpdir, totalmem } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import process from 'node:process'
-import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import type { ChildProcess } from 'node:child_process'
 
-import { resolveRuntimeBinary } from './binary'
+import { resolveRuntimeBinary, resolveSupervisorBinary } from './binary'
 import type { RunIdCounter, RunProgress } from './client'
 import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
 import { QueueFullError, RunPool } from './pool'
-import { RuntimeProcess } from './runtime-process'
+import { RuntimeProcess, endText } from './runtime-process'
+import { Supervisor, unreachable } from './supervisor'
 import {
   PayloadDecodeError,
+  VERSION,
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
 } from './ipc'
-import type { CallPayload, DecodedRunComplete, ImportBindingPayload, WireHeapLimits } from './ipc'
+import type { CallPayload, DecodedRunComplete, ImportBindingPayload, SupervisorEvent, WireHeapLimits } from './ipc'
 import type {
   CallResult,
   HostGlobals,
@@ -128,14 +127,7 @@ export type {
  */
 const DEFAULT_MAX_QUEUED_RUNS = 10_000
 
-// The only host environment the child gets; `*` matches by prefix.
-const CHILD_ENV = ['TZ', 'LANG', 'RUST_BACKTRACE', 'LC_*', 'ISO4_*']
-
 // ── Public API ─────────────────────────────────────────────────────────────
-
-// The next child's `--id`. One counter per module instance, so per thread:
-// ids are not unique across worker threads yet.
-let nextChildId = 1
 
 export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> {
   if (options !== undefined && 'maxIsolates' in options) {
@@ -148,6 +140,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     )
   }
   const binaryPath = resolveRuntimeBinary(options)
+  const supervisorPath = resolveSupervisorBinary()
   validateMemoryMb(options?.memoryMb, 'memoryMb')
   const hostReserveMb = resolveHostReserveMb(options?.hostReserveMb)
   const warmBudgetBytes = resolveWarmBudgetBytes(options?.memoryBudgetMb, hostReserveMb)
@@ -178,8 +171,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   // owner-only (0700) directory per sandbox, so the kernel refuses any other
   // local user at connect time. Same model as workerd, postgres and
   // ssh-agent — the filesystem is the ACL, no application-level secret.
-  const socketDir = await mkdtemp(join(tmpdir(), 'iso4-v8-'))
-  const socketPath = join(socketDir, 'runtime.sock')
+  const dir = await mkdtemp(join(tmpdir(), 'iso4-v8-'))
 
   // Random per-sandbox descriptor token (docs/protocol.md §5.1): every
   // connection sends it at handshake, and host-type descriptors are stamped
@@ -188,39 +180,38 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   const descriptorToken = randomBytes(DESCRIPTOR_TOKEN_LEN)
   const brandKey = brandKeyForToken(descriptorToken)
 
-  // The runtime needs two capacity facts: the warm budget (the shedding
-  // mark it holds its own RSS against) and the host reserve its admission
-  // line subtracts from the container limit, so both lines share one base.
-  // Concurrency is bounded by this host's slot pool;
-  // there is no instance-count cap (celld's stance — their resident
-  // ceiling defaults to unlimited).
-  const proc = spawn(binaryPath, [
-    '--socket',
-    socketPath,
-    '--id',
-    String(nextChildId++),
-    '--warm-budget-bytes',
-    String(warmBudgetBytes),
-    '--host-reserve-bytes',
-    String(hostReserveMb * 1024 * 1024),
-  ], {
-    // stderr carries the [iso4-v8] lines; `ISO4_V8_TRACE=1` adds per-run traces.
-    stdio: ['ignore', 'ignore', 'inherit'],
-    env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
-      CHILD_ENV.some((entry) => entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry))),
-  })
-
-  proc.once('error', (err) => {
-    process.stderr.write(`[@iso4/sandbox] failed to start V8 process: ${err.message}\n`)
-  })
-
-  // From here to the `return`, this function is the only owner of the child.
-  // A caller that gets an exception never receives a `Sandbox`, so it has
-  // nothing to call `dispose()` on — every failure has to shut the child down
-  // itself or the process outlives the call, holding its isolate heaps and its
-  // socket file until someone kills it by hand. A service that retries
-  // `createSandbox` would otherwise collect one of those per attempt.
+  // From here to the `return`, this function is the only owner of the
+  // supervisor and its process: a caller that gets an exception has nothing to
+  // call `dispose()` on.
+  let supervisor: Supervisor | undefined
   try {
+    let runtime: RuntimeProcess | undefined
+    let onGone: (() => void) | undefined
+    const first = Promise.withResolvers<SupervisorEvent>()
+    // The process needs two capacity facts: the warm budget (the shedding
+    // mark it holds its own RSS against) and the host reserve its admission
+    // line subtracts from the container limit, so both lines share one base.
+    // Concurrency is bounded by this host's slot pool;
+    // there is no instance-count cap (celld's stance — their resident
+    // ceiling defaults to unlimited).
+    supervisor = await Supervisor.start({
+      path: supervisorPath,
+      binaryPath,
+      dir,
+      warmBudgetBytes,
+      hostReserveBytes: hostReserveMb * 1024 * 1024,
+    }, (event) => {
+      first.resolve(event)
+      if (event.type === 'gone' && runtime !== undefined && !runtime.exited) {
+        runtime.ended(event)
+        onGone?.()
+      }
+    })
+    supervisor.closed.then(() => first.resolve({ type: 'unavailable', text: 'the supervisor ended' }))
+    const ready = await first.promise
+    if (ready.type !== 'ready')
+      throw startError(ready)
+
     // Run connections open lazily, on demand, and are reused for the process
     // lifetime — capacity is the slot pool's admission number, not a set of
     // sockets (see `pool.ts`). Nothing connects eagerly here except the
@@ -230,7 +221,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     const runIds: RunIdCounter = { last: 0 }
     const connect = (): Promise<RuntimeIpcClient> =>
       RuntimeIpcClient.connect({
-        socketPath,
+        socketPath: ready.socketPath,
         descriptorToken,
         runIds,
         // Every Result carries the runtime's current allowance; an explicit
@@ -239,25 +230,53 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
           ? (allowance) => pool.setSlotLimit(allowance)
           : undefined,
       })
-    const runtime = new RuntimeProcess(proc, socketPath, connect)
+    runtime = new RuntimeProcess(ready, connect)
     pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, runtime.connections)
 
     // Dedicated control connection for `stats()`: it never enters the
     // pool, so a capacity snapshot answers even while every run slot is busy —
     // exactly when it is most wanted. Opened eagerly, it is also the one
-    // handshake `createSandbox` performs — a version or V8-format mismatch
+    // handshake `createSandbox` performs — a V8-format mismatch
     // still fails here, at creation, instead of at the first run.
-    const statsClient = await connectAtStartup(connect, socketPath, proc)
+    const statsClient = await connect().catch((error: Error) => {
+      throw error instanceof ConnectionLostError
+        ? unreachable(`cannot connect to the V8 process: ${error.message}`, error)
+        : error
+    })
 
-    return new SandboxImpl(runtime, pool, statsClient, brandKey, options?.memoryMb)
+    const sandbox = new SandboxImpl(runtime, pool, statsClient, supervisor, dir, brandKey, options?.memoryMb)
+    onGone = () => sandbox.lost()
+    if (runtime.exited)
+      sandbox.lost()
+    return sandbox
   } catch (error) {
-    proc.kill()
-    // The runtime leaves its socket directory behind, and nothing else will
-    // remove it now — `dispose()` is the only other place that does, and there
-    // is no instance to call it on.
-    await rm(socketDir, { recursive: true, force: true }).catch(() => {})
+    await supervisor?.leave()
+    // The supervisor removes it too, if it ran.
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
     throw error
   }
+}
+
+/**
+ * Why the first process could not be used.
+ * @param event
+ */
+function startError(event: Exclude<SupervisorEvent, { type: 'ready' }>): Error {
+  if (event.type === 'unavailable')
+    return unreachable(`the V8 process cannot be started: ${event.text}`)
+  if (event.otherVersion) {
+    return new HandshakeError(
+      `version mismatch: @iso4/sandbox is ${VERSION}, the iso4-v8 binary is of another version (${event.text}). `
+      + 'Install @iso4/sandbox and @iso4/v8-* at the same version.',
+      'ERR_VERSION_MISMATCH',
+    )
+  }
+  if (event.exit === undefined)
+    return unreachable(`the V8 process cannot be started: ${event.text}`)
+  return unreachable(
+    `the V8 process exited before its socket appeared (${endText(event)}). `
+    + 'Its own diagnostics are on this process\'s stderr.',
+  )
 }
 
 /**
@@ -413,44 +432,6 @@ function warnIfSlotsOutrunMemory(
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-
-async function connectAtStartup(
-  connect: () => Promise<RuntimeIpcClient>,
-  socketPath: string,
-  proc: ChildProcess,
-  timeoutMs = 5_000,
-): Promise<RuntimeIpcClient> {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    try {
-      return await connect()
-    } catch (error) {
-      // No socket file yet, or bound but not yet listening: the child creates
-      // the file at bind() and accepts only after listen().
-      const code = (error as { code?: string }).code
-      if (code !== 'ENOENT' && code !== 'ECONNREFUSED')
-        throw error
-      // A child that died at startup — bad argument, a socket it could not
-      // bind — will never create the file, so waiting out the timeout and then
-      // blaming the socket reports the symptom and hides the cause. Its stderr
-      // is inherited, so the real complaint is already on the host's stderr;
-      // name the exit here so the thrown error points at it.
-      if (proc.exitCode !== null || proc.signalCode !== null) {
-        throw new Error(
-          `[@iso4/sandbox] the V8 process exited before its socket appeared `
-          + `(exit code ${proc.exitCode}, signal ${proc.signalCode}). `
-          + `Its own diagnostics are on this process's stderr.`,
-        )
-      }
-      await new Promise((resolve) => {
-        setTimeout(resolve, 50)
-      })
-    }
-  }
-  throw new Error(
-    `[@iso4/sandbox] V8 process socket not available after ${timeoutMs}ms: ${socketPath}`,
-  )
-}
 
 /**
  * Map a decoded `RunComplete` frame to the public {@link WaitUntilResult},
@@ -804,11 +785,14 @@ class SandboxImpl implements Sandbox {
    */
   private readonly memoryMb: number | MemoryLimit | undefined
   /**
-   * Last-resort cleanup registered on the host's `exit`, removed by
-   * `dispose()` so a program that creates and disposes many sandboxes does not
-   * accumulate listeners.
+   * Keeps the process and ends it with this host: on `dispose()`, on an exit
+   * without one, and when the host is killed.
    */
-  private readonly exitHook: () => void
+  private readonly supervisor: Supervisor
+  /**
+   * The pool directory, which holds the process's socket.
+   */
+  private readonly dir: string
   /**
    * Session brand key for host-type descriptors (see `web-codec.ts`) —
    * derived from the sandbox's random descriptor token, stamped onto every
@@ -825,39 +809,35 @@ class SandboxImpl implements Sandbox {
    */
   private readonly prefixDisposes = new Map<string, Promise<void>>()
   private _alive = true
+  /**
+   * Set once the process is being ended.
+   */
+  private end: Promise<void> | undefined
 
   constructor(
     runtime: RuntimeProcess,
     pool: RunPool,
     statsClient: RuntimeIpcClient,
+    supervisor: Supervisor,
+    dir: string,
     brandKey: string,
     memoryMb?: number | MemoryLimit,
   ) {
     this.runtime = runtime
     this.pool = pool
     this.statsClient = statsClient
+    this.supervisor = supervisor
+    this.dir = dir
     this.brandKey = brandKey
     this.memoryMb = memoryMb
-    runtime.proc.once('exit', () => {
-      this._alive = false
-    })
-    // Nothing but `dispose()` stops the runtime, so a host that exits without
-    // calling it leaves the process running, holding its isolate heaps and its
-    // socket file with no owner. This is the backstop for forgetting: it runs
-    // on a normal exit and on the way out of an uncaught exception, and both
-    // steps are synchronous because nothing asynchronous runs during exit.
-    //
-    // It is a backstop, not a replacement. A host killed by a signal runs no
-    // JavaScript at all, so the only complete answer is calling `dispose()`.
-    this.exitHook = () => {
-      runtime.proc.kill()
-      try {
-        rmSync(dirname(runtime.socketPath), { recursive: true, force: true })
-      } catch {
-        // already gone, or never created
-      }
-    }
-    process.once('exit', this.exitHook)
+  }
+
+  /**
+   * The process is gone, and with it this sandbox.
+   */
+  lost(): void {
+    this._alive = false
+    this.end ??= this.leave()
   }
 
   get alive(): boolean {
@@ -1130,21 +1110,26 @@ class SandboxImpl implements Sandbox {
     }
   }
 
-  async dispose(): Promise<void> {
-    if (!this._alive)
-      return
-    this._alive = false
-    process.removeListener('exit', this.exitHook)
-    this.runtime.endWaits()
-    this.pool.dispose()
-    await this.runtime.dispose(this.statsClient)
-    // Best-effort cleanup: the Rust process leaves the socket file on disk
-    // after it exits. Remove its directory; ignore if it's already gone.
-    try {
-      await rm(dirname(this.runtime.socketPath), { recursive: true, force: true })
-    } catch {
-      // already removed or never created - that's fine
+  dispose(): Promise<void> {
+    if (this._alive) {
+      this._alive = false
+      this.end = (async () => {
+        this.runtime.endWaits()
+        this.pool.dispose()
+        await this.runtime.dispose(this.statsClient)
+        await this.leave()
+      })()
     }
+    return this.end ?? Promise.resolve()
+  }
+
+  /**
+   * Have the supervisor end the process and itself.
+   */
+  private async leave(): Promise<void> {
+    await this.supervisor.leave()
+    // It removes the directory too, unless it was killed before.
+    await rm(this.dir, { recursive: true, force: true }).catch(() => {})
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
