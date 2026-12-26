@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use iso4_storage::{StoreId, WorkerId};
+use iso4_storage::{faults, StoreId, WorkerId};
 use iso4_storage_link::message::Attach;
 use iso4_storage_link::{Control, Deadline, ProcessStart};
 use iso4_types::DatabaseId;
@@ -29,10 +29,55 @@ pub fn storage_program() {
         return;
     };
     let (data, control) = args.split_once('\n').unwrap();
+    let fault = Path::new(control).with_file_name("fault");
+    faults::set_process_hook(Box::new(move |op| at_fault(&fault, op)));
     let limits = iso4_storage_server::Limits::default();
     iso4_storage_server::Server::open(Path::new(data), Path::new(control), limits)
         .unwrap()
         .run();
+}
+
+/// What happens to the next save of a store: see [`Storage::set_fault`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    KillBefore,
+    KillAfter,
+    /// The disk reports an error when the save is flushed.
+    Fail,
+    /// The save is flushed only once [`Storage::clear_fault`] is called.
+    Hang,
+}
+
+fn at_fault(fault: &Path, op: &faults::Op<'_>) -> faults::Answer {
+    let (faults::Op::Write { path, .. } | faults::Op::Flush(path)) = op else {
+        return faults::Answer::Go;
+    };
+    let Ok(set) = std::fs::read_to_string(fault) else {
+        return faults::Answer::Go;
+    };
+    let (what, store) = set.split_once(' ').unwrap();
+    if !path.ends_with(Path::new(store).join("log")) {
+        return faults::Answer::Go;
+    }
+    let flush = matches!(op, faults::Op::Flush(_));
+    match what {
+        "KillBefore" => std::process::exit(1),
+        "KillAfter" if flush => {
+            std::fs::File::open(path).unwrap().sync_all().unwrap();
+            std::process::exit(1)
+        }
+        "Fail" if flush => {
+            std::fs::remove_file(fault).unwrap();
+            return faults::Answer::Fail;
+        }
+        "Hang" if flush => {
+            while fault.exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        _ => {}
+    }
+    faults::Answer::Go
 }
 
 /// Kills the process, however the test ends.
@@ -105,6 +150,18 @@ impl Storage {
             assert!(Instant::now() < until, "the storage program never started");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// For the next save of `id`.
+    pub fn set_fault(&self, fault: Fault, id: DatabaseId) {
+        let store = StoreId::from_bytes(id.store);
+        let new = self.dir.join("fault.new");
+        std::fs::write(&new, format!("{fault:?} {store}")).unwrap();
+        std::fs::rename(new, self.dir.join("fault")).unwrap();
+    }
+
+    pub fn clear_fault(&self) {
+        let _ = std::fs::remove_file(self.dir.join("fault"));
     }
 
     pub fn kill(&self) {
@@ -399,6 +456,13 @@ impl Connection {
         payload.extend(args);
         self.send(PREFIX_RUN, &payload);
         run
+    }
+
+    /// Also in the middle of its code.
+    pub fn abort(&mut self, run: u32) {
+        let mut payload = run.to_be_bytes().to_vec();
+        payload.push(1);
+        self.send(0x07, &payload);
     }
 
     /// The result of a run as text, whether it failed or not.

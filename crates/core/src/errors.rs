@@ -169,8 +169,22 @@ pub enum RunError {
         cause: ResetCause,
         culprit_run_id: u32,
     },
+    /// A save to the database was sent and nobody knows whether it is there.
+    /// Every run on every copy of the code that uses the database ends.
+    DbOutcomeUnknown(DbOutcomeUnknown),
     /// Unexpected internal runtime failure.
     Internal(String),
+}
+
+/// What a run has to do with the save of [`RunError::DbOutcomeUnknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbOutcomeUnknown {
+    /// It was this run's.
+    Own,
+    /// It was this run's, and the run was over before the answer.
+    OwnAtItsEnd,
+    /// It was another run's.
+    OfAnotherRun,
 }
 
 impl RunError {
@@ -203,6 +217,7 @@ impl RunError {
             RunError::WarmupLimit => "ERR_WARMUP_LIMIT",
             RunError::Capacity(_) => "ERR_CAPACITY_MEMORY",
             RunError::CapacityCpu(_) => "ERR_CAPACITY_CPU",
+            RunError::DbOutcomeUnknown(_) => "ERR_DB_OUTCOME_UNKNOWN",
             RunError::Internal(_) => "ERR_INTERNAL",
         }
     }
@@ -266,6 +281,24 @@ impl RunError {
                     ResetCause::Unsupported => "unsupported operation",
                 },
             ),
+            RunError::DbOutcomeUnknown(why) => match why {
+                DbOutcomeUnknown::Own => {
+                    "a save to the database has an unknown outcome: what the statement was to \
+                     save may be there or not. The run was stopped and nothing is repeated; the \
+                     next call reads what is really there"
+                }
+                DbOutcomeUnknown::OwnAtItsEnd => {
+                    "the run reached a limit or was aborted while a save to the database was on \
+                     its way: what the statement was to save may be there or not. Nothing is \
+                     repeated; the next call reads what is really there"
+                }
+                DbOutcomeUnknown::OfAnotherRun => {
+                    "the run was stopped because a save of this program has an unknown outcome: \
+                     what the program remembers may not be in the database. The next call reads \
+                     what is really there"
+                }
+            }
+            .to_string(),
             RunError::WarmupLimit => format!(
                 "prefix evaluation exceeded its fixed warm-up budget ({}ms wall / \
                  {}ms CPU); move expensive setup into the handler (lazy init on \
@@ -310,13 +343,7 @@ impl RunError {
 /// The per-run failure for a bare mid-turn termination (a routed abort or
 /// a guard fire observed by the caller, not by the turn itself).
 pub(crate) fn reason_error(reason: &ReasonCell) -> RunError {
-    match reason.get() {
-        Some(TerminationReason::Wall) => RunError::WallTimeout,
-        Some(TerminationReason::Cpu) => RunError::CpuTimeout,
-        Some(TerminationReason::Memory) => RunError::MemoryLimit,
-        Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
-        Some(TerminationReason::Abort) | None => RunError::Aborted,
-    }
+    termination_or(reason, RunError::Aborted)
 }
 
 /// A guard can fire while the run is still in setup — installing globals or
@@ -327,14 +354,7 @@ pub(crate) fn reason_error(reason: &ReasonCell) -> RunError {
 /// `terminate_execution`, so a set reason here is always the real cause;
 /// otherwise the fallback stands.
 pub(crate) fn termination_or(reason: &ReasonCell, fallback: RunError) -> RunError {
-    match reason.get() {
-        Some(TerminationReason::Wall) => RunError::WallTimeout,
-        Some(TerminationReason::Cpu) => RunError::CpuTimeout,
-        Some(TerminationReason::Memory) => RunError::MemoryLimit,
-        Some(TerminationReason::Abort) => RunError::Aborted,
-        Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
-        None => fallback,
-    }
+    reason.get().map_or(fallback, TerminationReason::error)
 }
 
 pub(crate) fn failure(

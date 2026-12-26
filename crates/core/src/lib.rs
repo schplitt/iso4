@@ -30,14 +30,14 @@ mod webtypes;
 pub mod wire;
 
 pub use database::{
-    Database, DatabaseBinding, Interrupt, PrepareDatabase, Query, QueryCounters, QueryError,
-    QueryLimits, QueryRows, RowsRefused, RunEnd, SqlValue, Statement,
+    Copies, Database, DatabaseBinding, Interrupt, PrepareDatabase, Query, QueryCounters,
+    QueryError, QueryLimits, QueryRows, RowsRefused, RunEnd, SqlValue, Statement,
 };
 pub use engine::{
     Admission, AdmissionLine, Ask, AskKind, Caller, Capacity, Engine, EngineOptions, PrefixInfo,
     Preloaded, Refusal, RunHandle, StartError,
 };
-pub use errors::{RunError, RuntimeErrorData};
+pub use errors::{DbOutcomeUnknown, RunError, RuntimeErrorData};
 pub use link::{
     Addr, ConsoleStream, HostLink, Inbound, LinkError, NoopObserver, Observer, Outbound,
 };

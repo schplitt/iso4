@@ -1333,6 +1333,10 @@ mod tests {
         fn limits(&self) -> crate::database::QueryLimits {
             unreachable!("nothing asks for it")
         }
+
+        fn copies(&self) -> Arc<crate::database::Copies> {
+            Arc::default()
+        }
     }
 
     fn with_no_database(id: types::DatabaseId, brand_key: &str) -> PrepareDatabase<'_> {
