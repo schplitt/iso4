@@ -389,7 +389,7 @@ fn run_of(key: &str, stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall
     run_with(&[0; 4], key, stream, code, cpu_time_ms, wall_time_ms);
 }
 
-/// `globals` as they are encoded on the wire.
+/// `globals` as they are encoded on the wire; an empty key is none.
 fn run_with(
     globals: &[u8],
     key: &str,
@@ -399,9 +399,11 @@ fn run_with(
     wall_time_ms: u32,
 ) {
     let mut p = 1u32.to_be_bytes().to_vec();
-    p.push(1);
-    p.extend((key.len() as u32).to_be_bytes());
-    p.extend(key.as_bytes());
+    p.push(u8::from(!key.is_empty()));
+    if !key.is_empty() {
+        p.extend((key.len() as u32).to_be_bytes());
+        p.extend(key.as_bytes());
+    }
     p.extend((code.len() as u32).to_be_bytes());
     p.extend(code.as_bytes());
     // No filename, the default heap lines.
@@ -1288,6 +1290,59 @@ fn an_idle_child_ends_and_the_next_wake_starts_one() {
     pool.wake(OTHER_KEY).unwrap();
     assert_eq!(next_child(&events).0, OTHER_KEY);
     assert_eq!(pool.wake(KEY), Err(WakeError::Full));
+}
+
+#[test]
+fn a_child_without_a_key_has_no_idle_end_and_is_adopted_after_a_restart() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let limits = PoolLimits {
+        max_children: 1,
+        ..LIMITS
+    };
+    let times = idle_after(Duration::from_millis(300));
+    let (old, old_events) = start(&layout, limits, times);
+    old.wake_without_key().unwrap();
+    let (key, id, pid) = next_child(&old_events);
+    assert_eq!(key, "");
+    assert_key_file(&layout, id, "");
+    #[cfg(target_os = "linux")]
+    {
+        let line = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+        assert!(!line.contains("--key"), "{line}");
+    }
+    // It takes the only place.
+    assert_eq!(old.wake(KEY), Err(WakeError::Full));
+    let quiet = old_events.recv_timeout(Duration::from_secs(2));
+    assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+
+    let mut node = connect_node(&layout.socket(id));
+    run_of("", &mut node, SLOW, 5_000, 30_000);
+    let (pool, events) = start(&layout, limits, times);
+    assert_eq!(next_child(&events), (String::new(), id, pid));
+    assert!(result_text(&mut node).contains("served"));
+    let quiet = events.recv_timeout(Duration::from_secs(2));
+    assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+
+    signal(pid, libc::SIGKILL);
+    assert!(matches!(next(&events).1, ChildEvent::Gone(gone) if gone.id == id));
+    pool.wake_without_key().unwrap();
+    assert_eq!(next_child(&events).0, "");
+    drop(old);
+    drop(pool);
+    assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+}
+
+#[test]
+fn a_child_without_a_key_runs_nothing_of_a_key() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (pool, events) = start(&layout, LIMITS, PoolTimes::default());
+    pool.wake_without_key().unwrap();
+    let (_, id, _) = next_child(&events);
+    let mut node = connect_node(&layout.socket(id));
+    run(&mut node, SLOW, 5_000, 30_000);
+    assert!(!result_text(&mut node).contains("served"));
 }
 
 #[test]

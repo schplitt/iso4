@@ -230,7 +230,8 @@ impl Layout {
     }
 }
 
-/// Whether a child can be started with this key and name it in its `Hello`.
+/// Whether a host can name this key. Inside the crate the empty one stands for
+/// the child without a key.
 pub(crate) fn check_key(key: &str) -> io::Result<()> {
     let problem = if key.is_empty() || key.len() > MAX_KEY_BYTES {
         format!(
@@ -316,9 +317,12 @@ fn decode_process(bytes: &[u8]) -> Option<(Peer, Place)> {
     Some((peer, Place { boot, namespace }))
 }
 
-/// `u32` big-endian length, the key, zeros up to [`KEY_FILE_BYTES`].
+/// `u32` big-endian length, the key, zeros up to [`KEY_FILE_BYTES`]. Length 0
+/// is a child without a key.
 fn encode_key(key: &str) -> io::Result<Vec<u8>> {
-    check_key(key)?;
+    if !key.is_empty() {
+        check_key(key)?;
+    }
     let mut bytes = (key.len() as u32).to_be_bytes().to_vec();
     bytes.extend_from_slice(key.as_bytes());
     bytes.resize(KEY_FILE_BYTES, 0);
@@ -330,7 +334,7 @@ fn decode_key(bytes: &[u8]) -> Option<String> {
     let (key, padding) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
     let key = std::str::from_utf8(key).ok()?;
     let whole = bytes.len() == KEY_FILE_BYTES && padding.iter().all(|b| *b == 0);
-    (whole && check_key(key).is_ok()).then(|| key.to_string())
+    (whole && (key.is_empty() || check_key(key).is_ok())).then(|| key.to_string())
 }
 
 /// Opens a file in a child's directory, where anything could have been put:
@@ -600,7 +604,7 @@ pub(crate) mod tests {
     fn a_key_file_reads_back_and_has_one_size_and_mode_for_all_keys() {
         let longest = "k".repeat(MAX_KEY_BYTES);
         let two_byte = "\u{e9}".repeat(MAX_KEY_BYTES / 2);
-        for key in ["a", "a b\"c\n", &two_byte, &longest] {
+        for key in ["", "a", "a b\"c\n", &two_byte, &longest] {
             let (_tmp, layout, id) = child_dir("key");
             layout.write_key(id, key).unwrap();
             assert_eq!(layout.read_key(id).unwrap(), key);
@@ -617,7 +621,7 @@ pub(crate) mod tests {
     fn a_key_that_does_not_fit_is_refused_and_leaves_no_file() {
         let (_tmp, layout, id) = child_dir("badkey");
         let long = "k".repeat(MAX_KEY_BYTES + 1);
-        for key in ["", "a\0b", &long] {
+        for key in ["a\0b", &long] {
             let err = layout.write_key(id, key).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert!(!layout.key(id).exists());

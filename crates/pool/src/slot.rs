@@ -1344,7 +1344,7 @@ impl Keeper {
                     break GoneCause::Hung(hang);
                 }
                 let idle = Duration::from_millis(push.idle_ms.into()) >= self.pool.times.idle;
-                let may_ask = watch.drain == Drain::No;
+                let may_ask = watch.drain == Drain::No && !self.key.is_empty();
                 if may_ask && push.running == 0 && idle && self.ask_to_drain(stream) {
                     watch.drain = Drain::Asked(Instant::now() + DRAIN_WAIT);
                 }
@@ -1398,15 +1398,18 @@ impl Keeper {
             .write(true)
             .create_new(true)
             .open(self.pool.layout.crash(id))?;
-        let child = Command::new(&self.pool.binary)
+        let mut command = Command::new(&self.pool.binary);
+        command
             .arg("--socket")
             .arg(self.pool.layout.socket(id))
             .arg("--id")
             .arg(wire_id.to_string())
             .arg("--tick-ms")
-            .arg(TICK.as_millis().to_string())
-            .arg("--key")
-            .arg(&self.key)
+            .arg(TICK.as_millis().to_string());
+        if !self.key.is_empty() {
+            command.arg("--key").arg(&self.key);
+        }
+        let child = command
             .arg("--cores")
             .arg(self.pool.cores.to_string())
             .env_clear()
@@ -1504,7 +1507,8 @@ impl Keeper {
                 hello.child.id
             ))));
         }
-        if hello.child.key.as_ref() != Some(&self.key) {
+        let expected = Some(self.key.as_str()).filter(|key| !key.is_empty());
+        if hello.child.key.as_deref() != expected {
             let text = "the child does not name the key it was started with";
             return Err(Failed::Child(GoneCause::Handshake(text.to_string())));
         }
@@ -2407,6 +2411,17 @@ mod tests {
             assert!(fakes[0].killed());
             pool.stop();
         }
+        // The other way round.
+        let dir = TempDir::new("named");
+        let incarnation = Layout::new(&dir.0).next_incarnation().unwrap();
+        let pool = pool_in(dir, incarnation, "sleeps.sh", times(HOUR, HOUR));
+        pool.real.wake_without_key().unwrap();
+        let (mut stream, _) = pool.accept();
+        let id = FIRST.to_wire().unwrap();
+        say_hello_with_key(&mut stream, frame::HelloStatus::Ok, id, "", Some(KEY)).unwrap();
+        let event = pool.events.0.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(event.key, "");
+        assert!(matches!(event.event, ChildEvent::Gone(gone) if gone.cause == cause));
     }
 
     #[test]
