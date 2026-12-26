@@ -7,7 +7,7 @@ import type { RuntimeIpcClient } from './client'
 import type { RuntimeStatsPayload, SupervisorEvent } from './ipc'
 import type { Connections } from './pool'
 import type { SupervisorOptions } from './supervisor'
-import { ConnectionLostError, HandshakeError, RunAbortedError } from './client'
+import { ConnectionLostError, HandshakeError, PeerLostError, RunAbortedError } from './client'
 import { VERSION } from './ipc'
 import { untilAborted } from './pool'
 import { RuntimeProcess, endText } from './runtime-process'
@@ -23,6 +23,10 @@ export class ProcessKeeper implements Connections {
   private readonly connect: ConnectToProcess
   private readonly onNext: () => void
   private current: RuntimeProcess | undefined
+  /**
+   * The one before it, if that one ends on purpose and is not gone yet.
+   */
+  private leaving: RuntimeProcess | undefined
   /**
    * Why there is no process, if none can be started right now. Without it a
    * missing one is on its way, and callers wait.
@@ -72,10 +76,10 @@ export class ProcessKeeper implements Connections {
   private follow(event: SupervisorEvent): void {
     if (this.disposed)
       return
-    const old = this.current
+    const old = this.current ?? this.leaving
     if (event.type === 'unavailable') {
       // The process may still run even so.
-      if (old === undefined)
+      if (this.current === undefined)
         this.changed(undefined, new ProcessUnavailableError(`the V8 process cannot be started: ${event.text}`))
       return
     }
@@ -83,6 +87,7 @@ export class ProcessKeeper implements Connections {
     // again in a new directory.
     if (event.type === 'ready' && event.pid === old?.pid && event.socketPath === old.socketPath)
       return
+    this.leaving = undefined
     // A later id is proof that every earlier process is gone.
     old?.ended(event.type === 'gone' && event.id === old.id ? endText(event) : 'its end was not seen')
     if (event.type === 'ready') {
@@ -133,6 +138,20 @@ export class ProcessKeeper implements Connections {
     }
   }
 
+  /**
+   * The process refused a run because it ends on purpose: the next runs wait
+   * for the one after it.
+   * @param connection the one the refusal came on
+   */
+  leave(connection: object): void {
+    const process = this.ownerOf(connection)
+    if (process === undefined || process !== this.current)
+      return
+    this.leaving = process
+    this.changed(undefined, undefined)
+    process.leave().catch(() => {})
+  }
+
   get openConnections(): number {
     return this.current?.connections.openConnections ?? 0
   }
@@ -164,7 +183,12 @@ export class ProcessKeeper implements Connections {
       } catch (error) {
         if (error instanceof RunAbortedError)
           throw error
-        if (!await untilAborted(process.exitedAfterLoss(error as Error), signal, hardAbortSignal))
+        // It hung up on a new connection: it may be ending on purpose, and
+        // then exits once it has no connection left.
+        const ending = error instanceof PeerLostError
+        if (ending)
+          process.leaveStats().catch(() => {})
+        if (!await untilAborted(process.exitedAfterLoss(error as Error, ending), signal, hardAbortSignal))
           throw error
       }
     }
@@ -193,7 +217,7 @@ export class ProcessKeeper implements Connections {
   async dispose(): Promise<void> {
     this.disposed = true
     this.change.resolve()
-    const process = this.current
+    const process = this.current ?? this.leaving
     process?.endWaits()
     await process?.connections.dispose()
     await this.supervision.stop(() => process?.kill())

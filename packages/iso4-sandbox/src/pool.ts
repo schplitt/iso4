@@ -95,6 +95,15 @@ export function untilAborted<T>(work: Promise<T>, signal?: AbortSignal, hardAbor
   })
 }
 
+export async function closeWhenQuiescent(client: RuntimeIpcClient): Promise<void> {
+  while (client.usable && !client.quiescent) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5)
+    })
+  }
+  await client.dispose()
+}
+
 /**
  * Where {@link RunPool} gets the connection of an admitted run.
  */
@@ -450,6 +459,14 @@ export class ConnectionRegistry implements Connections {
     this.stopSweep()
     for (const settle of this.waiters.splice(0))
       settle(undefined)
+  }
+
+  /**
+   * {@link retire}, and close each connection once nothing is on it.
+   */
+  async leave(): Promise<void> {
+    this.retire()
+    await Promise.all(this.connections.splice(0).map(({ client }) => closeWhenQuiescent(client)))
   }
 
   async dispose(): Promise<void> {
