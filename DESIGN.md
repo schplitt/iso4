@@ -127,9 +127,14 @@ the child, so on Linux the child locks itself down at startup
 What this keeps apart when several children run side by side (§17): native
 code in one child cannot list another child's directory or read a file in it,
 cannot connect to its socket and so cannot send to it, and cannot signal
-another process. It cannot read, change, replace or remove its own key file.
-It can still see whether a path it guesses exists, and the size of the file
-there, which is why key files all have one size. The hardening test shows this.
+another process. It cannot read, change, replace or remove its own `key`,
+`process` and `lock` files. It can close the descriptor that holds its lock,
+which frees the lock: of the ways to free it, only a call of `flock` makes the
+system call filter end the child. So a free lock alone does not show that the
+child is gone, and its socket and its `process` file are asked too (§17). It can
+still see whether a path it guesses exists, and the size of the file there,
+which is why all files of one kind have the same size. The hardening test shows
+this.
 It holds only on Linux with the sandbox on; elsewhere nothing separates two
 children but their being two processes.
 
@@ -3371,25 +3376,27 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 ## 17. Pool supervisor (`iso4-pool`)
 
 `iso4-pool` is a library without V8 for a future supervisor of several
-`iso4-v8` children; no supervisor process ships yet. What it holds today
-are the pool directory helpers, the slot that keeps the child of one key
-running (across a restart of the supervisor), the hang detector and the memory
-decider, which nothing calls yet. Each child pushes
-a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
+`iso4-v8` children; no supervisor process ships yet. What it holds today are
+the pool directory helpers, the `Pool` that runs one child per key on demand
+(across a restart of the supervisor), the hang detector and the memory
+decider, which nothing calls yet. **It must not ship with more than one
+child before there is a limit on the memory of all of them together.** Each
+child pushes a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, how
-long no run has been in flight (background work after a result is not idle, a
-refused run does not count), the age and wall cap of every turn running now,
-and a short status text. The
-first three are the decider's input; the turns let a supervisor tell a stuck
-child from a busy one; the text is for people only. The push has its own thread and waits on no turn.
+long no run has been in flight (background work after a result is not idle,
+a refused run does not count), the age and wall cap of every turn running
+now, and a short status text. The first three are the decider's input; the
+idle time ends a child; the turns let a supervisor tell a stuck child from a
+busy one; the text is for people only. The push has its own thread and waits
+on no turn.
 
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
   the top; one directory per child, named by its id, holding the child's
-  `key` file, its `sock` and its `crash` file (the fatal line,
-  `crates/server/src/crash.rs`).
-  A child directory is created owner-only; creating one that already
-  exists fails.
+  `key`, `lock` and `process` files, its `sock` and its `crash` file (the
+  fatal line, `crates/server/src/crash.rs`). The pool directory must be on a
+  local file system of the machine, since the pool relies on `flock`. A child
+  directory is created owner-only; creating one that already exists fails.
 - **Child ids never repeat within a pool directory.** An id is
   `<incarnation>.<n>`: `Layout::next_incarnation` takes the next number
   recorded in the directory, and `Incarnation::next_child` counts `n` up
@@ -3397,67 +3404,136 @@ child from a busy one; the text is for people only. The push has its own thread 
   incarnation in the upper 32 bits, `n` in the lower.
 - **No torn files.** The `incarnation` file is written to a temporary
   file, synced, renamed into place, and the directory synced, so a crash
-  leaves the old contents or the new.
+  leaves the old contents or the new. If only that last sync fails, it is
+  logged and the new number stands.
 - **The key file says whose child it is.** It holds the key's length (`u32`,
   big-endian), the key and zeros, always 204 bytes in all, so that its size
-  does not tell keys apart (§1.2). The slot writes it, read-only, before it
+  does not tell keys apart (§1.2). The pool writes it, read-only, before it
   starts the process. A key is 1 to 200 bytes, the limit of `--key`
-  (`docs/protocol.md` §5.2), without a zero byte; the slot refuses any other
+  (`docs/protocol.md` §5.2), without a zero byte; the pool refuses any other
   and never cuts one. A file that is not exactly of this form counts as
   unreadable. What a locked child can do to the file is in §1.2.
-- **One child per slot, always replaced.** A `ChildSlot` belongs to one key.
-  It starts a child with that key, the environment of §1.2 and the host's
-  stderr, connects as its
-  supervisor with its incarnation, and reports it ready after the child's
-  `Hello`. A child whose `Hello` names another key or none is killed.
-  A child without a valid `Hello` 10 s after its start, or one
-  that closes the connection and is still there 2 s later, is killed; the
-  slot never signals a process it has not just seen running. After
-  every end the next child starts, under a new id, after 250 ms, doubling
-  to 30 s; it never gives up, and a child that was ready for 10 minutes
-  starts the wait over. Dropping the slot kills its child and returns once
-  it is reaped.
-- **A restart adopts the live child.** A supervisor that is itself killed
-  leaves its child running, and nothing ends that child until the next
-  supervisor starts on the same directory. A slot first reads the key files
-  there. It leaves the children of other keys alone: it does not connect to
-  them, end them or remove anything of theirs. A directory without a readable
-  key file is logged and left as well. The slot connects to the
-  children of its own key, newest first, and adopts the first one that
-  completes the handshake under its own version and answers `ListPrefixes`;
-  it reports the prefixes with the adoption. Then it kills the others as
-  surplus. If it can adopt none, it kills them (another version, no answer in 10 s) and
-  starts a new child. None of these ends counts toward the wait. The
-  directory of a child of its key whose socket refuses for 1 s is removed, and
-  so is one still without a socket 10 s after its start, going by its crash file (it
-  stays if it holds an unexpected file). The latter may still be starting, so
-  the slot first puts a plain file at `sock`, which makes the bind fail, and
-  renames the directory to `<id>.dead`. No slot looks at a directory of that
-  name, also not at one left by a supervisor killed before the removal. A child
-  too stuck to accept a connection has no known pid, so it is logged and left
-  running.
-- **An adopted child is known by its pid and start time.** The pid comes from
-  the socket (`SO_PEERCRED`, on macOS `LOCAL_PEERPID`), the start time from
-  the process record, and both are compared again just before every kill. A
-  process that cannot be confirmed this way (another pid namespace, say) is
-  neither adopted nor killed: it is logged and its directory stays. The exit
-  status of an adopted child is unknown.
-- **One supervisor owns the directory: the one with the highest incarnation.**
-  A slot checks the recorded number, under its lock, before it starts a
-  child and before it kills one and removes its directory. If the number is
-  higher than its own it does neither: it reports that it was taken over and
-  ends. A slot takes a whole incarnation, so this also happens to a slot once
-  another one starts in the same directory, whatever its key: several slots
-  cannot yet share one. If the number is lower or unreadable it does neither
-  as well, and logs it. So an old supervisor that wakes up late cannot harm the adopted
-  child. A slot does not reconnect: while it is the newest, a lost
+- **The lock file says whether the child lives.** Before the spawn the pool
+  creates it, empty and read-only, takes its `flock` and hands the open file to
+  the child as stdin, keeping no copy. The child never closes it, so the kernel
+  holds the lock until the process is gone, whatever becomes of the supervisor.
+- **The process file says which process it is.** The pool writes it right
+  after the spawn, read-only and 56 bytes long: pid, start time, pid
+  namespace and boot id. A pid and a start time only name a process within one
+  boot and one container, and the directory may outlive both, so a file from
+  another boot or namespace names no process here, and nothing is signalled.
+  The same goes for a pid with another start time. On macOS the start time is
+  the wall clock and tells boots apart itself. If the file cannot be written
+  the child is killed and the start has failed. What a locked child can do to
+  these files is in §1.2.
+- **An earlier child is gone only if nothing shows life:** its lock is free, its
+  socket is missing or refuses, and the `process` file names no living process.
+  Any one sign wins, since code that escaped the sandbox can close the lock's
+  descriptor. Without a `lock` file no child was started. A lock that cannot be
+  tried or a socket that fails in another way shows nothing, so the child may
+  live.
+- **One child per key, started on demand.** `Pool::wake(key)` makes sure the
+  key has a child or gets one; nothing else starts one. Each key with a
+  child has a thread of its own, so a slow or crashing key delays no other.
+  The thread starts the child with the key, the environment of §1.2 and the
+  host's stderr, connects as its supervisor with the pool's incarnation, and
+  reports it ready after the child's `Hello`. A child whose `Hello` names
+  another key or none is killed. A child without a valid `Hello` 10 s after
+  its start, or one that closes the connection and is still there 2 s later,
+  is killed; the pool never signals a process it has not just seen running.
+  Dropping the pool kills all children at once and returns once they are
+  reaped.
+- **A wake is used up by the start it caused.** If that child dies before it
+  is ready, the event says so and the host wakes again. A wake while a child
+  starts does nothing. One while the old child ends is noted, and the next
+  child starts, under a new id, only once the old process is reaped.
+- **A key never gets a second process.** An old process that may still run
+  blocks its key: one that outlives SIGKILL for 5 s, one that cannot be ended
+  because the owner of the directory is not readable, an earlier child that
+  is not gone, does not answer and is not named by its `process` file, or one
+  that an error on the supervisor's side kept the pool from asking. The key
+  keeps its place in `max_children` and other keys are not touched. A wake is
+  refused with an error of its own for 5 s after the last look; a later one
+  looks once more, and either the next child starts or an event says that the
+  key is still blocked. Only a wake makes the pool look again, also when the
+  process has long ended, and only the first look is logged. Dropping the pool
+  tries once more to end such a process, then leaves it.
+- **A failure makes the next start wait:** 250 ms, doubling to 30 s; a wake
+  before that starts the child when the wait is over. A child that was ready
+  for 10 minutes starts the wait over, and so do 10 minutes without a failure
+  while the key has no child. Failures of at most 1,024 keys without a child
+  are remembered; above that the oldest is forgotten.
+- **`max_children` bounds the keys with a child.** It has no default. Above
+  it a new key is refused, and no child is ended to make room. A key that
+  waits after a failure without a wake takes no room.
+- **An idle child is drained, never just killed.** After 120 s without a run
+  (`idleMs` of the push; background work is a run) and without a wake, the
+  pool sends `Drain` (`docs/protocol.md` §5.12). A busy child stays, and a
+  wake noted meanwhile counts as use. A drained one is reported so that the
+  host closes its connections to it, and the child exits. If it is still there
+  2 s later it is killed: it has confirmed that nothing runs and takes no new
+  run. Without an answer for 10 s the key counts as ready again and as just
+  used, and nothing is signalled. A `drained` that comes later still counts, and
+  until some answer comes no other `Drain` goes out: a child that never answers
+  is not ended for being idle.
+  An idle end has no wait after it; a crash before the exit stays a crash.
+  Grants and the hang detector go on throughout.
+- **`--cores` is the CPU threads the container may use minus one,** at least
+  1, so that one stays for the host. On Linux that counts the CPU quota and
+  the affinity mask, not the machine. With a single thread a child still
+  gets one core, so one key can take the only slot. The children share the
+  CPU without any other rule between them.
+- **A restart adopts the live children.** A supervisor that is itself killed
+  leaves its children running, and nothing ends them until the next supervisor
+  starts on the same directory. `Pool::start` reads the key files there and
+  gives each key found a thread, without waiting for any. A key file that
+  cannot be read for a reason that may pass fails the start. No child is
+  touched then, and the new incarnation is recorded only after every step that
+  can fail, so a supervisor that still runs keeps the directory. More keys than
+  `max_children` are all adopted; new ones are refused until there is room. The
+  thread connects to the children of its key, newest first, and adopts the
+  first one that completes the handshake under its own version and answers
+  `ListPrefixes`; it reports the prefixes with the adoption. Then it kills the
+  others as surplus. If it can adopt none, it kills them (another version, no
+  answer in 10 s), and a new child starts only if a wake came. One that lives
+  and takes no connection may still be starting: it is waited for as long as
+  for an answer, then killed if its `process` file names it, else it blocks its
+  key. An error in connecting that is not the child's doing (no free
+  descriptor, say) is waited out as long, and if one occurred the child is not
+  killed for taking no connection: it is adopted or blocks its key. After such
+  an error in the handshake itself (no memory to send, say) the connection is
+  given up and the child is left: it blocks its key, or, should another child
+  of the key be adopted, blocks it once that one is gone. The directory of a
+  child that is gone is removed at once, whatever is in it. None of these ends
+  counts toward the wait.
+- **What has no key file is cleaned up** on one more thread: a process that
+  answers on the `sock` or that the `process` file names is ended like a
+  surplus child, then the directory goes. One that may live and cannot be
+  ended is logged and left.
+- **An adopted child is known by its pid and start time.** The pid comes
+  from the socket (`SO_PEERCRED`, on macOS `LOCAL_PEERPID`), the start time
+  from the process record, and both are compared again just before every
+  kill. It is over once that process is gone and its lock is free. A process
+  that cannot be confirmed this way (another pid namespace, say) is neither
+  adopted nor killed: it is logged, its directory stays and its key is blocked.
+  The exit status of an adopted child is unknown.
+- **One supervisor owns the directory: the one with the highest
+  incarnation.** A pool takes one incarnation, which all its children share.
+  It checks the recorded number, under its lock, before it starts a child
+  and before it kills one and removes its directory. If the number is higher
+  than its own it does neither: it reports each key as taken over and
+  refuses further wakes. If the number is lower or unreadable it does
+  neither as well, and logs it. So an old supervisor that wakes up late
+  cannot harm the adopted children. The keys take the lock shared, since a
+  kill under it can last 5 s; only taking the next incarnation excludes
+  them. The pool does not reconnect: while it is the newest, a lost
   connection ends the child, and so does a frame that cannot be read.
-- **A stuck child is ended and replaced.** There is no ping: the child's
+- **A stuck child is ended.** There is no ping: the child's
   `StatsPush`es are its sign of life, from the moment it is ready or
   adopted. It is stuck after 5 s without one, or once a push shows a turn
   more than 2 s over its wall cap. It gets SIGABRT, so its crash file names
-  the signal, and SIGKILL if it is still there 2 s later; a next child
-  starts as after any other end. An idle child has no turn and keeps
+  the signal, and SIGKILL if it is still there 2 s later; the next start
+  waits as after any other failure. An idle child has no turn and keeps
   pushing, and so does a draining one.
 - **A pause is not a hang.** Silence counts only while the supervisor itself
   runs. After more than 1 s between two pushes, and after a start or an adoption, an
@@ -3471,13 +3547,17 @@ child from a busy one; the text is for people only. The push has its own thread 
   passes its reported cap before it has used that CPU time.
 - **An end is reported once the process is reaped and its directory
   removed:** the cause, the wait before the next start, whether a run is to
-  blame (no for a child that never was ready or was stopped, otherwise
-  unknown), and the first 1,024 bytes of its `crash` file, or that it is
-  empty or missing. Those bytes are untrusted: code that escaped the sandbox
-  can write to the file. Nothing is decided from them. A process that could
-  not be ended is only logged, and its directory stays. A directory that
-  cannot be removed is logged and left.
-- **A child holds a memory ceiling on a lease.** The slot sends its child a
+  blame (no for a child that never was ready, was idle or was stopped,
+  otherwise unknown), and the first 1,024 bytes of its `crash` file, or that
+  it is empty or missing. Those bytes are untrusted: code that escaped the
+  sandbox can write to the file. Nothing is decided from them. A process
+  that could not be ended is reported as blocking its key, and its directory
+  stays. A directory that cannot be removed is logged and left.
+- **Logging holds nothing up.** One thread writes the log lines. If stderr is
+  not read, up to 1,024 lines wait; further ones are dropped, and the next that
+  gets through says how many. Lines still waiting when the process ends are
+  lost.
+- **A child holds a memory ceiling on a lease.** The pool sends each child a
   `Grant` (`docs/protocol.md` §5.15) every tick: a ceiling in bytes, and a
   lease of 10 s. A run that needs a new isolate is refused with
   `ERR_CAPACITY_MEMORY` if the child's RSS plus the caps still starting plus
@@ -3486,16 +3566,17 @@ child from a busy one; the text is for people only. The push has its own thread 
   calls; the next grant ends that, also after a pause of the machine. The
   child's own lines (§13.2.1) stay on beside it. RSS counts memory outside
   V8 too, but only once it is used, and only a new isolate is checked.
-- **The first grant comes before ready.** After the handshake the slot sends
+- **The first grant comes before ready.** After the handshake the pool sends
   the grant, then a `ListPrefixes`, and reports the child ready or adopted
   only after the answer, which has to come within half a lease. The child
   handles frames in order, so every run sent after that report meets the
   ceiling. At an adoption both are sent once more after the other old children
   were looked at, which can outlast a lease; until then the child may refuse
   new isolates.
-- **The ceiling is a fixed number** that whoever starts the slot chooses. The
-  slot does not adapt it to other children or to the container's limit, so
-  several children can together hold more than the container has.
+- **The ceiling is a fixed number** that whoever starts the pool chooses,
+  the same for every child. The pool does not adapt it to the number of
+  children or to the container's limit, so several children can together
+  hold more than the container has.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
   bytes it could evict, its largest per-isolate cap) and one reading of the
   container's working set against the admission line. The room it hands

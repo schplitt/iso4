@@ -1,72 +1,103 @@
 //! `iso4-pool` over the real binary.
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
+use std::fs::{File, TryLockError};
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvError, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iso4_pool::{
-    ChildEvent, ChildGone, ChildId, ChildSlot, CrashFile, Culprit, GoneCause, Hang, Layout,
+    ChildEvent, ChildGone, ChildId, CrashFile, Culprit, GoneCause, Hang, Layout, PoolEvent,
+    PoolLimits, PoolTimes, WakeError,
 };
 use iso4_wire::frame;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const KEY: &str = "a key";
 
-/// A slot over the real binary, in a pool directory of its own.
+/// The events of [`KEY`]; no other key has any.
+struct Events(Receiver<PoolEvent>);
+
+fn of_key(event: PoolEvent) -> ChildEvent {
+    assert_eq!(event.key, KEY);
+    event.event
+}
+
+impl Events {
+    fn recv(&self) -> Result<ChildEvent, RecvError> {
+        self.0.recv().map(of_key)
+    }
+
+    fn recv_timeout(&self, wait: Duration) -> Result<ChildEvent, RecvTimeoutError> {
+        self.0.recv_timeout(wait).map(of_key)
+    }
+
+    fn try_recv(&self) -> Result<ChildEvent, TryRecvError> {
+        self.0.try_recv().map(of_key)
+    }
+}
+
+/// The pool over the real binary with [`KEY`], in a pool directory of its own.
 struct Pool {
-    slot: ChildSlot,
-    events: Receiver<ChildEvent>,
+    real: iso4_pool::Pool,
+    events: Events,
     layout: Layout,
     dir: TempDir,
 }
 
-fn pool() -> Pool {
+fn temp_dir() -> TempDir {
+    // Two tests can read the same time, on macOS it counts microseconds only.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let name = format!("iso4-slot-{}-{}", std::process::id(), nanos.as_nanos());
+    let name = format!("iso4-pool-{}-{n}-{}", std::process::id(), nanos.as_nanos());
     let path = std::env::temp_dir().join(name);
     std::fs::create_dir(&path).unwrap();
-    let dir = TempDir(path);
+    TempDir(path)
+}
+
+fn pool() -> Pool {
+    let dir = temp_dir();
     let layout = Layout::new(&dir.0);
-    let (slot, events) = start_slot(&layout);
+    let (real, events) = start_pool(&layout);
     Pool {
-        slot,
+        real,
         events,
         layout,
         dir,
     }
 }
 
-/// A slot of the next incarnation, with a ceiling no test reaches.
-fn start_slot(layout: &Layout) -> (ChildSlot, Receiver<ChildEvent>) {
-    start_slot_under(layout, u64::MAX)
+/// A pool of the next incarnation with [`KEY`], under a ceiling no test reaches.
+fn start_pool(layout: &Layout) -> (iso4_pool::Pool, Events) {
+    start_pool_under(layout, u64::MAX)
 }
 
-fn start_slot_under(layout: &Layout, ceiling_bytes: u64) -> (ChildSlot, Receiver<ChildEvent>) {
-    start_slot_of(layout, KEY, ceiling_bytes)
+fn start_pool_under(layout: &Layout, ceiling_bytes: u64) -> (iso4_pool::Pool, Events) {
+    let limits = PoolLimits {
+        max_children: 1,
+        fixed_ceiling_bytes: ceiling_bytes,
+    };
+    let (pool, events) = start(layout, limits, PoolTimes::default());
+    pool.wake(KEY).unwrap();
+    (pool, Events(events))
 }
 
-fn start_slot_of(
+fn start(
     layout: &Layout,
-    key: &str,
-    ceiling_bytes: u64,
-) -> (ChildSlot, Receiver<ChildEvent>) {
+    limits: PoolLimits,
+    times: PoolTimes,
+) -> (iso4_pool::Pool, Receiver<PoolEvent>) {
     let (tx, events) = channel();
-    let slot = ChildSlot::start(
-        layout.clone(),
-        layout.next_incarnation().unwrap(),
-        PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8")),
-        key.to_string(),
-        ceiling_bytes,
-        tx,
-    )
-    .unwrap();
-    (slot, events)
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8"));
+    let pool = iso4_pool::Pool::start_with(layout.clone(), binary, limits, tx, times).unwrap();
+    (pool, events)
 }
 
 struct TempDir(PathBuf);
@@ -77,7 +108,7 @@ impl Drop for TempDir {
     }
 }
 
-/// A second supervisor connection to a ready child, of the slot's incarnation.
+/// A second supervisor connection to a ready child, of the pool's incarnation.
 fn connect(socket: &Path, incarnation: u64) -> UnixStream {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -111,14 +142,14 @@ fn assert_dead(mut child: UnixStream) {
     }
 }
 
-fn next_ready(events: &Receiver<ChildEvent>) -> (ChildId, u32) {
+fn next_ready(events: &Events) -> (ChildId, u32) {
     match events.recv_timeout(TIMEOUT).unwrap() {
         ChildEvent::Ready { id, pid } => (id, pid),
         gone => panic!("expected Ready, got {gone:?}"),
     }
 }
 
-fn next_adopted(events: &Receiver<ChildEvent>) -> (ChildId, u32) {
+fn next_adopted(events: &Events) -> (ChildId, u32) {
     match events.recv_timeout(TIMEOUT).unwrap() {
         ChildEvent::Adopted { id, pid, prefixes } => {
             assert_eq!(prefixes, []);
@@ -128,7 +159,7 @@ fn next_adopted(events: &Receiver<ChildEvent>) -> (ChildId, u32) {
     }
 }
 
-fn next_gone(events: &Receiver<ChildEvent>) -> ChildGone {
+fn next_gone(events: &Events) -> ChildGone {
     match events.recv_timeout(TIMEOUT).unwrap() {
         ChildEvent::Gone(gone) => gone,
         ready => panic!("expected Gone, got {ready:?}"),
@@ -153,7 +184,7 @@ fn entries(dir: &Path) -> Vec<String> {
 #[test]
 fn a_killed_child_is_replaced_and_a_stop_leaves_nothing_behind() {
     let Pool {
-        slot,
+        real,
         events,
         layout,
         dir,
@@ -184,6 +215,7 @@ fn a_killed_child_is_replaced_and_a_stop_leaves_nothing_behind() {
     );
     assert!(!layout.child_dir(first).exists());
     assert_dead(connection);
+    real.wake(KEY).unwrap();
 
     let (second, second_pid) = next_ready(&events);
     assert_eq!(second.to_string(), "1.2");
@@ -197,10 +229,11 @@ fn a_killed_child_is_replaced_and_a_stop_leaves_nothing_behind() {
         crash.starts_with(b"[iso4-v8] fatal cause=SIGABRT"),
         "{crash:?}"
     );
+    real.wake(KEY).unwrap();
 
     let (third, _) = next_ready(&events);
     let connection = connect(&layout.socket(third), 1);
-    drop(slot);
+    drop(real);
     let gone = next_gone(&events);
     assert_eq!((gone.id, gone.cause), (third, GoneCause::Stopped));
     assert_eq!(gone.retry_in, None);
@@ -218,7 +251,7 @@ fn a_drained_child_is_reported_with_its_own_exit() {
     frame::write_ts_to_rust_frame(&mut supervisor, drain, &1u32.to_be_bytes()).unwrap();
     let gone = next_gone(&pool.events);
     assert_eq!(gone.cause, GoneCause::Exited(ExitStatus::from_raw(0)));
-    drop(pool.slot);
+    drop(pool.real);
     assert_eq!(entries(&pool.dir.0), ["incarnation", "incarnation.lock"]);
 }
 
@@ -230,7 +263,7 @@ fn first_supervisor() {
     let Some(dir) = std::env::var_os(FIRST_SUPERVISOR) else {
         return;
     };
-    let (_slot, events) = start_slot(&Layout::new(&dir));
+    let (_real, events) = start_pool(&Layout::new(&dir));
     next_ready(&events);
     std::fs::write(Path::new(&dir).join("ready"), "").unwrap();
     std::thread::sleep(TIMEOUT * 2);
@@ -238,10 +271,7 @@ fn first_supervisor() {
 
 #[test]
 fn a_restarted_supervisor_adopts_the_live_child() {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let name = format!("iso4-adopt-{}-{}", std::process::id(), nanos.as_nanos());
-    let dir = TempDir(std::env::temp_dir().join(name));
-    std::fs::create_dir(&dir.0).unwrap();
+    let dir = temp_dir();
     let layout = Layout::new(&dir.0);
     let mut supervisor = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "first_supervisor"])
@@ -257,8 +287,13 @@ fn a_restarted_supervisor_adopts_the_live_child() {
     supervisor.kill().unwrap();
     supervisor.wait().unwrap();
     std::fs::remove_file(ready).unwrap();
+    let first = ChildId {
+        incarnation: 1,
+        n: 1,
+    };
+    let lock = assert_lock_file(&layout, first);
 
-    let (slot, events) = start_slot(&layout);
+    let (real, events) = start_pool(&layout);
     let (id, pid) = next_adopted(&events);
     assert_eq!(id.to_string(), "1.1");
     let connection = connect(&layout.socket(id), 2);
@@ -269,9 +304,11 @@ fn a_restarted_supervisor_adopts_the_live_child() {
     assert_eq!(gone.retry_in, Some(Duration::from_millis(250)));
     assert!(matches!(gone.crash, CrashFile::Untrusted(_)));
     assert_dead(connection);
+    assert!(!is_held(&lock));
 
+    real.wake(KEY).unwrap();
     assert_eq!(next_ready(&events).0.to_string(), "2.1");
-    drop(slot);
+    drop(real);
     assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
 }
 
@@ -281,22 +318,22 @@ fn a_supervisor_that_wakes_up_after_a_takeover_leaves_the_child_alone() {
     for stopped_at_once in [false, true] {
         let old = pool();
         let (id, pid) = next_ready(&old.events);
-        let (slot, events) = start_slot(&old.layout);
+        let (real, events) = start_pool(&old.layout);
         assert_eq!(next_adopted(&events), (id, pid));
         let connection = connect(&old.layout.socket(id), 2);
         if !stopped_at_once {
             let event = old.events.recv_timeout(TIMEOUT).unwrap();
             assert_eq!(event, ChildEvent::TakenOver);
         }
-        drop(old.slot);
-        let told: Vec<ChildEvent> = old.events.iter().collect();
+        drop(old.real);
+        let told: Vec<ChildEvent> = old.events.0.iter().map(of_key).collect();
         let expected = [ChildEvent::TakenOver];
         assert_eq!(told, expected[..usize::from(stopped_at_once)]);
 
         // Alive, with its socket, and nothing new to say about it.
         drop(connect(&old.layout.socket(id), 2));
         assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
-        drop(slot);
+        drop(real);
         let gone = next_gone(&events);
         assert_eq!((gone.id, gone.cause), (id, GoneCause::Stopped));
         assert_dead(connection);
@@ -336,10 +373,14 @@ fn after_started(node: &mut UnixStream) -> frame::RustToTsFrame {
 
 /// Starts a one-off run with [`KEY`], these limits and defaults for the rest.
 fn run(stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32) {
+    run_of(KEY, stream, code, cpu_time_ms, wall_time_ms);
+}
+
+fn run_of(key: &str, stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32) {
     let mut p = 1u32.to_be_bytes().to_vec();
     p.push(1);
-    p.extend((KEY.len() as u32).to_be_bytes());
-    p.extend(KEY.as_bytes());
+    p.extend((key.len() as u32).to_be_bytes());
+    p.extend(key.as_bytes());
     p.extend((code.len() as u32).to_be_bytes());
     p.extend(code.as_bytes());
     // No filename, the default heap lines.
@@ -357,7 +398,7 @@ fn run(stream: &mut UnixStream, code: &str, cpu_time_ms: u32, wall_time_ms: u32)
 #[test]
 fn a_child_that_stops_pushing_is_ended_and_replaced() {
     let Pool {
-        slot, events, dir, ..
+        real, events, dir, ..
     } = pool();
     let (first, pid) = next_ready(&events);
     // Stopped, it cannot act on SIGABRT: only SIGKILL ends it.
@@ -373,8 +414,9 @@ fn a_child_that_stops_pushing_is_ended_and_replaced() {
     // 5 s to SIGABRT, less one push before the stop, and 2 s to SIGKILL.
     assert!(took > Duration::from_millis(6_500), "{took:?}");
     assert!(took < Duration::from_secs(12), "{took:?}");
+    real.wake(KEY).unwrap();
     assert_eq!(next_ready(&events).0.to_string(), "1.2");
-    drop(slot);
+    drop(real);
     assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
 }
 
@@ -386,7 +428,7 @@ export default 'a'.repeat(n).indexOf('a'.repeat(200) + 'b' + 'a'.repeat(n / 2));
 #[test]
 fn a_frozen_loop_thread_is_caught_though_the_child_pushes() {
     let Pool {
-        slot,
+        real,
         events,
         layout,
         dir: _dir,
@@ -407,12 +449,13 @@ fn a_frozen_loop_thread_is_caught_though_the_child_pushes() {
         panic!("no crash line");
     };
     assert!(crash.starts_with(b"[iso4-v8] fatal cause=SIGABRT"));
+    real.wake(KEY).unwrap();
     assert_eq!(next_ready(&events).0.to_string(), "1.2");
-    drop(slot);
+    drop(real);
 }
 
 #[test]
-fn an_idle_child_is_never_ended() {
+fn an_idle_child_is_not_taken_for_stuck() {
     let pool = pool();
     next_ready(&pool.events);
     let quiet = pool.events.recv_timeout(Duration::from_secs(15));
@@ -439,22 +482,21 @@ fn a_draining_child_is_not_taken_for_stuck() {
 fn a_stuck_adopted_child_is_ended_and_replaced() {
     let old = pool();
     let (id, pid) = next_ready(&old.events);
-    let (slot, events) = start_slot(&old.layout);
+    let (real, events) = start_pool(&old.layout);
     assert_eq!(next_adopted(&events), (id, pid));
-    drop(old.slot);
+    drop(old.real);
     signal(pid, libc::SIGSTOP);
     let gone = next_gone(&events);
     assert_eq!((gone.id, gone.cause), (id, GoneCause::Hung(Hang::Silent)));
+    real.wake(KEY).unwrap();
     assert_eq!(next_ready(&events).0.to_string(), "2.1");
-    drop(slot);
+    drop(real);
 }
 
 /// Runs a one-off and returns its result payload as text.
 fn run_text(node: &mut UnixStream) -> String {
     run(node, "export default 'served'", 5_000, 5_000);
-    let result = after_started(node);
-    assert_eq!(result.message_type, frame::RustToTsMessageType::Result);
-    String::from_utf8_lossy(&result.payload).into_owned()
+    result_text(node)
 }
 
 #[test]
@@ -464,24 +506,25 @@ fn the_ceiling_holds_from_the_first_run_and_comes_anew_with_a_new_supervisor() {
     let mut node = connect_node(&old.layout.socket(id));
     assert!(run_text(&mut node).contains("served"));
 
-    let (slot, events) = start_slot_under(&old.layout, 1024 * 1024);
+    let (real, events) = start_pool_under(&old.layout, 1024 * 1024);
     assert_eq!(next_adopted(&events), (id, pid));
-    drop(old.slot);
+    drop(old.real);
     let refusal = run_text(&mut node);
     assert!(refusal.contains("ERR_CAPACITY_MEMORY"), "{refusal}");
     assert!(refusal.contains("memory ceiling"), "{refusal}");
 
     signal(pid, libc::SIGKILL);
     next_gone(&events);
+    real.wake(KEY).unwrap();
     let (id, _) = next_ready(&events);
     let mut node = connect_node(&old.layout.socket(id));
     let refusal = run_text(&mut node);
     assert!(refusal.contains("memory ceiling"), "{refusal}");
-    drop(slot);
+    drop(real);
 }
 
 #[test]
-fn a_slot_keeps_the_lease_of_its_child_alive() {
+fn the_pool_keeps_the_lease_of_its_child_alive() {
     let pool = pool();
     let (id, _) = next_ready(&pool.events);
     let mut node = connect_node(&pool.layout.socket(id));
@@ -497,7 +540,7 @@ fn paused_supervisor() {
     let Some(dir) = std::env::var_os(PAUSED_POOL).map(PathBuf::from) else {
         return;
     };
-    let (_slot, events) = start_slot(&Layout::new(&dir));
+    let (_real, events) = start_pool(&Layout::new(&dir));
     let (_, pid) = next_ready(&events);
     std::fs::write(dir.join("pid.tmp"), pid.to_string()).unwrap();
     std::fs::rename(dir.join("pid.tmp"), dir.join("pid")).unwrap();
@@ -522,9 +565,9 @@ impl Drop for Killed {
 #[test]
 fn a_pause_longer_than_the_lease_ends_with_the_next_grant() {
     let Pool {
-        slot, layout, dir, ..
+        real, layout, dir, ..
     } = pool();
-    drop(slot);
+    drop(real);
     let mut supervisor = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "paused_supervisor"])
         .env(PAUSED_POOL, &dir.0)
@@ -572,7 +615,7 @@ fn a_pause_longer_than_the_lease_ends_with_the_next_grant() {
     supervisor.wait().unwrap();
 }
 
-/// The key file of a child of this key, as the slot writes it.
+/// The key file of a child of this key, as the pool writes it.
 fn assert_key_file(layout: &Layout, id: ChildId, key: &str) {
     let mut written = (key.len() as u32).to_be_bytes().to_vec();
     written.extend(key.as_bytes());
@@ -581,6 +624,52 @@ fn assert_key_file(layout: &Layout, id: ChildId, key: &str) {
     assert_eq!(std::fs::read(&path).unwrap(), written);
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o400);
+}
+
+/// The process file of a child: its pid, and the same size for all.
+fn assert_process_file(layout: &Layout, id: ChildId, pid: u32) {
+    let path = layout.process(id);
+    let written = std::fs::read(&path).unwrap();
+    assert_eq!((written.len(), &written[..4]), (56, &pid.to_be_bytes()[..]));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o400);
+}
+
+/// Whether the lock of a child is held; a process just being started may have a
+/// copy for a moment.
+fn is_held(lock: &File) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                lock.unlock().unwrap();
+                return false;
+            }
+            Err(TryLockError::Error(e)) => panic!("{e}"),
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return true,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// The lock file of a child: empty, read-only and held.
+fn assert_lock_file(layout: &Layout, id: ChildId) -> File {
+    let lock = File::open(layout.lock(id)).unwrap();
+    let meta = lock.metadata().unwrap();
+    assert_eq!((meta.len(), meta.permissions().mode() & 0o777), (0, 0o400));
+    assert!(is_held(&lock));
+    lock
+}
+
+/// Descriptor 0 of this process is this file, open for reading and unread.
+#[cfg(target_os = "linux")]
+fn assert_stdin(pid: u32, path: &Path) {
+    let stdin = std::fs::read_link(format!("/proc/{pid}/fd/0")).unwrap();
+    assert_eq!(stdin, path.canonicalize().unwrap());
+    let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/0")).unwrap();
+    let flags = info.lines().find_map(|l| l.strip_prefix("flags:")).unwrap();
+    let flags = i32::from_str_radix(flags.trim(), 8).unwrap();
+    assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY, "{info}");
 }
 
 /// The system call filter is on in every thread of this process.
@@ -600,51 +689,454 @@ fn assert_locked(pid: u32) {
     assert!(threads > 1, "{threads} threads");
 }
 
-#[test]
-fn two_keys_run_in_two_processes_and_a_restart_adopts_only_its_own() {
-    let Pool {
-        slot: old_slot,
-        events: old_events,
-        layout,
-        dir: _dir,
-    } = pool();
-    let (one, one_pid) = next_ready(&old_events);
-    let (other_slot, other_events) = start_slot_of(&layout, "another, longer key", u64::MAX);
-    let (other, other_pid) = next_ready(&other_events);
-    // No slot is the newest for both children, so some are left at the end.
-    let mut killed = Killed(vec![one_pid, other_pid]);
-    assert_eq!(
-        (one.to_string(), other.to_string()),
-        ("1.1".into(), "2.1".into())
-    );
-    assert_ne!(one_pid, other_pid);
+const OTHER_KEY: &str = "another, longer key";
 
-    let mut node = connect_node(&layout.socket(one));
-    assert!(run_text(&mut node).contains("served"));
+const LIMITS: PoolLimits = PoolLimits {
+    max_children: 10,
+    fixed_ceiling_bytes: u64::MAX,
+};
+
+/// Children that ran nothing for this long are ended.
+fn idle_after(idle: Duration) -> PoolTimes {
+    PoolTimes {
+        idle,
+        ..PoolTimes::default()
+    }
+}
+
+fn next(events: &Receiver<PoolEvent>) -> (String, ChildEvent) {
+    let event = events.recv_timeout(TIMEOUT).unwrap();
+    (event.key, event.event)
+}
+
+/// The next event is `Ready`, or `Adopted` with nothing held, of any key.
+fn next_child(events: &Receiver<PoolEvent>) -> (String, ChildId, u32) {
+    match next(events) {
+        (key, ChildEvent::Ready { id, pid } | ChildEvent::Adopted { id, pid, .. }) => {
+            (key, id, pid)
+        }
+        other => panic!("expected a child, got {other:?}"),
+    }
+}
+
+/// A run that takes two seconds and answers `served`.
+const SLOW: &str = "await new Promise((r) => setTimeout(r, 2000)); export default 'served'";
+
+fn result_text(node: &mut UnixStream) -> String {
+    let result = after_started(node);
+    assert_eq!(result.message_type, frame::RustToTsMessageType::Result);
+    String::from_utf8_lossy(&result.payload).into_owned()
+}
+
+/// The two children's keys, ids and pids: [`KEY`] first.
+fn two_children(events: &Receiver<PoolEvent>) -> [(String, ChildId, u32); 2] {
+    let mut children = [next_child(events), next_child(events)];
+    children.sort();
+    assert_eq!([&children[0].0, &children[1].0], [KEY, OTHER_KEY]);
+    children
+}
+
+#[test]
+fn two_keys_run_at_once_in_two_processes_and_a_crash_of_one_leaves_the_other_alone() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (pool, events) = start(&layout, LIMITS, PoolTimes::default());
+    pool.wake(KEY).unwrap();
+    pool.wake(OTHER_KEY).unwrap();
+    let children = two_children(&events);
+    let [(_, one, one_pid), (_, other, other_pid)] = children;
+    assert_ne!(one_pid, other_pid);
+    assert_key_file(&layout, one, KEY);
+    assert_key_file(&layout, other, OTHER_KEY);
+    assert_process_file(&layout, one, one_pid);
+    assert_process_file(&layout, other, other_pid);
+    let one_lock = assert_lock_file(&layout, one);
+    let other_lock = assert_lock_file(&layout, other);
     #[cfg(target_os = "linux")]
     for pid in [one_pid, other_pid] {
         assert_locked(pid);
+        let threads = std::thread::available_parallelism().unwrap().get();
+        assert_eq!(cores_of(pid), (threads - 1).max(1).to_string());
     }
 
-    let (slot, events) = start_slot(&layout);
-    assert_eq!(next_adopted(&events), (one, one_pid));
-    assert!(run_text(&mut node).contains("served"));
-    // Its own slot still has it: no other supervisor connected.
-    assert_eq!(other_events.try_recv(), Err(TryRecvError::Empty));
-    assert_key_file(&layout, one, KEY);
-    assert_key_file(&layout, other, "another, longer key");
+    let mut node = connect_node(&layout.socket(one));
+    let mut other_node = connect_node(&layout.socket(other));
+    run_of(KEY, &mut node, SLOW, 5_000, 30_000);
+    let since = Instant::now();
+    run_of(OTHER_KEY, &mut other_node, SLOW, 5_000, 30_000);
+    // Both are in flight.
+    std::thread::sleep(Duration::from_millis(500));
+    signal(one_pid, libc::SIGKILL);
+    let (key, event) = next(&events);
+    assert_eq!(key, KEY);
+    assert!(matches!(event, ChildEvent::Gone(gone) if gone.id == one));
+    let started = frame::read_rust_to_ts_frame(&mut node).unwrap();
+    assert_eq!(started.message_type, frame::RustToTsMessageType::Started);
+    assert!(frame::read_rust_to_ts_frame(&mut node).is_err());
+    assert!(result_text(&mut other_node).contains("served"));
+    assert!(since.elapsed() >= Duration::from_secs(2));
+    // Started at the same time by the same pool, neither has the other's lock.
+    assert!(!is_held(&one_lock));
+    assert!(is_held(&other_lock));
+    #[cfg(target_os = "linux")]
+    assert_stdin(other_pid, &layout.lock(other));
+    // The crashed one gets a new process, the other keeps its own.
+    pool.wake(KEY).unwrap();
+    assert_ne!(next_child(&events).2, one_pid);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    drop(connect(&layout.socket(other), 1));
+    drop(pool);
+    assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+}
 
-    drop(old_slot);
-    drop(slot);
-    let gone = next_gone(&events);
+/// The `--cores` a child was started with.
+#[cfg(target_os = "linux")]
+fn cores_of(pid: u32) -> String {
+    let line = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).unwrap();
+    let mut args = line.split('\0').skip_while(|arg| *arg != "--cores");
+    args.nth(1).unwrap().to_string()
+}
+
+#[test]
+fn a_restart_adopts_the_children_of_all_keys() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (old, old_events) = start(&layout, LIMITS, PoolTimes::default());
+    old.wake(KEY).unwrap();
+    old.wake(OTHER_KEY).unwrap();
+    let children = two_children(&old_events);
+    let mut node = connect_node(&layout.socket(children[0].1));
+    run(&mut node, SLOW, 5_000, 30_000);
+
+    // More than it allows: both stay, a third waits for room.
+    let limits = PoolLimits {
+        max_children: 1,
+        ..LIMITS
+    };
+    let (pool, events) = start(&layout, limits, PoolTimes::default());
+    assert_eq!(two_children(&events), children);
+    assert_eq!(pool.wake("a third"), Err(WakeError::Full));
+    let mut left: Vec<_> = [next(&old_events), next(&old_events)].into();
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    let taken = |key: &str| (key.to_string(), ChildEvent::TakenOver);
+    assert_eq!(left, [taken(KEY), taken(OTHER_KEY)]);
+    assert_eq!(old.wake(KEY), Err(WakeError::TakenOver));
+    drop(old);
+    assert!(result_text(&mut node).contains("served"));
+    drop(pool);
+    assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+}
+
+/// A stopped child of [`KEY`] whose queue takes no further connection, left by
+/// the supervisor before, which then must find it already taken over.
+fn deaf_child(layout: &Layout) -> (iso4_pool::Pool, ChildId, Killed) {
+    let (old, events) = start(layout, LIMITS, PoolTimes::default());
+    old.wake(KEY).unwrap();
+    let (_, id, pid) = next_child(&events);
+    signal(pid, libc::SIGSTOP);
+    // On another thread: the connect that finds no room waits.
+    let (tx, room) = channel();
+    let socket = layout.socket(id);
+    std::thread::spawn(
+        move || while UnixStream::connect(&socket).is_ok() && tx.send(()).is_ok() {},
+    );
+    while room.recv_timeout(Duration::from_millis(300)).is_ok() {}
+    (old, id, Killed(vec![pid]))
+}
+
+#[test]
+fn a_stuck_old_process_that_takes_no_connection_is_ended_and_its_key_runs_again() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (old, id, mut killed) = deaf_child(&layout);
+    let times = PoolTimes {
+        handshake: Duration::from_secs(3),
+        ..PoolTimes::default()
+    };
+    let (pool, events) = start(&layout, LIMITS, times);
+    drop(old);
+    pool.wake(KEY).unwrap();
+    let ChildEvent::Gone(gone) = next(&events).1 else {
+        panic!("not gone");
+    };
     // Its pid may be another process's from now on.
-    killed.0.retain(|pid| *pid != one_pid);
-    assert_eq!((gone.id, gone.cause), (one, GoneCause::Stopped));
-    assert!(!layout.child_dir(one).exists());
-    // The end of the one child did not reach the other.
-    drop(connect(&layout.socket(other), 2));
-    assert_eq!(other_events.try_recv(), Err(TryRecvError::Empty));
-    drop(other_slot);
+    killed.0.clear();
+    assert_eq!(gone.id, id);
+    assert!(matches!(gone.cause, GoneCause::Handshake(_)), "{gone:?}");
+    let (_, second, _) = next_child(&events);
+    let mut node = connect_node(&layout.socket(second));
+    assert!(run_text(&mut node).contains("served"));
+}
+
+#[test]
+fn without_its_process_file_a_stuck_old_process_blocks_only_its_key() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (old, id, killed) = deaf_child(&layout);
+    std::fs::remove_file(layout.process(id)).unwrap();
+    let times = PoolTimes {
+        handshake: Duration::from_secs(3),
+        look_again: Duration::from_secs(1),
+        ..PoolTimes::default()
+    };
+    let (pool, events) = start(&layout, LIMITS, times);
+    drop(old);
+    pool.wake(KEY).unwrap();
+    pool.wake(OTHER_KEY).unwrap();
+    let (key, other, _) = next_child(&events);
+    assert_eq!(key, OTHER_KEY);
+    let blocked = (KEY.to_string(), ChildEvent::Blocked { id });
+    assert_eq!(next(&events), blocked);
+    assert_eq!(pool.wake(KEY), Err(WakeError::Blocked));
+    let mut node = connect_node(&layout.socket(other));
+    run_of(
+        OTHER_KEY,
+        &mut node,
+        "export default 'served'",
+        5_000,
+        5_000,
+    );
+    assert!(result_text(&mut node).contains("served"));
+    // Gone at last: the next look shows it.
+    drop(killed);
+    std::thread::sleep(Duration::from_secs(1));
+    pool.wake(KEY).unwrap();
+    let (key, event) = next(&events);
+    assert!(matches!(event, ChildEvent::Gone(gone) if gone.id == id && key == KEY));
+    assert_eq!(next_child(&events).0, KEY);
+}
+
+const SYSTEM_ERRORS: &str = "ISO4_TEST_SYSTEM_ERRORS";
+
+/// This process gets no further descriptor while the value lives; those that are
+/// open stay.
+struct NoDescriptors(libc::rlimit);
+
+impl NoDescriptors {
+    fn begin() -> Self {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is valid for the call.
+        let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            ..limit
+        };
+        // SAFETY: `none` is valid for the call.
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const none) };
+        assert_eq!([got, set], [0; 2]);
+        Self(limit)
+    }
+}
+
+impl Drop for NoDescriptors {
+    fn drop(&mut self) {
+        // SAFETY: the limit is valid for the call.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const self.0) };
+    }
+}
+
+/// In a process of its own, whose descriptors the test limits.
+#[test]
+fn an_error_of_the_system_during_the_adoption_leaves_the_child_and_its_run_alone() {
+    if std::env::var_os(SYSTEM_ERRORS).is_none() {
+        let name = "an_error_of_the_system_during_the_adoption_leaves_the_child_and_its_run_alone";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(SYSTEM_ERRORS, "")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    for lasts in [false, true] {
+        let dir = temp_dir();
+        let layout = Layout::new(&dir.0);
+        let (old, old_events) = start(&layout, LIMITS, PoolTimes::default());
+        old.wake(KEY).unwrap();
+        let (_, id, pid) = next_child(&old_events);
+        // Also if the test fails while the pool cannot end it.
+        let mut killed = Killed(vec![pid]);
+        let mut node = connect_node(&layout.socket(id));
+        // A link to itself: an error, for root too, until the limit is in force.
+        let (socket, away) = (layout.socket(id), dir.0.join("away"));
+        std::fs::rename(&socket, &away).unwrap();
+        std::os::unix::fs::symlink(&socket, &socket).unwrap();
+        let times = PoolTimes {
+            handshake: Duration::from_secs(if lasts { 3 } else { 3600 }),
+            look_again: Duration::ZERO,
+            ..PoolTimes::default()
+        };
+        let (pool, events) = start(&layout, LIMITS, times);
+        drop(old);
+        let blocked = (KEY.to_string(), ChildEvent::Blocked { id });
+        if lasts {
+            assert_eq!(next(&events), blocked);
+        }
+        let code = "await new Promise((r) => setTimeout(r, 5000)); export default 'served'";
+        run(&mut node, code, 5_000, 60_000);
+
+        let limited = NoDescriptors::begin();
+        let refused = File::open("/dev/null").unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EMFILE));
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::rename(&away, &socket).unwrap();
+        if lasts {
+            pool.wake(KEY).unwrap();
+            assert_eq!(next(&events), blocked);
+        } else {
+            let quiet = events.recv_timeout(Duration::from_secs(1));
+            assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+        }
+        drop(limited);
+        if lasts {
+            pool.wake(KEY).unwrap();
+        }
+        assert_eq!(next_child(&events), (KEY.to_string(), id, pid));
+        assert!(result_text(&mut node).contains("served"));
+
+        // From here on the pool ends it, and its pid may be another process's.
+        killed.0.clear();
+        drop(pool);
+        let (_, event) = next(&events);
+        assert!(matches!(event, ChildEvent::Gone(gone) if gone.cause == GoneCause::Stopped));
+        assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+    }
+}
+
+#[test]
+fn an_idle_child_ends_and_the_next_wake_starts_one() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let limits = PoolLimits {
+        max_children: 1,
+        ..LIMITS
+    };
+    let (pool, events) = start(&layout, limits, idle_after(Duration::from_secs(1)));
+    for n in 1..=2 {
+        pool.wake(KEY).unwrap();
+        let (_, id, _) = next_child(&events);
+        assert_eq!(id.n, n);
+        let ready = Instant::now();
+        let connection = connect(&layout.socket(id), 1);
+        assert_eq!(pool.wake(OTHER_KEY), Err(WakeError::Full));
+        assert_eq!(next(&events).1, ChildEvent::Drained { id });
+        assert!(ready.elapsed() >= Duration::from_millis(900));
+        let ChildEvent::Gone(gone) = next(&events).1 else {
+            panic!("not gone");
+        };
+        assert_eq!((gone.id, gone.cause), (id, GoneCause::Idle));
+        assert_eq!((gone.culprit, gone.retry_in), (Culprit::False, None));
+        assert_dead(connection);
+        // Nothing starts by itself.
+        let quiet = events.recv_timeout(Duration::from_millis(500));
+        assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+        assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+    }
+    // There is room again.
+    pool.wake(OTHER_KEY).unwrap();
+    assert_eq!(next_child(&events).0, OTHER_KEY);
+    assert_eq!(pool.wake(KEY), Err(WakeError::Full));
+}
+
+#[test]
+fn an_adopted_child_ends_when_idle_too() {
+    let old = pool();
+    let (id, _) = next_ready(&old.events);
+    let (_pool, events) = start(&old.layout, LIMITS, idle_after(Duration::from_secs(1)));
+    assert_eq!(next_child(&events).1, id);
+    assert_eq!(next(&events).1, ChildEvent::Drained { id });
+    let ChildEvent::Gone(gone) = next(&events).1 else {
+        panic!("not gone");
+    };
+    assert_eq!((gone.cause, gone.retry_in), (GoneCause::Idle, None));
+}
+
+#[test]
+fn background_work_after_a_result_keeps_a_child_from_its_idle_end() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (pool, events) = start(&layout, LIMITS, idle_after(Duration::from_secs(1)));
+    pool.wake(KEY).unwrap();
+    let (_, id, _) = next_child(&events);
+    let mut node = connect_node(&layout.socket(id));
+    let code = "import { waitUntil } from 'iso4:runtime';
+        waitUntil(new Promise((r) => setTimeout(r, 4000)));
+        export default 'served'";
+    let since = Instant::now();
+    run(&mut node, code, 5_000, 30_000);
+    assert!(result_text(&mut node).contains("served"));
+    let answered = since.elapsed();
+    assert!(answered < Duration::from_secs(3), "{answered:?}");
+    let complete = frame::read_rust_to_ts_frame(&mut node).unwrap();
+    assert_eq!(
+        complete.message_type,
+        frame::RustToTsMessageType::RunComplete
+    );
+    assert!(since.elapsed() >= Duration::from_secs(4));
+    // The idle time counts from its end.
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(next(&events).1, ChildEvent::Drained { id });
+    assert!(since.elapsed() >= Duration::from_secs(5));
+}
+
+#[test]
+fn wakes_at_the_same_moment_start_one_child() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (pool, events) = start(&layout, LIMITS, PoolTimes::default());
+    let together = std::sync::Barrier::new(8);
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                together.wait();
+                pool.wake(KEY).unwrap();
+            });
+        }
+    });
+    let (_, id, _) = next_child(&events);
+    assert_eq!(id.to_string(), "1.1");
+    pool.wake(KEY).unwrap();
+    let quiet = events.recv_timeout(Duration::from_secs(1));
+    assert_eq!(quiet, Err(RecvTimeoutError::Timeout));
+    let names = ["1.1", "incarnation", "incarnation.lock"];
+    assert_eq!(entries(&dir.0), names);
+}
+
+#[test]
+fn a_wake_during_the_idle_end_starts_the_next_child_after_the_old_one_is_gone() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    let (pool, events) = start(&layout, LIMITS, idle_after(Duration::from_secs(1)));
+    // It exits when the host closes its connection, or is killed.
+    for closes in [true, false] {
+        pool.wake(KEY).unwrap();
+        let (_, id, _) = next_child(&events);
+        let mut node = Some(connect_node(&layout.socket(id)));
+        assert_eq!(next(&events).1, ChildEvent::Drained { id });
+        let since = Instant::now();
+        pool.wake(KEY).unwrap();
+        // Still there, so no other is.
+        std::thread::sleep(Duration::from_millis(300));
+        let own = id.to_string();
+        let names = [own.as_str(), "incarnation", "incarnation.lock"];
+        assert_eq!(entries(&dir.0), names);
+        if closes {
+            node = None;
+        }
+        let ChildEvent::Gone(gone) = next(&events).1 else {
+            panic!("not gone");
+        };
+        assert_eq!((gone.id, gone.cause), (id, GoneCause::Idle));
+        assert!(closes || since.elapsed() > Duration::from_millis(1_500));
+        let (_, second, _) = next_child(&events);
+        assert_eq!(second.n, id.n + 1);
+        drop(node);
+        assert_eq!(next(&events).1, ChildEvent::Drained { id: second });
+        assert!(matches!(next(&events).1, ChildEvent::Gone(_)));
+    }
 }
 
 /// The child, its supervisor and more busy threads than cores share one core.
@@ -660,7 +1152,8 @@ fn a_healthy_child_on_a_full_core_is_not_ended() {
         assert_eq!(libc::sched_setaffinity(0, size, &raw const one), 0);
     }
     let pool = pool();
-    let (id, _) = next_ready(&pool.events);
+    let (id, pid) = next_ready(&pool.events);
+    assert_eq!(cores_of(pid), "1");
     let mut node = connect_node(&pool.layout.socket(id));
     let end = Instant::now() + Duration::from_secs(16);
     std::thread::scope(|s| {
