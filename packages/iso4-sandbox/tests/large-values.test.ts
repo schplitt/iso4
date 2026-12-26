@@ -420,7 +420,8 @@ describe('large values', () => {
       memoryMb: 0,
       call: { export: 'default', args: [value] },
     })))
-    const refused = { status: 'rejected', reason: { code: 'ERR_STREAM_WRITE_AFTER_END' } }
+    // Which one depends on whether a piece was still going out.
+    const refused = { status: 'rejected', reason: { code: expect.stringMatching(/^(?:ERR_STREAM_WRITE_AFTER_END|ECANCELED)$/) } }
     expect(await settled).toMatchObject([refused, refused, refused])
     await disposed
     expect(pieces[0]).toBe('piece')
