@@ -106,6 +106,7 @@ iso4/                              ← workspace root
         main.rs                    ← arg parsing, UDS accept loop
         process.rs                 ← the --node-pid watch
         crash.rs                   ← the crash file, the fatal line, the signal handlers
+        grant.rs                   ← the supervisor's memory ceiling and lease, asked before every new isolate
         oom.rs                     ← oom_score_adj at startup (Linux), so the kernel kills the child before Node
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
@@ -120,7 +121,7 @@ iso4/                              ← workspace root
         lib.rs                     ← the export list
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
-        slot.rs                    ← one child kept running: adoption or spawn, supervisor handshake, exit, respawn with backoff
+        slot.rs                    ← one child kept running: adoption or spawn, supervisor handshake, memory grant, exit, respawn with backoff
         hang.rs                    ← sans IO: tells a stuck child from a busy one by its stats pushes
         peer.rs                    ← a process known by its socket: peer pid, start time, kill
 ```

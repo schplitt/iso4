@@ -132,8 +132,9 @@ pub enum RunError {
     WarmupLimit,
     /// The run needed a new isolate and the memory admission refused one:
     /// the runtime process's RSS + the run's own `memoryMb` would cross the
-    /// hard line (or the run is uncapped while usage is at the budget).
-    /// The message carries the measured numbers. Failed cleanly, never
+    /// hard line (or the run is uncapped while usage is at the budget), or
+    /// the frontend's own check refused it.
+    /// The message names the limit and carries the measured numbers. Failed cleanly, never
     /// queued — the caller may retry when load falls.
     Capacity(String),
     /// The cores are full: the oldest waiting turn waited past the age limit,

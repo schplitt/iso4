@@ -20,6 +20,7 @@ use iso4_core::{
 };
 use iso4_types as types;
 
+use crate::grant::Grants;
 use crate::outbox::Outbox;
 use crate::wire;
 use iso4_wire::frame as ipc;
@@ -315,6 +316,7 @@ pub struct Connections {
     drained: RwLock<bool>,
     /// Runs whose `Run` or `PrefixRun` is arriving in pieces.
     arriving: AtomicUsize,
+    grants: Arc<Grants>,
 }
 
 /// One run counted in [`Connections::arriving`].
@@ -384,6 +386,14 @@ impl Drop for Registered {
 }
 
 impl Connections {
+    /// `grants` is what the engine asks before it starts an isolate.
+    pub fn new(grants: Arc<Grants>) -> Self {
+        Self {
+            grants,
+            ..Self::default()
+        }
+    }
+
     /// Add an authenticated connection. A drained child refuses it
     /// (`Err(None)`), and so does a supervisor below the highest incarnation
     /// (`Err` holds the highest); one above it closes the older ones.
@@ -483,6 +493,18 @@ impl Connections {
         table.drain_answers -= 1;
         table.exit_armed = true;
         table.exit_if_idle();
+    }
+
+    /// Put a grant of the supervisor on connection `id` in force; false if the
+    /// supervisor is replaced, nothing changed.
+    fn grant(&self, id: u64, grant: ipc::Grant) -> bool {
+        // Held throughout, so a replaced supervisor cannot overwrite the new one's grant.
+        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        if table.is_replaced(id) {
+            return false;
+        }
+        self.grants.set(grant, Instant::now());
+        true
     }
 
     /// Revoke for the supervisor on connection `id`, unless it is replaced.
@@ -1033,6 +1055,21 @@ pub fn handle_client(
                     break;
                 }
             },
+            ipc::TsToRustMessageType::Grant => match ipc::parse_grant_payload(&frame.payload) {
+                Ok(_) if auth.role != ipc::PeerRole::Supervisor => {
+                    iso4_core::log!("[iso4-v8] Grant needs the supervisor role — ignored");
+                }
+                Ok(grant) => {
+                    if !conns.grant(registered.id, grant) {
+                        iso4_core::log!("[iso4-v8] Grant from a replaced supervisor — closing");
+                        break;
+                    }
+                }
+                Err(e) => {
+                    iso4_core::log!("[iso4-v8] malformed Grant payload: {e} — closing");
+                    break;
+                }
+            },
             ipc::TsToRustMessageType::Stats => {
                 // Capacity/usage snapshot. Sent by the host's dedicated
                 // control connection, so it never queues behind runs; the
@@ -1289,6 +1326,7 @@ fn start_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iso4_core::Admission as _;
     use iso4_wire::pieces::{
         encode_piece_header, PIECE_MAX_DATA, RUST_TO_TS_SPLIT, STREAM_CHUNK_MAX_FRAME,
     };
@@ -3349,7 +3387,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_supervisor_neither_drains_nor_revokes() {
+    fn a_replaced_supervisor_neither_drains_revokes_nor_grants() {
         let engine = iso4_core::testing::engine(0, 0);
         let conns = Arc::new(Connections::default());
         let admit = |n| {
@@ -3373,10 +3411,22 @@ mod tests {
             )
             .expect("stored");
         let new = admit(2);
+        let ask = iso4_core::Ask {
+            kind: iso4_core::AskKind::OneOff,
+            cap_bytes: 1,
+            starting_bytes: 0,
+        };
 
         conns.revoke(old.id, &engine, "p", &hash);
         assert_eq!(engine.list_prefixes().len(), 1);
         assert!(conns.drain(old.id, &engine).is_none());
+        let nothing = ipc::Grant {
+            max_bytes: 0,
+            lease_ms: 0,
+        };
+        let refused = || conns.grants.admit(&ask).is_err();
+        assert!(!conns.grant(old.id, nothing) && !refused());
+        assert!(conns.grant(new.id, nothing) && refused());
         assert!(!conns.is_drained());
         conns.revoke(new.id, &engine, "p", &hash);
         assert!(engine.list_prefixes().is_empty());

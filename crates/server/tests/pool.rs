@@ -44,13 +44,18 @@ fn pool() -> Pool {
     }
 }
 
-/// A slot of the next incarnation.
+/// A slot of the next incarnation, with a ceiling no test reaches.
 fn start_slot(layout: &Layout) -> (ChildSlot, Receiver<ChildEvent>) {
+    start_slot_under(layout, u64::MAX)
+}
+
+fn start_slot_under(layout: &Layout, ceiling_bytes: u64) -> (ChildSlot, Receiver<ChildEvent>) {
     let (tx, events) = channel();
     let slot = ChildSlot::start(
         layout.clone(),
         layout.next_incarnation().unwrap(),
         PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8")),
+        ceiling_bytes,
         tx,
     )
     .unwrap();
@@ -433,6 +438,129 @@ fn a_stuck_adopted_child_is_ended_and_replaced() {
     assert_eq!((gone.id, gone.cause), (id, GoneCause::Hung(Hang::Silent)));
     assert_eq!(next_ready(&events).0.to_string(), "2.1");
     drop(slot);
+}
+
+/// Runs a one-off and returns its result payload as text.
+fn run_text(node: &mut UnixStream) -> String {
+    run(node, "export default 'served'", 5_000, 5_000);
+    let result = after_started(node);
+    assert_eq!(result.message_type, frame::RustToTsMessageType::Result);
+    String::from_utf8_lossy(&result.payload).into_owned()
+}
+
+#[test]
+fn the_ceiling_holds_from_the_first_run_and_comes_anew_with_a_new_supervisor() {
+    let old = pool();
+    let (id, pid) = next_ready(&old.events);
+    let mut node = connect_node(&old.layout.socket(id));
+    assert!(run_text(&mut node).contains("served"));
+
+    let (slot, events) = start_slot_under(&old.layout, 1024 * 1024);
+    assert_eq!(next_adopted(&events), (id, pid));
+    drop(old.slot);
+    let refusal = run_text(&mut node);
+    assert!(refusal.contains("ERR_CAPACITY_MEMORY"), "{refusal}");
+    assert!(refusal.contains("memory ceiling"), "{refusal}");
+
+    signal(pid, libc::SIGKILL);
+    next_gone(&events);
+    let (id, _) = next_ready(&events);
+    let mut node = connect_node(&old.layout.socket(id));
+    let refusal = run_text(&mut node);
+    assert!(refusal.contains("memory ceiling"), "{refusal}");
+    drop(slot);
+}
+
+#[test]
+fn a_slot_keeps_the_lease_of_its_child_alive() {
+    let pool = pool();
+    let (id, _) = next_ready(&pool.events);
+    let mut node = connect_node(&pool.layout.socket(id));
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(run_text(&mut node).contains("served"));
+}
+
+const PAUSED_POOL: &str = "ISO4_TEST_PAUSED_POOL";
+
+/// Not a test: the supervisor process of the next one, in this binary.
+#[test]
+fn paused_supervisor() {
+    let Some(dir) = std::env::var_os(PAUSED_POOL).map(PathBuf::from) else {
+        return;
+    };
+    let (_slot, events) = start_slot(&Layout::new(&dir));
+    let (_, pid) = next_ready(&events);
+    std::fs::write(dir.join("pid.tmp"), pid.to_string()).unwrap();
+    std::fs::rename(dir.join("pid.tmp"), dir.join("pid")).unwrap();
+    // Killed by the test; else ends by itself, and its child with it.
+    if let Ok(event) = events.recv_timeout(TIMEOUT) {
+        std::fs::write(dir.join("event"), format!("{event:?}")).unwrap();
+    }
+}
+
+/// Kills these processes however the test ends.
+struct Killed(Vec<u32>);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            // SAFETY: plain syscall; the pids are processes the test holds or stopped.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+#[test]
+fn a_pause_longer_than_the_lease_ends_with_the_next_grant() {
+    let Pool {
+        slot, layout, dir, ..
+    } = pool();
+    drop(slot);
+    let mut supervisor = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "paused_supervisor"])
+        .env(PAUSED_POOL, &dir.0)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut killed = Killed(vec![supervisor.id()]);
+    let deadline = Instant::now() + TIMEOUT;
+    while !dir.0.join("pid").exists() {
+        assert!(Instant::now() < deadline, "no child");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let child: u32 = std::fs::read_to_string(dir.0.join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    killed.0.push(child);
+    let first = ChildId {
+        incarnation: 2,
+        n: 1,
+    };
+    let mut node = connect_node(&layout.socket(first));
+    assert!(run_text(&mut node).contains("served"));
+
+    signal(supervisor.id(), libc::SIGSTOP);
+    // The child reads the last grant before it stops, also on a busy machine.
+    std::thread::sleep(Duration::from_secs(1));
+    signal(child, libc::SIGSTOP);
+    std::thread::sleep(Duration::from_secs(11));
+    signal(child, libc::SIGCONT);
+    let refusal = run_text(&mut node);
+    assert!(refusal.contains("memory lease"), "{refusal}");
+    signal(supervisor.id(), libc::SIGCONT);
+    let since = Instant::now();
+    while !run_text(&mut node).contains("served") {
+        assert!(since.elapsed() < TIMEOUT, "still refused");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Neither took the other for dead or stuck.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(run_text(&mut node).contains("served"));
+    assert!(!dir.0.join("event").exists());
+
+    drop(killed);
+    supervisor.wait().unwrap();
 }
 
 /// The child, its supervisor and more busy threads than cores share one core.

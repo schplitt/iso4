@@ -3,6 +3,7 @@
 //! See DESIGN.md §8 for the crate layout.
 
 mod crash;
+mod grant;
 mod hardening;
 mod oom;
 mod outbox;
@@ -42,6 +43,8 @@ fn main() {
     // Opened before the file lock, which hides `/proc/<pid>`.
     let node = node_pid.and_then(process::open_node);
 
+    let grants = Arc::new(grant::Grants::default());
+
     // One engine for all connections. Access control is the owner-only
     // directory the host created the socket path in.
     let preloaded = match Engine::preload(EngineOptions {
@@ -51,6 +54,7 @@ fn main() {
         warm_budget_bytes,
         host_reserve_bytes,
         idle_settle_secs,
+        admission: Some(grants.clone()),
         ..EngineOptions::default()
     }) {
         Ok(preloaded) => preloaded,
@@ -120,7 +124,7 @@ fn main() {
     // Last before the first accept: the bind needs calls the filter refuses.
     hardening::lock_syscalls(sandbox);
 
-    let conns = Arc::new(session::Connections::default());
+    let conns = Arc::new(session::Connections::new(grants));
     for stream in listener.incoming() {
         match stream {
             // A drained child serves no new connection.

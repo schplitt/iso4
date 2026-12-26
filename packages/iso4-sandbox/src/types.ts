@@ -1912,7 +1912,10 @@ export type RunErrorCode =
      * cross 90% of the container limit minus `hostReserveMb` — or the run is uncapped
      * (`memoryMb: 0`) while memory is already at the budget. Or it would
      * join a warm instance already serving runs while memory is at or
-     * above the budget (`memoryBudgetMb`). The message
+     * above the budget (`memoryBudgetMb`). Under a pool supervisor, a new
+     * isolate is also refused when it would cross the memory ceiling the
+     * supervisor set, or when the supervisor has been silent for longer than
+     * its memory lease. The message names the limit that was hit and
      * carries the measured numbers. Nothing ran; retrying after memory
      * frees is safe. Concurrency overload is `ERR_QUEUE_FULL` or
      * `ERR_CAPACITY_CPU`, not this: the capacity limits are separate, and
