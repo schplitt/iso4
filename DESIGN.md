@@ -3408,6 +3408,15 @@ on no turn.
   same directory; so does one that finds a newer one there. It removes the
   directory only under `incarnation.lock` and while the number in it is its
   own.
+- **The host replaces it when it dies** (`supervisor.ts`): at once, and after a
+  start that failed in 250 ms, doubling to 30 s. Calls go on meanwhile and the
+  next supervisor takes the child over; a new child has to wait for it, and
+  after 10 s without one so do runs that need a new isolate (the lease below).
+  If none can be started when the host is done, the host kills the child
+  itself, and only if the process with its pid still has the start time that
+  the child's `process` file names. A host that exits without a
+  supervisor removes the pool directory, and the child ends by its own look at
+  the host's pid.
 - **It keeps the child wanted.** It wakes it at the start and after every end,
   and the pool waits as below. While an old process blocks the start it
   looks again every 5 s; without a thread for the child it tries again after
