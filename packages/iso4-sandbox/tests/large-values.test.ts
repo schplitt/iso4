@@ -7,8 +7,12 @@
 
 import { Buffer } from 'node:buffer'
 import type { ChildProcess } from 'node:child_process'
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { Socket } from 'node:net'
-import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, afterEach, beforeAll, describe, expect, onTestFinished, test, vi } from 'vitest'
+import { resolveRuntimeBinary } from '../src/binary.js'
 import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
 import type { CallResult, PrecompiledPrefix, RunResult, Sandbox } from '../src/index.js'
@@ -405,24 +409,41 @@ describe('large values', () => {
   }, 60_000)
 
   test('aborted arguments leave no memory behind in the runtime', async () => {
-    const value = bytes(60_000_000)
-    async function cutOff(times: number): Promise<number> {
-      for (let i = 0; i < times; i++) {
-        const abort = new AbortController()
-        // The runtime has about 50 MB of it by then.
-        const pieces = watchPieces(() => abort.abort(), 10_000_000)
-        const run = prefix.call({ export: 'take', args: [value], signal: abort.signal })
-        expect(await run).toMatchObject({ status: 'aborted', started: false })
-        expectDropped(pieces)
-        expect(pieces.length).toBeGreaterThan(50_000_000 / PIECE_DATA_BYTES)
+    const dir = await mkdtemp(join(tmpdir(), 'iso4-large-values-test-'))
+    onTestFinished(() => rm(dir, { recursive: true, force: true }))
+    // Apple's malloc keeps freed large blocks, which `rssBytes` still counts; this turns that off.
+    const binaryPath = join(dir, 'no-large-cache.sh')
+    const quoted = `'${resolveRuntimeBinary().replaceAll('\'', '\'\\\'\'')}'`
+    await writeFile(binaryPath, `#!/bin/sh\nMallocLargeCache=0 exec ${quoted} "$@"\n`)
+    await chmod(binaryPath, 0o755)
+    const sb = await createSandbox({ binaryPath, maxConcurrentRuns: 4 })
+    try {
+      const own = await sb.prepare({
+        id: 'aborted',
+        memoryMb: 0,
+        code: 'export const take = (value) => value.length; export const small = (n) => n',
+      })
+      const value = bytes(60_000_000)
+      async function cutOff(times: number): Promise<number> {
+        for (let i = 0; i < times; i++) {
+          const abort = new AbortController()
+          // The runtime has about 50 MB of it by then.
+          const pieces = watchPieces(() => abort.abort(), 10_000_000)
+          const run = own.call({ export: 'take', args: [value], signal: abort.signal })
+          expect(await run).toMatchObject({ status: 'aborted', started: false })
+          expectDropped(pieces)
+          expect(pieces.length).toBeGreaterThan(50_000_000 / PIECE_DATA_BYTES)
+        }
+        expect(valueOf(await own.call({ export: 'small', args: [5] }))).toBe(5)
+        return (await sb.stats()).rssBytes
       }
-      await stillWorks()
-      return (await sandbox.stats()).rssBytes
+      const before = await cutOff(3)
+      const after = await cutOff(10)
+      // Kept, these 10 would be about 480 MiB.
+      expect(after - before).toBeLessThan(100 * MiB)
+    } finally {
+      await sb.dispose()
     }
-    const before = await cutOff(3)
-    const after = await cutOff(10)
-    // Kept, these 10 would be about 480 MiB.
-    expect(after - before).toBeLessThan(100 * MiB)
   }, 120_000)
 
   test('a run that times out while its answer is still going out leaves the connection usable', async () => {
