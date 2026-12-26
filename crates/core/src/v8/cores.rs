@@ -28,9 +28,16 @@ pub const MAX_WAITING: usize = 1024;
 /// Fresh runs are refused once the line's oldest entry arrived this long ago.
 pub const FULL_AFTER: Duration = Duration::from_millis(20);
 
-/// A loop thread's turn in progress: when it began, and the bound of the
-/// guard armed in it (`None` before the first arm).
-type Stamp = Mutex<Option<(Instant, Option<Instant>)>>;
+/// A loop thread's turn in progress: when it began, and until when it may run.
+type Stamp = Mutex<Option<(Instant, Bound)>>;
+
+#[derive(Clone, Copy)]
+enum Bound {
+    /// The armed guard's wall deadline.
+    Wall(Instant),
+    /// No wall deadline applies now: this, or later (see `TurnStamp::wall_cap`).
+    AtLeast(Instant),
+}
 
 thread_local! {
     /// This loop thread's stamp; unset on other threads.
@@ -42,14 +49,15 @@ thread_local! {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnStamp {
     pub started: Instant,
-    /// The armed guard's wall deadline minus `started`. A CPU-only turn takes
-    /// its CPU cap, at least `HANG_FLOOR`; a cleared guard adds `HANG_FLOOR`
-    /// from the clear; a turn not yet armed takes `HANG_FLOOR`.
+    /// The armed guard's wall deadline minus `started`. A turn without one (a
+    /// CPU-only turn, or before the first arm) takes the largest of its CPU
+    /// cap, `HANG_FLOOR` and the wall caps of the turns running now. So does
+    /// the rest of a turn whose guard was cleared, `HANG_FLOOR` from the clear.
     pub wall_cap: Duration,
 }
 
 /// The least cap of a turn without a wall deadline.
-const HANG_FLOOR: Duration = Duration::from_secs(10);
+const HANG_FLOOR: Duration = Duration::from_secs(30);
 
 /// The least time between two returns of freed memory to the OS.
 const TRIM_EVERY: Duration = Duration::from_millis(250);
@@ -457,12 +465,24 @@ impl Loops {
 
     /// The loop threads in a turn now.
     pub fn turn_stamps(&self) -> Vec<TurnStamp> {
-        self.stamps
+        let turns: Vec<_> = self
+            .stamps
             .iter()
             .filter_map(|s| *s.lock().unwrap_or_else(|p| p.into_inner()))
-            .map(|(started, deadline)| TurnStamp {
+            .collect();
+        let wall_caps = turns.iter().filter_map(|(started, bound)| match bound {
+            Bound::Wall(at) => Some(at.saturating_duration_since(*started)),
+            Bound::AtLeast(_) => None,
+        });
+        let largest = wall_caps.max().unwrap_or_default();
+        turns
+            .iter()
+            .map(|&(started, bound)| TurnStamp {
                 started,
-                wall_cap: deadline.map_or(HANG_FLOOR, |d| d.saturating_duration_since(started)),
+                wall_cap: match bound {
+                    Bound::Wall(at) => at.saturating_duration_since(started),
+                    Bound::AtLeast(at) => at.saturating_duration_since(started).max(largest),
+                },
             })
             .collect()
     }
@@ -507,7 +527,9 @@ impl Loops {
                 self.trim_if_due();
                 continue;
             };
-            *stamp.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), None));
+            let now = Instant::now();
+            *stamp.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some((now, Bound::AtLeast(now + HANG_FLOOR)));
             match ready {
                 Ready::Oneoff(mut run) => match run.turn() {
                     Step::Park(at) => self.park(run, at),
@@ -676,26 +698,30 @@ impl Loops {
 }
 
 /// Record the bound of a guard armed on this thread into its turn stamp: the
-/// wall deadline, else the CPU cap, never under `HANG_FLOOR`.
+/// wall deadline, else the CPU cap, never under `HANG_FLOOR`; `turn_stamps`
+/// raises the latter to the largest wall cap.
 /// A no-op off the loop threads.
 pub(super) fn stamp_arm(wall_deadline: Option<Instant>, cpu_cap_ms: u32, now: Instant) {
-    let cpu_only = || now + Duration::from_millis(u64::from(cpu_cap_ms)).max(HANG_FLOOR);
-    let deadline = wall_deadline.unwrap_or_else(cpu_only);
-    with_stamp(|d| *d = Some(deadline));
+    let cpu_cap = Duration::from_millis(u64::from(cpu_cap_ms));
+    let cpu_only = Bound::AtLeast(now + cpu_cap.max(HANG_FLOOR));
+    with_stamp(|b| *b = wall_deadline.map_or(cpu_only, Bound::Wall));
 }
 
 /// The guard on this thread was cleared: the rest of the turn (teardown,
 /// output) gets at least `HANG_FLOOR` from now.
 pub(super) fn stamp_cleared() {
     let later = Instant::now() + HANG_FLOOR;
-    with_stamp(|d| *d = Some(d.map_or(later, |old| old.max(later))));
+    with_stamp(|b| {
+        let (Bound::Wall(old) | Bound::AtLeast(old)) = *b;
+        *b = Bound::AtLeast(old.max(later));
+    });
 }
 
-fn with_stamp(f: impl FnOnce(&mut Option<Instant>)) {
+fn with_stamp(f: impl FnOnce(&mut Bound)) {
     STAMP.with(|s| {
         if let Some(stamp) = s.get() {
-            if let Some((_, d)) = stamp.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-                f(d);
+            if let Some((_, b)) = stamp.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                f(b);
             }
         }
     });
@@ -2632,20 +2658,25 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_not_yet_armed_takes_the_floor() {
+    fn a_turn_without_a_wall_deadline_takes_the_largest_of_three() {
         let loops = loops(2, MAX_WAITING);
+        STAMP.with(|s| s.set(Arc::clone(&loops.stamps[0])).ok());
         let now = Instant::now();
-        let set = |i: usize, stamp| *loops.stamps[i].lock().unwrap() = stamp;
-        set(0, Some((now, None)));
-        set(1, Some((now, Some(now + Duration::from_secs(50)))));
-        let caps: Vec<_> = loops.turn_stamps().iter().map(|s| s.wall_cap).collect();
-        assert_eq!(
-            caps,
-            [HANG_FLOOR, Duration::from_secs(50)],
-            "fixed, not the largest in flight"
-        );
-        for i in 0..2 {
-            set(i, None);
+        let secs = Duration::from_secs;
+        // The cap of a turn with this CPU cap, next to one with this wall cap.
+        let cap = |cpu_cap_ms, other: Duration| {
+            *loops.stamps[0].lock().unwrap() = Some((now, Bound::AtLeast(now)));
+            *loops.stamps[1].lock().unwrap() = Some((now, Bound::Wall(now + other)));
+            stamp_arm(None, cpu_cap_ms, now);
+            let caps = loops.turn_stamps();
+            assert_eq!(caps[1].wall_cap, other, "a wall deadline is taken as it is");
+            caps[0].wall_cap
+        };
+        assert_eq!(cap(5_000, secs(2)), secs(30), "the floor");
+        assert_eq!(cap(5_000, secs(50)), secs(50), "the largest wall cap");
+        assert_eq!(cap(60_000, secs(50)), secs(60), "its own CPU cap");
+        for stamp in &loops.stamps {
+            *stamp.lock().unwrap() = None;
         }
     }
 
@@ -2655,7 +2686,7 @@ mod tests {
         let stamp = Arc::clone(&loops.stamps[0]);
         STAMP.with(|s| s.set(Arc::clone(&stamp)).ok());
         let now = Instant::now();
-        *stamp.lock().unwrap() = Some((now, None));
+        *stamp.lock().unwrap() = Some((now, Bound::AtLeast(now + HANG_FLOOR)));
         let cap = || loops.turn_stamps()[0].wall_cap;
         stamp_arm(Some(now + Duration::from_secs(2)), 60_000, now);
         assert_eq!(cap(), Duration::from_secs(2), "the wall deadline");
@@ -2672,9 +2703,9 @@ mod tests {
         assert!(cap() >= HANG_FLOOR, "cleared: the floor from now");
         // A long turn cleared at 60 s keeps the floor from the clear.
         let long_ago = now.checked_sub(Duration::from_secs(60)).unwrap();
-        *stamp.lock().unwrap() = Some((long_ago, Some(now)));
+        *stamp.lock().unwrap() = Some((long_ago, Bound::Wall(now)));
         stamp_cleared();
-        assert!(cap() >= Duration::from_secs(70), "{:?}", cap());
+        assert!(cap() >= Duration::from_secs(90), "{:?}", cap());
         *stamp.lock().unwrap() = None;
     }
 

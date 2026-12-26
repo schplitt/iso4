@@ -1394,12 +1394,15 @@ moment in which it starts.
 
 `TurnAge`:
 
-| Field       | Encoding | Notes                                                                                                                                                                                                                                |
-| ----------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ageMs`     | `u32`    | How long the turn has run, saturating.                                                                                                                                                                                               |
-| `wallCapMs` | `u32`    | How long that turn may run, from its start: the run's wall deadline; for a run without one, its CPU limit, at least 10 000; before the deadline is set, 10 000. Once the run's limits are cleared, at least 10 000 past that moment. |
+| Field       | Encoding | Notes                                                                                                                                                                                                                                                                                                                                         |
+| ----------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ageMs`     | `u32`    | How long the turn has run, saturating.                                                                                                                                                                                                                                                                                                        |
+| `wallCapMs` | `u32`    | How long that turn may run, from its start: the run's wall deadline. A turn without one (background work, or before the limits are set) takes the largest of its CPU limit, 30 000 and the wall caps of the turns running now. Once the run's limits are cleared, the largest of the cap it had, 30 000 from that moment and those wall caps. |
 
-A thread whose turn is older than its `wallCapMs` plus a margin is stuck.
+A thread whose turn is older than its `wallCapMs` plus a margin counts as
+stuck. A healthy one can pass it too: in one long native call, which no limit
+interrupts, or without a wall deadline on a machine so busy that it gets
+little CPU time.
 The pushes come from their own thread, so they keep arriving while every
 loop thread is busy. A push waits behind the frames already queued on its
 connection, but at most behind one piece of each large run message (§5.14),
