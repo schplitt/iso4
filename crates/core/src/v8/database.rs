@@ -173,6 +173,7 @@ fn query_callback(
     let sql = args.get(0).to_rust_string_lossy(scope);
     let params: Vec<SqlValue<'_>> = params.iter().map(Param::borrow).collect();
     let started = Instant::now();
+    let started_ms = crate::webtypes::wall_now_ms();
     let deadline = table
         .wait_deadline
         .get()
@@ -205,8 +206,9 @@ fn query_callback(
         rows,
         refused,
     } = rows;
-    // Whole milliseconds, so that a query is no finer clock than others.
-    let duration_ms = started.elapsed().as_millis() as f64;
+    // The milliseconds that `Date.now()` counts, not some from here on: a query
+    // is no finer clock than others.
+    let duration_ms = (crate::webtypes::wall_now_ms() - started_ms).max(0.0);
     let error = match done {
         Ok(counters) => {
             // One statement, so one entry.
@@ -864,6 +866,53 @@ mod tests {
         };
         assert!(matches!(&fields[2], (name, WireValue::Array(rows))
             if name == "rows" && rows.len() == 1));
+    }
+
+    /// Counted from its own start, `durationMs` tells a query of 0.9 ms from one
+    /// of 1.1 ms, whenever they begin. `Date.now()` tells them apart only by the
+    /// milliseconds that begin meanwhile, and a query must not know more.
+    #[test]
+    fn a_duration_counts_the_milliseconds_that_begin_meanwhile() {
+        let since_1970 = || {
+            let now = std::time::SystemTime::now();
+            now.duration_since(std::time::UNIX_EPOCH).unwrap()
+        };
+        // Waits a little longer each time, and notes from when until when.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let notes = Arc::clone(&seen);
+        let database = stand_in(move |_, out| {
+            let mut notes = notes.lock().unwrap();
+            let from = since_1970();
+            let until = from + Duration::from_micros(300 + notes.len() as u64 * 7);
+            while since_1970() < until {
+                std::hint::spin_loop();
+            }
+            notes.push((from, since_1970()));
+            out.columns(&mut [].into_iter()).unwrap();
+            Ok(vec![QueryCounters::default()])
+        });
+        let out = text(
+            "const all = []; for (let i = 0; i < 200; i++) \
+               all.push((await env.db.query('')).meta.durationMs); return all.join()",
+            &database,
+        );
+        let seen = seen.lock().unwrap();
+        let (mut compared, mut longer) = (0, 0);
+        for ((from, until), got) in seen.iter().zip(out.split(',')) {
+            // Too close to the next millisecond to know from here.
+            let near = |t: &Duration| !(100..900).contains(&(t.as_micros() % 1000));
+            if near(from) || near(until) {
+                continue;
+            }
+            let expected = until.as_millis() - from.as_millis();
+            let got: u128 = got.parse().unwrap();
+            assert!(got >= expected, "{got}: {from:?} to {until:?}");
+            // The thread can be paused just before or after what is noted.
+            longer += u32::from(got > expected);
+            compared += 1;
+        }
+        assert!(compared > 50, "{compared}");
+        assert!(longer < compared / 3, "{longer} of {compared}");
     }
 
     #[test]
