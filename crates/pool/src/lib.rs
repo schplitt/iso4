@@ -12,7 +12,8 @@ pub use decider::{ChildStats, Decider, Decision, PodReading};
 pub use hang::Hang;
 pub use iso4_wire::frame::{HeldPrefix, TurnAge};
 pub use layout::{ChildId, Incarnation, Layout};
+pub use peer::HostProcess;
 #[doc(hidden)]
 pub use pool::PoolTimes;
-pub use pool::{Pool, PoolEvent, PoolLimits, WakeError};
+pub use pool::{ChildProgram, Pool, PoolEvent, PoolLimits, WakeError};
 pub use slot::{ChildEvent, ChildGone, CrashFile, Culprit, GoneCause};

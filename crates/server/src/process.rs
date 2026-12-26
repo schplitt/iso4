@@ -8,9 +8,10 @@ pub struct Node {
     watch: Watch,
 }
 
-/// Opens `pid`'s record; exits this process at once if `pid` is gone.
-pub fn open_node(pid: i32) -> Option<Node> {
-    open(pid).map(|watch| Node { pid, watch })
+/// Opens `pid`'s record; exits this process at once if `pid` is gone, or is
+/// not the process with this `start` time.
+pub fn open_node(pid: i32, start: Option<u64>) -> Option<Node> {
+    open(pid, start).map(|watch| Node { pid, watch })
 }
 
 impl Node {
@@ -39,6 +40,13 @@ fn parse_stat(line: &str) -> Option<char> {
     rest.split_ascii_whitespace().next()?.chars().next()
 }
 
+/// The start time (field 22) of the same line.
+#[cfg(any(target_os = "linux", test))]
+fn parse_start(line: &str) -> Option<u64> {
+    let (_, rest) = line.rsplit_once(')')?;
+    rest.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
 /// A failed open of `/proc/<pid>/stat` means gone only if the pid is gone:
 /// ENOENT may also be a `/proc` that hides the pid, so `kill` decides.
 #[cfg(any(target_os = "linux", test))]
@@ -61,9 +69,16 @@ mod imp {
     /// The open record is bound to one process, so a reused pid cannot answer.
     pub struct Watch(File);
 
-    pub fn open(pid: i32) -> Option<Watch> {
+    pub fn open(pid: i32, start: Option<u64>) -> Option<Watch> {
         let e = match File::open(format!("/proc/{pid}/stat")) {
-            Ok(file) => return Some(Watch(file)),
+            Ok(file) => {
+                let watch = Watch(file);
+                let found = watch.line().ok().and_then(|line| super::parse_start(&line));
+                if start.is_some() && found.is_some() && found != start {
+                    super::exit_gone(pid);
+                }
+                return Some(watch);
+            }
             Err(e) => e,
         };
         // Before the file and syscall locks, so `kill` is still allowed here.
@@ -84,15 +99,17 @@ mod imp {
     impl Watch {
         /// Exited or a zombie. Any other error or an empty read counts as alive.
         pub fn is_gone(&self) -> bool {
-            let mut buf = [0u8; 4096];
-            match self.0.read_at(&mut buf, 0) {
-                // Bytes, not a String: comm may end in a cut UTF-8 character.
-                Ok(n) => matches!(
-                    super::parse_stat(&String::from_utf8_lossy(&buf[..n])),
-                    Some('Z' | 'X')
-                ),
+            match self.line() {
+                Ok(line) => matches!(super::parse_stat(&line), Some('Z' | 'X')),
                 Err(e) => e.raw_os_error() == Some(libc::ESRCH),
             }
+        }
+
+        fn line(&self) -> std::io::Result<String> {
+            let mut buf = [0u8; 4096];
+            let n = self.0.read_at(&mut buf, 0)?;
+            // comm may end in a cut UTF-8 character.
+            Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
         }
     }
 }
@@ -113,11 +130,11 @@ pub struct Watch {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn open(pid: i32) -> Option<Watch> {
-    let start = match imp::record(pid) {
+fn open(pid: i32, start: Option<u64>) -> Option<Watch> {
+    let start = start.or_else(|| match imp::record(pid) {
         Record::Start(s) => Some(s),
         Record::Zombie | Record::Unreadable => None,
-    };
+    });
     Some(Watch { pid, start })
 }
 
@@ -171,7 +188,7 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{gone_at_open, parse_stat};
+    use super::{gone_at_open, parse_start, parse_stat};
 
     fn line(comm: &str, state: char) -> String {
         // Fields 4..=21 are filler, then a full line's tail.
@@ -185,6 +202,7 @@ mod tests {
     #[test]
     fn reads_the_state() {
         assert_eq!(parse_stat(&line("node", 'S')), Some('S'));
+        assert_eq!(parse_start(&line("a) b", 'S')), Some(4242));
     }
 
     #[test]
