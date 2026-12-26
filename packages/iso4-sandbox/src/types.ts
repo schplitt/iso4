@@ -709,8 +709,9 @@ export interface SandboxOptions {
    * A second such line counts everything in the container, the host too: the
    * run's `memoryMb` must also fit under 90 % of the container limit.
    *
-   * Must be > 0. To never evict, pass a large number: a budget above the
-   * container limit works. Independent of
+   * Must be > 0. To never evict for this mark, pass a large number: a budget
+   * above the container limit works. Idle instances are still dropped while the
+   * whole container is over 90 % of its limit. Independent of
    * `memoryMb`: the child's RSS is measured, not derived from per-isolate caps.
    *
    * Default: 80 % of what remains of the container limit after the

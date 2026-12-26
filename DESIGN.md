@@ -1565,9 +1565,10 @@ direction. Both tables start at `0x01`.
 | `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
 | `0x11` | `Grant`          | The memory ceiling and its lease (§17); supervisor role only, no reply |
 | `0x12` | `Piece`          | One piece of a large run message (§6.4); empty: the message is dropped |
+| `0x13` | `Shed`           | Free this much by dropping idle instances (§17); supervisor role only, no reply |
 
 `0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
-TS → Rust byte: `0x13`.
+TS → Rust byte: `0x14`.
 
 **Rust → TS**
 
@@ -3675,7 +3676,7 @@ on no turn.
   cap of a run, since the child adds that itself before it compares. A child
   whose memory is not known yet, because it was just started or adopted, gets
   the free room alone until its first push with an RSS. If a child cannot read
-  its RSS, its last known numbers stay. Several children may be let into
+  its RSS, its last known one stays. Several children may be let into
   the same room at once, so together they can pass the line.
 - **One thread reads the container's memory every tick** and works out the
   ceilings from it and the newest push of each child; no child can hold it up.
@@ -3719,14 +3720,36 @@ on no turn.
   bytes it could evict) and one reading of the container's working set against
   the line. It has two parts:
   - the free room and a grant ceiling per child, as above. The full target of
-    every pending shed is taken off the room, until a stats push shows the
-    whole drop;
+    every pending shed is taken off the room, since the use may already show
+    a drop that the child's last push does not. It is taken off whether or not
+    the use shows the drop, until a push shows the whole drop, and for four
+    pushes at most: the child may have given back less, or grown meanwhile;
   - shed requests, only while the working set is over the line: a child
     without one in flight is asked to free excess × its RSS ÷ the working
-    set, capped at its idle bytes; a request still unmet after four pushes
-    may be issued again on a later tick that is still over the line,
-    keeping its unfreed part even above current idle bytes. The pool does not
-    use this part yet, so nothing is taken off the room.
+    set, capped at its idle bytes. After those four pushes it can be asked
+    again, for a share worked out anew from its newest numbers; nothing of the
+    old request is carried over. Who is asked for how much is one function, so
+    that another rule can replace it alone.
+- **Over the line, children give idle memory back.** Each key's thread sends
+  its child the request the newest reading led to, as a `Shed`
+  (`docs/protocol.md` §5.16), after the grant in the same turn of the thread's
+  loop. The two are looked up separately, so they can come from two readings.
+  After a standstill of its own the thread first reads what was waiting, so that
+  no push from before the request counts toward its end. The child drops
+  idle warm instances until those dropped held that much or none is idle, in
+  the order it uses at its own budget (§13.2.1). Runs and the instances serving
+  them stay, and so do the prefixes, so what is lost is warmth: the next call
+  starts a new instance, once there is room. A child is asked only while it is
+  ready, not being drained and has pushed its memory; a failed reading asks
+  nobody. A request that finds the child's buffer full counts as not sent, and
+  the next reading decides anew. One is for a child, not for its key: the next
+  child of the key never gets it. If a child gave memory back between the
+  reading and the request, it is asked for that much less, and never for more
+  than its newest push calls idle. A reading during which a child was asked, or
+  a request was taken back as not sent, is not used, since it does not know of
+  that; it only ends the requests of the reading before it that are not sent yet.
+- **Idle children are not ended to make room.** One ends after its idle time
+  only; until then it gives back idle instances like any other child.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
   (`docs/protocol.md` §5.1 and §5.10). A supervisor can drain a child (it

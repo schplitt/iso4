@@ -525,6 +525,15 @@ fn grant_frame(max_bytes: u64, lease: Duration) -> Vec<u8> {
     out
 }
 
+#[expect(clippy::expect_used, reason = "the message states the invariant")]
+fn shed_frame(target_bytes: u64) -> Vec<u8> {
+    let payload = frame::encode_shed_payload(target_bytes);
+    let mut out = Vec::new();
+    frame::write_ts_to_rust_frame(&mut out, frame::TsToRustMessageType::Shed, &payload)
+        .expect("a request is short and a Vec takes every write");
+    out
+}
+
 /// The thread of one key.
 pub(crate) struct Keeper {
     pool: Arc<Shared>,
@@ -1694,6 +1703,13 @@ impl Keeper {
                         if let Some(max_bytes) = self.pool.memory.ceiling(watch.id) {
                             self.offer(stream, &grant_frame(max_bytes, LEASE));
                         }
+                        // After a standstill four pushes may be waiting: read later than
+                        // the request, they would end it.
+                        let behind = self.clock.stood_still_since(watch.since);
+                        if watch.drain == Drain::No && !behind {
+                            let send = |target| self.offer(stream, &shed_frame(target));
+                            self.pool.memory.ask(watch.id, send);
+                        }
                         watch.next_grant = now + TICK;
                     }
                 }
@@ -1764,7 +1780,8 @@ impl Keeper {
 enum Wait<'a> {
     /// Its time running out.
     Handshake(&'a Patience),
-    /// The child being stuck, or drained and not gone in time. Grants go out.
+    /// The child being stuck, or drained and not gone in time. Grants and
+    /// requests for memory go out.
     Push(&'a mut Watch),
 }
 
@@ -2201,6 +2218,128 @@ mod tests {
         std::thread::sleep(TICK * 3);
         answer_list(&mut stream, list.payload).unwrap();
         assert_eq!(read_grant(&mut stream).unwrap().max_bytes, CEILING - 200);
+        pool.stop();
+    }
+
+    /// The next request for memory within `wait`; grants come all the time.
+    fn shed_comes(stream: &mut UnixStream, wait: Duration) -> Option<u64> {
+        let end = Instant::now() + wait;
+        while Instant::now() < end {
+            let frame = frame::read_ts_to_rust_frame(stream).unwrap();
+            match frame.message_type {
+                frame::TsToRustMessageType::Grant => {}
+                frame::TsToRustMessageType::Shed => {
+                    return Some(frame::parse_shed_payload(&frame.payload).unwrap());
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        None
+    }
+
+    fn push_memory(stream: &mut UnixStream, rss_bytes: u64, idle_bytes: u64) {
+        let stats = frame::encode_stats_push_payload(&frame::StatsPush {
+            rss_bytes,
+            idle_bytes,
+            ..Default::default()
+        });
+        let push = frame::RustToTsMessageType::StatsPush;
+        frame::write_rust_to_ts_frame(stream, push, &stats).unwrap();
+    }
+
+    #[test]
+    fn a_child_is_asked_for_memory_over_the_line_and_again_after_four_pushes_without_it() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        push_memory(&mut stream, 1000, 800);
+        container.uses(CEILING);
+        assert_eq!(shed_comes(&mut stream, TICK * 4), None, "not over the line");
+        // Half of the use is over it.
+        container.uses(CEILING * 2);
+        assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
+        for _ in 0..3 {
+            push_memory(&mut stream, 1000, 800);
+        }
+        assert_eq!(shed_comes(&mut stream, TICK * 4), None, "asked already");
+        push_memory(&mut stream, 1000, 800);
+        assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
+        // Given back: still over the line, so its next part, but only what is idle.
+        push_memory(&mut stream, 500, 100);
+        assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(100));
+        push_memory(&mut stream, 400, 0);
+        assert_eq!(shed_comes(&mut stream, TICK * 4), None, "nothing is idle");
+        pool.stop();
+    }
+
+    #[test]
+    fn after_a_standstill_what_was_waiting_is_read_before_a_child_is_asked_for_memory() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        container.uses(CEILING - 5000);
+        push_memory(&mut stream, 1000, 800);
+        // The push is read.
+        wait_for_ceiling(&mut stream, 6000);
+        let path = pool.layout.child_dir(FIRST);
+        // The thread stands still until this file is gone.
+        let still = path.join("hang-up");
+        stand_still_later(&path, "watch", "h");
+        wait_until("it never stood still", || still.exists());
+        container.uses(CEILING * 2);
+        wait_for_room(&pool, false);
+        for _ in 0..4 {
+            push_memory(&mut stream, 1000, 800);
+        }
+        // So that the next grant is due.
+        std::thread::sleep(TICK);
+        std::fs::remove_file(&still).unwrap();
+        assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
+        assert_eq!(shed_comes(&mut stream, TICK * 4), None, "asked already");
+        pool.stop();
+    }
+
+    #[test]
+    fn a_child_that_is_not_ready_is_not_asked_for_memory() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (mut stream, _) = pool.accept();
+        container.uses(CEILING * 2);
+        wait_for_room(&pool, false);
+        let id = FIRST.to_wire().unwrap();
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        assert_eq!(read_grant(&mut stream).unwrap().max_bytes, 0);
+        let list = frame::read_ts_to_rust_frame(&mut stream).unwrap();
+        push_memory(&mut stream, 1000, 800);
+        stream.set_read_timeout(Some(TICK * 4)).unwrap();
+        assert!(frame::read_ts_to_rust_frame(&mut stream).is_err());
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        answer_list(&mut stream, list.payload).unwrap();
+        assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
+        pool.stop();
+    }
+
+    #[test]
+    fn a_child_that_is_being_drained_is_not_asked_for_memory() {
+        let container = Container::new(CEILING);
+        let idle = PoolTimes {
+            idle: IDLE,
+            ..times(HOUR, HOUR)
+        };
+        let pool = pool_of(&container, "sleeps.sh", idle);
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        std::thread::sleep(IDLE);
+        push_idle(&mut stream, IDLE);
+        assert!(drain_comes(&mut stream, TIMEOUT));
+        push_memory(&mut stream, 1000, 800);
+        container.uses(CEILING * 2);
+        assert_eq!(shed_comes(&mut stream, TICK * 4), None);
+        answer_drain(&mut stream, frame::DrainStatus::Busy);
+        assert_eq!(shed_comes(&mut stream, TIMEOUT), Some(500));
         pool.stop();
     }
 

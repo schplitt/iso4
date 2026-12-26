@@ -1,5 +1,5 @@
-//! What the container's memory lets the children hold, from one reading per tick
-//! on a thread of its own (DESIGN §17).
+//! What the container's memory lets the children hold and which of it they are
+//! asked to give back, from one reading per tick on a thread of its own (DESIGN §17).
 
 use std::convert::Infallible;
 use std::io;
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use iso4_wire::frame::StatsPush;
 
+use crate::decider::Request;
 use crate::hang::{PAUSE, TICK};
 use crate::log::log;
 use crate::slot::LEASE;
@@ -27,6 +28,10 @@ struct State {
     decider: Decider,
     /// When the last good reading began, and what follows from it.
     last: Option<(Instant, Decision)>,
+    /// The requests of that reading that nobody has sent yet.
+    requests: Vec<Request>,
+    /// When a child was last asked for memory, or that taken back as not sent.
+    asked: Option<Instant>,
     /// The newest reading failed.
     failing: bool,
 }
@@ -37,10 +42,6 @@ impl Memory {
     }
 
     pub(crate) fn push(&self, id: ChildId, push: &StatsPush) {
-        // The child could not read its RSS: what it said before still counts.
-        if push.rss_bytes == 0 {
-            return;
-        }
         let stats = ChildStats {
             rss_bytes: push.rss_bytes,
             idle_bytes: push.idle_bytes,
@@ -62,6 +63,32 @@ impl Memory {
         (at.elapsed() <= PAUSE).then_some(own.map_or(decision.free_bytes, |(_, max)| *max))
     }
 
+    /// Asks this child, which must be ready, for memory if the last good reading
+    /// says so. `send` returns whether the request with this target went out. Only
+    /// on the thread that calls [`Self::push`] for the child.
+    pub(crate) fn ask(&self, id: ChildId, send: impl FnOnce(u64) -> bool) {
+        let mut state = self.state();
+        let fresh = |(at, _): &(Instant, Decision)| at.elapsed() <= PAUSE;
+        if state.failing || !state.last.as_ref().is_some_and(fresh) {
+            return;
+        }
+        let Some(found) = state.requests.iter().position(|r| r.id == id) else {
+            return;
+        };
+        let request = state.requests.swap_remove(found);
+        let Some(target_bytes) = state.decider.ask(request) else {
+            return;
+        };
+        state.asked = Some(Instant::now());
+        drop(state);
+        if !send(target_bytes) {
+            let mut state = self.state();
+            state.decider.not_asked(id);
+            // A reading begun meanwhile still holds room back for it.
+            state.asked = Some(Instant::now());
+        }
+    }
+
     /// Whether another child may start.
     pub(crate) fn has_room(&self) -> bool {
         let state = self.state();
@@ -80,7 +107,15 @@ impl Memory {
         let failed_before = std::mem::replace(&mut state.failing, reading.is_err());
         match reading {
             Ok(pod) => {
-                state.last = Some((at, decider.decide(pod)));
+                // One during which a child was asked is left out: its copy does not
+                // know that, so it would give the room away or ask for it again.
+                if state.asked.is_none_or(|asked| asked < at) {
+                    state.last = Some((at, decider.decide(pod)));
+                    state.requests = decider.requests(pod);
+                } else {
+                    // Of an older reading, and this one may be under the line.
+                    state.requests.clear();
+                }
                 if failed_before {
                     log(format_args!("the container's memory can be read again"));
                 }
@@ -299,7 +334,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_push_without_an_rss_leaves_what_was_known() {
+    fn a_push_without_an_rss_leaves_the_last_known_one() {
         let memory = Memory::default();
         let push = |rss_bytes, idle_bytes| StatsPush {
             idle_bytes,
@@ -312,11 +347,164 @@ pub(crate) mod tests {
         assert_eq!(memory.ceiling(ONE), Some(1000));
         // Never known: only the free room.
         assert_eq!(memory.ceiling(TWO), Some(200));
-        let sheds = memory.state().decider.shed(pod(2000, 1000).unwrap());
-        assert_eq!(sheds, [(ONE, 30)]);
+        let requests = memory.state().decider.requests(pod(2000, 1000).unwrap());
+        let [request] = requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert_eq!((request.id, request.target_bytes), (ONE, 90));
         memory.push(ONE, &push(100, 90));
         memory.update(|children| pod(children, 1000));
         assert_eq!(memory.ceiling(TWO), Some(900));
+    }
+
+    #[test]
+    fn a_push_without_an_rss_counts_toward_the_end_of_a_request() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        memory.update(|_| pod(2000, 1000));
+        // Nothing is idle any more.
+        memory.push(ONE, &rss(0));
+        assert_eq!(asked(&memory, ONE, true), None);
+        memory.push(ONE, &half_idle(1000));
+        memory.update(|_| pod(2000, 1000));
+        assert_eq!(asked(&memory, ONE, true), Some(500));
+        for pushes in 1..=4 {
+            memory.push(ONE, &rss(0));
+            memory.update(|_| pod(400, 1000));
+            let free = if pushes < 4 { 100 } else { 600 };
+            assert_eq!(memory.ceiling(TWO), Some(free), "{pushes}");
+        }
+    }
+
+    /// A push of a child with half of its memory idle.
+    fn half_idle(rss_bytes: u64) -> StatsPush {
+        StatsPush {
+            idle_bytes: rss_bytes / 2,
+            ..rss(rss_bytes)
+        }
+    }
+
+    /// What this child is asked for now, if the request can be sent.
+    fn asked(memory: &Memory, id: ChildId, sent: bool) -> Option<u64> {
+        let mut asked = None;
+        memory.ask(id, |target| {
+            asked = Some(target);
+            sent
+        });
+        asked
+    }
+
+    #[test]
+    fn a_child_is_asked_once_and_its_room_waits_for_a_push() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        memory.update(|_| pod(1000, 1000));
+        assert_eq!(asked(&memory, ONE, true), None, "not over the line");
+        memory.update(|_| pod(2000, 1000));
+        // No push yet, so nothing to ask for.
+        assert_eq!(asked(&memory, TWO, true), None);
+        assert_eq!(asked(&memory, ONE, true), Some(500));
+        assert_eq!(asked(&memory, ONE, true), None);
+        memory.update(|_| pod(2000, 1000));
+        assert_eq!(asked(&memory, ONE, true), None);
+        memory.update(|_| pod(400, 1000));
+        assert_eq!(memory.ceiling(TWO), Some(100));
+        memory.push(ONE, &half_idle(500));
+        memory.update(|_| pod(400, 1000));
+        assert_eq!(memory.ceiling(TWO), Some(600));
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_sent_is_none() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        for _ in 0..2 {
+            memory.update(|_| pod(2000, 1000));
+            assert_eq!(asked(&memory, ONE, false), Some(500));
+        }
+        memory.update(|_| pod(400, 1000));
+        assert_eq!(memory.ceiling(TWO), Some(600), "no room is held back");
+    }
+
+    #[test]
+    fn a_reading_begun_while_a_request_could_not_be_sent_does_not_count() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        memory.update(|_| pod(2000, 1000));
+        let (begun, begins) = channel();
+        let (release, released) = channel::<()>();
+        let reader = &memory;
+        std::thread::scope(|scope| {
+            // It begins with the request noted and ends once that is taken back.
+            memory.ask(ONE, |_| {
+                scope.spawn(move || {
+                    reader.update(|_| {
+                        begun.send(()).unwrap();
+                        released.recv().unwrap();
+                        pod(400, 1000)
+                    });
+                });
+                begins.recv().unwrap();
+                false
+            });
+            release.send(()).unwrap();
+        });
+        assert_eq!(memory.ceiling(TWO), Some(0), "still of the reading before");
+        memory.update(|_| pod(400, 1000));
+        assert_eq!(memory.ceiling(TWO), Some(600), "no room is held back");
+    }
+
+    #[test]
+    fn a_failed_or_late_reading_and_a_gone_child_ask_nobody() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        memory.update(|_| pod(2000, 1000));
+        memory.update(|_| failed());
+        assert_eq!(asked(&memory, ONE, true), None);
+        memory.update(|_| pod(2000, 1000));
+        age(&memory, PAUSE);
+        assert_eq!(asked(&memory, ONE, true), None);
+        memory.update(|_| pod(2000, 1000));
+        memory.remove(ONE);
+        // Another child of the key has another id.
+        memory.push(TWO, &half_idle(1000));
+        assert_eq!([ONE, TWO].map(|id| asked(&memory, id, true)), [None; 2]);
+        memory.update(|_| pod(2000, 1000));
+        assert_eq!(asked(&memory, TWO, true), Some(500));
+    }
+
+    #[test]
+    fn a_reading_during_which_a_child_was_asked_does_not_count() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        for used in [400, 2000] {
+            memory.update(|_| pod(2000, 1000));
+            memory.update(|_| {
+                assert_eq!(asked(&memory, ONE, true), Some(500));
+                pod(used, 1000)
+            });
+            assert_eq!(memory.ceiling(TWO), Some(0));
+            assert_eq!(asked(&memory, ONE, true), None);
+            // The next one does.
+            memory.update(|_| pod(400, 1000));
+            assert_eq!(memory.ceiling(TWO), Some(100));
+            memory.push(ONE, &half_idle(500));
+            memory.push(ONE, &half_idle(1000));
+        }
+    }
+
+    #[test]
+    fn a_reading_during_which_a_child_was_asked_ends_the_requests_before_it() {
+        let memory = Memory::default();
+        memory.push(ONE, &half_idle(1000));
+        memory.push(TWO, &half_idle(1000));
+        memory.update(|_| pod(2000, 1000));
+        memory.update(|_| {
+            assert_eq!(asked(&memory, ONE, true), Some(500));
+            pod(400, 1000)
+        });
+        assert_eq!(asked(&memory, TWO, true), None, "no longer over the line");
+        assert_eq!(memory.ceiling(TWO), Some(0));
     }
 
     #[test]

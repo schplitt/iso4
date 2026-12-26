@@ -493,6 +493,15 @@ impl Engine {
         self.warm.load()
     }
 
+    /// Drops idle warm instances until those dropped held `target_bytes`, none is
+    /// left, or `stop`, asked before each drop with nothing locked, says so. It
+    /// waits on no loop thread's turn and for no instance's end.
+    /// For the server crate; not a stable API.
+    #[doc(hidden)]
+    pub fn shed(&self, target_bytes: u64, stop: impl FnMut() -> bool) {
+        self.warm.shed(target_bytes, stop);
+    }
+
     /// The container limit, host reserve and admission line in force.
     pub fn capacity(&self) -> Capacity {
         let limit = container::limit_info();
