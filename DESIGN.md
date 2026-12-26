@@ -3451,13 +3451,17 @@ on no turn.
   blocks its key: one that outlives SIGKILL for 5 s, one that cannot be ended
   because the owner of the directory is not readable, an earlier child that
   is not gone, does not answer and is not named by its `process` file, or one
-  that an error on the supervisor's side kept the pool from asking. The key
+  that an error on the supervisor's side kept the pool from asking. If another
+  earlier child of the key could be adopted, it is not served beside such a one:
+  it is left too, neither ended nor adopted, and its runs go on. Only what is
+  still there at the end of a look counts. The key
   keeps its place in `max_children` and other keys are not touched. A wake is
   refused with an error of its own for 5 s after the last look; a later one
   looks once more, and either the next child starts or an event says that the
   key is still blocked. Only a wake makes the pool look again, also when the
   process has long ended, and only the first look is logged. Dropping the pool
-  tries once more to end such a process, then leaves it.
+  tries once more to end such a process, also one found during the drop, then
+  leaves it.
 - **A failure makes the next start wait:** 250 ms, doubling to 30 s; a wake
   before that starts the child when the wait is over. A child that was ready
   for 10 minutes starts the wait over, and so do 10 minutes without a failure
@@ -3491,21 +3495,21 @@ on no turn.
   touched then, and the new incarnation is recorded only after every step that
   can fail, so a supervisor that still runs keeps the directory. More keys than
   `max_children` are all adopted; new ones are refused until there is room. The
-  thread connects to the children of its key, newest first, and adopts the
+  thread connects to the children of its key, newest first, and chooses the
   first one that completes the handshake under its own version and answers
-  `ListPrefixes`; it reports the prefixes with the adoption. Then it kills the
-  others as surplus. If it can adopt none, it kills them (another version, no
-  answer in 10 s), and a new child starts only if a wake came. One that lives
-  and takes no connection may still be starting: it is waited for as long as
-  for an answer, then killed if its `process` file names it, else it blocks its
-  key. An error in connecting that is not the child's doing (no free
-  descriptor, say) is waited out as long, and if one occurred the child is not
-  killed for taking no connection: it is adopted or blocks its key. After such
-  an error in the handshake itself (no memory to send, say) the connection is
-  given up and the child is left: it blocks its key, or, should another child
-  of the key be adopted, blocks it once that one is gone. The directory of a
-  child that is gone is removed at once, whatever is in it. None of these ends
-  counts toward the wait.
+  `ListPrefixes`. Then it kills the others as surplus, and adopts the chosen
+  one only once none of them is left; it reports the prefixes with the
+  adoption. If it can adopt none, it kills them (another version, no answer in
+  10 s), and a new child starts only if a wake came. One that lives and takes
+  no connection may still be starting: it is waited for as long as for an
+  answer, then killed if its `process` file names it, else it blocks its key.
+  An error in connecting that is not the child's doing (no free descriptor,
+  say) is waited out as long, and if one occurred the child is not killed for
+  taking no connection: it is adopted or blocks its key. After such an error
+  in the handshake itself (no memory to send, say) the connection is given up
+  and the child is left: it blocks its key, or is surplus if another child of
+  the key was chosen and still lives. The directory of a child that is gone is
+  removed at once, whatever is in it. None of these ends counts toward the wait.
 - **What has no key file is cleaned up** on one more thread: a process that
   answers on the `sock` or that the `process` file names is ended like a
   surplus child, then the directory goes. One that may live and cannot be
@@ -3526,8 +3530,10 @@ on no turn.
   neither as well, and logs it. So an old supervisor that wakes up late
   cannot harm the adopted children. The keys take the lock shared, since a
   kill under it can last 5 s; only taking the next incarnation excludes
-  them. The pool does not reconnect: while it is the newest, a lost
-  connection ends the child, and so does a frame that cannot be read.
+  them. Nobody waits long for it: while another supervisor holds it, a start is
+  put off for up to 2 s and then fails, and a child to be ended is left after
+  2 s. While the pool is the newest, a frame that cannot be read ends the child,
+  and so does a lost connection, except after a standstill (below).
 - **A stuck child is ended.** There is no ping: the child's
   `StatsPush`es are its sign of life, from the moment it is ready or
   adopted. It is stuck after 5 s without one, or once a push shows a turn
@@ -3535,6 +3541,23 @@ on no turn.
   the signal, and SIGKILL if it is still there 2 s later; the next start
   waits as after any other failure. An idle child has no turn and keeps
   pushing, and so does a draining one.
+- **A standstill of the supervisor is not the child's fault.** The thread of a
+  key looks at the clock at least every 50 ms while it waits; more than 1 s
+  between two looks means that the supervisor did not run. If the time for the
+  handshake runs out or the child closes the connection, and there was such a
+  step between the opening and that moment, the handshake starts over with a new
+  connection and a new wait, in three tries at most per look at the key. After
+  that it counts as a child that does not answer. Without such a step the child
+  is ended when its time runs out, whatever bytes came in.
+- **A ready child is connected again after a standstill.** A child hangs up on
+  a supervisor that reads nothing: once the socket is full (after more than a
+  minute of pushes) and takes nothing for 5 s. If the connection is lost after a
+  standstill, and nothing showed since that it had survived it, the pool takes
+  the child over anew like one from before a restart: only the same process with
+  the same key, with a new grant, and in three tries at most per lost
+  connection. Its runs go on and no event is sent. If that fails the child is
+  ended; if an error on the supervisor's side is the cause it blocks its key; if
+  a newer supervisor has the directory it is left alone.
 - **A pause is not a hang.** Silence counts only while the supervisor itself
   runs. After more than 1 s between two pushes, and after a start or an adoption, an
   old turn counts only once pushes came for 2 s more, since its age includes

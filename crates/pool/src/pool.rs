@@ -270,19 +270,23 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        // One last try to end what blocks a key; its thread is stopped below.
-        let blocked = self.shared.blocked_keys();
-        for key in blocked {
-            let started = self.start_thread(&mut self.shared.state().workers, &key);
-            if let Err(e) = started {
-                log(format_args!("an old process is not looked at again: {e}"));
+        // One last try to end what blocks a key, and one more for the keys that
+        // were being looked at when the stop came.
+        for _ in 0..2 {
+            let mut state = self.shared.state();
+            for key in state.blocked_keys() {
+                if let Err(e) = self.start_thread(&mut state.workers, &key) {
+                    log(format_args!("an old process is not looked at again: {e}"));
+                }
             }
-        }
-        let workers = std::mem::take(&mut self.shared.state().workers);
-        // All are told before the first is waited for.
-        let threads: Vec<_> = workers.into_iter().map(|w| w.thread).collect();
-        for thread in threads {
-            let _ = thread.join();
+            // All are told before the first is waited for, and the new ones before
+            // they get the state.
+            let workers = std::mem::take(&mut state.workers);
+            let threads: Vec<_> = workers.into_iter().map(|w| w.thread).collect();
+            drop(state);
+            for thread in threads {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -369,6 +373,13 @@ impl Entry {
 }
 
 impl State {
+    /// None once another supervisor has the directory: they are its own now.
+    fn blocked_keys(&self) -> Vec<String> {
+        let blocked = |entry: &Entry| entry.phase == Phase::Blocked && !self.taken_over;
+        let keys = self.keys.iter().filter(|(_, entry)| blocked(entry));
+        keys.map(|(key, _)| key.clone()).collect()
+    }
+
     /// Drops the keys that have no child and did not fail lately, then those
     /// that failed first if there are more than [`MAX_FAILURES`].
     fn forget_old_failures(&mut self) {
@@ -500,18 +511,16 @@ impl Shared {
     }
 
     /// The child is gone: true if a wake was noted, and the caller goes on.
-    /// Otherwise the key has no thread from here on, unless it is not `free` of
-    /// old processes: then the caller blocks it.
-    pub(crate) fn start_again(&self, key: &str, free: bool) -> bool {
+    /// Otherwise the key has no thread from here on.
+    pub(crate) fn start_again(&self, key: &str) -> bool {
         let again = self.with(key, |entry| {
-            entry.phase = match (entry.woken, free) {
-                (true, true) => Phase::Starting,
-                (true, false) => Phase::Adopting,
-                (false, true) => Phase::Absent,
-                (false, false) => return false,
+            let again = std::mem::take(&mut entry.woken);
+            entry.phase = if again {
+                Phase::Starting
+            } else {
+                Phase::Absent
             };
-            // During a look the wake stays noted.
-            std::mem::replace(&mut entry.woken, entry.phase == Phase::Adopting)
+            again
         });
         if !again {
             self.state().forget_old_failures();
@@ -525,14 +534,6 @@ impl Shared {
             entry.phase = Phase::Absent;
             entry.woken = false;
         });
-    }
-
-    /// None once another supervisor has the directory: they are its own now.
-    fn blocked_keys(&self) -> Vec<String> {
-        let state = self.state();
-        let blocked = |entry: &Entry| entry.phase == Phase::Blocked && !state.taken_over;
-        let keys = state.keys.iter().filter(|(_, entry)| blocked(entry));
-        keys.map(|(key, _)| key.clone()).collect()
     }
 
     pub(crate) fn taken_over(&self) {
@@ -647,7 +648,7 @@ mod tests {
             shared.with(&key, |entry| {
                 entry.backoff.failed = Some((at, BACKOFF_FIRST));
             });
-            assert!(!shared.start_again(&key, true));
+            assert!(!shared.start_again(&key));
             assert_eq!(
                 shared.state().keys.len(),
                 1 + (n + 1).min(MAX_FAILURES),
