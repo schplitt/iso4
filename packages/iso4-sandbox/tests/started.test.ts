@@ -7,7 +7,6 @@
  */
 
 import { Buffer } from 'node:buffer'
-import type { ChildProcess } from 'node:child_process'
 import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import type { Socket } from 'node:net'
@@ -30,7 +29,7 @@ import {
 } from '../src/ipc.js'
 import { serializationProbe } from '../src/v8-codec.js'
 import { DESCRIPTOR_TOKEN_LEN } from '../src/web-codec.js'
-import { paused } from './paused.js'
+import { clientsOf, connectionsOf, paused, processOf, socketPathOf } from './internals.js'
 
 type AnyResult = RunResult | CallResult
 
@@ -58,16 +57,6 @@ async function sleep(ms: number): Promise<void> {
   })
 }
 
-interface Internals {
-  proc: ChildProcess
-  socketPath: string
-  pool: { connections: { connect: () => Promise<RuntimeIpcClient> } }
-}
-
-function internals(sandbox: Sandbox): Internals {
-  return sandbox as unknown as Internals
-}
-
 function gate(): { passed: Promise<void>, open: () => void } {
   let open!: () => void
   const passed = new Promise<void>((resolve) => {
@@ -82,18 +71,16 @@ async function withSandbox<T>(options: SandboxOptions, fn: (sandbox: Sandbox) =>
     return await fn(sandbox)
   } finally {
     // A stopped process would never see the kill.
-    internals(sandbox).proc.kill('SIGCONT')
+    processOf(sandbox).kill('SIGCONT')
     await sandbox.dispose()
   }
 }
 
 async function killed(sandbox: Sandbox): Promise<void> {
-  const { proc } = internals(sandbox)
-  const exit = new Promise((resolve) => {
-    proc.once('exit', resolve)
-  })
+  const proc = processOf(sandbox)
   proc.kill('SIGKILL')
-  await exit
+  while (proc.running())
+    await sleep(1)
 }
 
 /**
@@ -107,7 +94,7 @@ async function reroute(
   sandbox: Sandbox,
   handler: (socket: Socket, reader: FrameReader) => Promise<void>,
 ): Promise<{ restore: () => void, close: () => void }> {
-  const { pool: { connections } } = internals(sandbox)
+  const connections = connectionsOf(sandbox)
   const real = connections.connect
   const sockets: Socket[] = []
   const socketPath = join(dir, `${crypto.randomUUID().slice(0, 8)}.sock`)
@@ -374,7 +361,7 @@ const outcomes: Record<string, { status: 'failed' | 'aborted', code: string, sta
         socket.end()
       })
       const result = await sb.run({ code: 'export default 1' })
-      expect(internals(sb).proc.exitCode).toBeNull()
+      expect(processOf(sb).running()).toBe(true)
       stand.close()
       return result
     }),
@@ -446,7 +433,7 @@ describe('a sandbox process that dies', () => {
           limits: SPIN_LIMITS,
         })
         await passed
-        internals(sb).proc.kill('SIGKILL')
+        processOf(sb).kill('SIGKILL')
         expect(await running).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_CRASHED' } })
       })
       await withSandbox({ binaryPath: oneCore, maxConcurrentRuns: 4 }, async (sb) => {
@@ -457,7 +444,7 @@ describe('a sandbox process that dies', () => {
         await sleep(10)
         const waiting = sb.run({ code: 'export default 1' })
         await sleep(round % 5)
-        internals(sb).proc.kill('SIGKILL')
+        processOf(sb).kill('SIGKILL')
         expect(await running).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_CRASHED' } })
         expect(await waiting).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CHILD_CRASHED' } })
       })
@@ -475,7 +462,7 @@ describe('a sandbox process that dies', () => {
         await sleep(10)
         const waiting = other.call({ export: 'default' })
         await sleep(round % 5)
-        internals(sb).proc.kill('SIGKILL')
+        processOf(sb).kill('SIGKILL')
         expect(await running).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_CRASHED' } })
         expect(await waiting).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CHILD_CRASHED' } })
       })
@@ -488,7 +475,7 @@ describe('a sandbox process that dies', () => {
         const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
         // Open the connection first; a stopped process reads nothing from it.
         expect((await prefix.call({ export: 'default' })).ok).toBe(true)
-        const { proc } = internals(sb)
+        const proc = processOf(sb)
         await paused(proc)
         const runs = [sb.run({ code: 'export default 1' }), prefix.call({ export: 'default' })]
         await sleep(20)
@@ -513,7 +500,7 @@ describe('a sandbox process that dies', () => {
           },
         }))
         await sleep(Math.random() * 8)
-        internals(sb).proc.kill('SIGKILL')
+        processOf(sb).kill('SIGKILL')
         for (const [n, run] of runs.entries()) {
           const result = await run
           expect(result).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
@@ -553,9 +540,9 @@ describe('a host that stops reading', () => {
       },
     })
     await marked.passed
-    const open = (internals(sandbox).pool.connections as unknown as { connections: { client: { socket: Socket } }[] }).connections
+    const open = clientsOf(sandbox)
     expect(open).toHaveLength(1)
-    const { socket } = open[0]!.client
+    const { socket } = open[0]!
     socket.pause()
     go.open()
     await sleep(200)
@@ -615,14 +602,13 @@ describe('a connection lost while the process lives', () => {
         globals: { mark: parked.open },
       })
       await Promise.all([spinning.passed, parked.passed])
-      const { proc } = internals(sb)
+      const proc = processOf(sb)
       await paused(proc)
       hard.abort()
 
       expect(await aborted).toMatchObject({ status: 'aborted', started: true, error: { code: 'ERR_ABORTED' } })
       expect(await other).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_UNREACHABLE' } })
-      expect(proc.exitCode).toBeNull()
-      expect(proc.signalCode).toBeNull()
+      expect(proc.running()).toBe(true)
 
       proc.kill('SIGCONT')
       expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
@@ -669,9 +655,7 @@ describe('a connection lost while the process lives', () => {
   test.each(['run()', 'call()'])('%s: a result that cannot be read ends the connection and every run on it', async (how) => {
     await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
       const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
-      const { pool } = internals(sb)
-      const open = (pool.connections as unknown as { connections: { client: RuntimeIpcClient }[] }).connections
-      for (const { client } of open.splice(0))
+      for (const { client } of connectionsOf(sb).connections.splice(0))
         await client.dispose()
       const stand = await reroute(sb, async (socket, reader) => {
         const first = await reader.readFrame()
@@ -704,7 +688,7 @@ describe('a connection lost while the process lives', () => {
 
   test('dispose() while a run opens its connection throws', async () => {
     const sb = await createSandbox({ maxConcurrentRuns: 4 })
-    const { proc } = internals(sb)
+    const proc = processOf(sb)
     await paused(proc)
     const runs = [1, 2].map(() => sb.run({ code: 'export default 1' }))
     const settled = Promise.allSettled(runs)
@@ -718,7 +702,7 @@ describe('a connection lost while the process lives', () => {
 
   test('an unanswered greeting is ERR_CHILD_UNREACHABLE for a run and throws from prepare()', async () => {
     await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
-      await paused(internals(sb).proc)
+      await paused(processOf(sb))
       const [run, prepared] = await Promise.allSettled([
         sb.run({ code: 'export default 1' }),
         sb.prepare({ id: 'p', code: 'export default 1' }),
@@ -737,8 +721,8 @@ describe('a connection lost while the process lives', () => {
 
   test('a process that exits just after its greeting ran out is ERR_CHILD_CRASHED', async () => {
     await withSandbox({}, async (sb) => {
-      const { pool: { connections }, proc } = internals(sb)
-      connections.connect = async () => {
+      const proc = processOf(sb)
+      connectionsOf(sb).connect = async () => {
         setTimeout(() => proc.kill('SIGKILL'), 50)
         throw new HandshakeError('did not answer')
       }
@@ -752,7 +736,7 @@ describe('a connection lost while the process lives', () => {
 
   test('a connection that cannot be opened names the cause', async () => {
     await withSandbox({}, async (sb) => {
-      const { socketPath } = internals(sb)
+      const socketPath = socketPathOf(sb)
       await rename(socketPath, `${socketPath}.away`)
       expect(await sb.run({ code: 'export default 1' })).toMatchObject({
         status: 'failed',

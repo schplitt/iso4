@@ -6,26 +6,15 @@
  */
 
 import { Buffer } from 'node:buffer'
-import type { ChildProcess } from 'node:child_process'
 import { Socket } from 'node:net'
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest'
-import type { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
 import type { CallResult, PrecompiledPrefix, RunResult, Sandbox } from '../src/index.js'
 import { PIECE_DATA_BYTES, RustToTsMessageTypes, TsToRustMessageTypes } from '../src/ipc.js'
-import { paused } from './paused.js'
+import { clientsOf as clients, paused, processOf } from './internals.js'
 
 const MiB = 1024 * 1024
 const NO_CAPS = { maxExportBytes: 0, maxBridgeCallBytes: 0 }
-
-interface Internals {
-  proc: ChildProcess
-  pool: { connections: { connections: { client: RuntimeIpcClient }[] } }
-}
-
-function clients(sandbox: Sandbox): { socket: Socket, usable: boolean }[] {
-  return (sandbox as unknown as Internals).pool.connections.connections.map(({ client }) => client as unknown as { socket: Socket, usable: boolean })
-}
 
 /**
  * Bytes that differ from place to place, so a lost or swapped piece shows.
@@ -367,7 +356,7 @@ describe('large values', () => {
   }, 120_000)
 
   test('a run that times out while its answer is still going out leaves the connection usable', async () => {
-    const { proc } = sandbox as unknown as Internals
+    const proc = processOf(sandbox)
     const pieces = watchPieces(() => {})
     const answer = bytes(60_000_000)
     const run = prefix.call({
