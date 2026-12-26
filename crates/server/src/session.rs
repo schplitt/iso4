@@ -610,6 +610,7 @@ pub fn handle_client(
                             payload.globals,
                             payload.imports,
                             payload.hash,
+                            None,
                         )
                         .err()
                         .map(|e| e.to_payload()),

@@ -678,6 +678,7 @@ impl WarmBody {
             filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
             globals: &prefix.globals,
             code_cache: prefix.code_cache.get().map(|c| &c[..]),
+            database: prefix.database.as_ref().map(|d| &d.database),
         };
         let created = create_instance_core(
             spec,
@@ -1102,12 +1103,16 @@ fn dispatch_job(
     t.run_table.runs.borrow_mut().insert(token, entry);
 
     // Guard up before anything touches the retained context.
+    let wall_deadline = (job.limits.wall_time_ms > 0)
+        .then(|| start + Duration::from_millis(job.limits.wall_time_ms as u64));
+    t.run_table
+        .wait_deadline
+        .set(wall_deadline.map(super::runtable::WaitDeadline::guarded));
     t.guard.set_for(
         GuardTarget {
             budget: Arc::clone(&cpu_budget),
             cpu_cap_ms: job.limits.cpu_time_ms,
-            wall_deadline: (job.limits.wall_time_ms > 0)
-                .then(|| start + Duration::from_millis(job.limits.wall_time_ms as u64)),
+            wall_deadline,
         },
         token,
     );
@@ -1302,6 +1307,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: OnceLock::new(),
+            database: None,
         };
         let core = create_instance_core(
             PrefixSpec {
@@ -1309,6 +1315,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,
@@ -1391,5 +1398,81 @@ mod tests {
             .result
             .is_ok());
         assert!(prefix.code_cache.get().is_some());
+    }
+
+    /// Checks the deadline itself: whether a passed one ends the isolate
+    /// depends on how quick the watchdog is.
+    #[test]
+    fn a_zero_wall_limit_is_refused_without_a_deadline() {
+        crate::v8::init_platform();
+        let prefix = PrefixData {
+            id: 0,
+            code: "export function fast() { return 1 }".to_string(),
+            filename: None,
+            hash: [0; 16],
+            heap: Default::default(),
+            globals: Vec::new(),
+            declared_globals: Vec::new(),
+            declared_imports: Vec::new(),
+            code_cache: OnceLock::new(),
+            database: None,
+        };
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let mut body = WarmBody::new(
+            WarmEvents::new(receiver),
+            Arc::new(prefix),
+            0,
+            String::new(),
+            Arc::new(InstanceLoad::new()),
+        );
+        let (done_tx, done_rx) = crossbeam_channel::unbounded();
+        // One call in one turn: whether it left a deadline, and its result.
+        let mut call = |wall_time_ms| {
+            let tx = done_tx.clone();
+            let token = alloc_run_token();
+            let job = CallJob {
+                token,
+                limits: Limits {
+                    wall_time_ms,
+                    ..Limits::default()
+                },
+                globals: Vec::new(),
+                io: RunIo::None,
+                observer: Arc::new(NoopObserver),
+                call_id_counter: Arc::default(),
+                call: types::CallSpec {
+                    export_path: "fast".to_string(),
+                    args_blob: testval::to_blob(&TestValue::Array(Vec::new())),
+                },
+                epilogue: None,
+                release: Some(Box::new(move |outcome| {
+                    tx.send(outcome).ok();
+                })),
+                ctl_slot: None,
+                place: None,
+            };
+            sender
+                .send(RoutedEvent::new(token, RunEvent::Job(Box::new(job))))
+                .expect("the instance is alive");
+            let _ = body.turn();
+            let Stage::Serving(serving) = &body.stage else {
+                panic!("the instance should be serving");
+            };
+            let deadline_set = serving.core.run_table.wait_deadline.get().is_some();
+            let outcome: CallOutcome = done_rx.try_recv().expect("the call concluded");
+            (deadline_set, outcome.result)
+        };
+
+        let (deadline_set, result) = call(120_000);
+        assert!(deadline_set, "a call with a wall limit has a deadline");
+        assert!(result.is_ok());
+
+        let (deadline_set, result) = call(0);
+        assert!(!deadline_set, "a deadline was set for a wall limit of 0");
+        let error = result.expect_err("the call is refused").error;
+        assert!(
+            matches!(&error, RunError::InvalidPayload(m) if m == "limits.wallTimeMs must be > 0"),
+            "{error:?}"
+        );
     }
 }

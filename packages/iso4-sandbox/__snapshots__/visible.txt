@@ -20,6 +20,8 @@ error | ERR_CALL_TARGET_NOT_FOUND | RunErrorCode
 error | ERR_CAPACITY_CPU | RunErrorCode
 error | ERR_CAPACITY_MEMORY | RunErrorCode
 error | ERR_CPU_TIMEOUT | RunErrorCode
+error | ERR_DB_INT_PRECISION | not in the types
+error | ERR_DB_QUERY | not in the types
 error | ERR_EXPORT_NOT_SERIALIZABLE | RunErrorCode
 error | ERR_EXPORT_TOO_LARGE | RunErrorCode
 error | ERR_FROZEN_BINDING | SetupErrorCode

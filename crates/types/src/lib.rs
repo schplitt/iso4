@@ -9,6 +9,21 @@
 /// reaches the isolate's code).
 pub const DESCRIPTOR_TOKEN_LEN: usize = 16;
 
+/// Which database a prefix uses, and as which owner. Customer code must never
+/// see any of it, so it does not print its values.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DatabaseId {
+    pub worker: [u8; 16],
+    pub store: [u8; 16],
+    pub owner: u64,
+}
+
+impl std::fmt::Debug for DatabaseId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseId").finish_non_exhaustive()
+    }
+}
+
 /// Default resource limits. The runtime owns its safety posture: the TS client
 /// sends only the limits the caller explicitly set (each wire field is
 /// `Optional<u32>`), and any absent field is filled from these constants. An

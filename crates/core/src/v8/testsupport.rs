@@ -400,6 +400,25 @@ impl Sent {
         start.expect("the run started")
     }
 
+    /// When the turn that was open at `at` began, and what the turns and waits
+    /// had counted by then, from the begin of the turn that was open at `from` on.
+    pub(crate) fn turn_at(&self, from: Instant, at: Instant) -> (Instant, Duration) {
+        let (mut turn, mut counted) = (None, Duration::ZERO);
+        for read in self.reads.lock().unwrap().iter() {
+            match *read {
+                ClockRead::Start(began) | ClockRead::Enter(began) if began <= at => {
+                    if began <= from {
+                        counted = Duration::ZERO;
+                    }
+                    turn = Some((began, counted));
+                }
+                ClockRead::Waited(time) | ClockRead::Billed(time) => counted += time,
+                _ => {}
+            }
+        }
+        turn.expect("a turn had begun")
+    }
+
     /// How long its first two turns took from `from` on. The turn that ended the
     /// run never counts: what it did cannot be the reason for it.
     pub(crate) fn first_two_turns(&self, from: Instant) -> Duration {
@@ -817,6 +836,7 @@ pub(crate) fn evaluate_prefix(
             filename: "<prefix>",
             globals,
             code_cache: None,
+            database: None,
         },
         imports,
         0,
@@ -839,6 +859,7 @@ pub(crate) fn prepared<'a>(
         filename: "<prefix>",
         globals,
         code_cache: None,
+        database: None,
     }
 }
 
