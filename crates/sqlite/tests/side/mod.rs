@@ -15,6 +15,9 @@ use iso4_storage::{Error, SaveHead, StoreId, WorkerId};
 /// This process will never set a hook.
 pub fn no_hook() {}
 
+/// Storage in this process has them unless a test asks for the small ones.
+pub fn use_real_sizes() {}
+
 /// Kills a test process that has storage open.
 pub fn kill(child: &mut Child, _root: &Path) {
     child.kill().unwrap();

@@ -39,7 +39,16 @@ pub fn no_hook() {
     NO_HOOK.store(true, Ordering::Relaxed);
 }
 
-const LIMIT: Duration = Duration::from_secs(30);
+static REAL_SIZES: AtomicBool = AtomicBool::new(false);
+
+/// The storage programs of this process write a save as they would outside tests.
+pub fn use_real_sizes() {
+    REAL_SIZES.store(true, Ordering::Relaxed);
+}
+
+/// With the small sizes, a save of 1 MB is about 60 flushes: on a busy disk that
+/// takes more than 30 s.
+const LIMIT: Duration = Duration::from_secs(120);
 
 pub fn soon() -> Deadline {
     Deadline::new(Instant::now() + LIMIT)
@@ -80,6 +89,7 @@ impl Drop for Program {
 
 const ENV: &str = "ISO4_STORAGE_SERVER_TEST";
 const ENV_HOOK: &str = "ISO4_STORAGE_SERVER_TEST_HOOK";
+const ENV_REAL_SIZES: &str = "ISO4_STORAGE_SERVER_TEST_REAL_SIZES";
 
 impl Storage {
     pub fn open(root: &Path) -> Result<Self, Error> {
@@ -95,6 +105,14 @@ impl Storage {
                     "0"
                 } else {
                     "1"
+                },
+            )
+            .env(
+                ENV_REAL_SIZES,
+                if REAL_SIZES.load(Ordering::Relaxed) {
+                    "1"
+                } else {
+                    "0"
                 },
             )
             .stdin(OwnedFd::from(theirs))
@@ -159,9 +177,11 @@ impl Storage {
             self.attach(worker.to_string(), socket, worker)?;
             endpoints.insert(worker, endpoint);
         }
-        let remote = endpoints[&worker].open_store(worker, store, owner, &soon())?;
+        let deadline = soon();
+        let remote = endpoints[&worker].open_store(worker, store, owner, &deadline)?;
         Ok(Session {
             remote: Some(remote),
+            deadline,
             _program: Arc::clone(&self.0),
         })
     }
@@ -172,6 +192,8 @@ impl Storage {
 pub struct Session {
     /// `None` only while it is dropped.
     remote: Option<RemoteSession>,
+    /// Set anew before each request: on a busy disk, all of a test can take longer.
+    deadline: Deadline,
     _program: Arc<Program>,
 }
 
@@ -179,6 +201,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         // The next step of a test may look at the files. It fails if the
         // connection was lost before.
+        self.deadline.set(Instant::now() + LIMIT);
         let _ = self.remote.take().unwrap().close();
     }
 }
@@ -205,10 +228,12 @@ impl Session {
     }
 
     pub fn read(&self, page: u32, out: &mut Page) -> Result<(), Error> {
+        self.deadline.set(Instant::now() + LIMIT);
         self.remote().read(page, out)
     }
 
     pub fn save(&mut self, save: &Save<'_>) -> Result<u64, Error> {
+        self.deadline.set(Instant::now() + LIMIT);
         self.remote.as_mut().unwrap().save(save)
     }
 }
@@ -305,7 +330,9 @@ fn program() {
     let Ok(args) = std::env::var(ENV) else {
         return;
     };
-    iso4_storage::faults::use_small_sizes();
+    if std::env::var(ENV_REAL_SIZES).unwrap() == "0" {
+        iso4_storage::faults::use_small_sizes();
+    }
     let (root, control) = args.split_once('\n').unwrap();
     let parent = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
     let mut answers = parent.try_clone().unwrap();

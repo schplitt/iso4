@@ -86,7 +86,7 @@ fn code(db: &Database, sql: &str) -> Option<&'static str> {
 }
 
 fn with_database(name: &str, test: impl FnOnce(&Database)) {
-    let dir = TempDir::new(name);
+    let dir = TempDir::with_real_sizes(name);
     let storage = Storage::open(&dir.0).unwrap();
     let worker = storage.create_worker().unwrap();
     let store = storage.create_store(worker).unwrap();
@@ -360,7 +360,7 @@ fn errors_carry_the_name_of_the_code() {
 /// Not only invisible here: a second connection reads what is stored.
 #[test]
 fn a_refused_row_leaves_nothing_behind() {
-    let dir = TempDir::new("query-refused");
+    let dir = TempDir::with_real_sizes("query-refused");
     let storage = Storage::open(&dir.0).unwrap();
     let worker = storage.create_worker().unwrap();
     let store = storage.create_store(worker).unwrap();
