@@ -229,6 +229,7 @@ impl Sandbox {
             programs: HashMap::new(),
             hashes: HashMap::new(),
             answers: HashMap::new(),
+            reports: HashMap::new(),
         };
         let mut auth = Vec::new();
         push_text(&mut auth, crate::common::VERSION);
@@ -263,6 +264,7 @@ pub fn code(body: &str) -> String {
 pub struct Times {
     pub cpu: Option<u32>,
     pub wall: Option<u32>,
+    pub grace: Option<u32>,
 }
 
 /// One connection of a host.
@@ -273,6 +275,8 @@ pub struct Connection {
     hashes: HashMap<String, [u8; 16]>,
     /// Results that came while another one was waited for.
     answers: HashMap<u32, String>,
+    /// How work after a result ended.
+    reports: HashMap<u32, String>,
 }
 
 impl Connection {
@@ -376,7 +380,8 @@ impl Connection {
         let mut payload = run.to_be_bytes().to_vec();
         push_text(&mut payload, prefix);
         payload.extend(self.hashes[prefix]);
-        for limit in [times.cpu, times.wall] {
+        // The other limits lie between the wall limit and the grace limit.
+        for (limit, others) in [(times.cpu, 0), (times.wall, 5), (times.grace, 0)] {
             match limit {
                 None => payload.push(0),
                 Some(ms) => {
@@ -384,8 +389,8 @@ impl Connection {
                     payload.extend(ms.to_be_bytes());
                 }
             }
+            payload.extend(std::iter::repeat_n(0, others));
         }
-        payload.extend([0; 6]); // the other limits
         payload.extend([0; 8]); // no globals, no rebinds
         push_text(&mut payload, "f");
         // No arguments, in V8's format: an empty array.
@@ -407,12 +412,26 @@ impl Connection {
         }
     }
 
-    fn keep(&mut self, body: &[u8]) {
-        if body[0] == 0x02 {
-            let of = u32::from_be_bytes(body[1..5].try_into().unwrap());
-            let text = String::from_utf8_lossy(&body[9..]).into_owned();
-            self.answers.insert(of, text);
+    /// How the work ended that a run left open with its result.
+    pub fn report(&mut self, run: u32) -> String {
+        loop {
+            if let Some(report) = self.reports.remove(&run) {
+                return report;
+            }
+            let body = self.read();
+            self.keep(&body);
         }
+    }
+
+    fn keep(&mut self, body: &[u8]) {
+        let (to, from) = match body[0] {
+            0x02 => (&mut self.answers, 9),
+            0x07 => (&mut self.reports, 5),
+            _ => return,
+        };
+        let of = u32::from_be_bytes(body[1..5].try_into().unwrap());
+        let text = String::from_utf8_lossy(&body[from..]).into_owned();
+        assert!(to.insert(of, text).is_none(), "run {of} ended twice");
     }
 
     /// The JSON of what `body` returns.

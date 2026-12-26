@@ -310,6 +310,52 @@ fn a_query_that_computes_is_on_the_run() {
     assert!(answer.contains("ERR_CPU_TIMEOUT"), "{answer}");
 }
 
+/// Whatever SQLite does when a limit is reached, the run ends at that limit, at
+/// once, and the next one finds the database as it was.
+#[test]
+fn a_limit_ends_the_sql_that_runs() {
+    const ENDLESS: &str = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c)";
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    for sql in [
+        format!("{ENDLESS} SELECT max(n) FROM c"),
+        format!("{ENDLESS} INSERT INTO t SELECT n FROM c"),
+        // Most of its time SQLite asks for memory.
+        format!("{ENDLESS} SELECT n FROM c ORDER BY hex(randomblob(500))"),
+        format!("{ENDLESS} SELECT group_concat(n) FROM c"),
+    ] {
+        let body = format!(
+            "try {{ await env.db.query(`{sql}`) }} catch (e) {{ return 'caught ' + e.code }}"
+        );
+        let cpu = Times {
+            cpu: Some(50),
+            ..Times::default()
+        };
+        let wall = Times {
+            wall: Some(50),
+            ..Times::default()
+        };
+        for (times, code) in [(cpu, "ERR_CPU_TIMEOUT"), (wall, "ERR_WALL_TIMEOUT")] {
+            let started = Instant::now();
+            let run = host.start("p", &body, times);
+            let answer = host.finish(run);
+            assert!(answer.contains(code), "{sql}: {answer}");
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(10), "{sql}: {took:?}");
+        }
+        let count = host.json(
+            "p",
+            "return (await env.db.query('SELECT count(*) FROM t')).raw",
+        );
+        assert_eq!(count, "[[0]]", "{sql}");
+    }
+}
+
 /// The one that holds the database waits for a storage program that does not
 /// move. Those behind it leave at their own limits, and others are not touched.
 #[test]
@@ -415,6 +461,40 @@ fn an_env_that_cannot_take_db_is_refused_at_prepare() {
     assert_eq!(answer, r#"[["a","db"],1,"object"]"#);
     if cfg!(target_os = "linux") {
         assert!(sandbox.log().contains("seccomp=on"), "{}", sandbox.log());
+    }
+}
+
+#[test]
+fn sql_after_the_result_stops_at_the_grace_limit() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)'); return 0");
+    let times = Times {
+        cpu: Some(20_000),
+        grace: Some(300),
+        ..Times::default()
+    };
+    let rows = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c)";
+    for sql in [
+        format!("{rows} SELECT count(*) FROM c"),
+        format!("INSERT INTO t {rows} SELECT count(*) FROM c"),
+    ] {
+        let body = format!(
+            "waitUntil(new Promise((r) => setTimeout(r, 10)).then(() => env.db.query('{sql}'))); \
+             return 1"
+        );
+        let run = host.start("p", &body, times);
+        assert_eq!(json_in(&host.finish(run)), "1");
+        let since = Instant::now();
+        let report = host.report(run);
+        let took = since.elapsed();
+        assert!(took < Duration::from_secs(10), "{sql}: {took:?} {report}");
+        let count = "return (await env.db.query('SELECT count(*) AS n FROM t')).rows[0].n";
+        assert_eq!(host.json("p", count), "0", "{sql}");
     }
 }
 
