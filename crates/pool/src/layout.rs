@@ -473,10 +473,7 @@ pub(crate) mod tests {
         let refuse = tmp.0.join("refuse");
         fs::write(&refuse, "").unwrap();
         assert!(refuse_sync(&tmp.0.join("incarnation")).is_err());
-        let limits = crate::PoolLimits {
-            max_children: 1,
-            fixed_ceiling_bytes: 0,
-        };
+        let limits = crate::PoolLimits { max_children: 1 };
         let (events, _) = std::sync::mpsc::channel();
         crate::Pool::start(layout.clone(), PathBuf::new(), limits, events).unwrap();
         // The number stands.

@@ -49,10 +49,7 @@ fn start() -> Result<(control::Serving, HostProcess), String> {
     detach(&host).map_err(|e| format!("cannot detach: {e}"))?;
 
     let layout = Layout::new(args.dir);
-    let limits = PoolLimits {
-        max_children: 1,
-        fixed_ceiling_bytes: u64::MAX,
-    };
+    let limits = PoolLimits { max_children: 1 };
     let program = ChildProgram {
         path: args.binary,
         warm_budget_bytes: Some(args.warm_budget_bytes),

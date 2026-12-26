@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use crate::layout::{check_key, is_absent, ChildId, Incarnation, Layout};
 use crate::log::log;
+use crate::memory::{Memory, Reader};
 use crate::peer::{HostProcess, Place};
 use crate::slot::{ChildEvent, Keeper, Old, Watched};
+use crate::ContainerMemory;
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -30,10 +32,6 @@ const MAX_FAILURES: usize = 1024;
 pub struct PoolLimits {
     /// How many keys may have a child at once. Above it a new key is refused.
     pub max_children: usize,
-    /// A child starts no isolate whose cap would take its own resident memory
-    /// over this. Every child gets the whole number: together they may hold
-    /// `max_children` times as much, and nothing here prevents that.
-    pub fixed_ceiling_bytes: u64,
 }
 
 /// The program of the children and what it gets on its command line.
@@ -102,6 +100,9 @@ pub enum WakeError {
     BadKey(String),
     /// [`PoolLimits::max_children`] other keys have a child.
     Full,
+    /// The container has no free memory for another child, or none is known: the
+    /// last good reading is over 10 s old. Sent only for a key without a child.
+    NoMemory,
     /// An old process of this key may still run and could not be ended, so no
     /// other starts. Sent for 5 s after the last look; a later wake looks again,
     /// unless the system gives the pool no thread for that.
@@ -117,6 +118,7 @@ impl fmt::Display for WakeError {
         match self {
             Self::BadKey(problem) => f.write_str(problem),
             Self::Full => f.write_str("the pool has its maximum of children"),
+            Self::NoMemory => f.write_str("the container has no free memory for another child"),
             Self::Blocked => {
                 f.write_str("an old process of this key may still run, so no other starts")
             }
@@ -136,21 +138,26 @@ impl std::error::Error for WakeError {}
 /// directory over, the drop leaves the children alone.
 pub struct Pool {
     shared: Arc<Shared>,
+    /// Its drop ends the thread, after the children.
+    _reader: Reader,
 }
 
 impl Pool {
     /// Takes the next incarnation of the pool directory and adopts the children
     /// that earlier ones left there, also more than `max_children`. It waits for
-    /// none of them: the events tell. `program` is what they run.
+    /// none of them: the events tell. `program` is what they run. While the
+    /// container's memory cannot be read the pool runs, but no child gets room.
     pub fn start(
         layout: Layout,
         program: impl Into<ChildProgram>,
         limits: PoolLimits,
         events: Sender<PoolEvent>,
     ) -> io::Result<Self> {
-        Self::start_with(layout, program, limits, events, PoolTimes::default())
+        let (times, memory) = (PoolTimes::default(), ContainerMemory::of_this_process);
+        Self::start_with(layout, program, limits, events, times, memory)
     }
 
+    /// `memory` is called until it gives a reader.
     #[doc(hidden)]
     pub fn start_with(
         layout: Layout,
@@ -158,15 +165,19 @@ impl Pool {
         limits: PoolLimits,
         events: Sender<PoolEvent>,
         times: PoolTimes,
+        memory: impl FnMut() -> io::Result<ContainerMemory> + Send + 'static,
     ) -> io::Result<Self> {
+        // Before the lock on the directory: a reading may hang.
+        let shared = Arc::new(Memory::default());
+        let reader = Reader::start(Arc::clone(&shared), memory)?;
         let directory = layout.clone();
         let prepared = directory.next_incarnation_after(|incarnation| {
-            Self::prepare(incarnation, layout, program, limits, events, times)
+            Self::prepare(incarnation, layout, program, limits, events, times, shared)
         })?;
-        Ok(Self::begin(prepared))
+        Ok(Self::begin(prepared, reader))
     }
 
-    /// Every step of the start that can fail. It only reads the directory,
+    /// Every step under the lock that can fail. It only reads the directory,
     /// which may still be another supervisor's.
     pub(crate) fn prepare(
         incarnation: Incarnation,
@@ -175,6 +186,7 @@ impl Pool {
         limits: PoolLimits,
         events: Sender<PoolEvent>,
         times: PoolTimes,
+        memory: Arc<Memory>,
     ) -> io::Result<Prepared> {
         let number = incarnation.number();
         // An incarnation too high for the wire would fail every spawn.
@@ -197,7 +209,10 @@ impl Pool {
                 }
             }
         }
-        let shared = Shared::new(incarnation, layout, program, limits, events, times)?;
+        let shared = Shared {
+            memory,
+            ..Shared::new(incarnation, layout, program, limits, events, times)?
+        };
         // All before the first thread: a child found counts from the start.
         for (key, earlier) in keys {
             let entry = Entry {
@@ -211,10 +226,12 @@ impl Pool {
     }
 
     /// Starts the threads of a pool that owns its directory.
-    pub(crate) fn begin(Prepared { shared, keyless }: Prepared) -> Self {
+    pub(crate) fn begin(prepared: Prepared, reader: Reader) -> Self {
+        let Prepared { shared, keyless } = prepared;
         let found: Vec<String> = shared.state().keys.keys().cloned().collect();
         let pool = Self {
             shared: Arc::new(shared),
+            _reader: reader,
         };
         for key in found {
             let mut state = pool.shared.state();
@@ -297,6 +314,9 @@ impl Pool {
                 if children.count() >= self.shared.limits.max_children {
                     return Err(WakeError::Full);
                 }
+                if !self.shared.memory.has_room() {
+                    return Err(WakeError::NoMemory);
+                }
                 state.forget_old_failures();
                 self.start_thread(&mut state.workers, key)
                     .map_err(|e| WakeError::NoThread(e.to_string()))?;
@@ -339,11 +359,25 @@ impl Drop for Pool {
     }
 }
 
-/// A pool without its threads yet.
+#[cfg(test)]
+impl Pool {
+    pub(crate) fn has_room(&self) -> bool {
+        self.shared.memory.has_room()
+    }
+}
+
+/// A pool without the threads of its keys yet.
 pub(crate) struct Prepared {
     shared: Shared,
     /// The children found without a readable key.
     keyless: Vec<ChildId>,
+}
+
+#[cfg(test)]
+impl Prepared {
+    pub(crate) fn has_room(&self) -> bool {
+        self.shared.memory.has_room()
+    }
 }
 
 /// What the threads of all keys use.
@@ -356,6 +390,7 @@ pub(crate) struct Shared {
     pub(crate) limits: PoolLimits,
     pub(crate) times: PoolTimes,
     pub(crate) events: Sender<PoolEvent>,
+    pub(crate) memory: Arc<Memory>,
     /// Written next to the pid of each child.
     pub(crate) place: Place,
     /// Open from the start: a handshake must not fail for want of a descriptor.
@@ -494,6 +529,7 @@ impl Shared {
             limits,
             times,
             events,
+            memory: Arc::default(),
             place: Place::here()?,
             random: File::open("/dev/urandom")?,
             state: Mutex::new(State {
@@ -714,10 +750,7 @@ mod tests {
         let dir = crate::layout::tests::TempDir::new("waits");
         let layout = Layout::new(&dir.0);
         let incarnation = layout.next_incarnation().unwrap();
-        let limits = PoolLimits {
-            max_children: 1,
-            fixed_ceiling_bytes: 0,
-        };
+        let limits = PoolLimits { max_children: 1 };
         let (binary, times) = (PathBuf::new(), PoolTimes::default());
         let shared = Shared::new(incarnation, layout, binary, limits, channel().0, times).unwrap();
         let failed = |ready_for| shared.failed("key", ready_for);
@@ -748,10 +781,7 @@ mod tests {
         let dir = crate::layout::tests::TempDir::new("failures");
         let layout = Layout::new(&dir.0);
         let incarnation = layout.next_incarnation().unwrap();
-        let limits = PoolLimits {
-            max_children: 1,
-            fixed_ceiling_bytes: 0,
-        };
+        let limits = PoolLimits { max_children: 1 };
         let (binary, times) = (PathBuf::new(), PoolTimes::default());
         let shared = Shared::new(incarnation, layout, binary, limits, channel().0, times).unwrap();
         // This one has a child: it is not among them.

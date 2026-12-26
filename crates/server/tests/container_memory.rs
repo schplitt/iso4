@@ -4,12 +4,18 @@
 
 #[path = "common/limited.rs"]
 mod limited;
+#[path = "../../pool/tests/common/mod.rs"]
+mod supervisor;
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
-use iso4_pool::ContainerMemory;
+use supervisor::Message;
+
+use iso4_pool::{ChildEvent, ContainerMemory, Layout, Pool, PoolLimits, WakeError};
 
 const MB: u64 = 1024 * 1024;
 const LIMIT: u64 = 300 * MB;
@@ -76,4 +82,103 @@ fn file_cache_does_not_fill_the_container_but_shared_and_unsynced_data_do() {
     assert!(raw >= counted + 50, "the file cache is in memory.current");
     assert!(counted >= start + 55, "shared memory still counts");
     assert!(counted <= with_shared + 40, "the file cache does not");
+}
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Fills a container of 600 MB over its line of 540 MB, until the drop of this.
+fn fill_over_the_line() -> Vec<Vec<u8>> {
+    let mut memory = ContainerMemory::of_this_process().unwrap();
+    let (mut filled, since) = (Vec::new(), Instant::now());
+    loop {
+        let reading = memory.read(0).unwrap();
+        if reading.working_set_bytes >= reading.line_bytes + 5 * MB {
+            break;
+        }
+        let used = reading.working_set_bytes / MB;
+        assert!(filled.len() < 110, "550 MB filled, but only {used} counted");
+        assert!(since.elapsed() < Duration::from_secs(60), "{used} MB used");
+        // Written, so it is in memory.
+        filled.push(std::hint::black_box(vec![1u8; 5 * MB as usize]));
+    }
+    filled
+}
+
+#[test]
+fn a_pool_starts_no_child_in_a_full_container() {
+    let name = "a_pool_starts_no_child_in_a_full_container";
+    if limited::under_memory_limit(name, 2 * LIMIT).is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("iso4-full-container-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    // Declared before the pool, so it goes after it.
+    let dir = TempDir(dir);
+    let (tx, events) = channel();
+    let (layout, limits) = (Layout::new(&dir.0), PoolLimits { max_children: 10 });
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8"));
+    let pool = Pool::start(layout, binary, limits, tx).unwrap();
+    let ready = |key: &str| loop {
+        let next = events.recv_timeout(Duration::from_secs(60)).unwrap();
+        if next.key == key {
+            break assert!(matches!(next.event, ChildEvent::Ready { .. }), "{next:?}");
+        }
+    };
+    pool.wake("a key").unwrap();
+    ready("a key");
+
+    let filled = fill_over_the_line();
+    // A wake before the pool's next reading may still start a child.
+    let refused = (0..5).any(|n| {
+        std::thread::sleep(Duration::from_secs(1));
+        pool.wake(&format!("early key {n}")) == Err(WakeError::NoMemory)
+    });
+    assert!(refused, "the pool never saw the full container");
+    assert_eq!(pool.wake("another key"), Err(WakeError::NoMemory));
+    pool.wake("a key").unwrap();
+    drop(filled);
+    supervisor::wait_until("still full", || pool.wake("another key").is_ok());
+    ready("another key");
+}
+
+#[test]
+fn a_supervisor_says_that_memory_keeps_it_from_a_start() {
+    let name = "a_supervisor_says_that_memory_keeps_it_from_a_start";
+    if limited::under_memory_limit(name, 2 * LIMIT).is_none() {
+        return;
+    }
+    let binary = Path::new(env!("CARGO_BIN_EXE_iso4-v8"));
+    let program = binary.with_file_name("iso4-supervisor");
+    let dir = supervisor::TempDir::new();
+    let filled = fill_over_the_line();
+    let lines = supervisor::start(&program, &dir.0, binary);
+    assert_eq!(lines, [iso4_wire::frame::VERSION, "ready"]);
+    let mut host = supervisor::join(&dir.0);
+    let first = supervisor::next(&mut host);
+    let Some(Message::Unavailable { no_memory, text }) = first else {
+        panic!("{first:?}");
+    };
+    assert!(no_memory && text.contains("no free memory"), "{text}");
+    // Two more tries at least. One that joins later is told the same.
+    std::thread::sleep(Duration::from_millis(700));
+    let mut other = supervisor::join(&dir.0);
+    assert_eq!(
+        supervisor::next(&mut other),
+        Some(Message::Unavailable { no_memory, text })
+    );
+    drop(filled);
+    // Said once, however often it tried.
+    let next = supervisor::next(&mut other);
+    assert!(matches!(next, Some(Message::Ready { .. })), "{next:?}");
+    let next = supervisor::next(&mut host);
+    assert!(matches!(next, Some(Message::Ready { .. })), "{next:?}");
+    drop(other);
+    host.shutdown(std::net::Shutdown::Write).unwrap();
+    supervisor::read_to_end(host);
 }

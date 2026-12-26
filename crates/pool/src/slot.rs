@@ -34,8 +34,8 @@ const KILL_WAIT: Duration = Duration::from_secs(5);
 const CRASH_MAX_BYTES: u64 = 1024;
 const CONNECT_POLL: Duration = Duration::from_millis(5);
 /// How long a child may start isolates without another grant; one goes out
-/// every [`TICK`].
-const LEASE: Duration = Duration::from_secs(10);
+/// every [`TICK`] while the container's memory can be read.
+pub(crate) const LEASE: Duration = Duration::from_secs(10);
 /// The id of each `Drain`: the pool waits for one answer at a time.
 const DRAIN_REQUEST: u32 = 1;
 /// How long a key stays in its idle end without an answer to a `Drain`.
@@ -95,8 +95,8 @@ pub struct ChildGone {
     pub culprit: Culprit,
     pub crash: CrashFile,
     /// After a failure, how long a wake must wait for the next child; `None`
-    /// after a stop or an idle end and for a child that was found at the start
-    /// and not adopted.
+    /// after a stop or an idle end, without memory for it, and for a child that
+    /// was found at the start and not adopted.
     pub retry_in: Option<Duration>,
 }
 
@@ -127,6 +127,9 @@ pub enum GoneCause {
     Spawn(String),
     /// The process never started because the system has no memory left for it.
     NoMemory(String),
+    /// Never started: the container had no free memory left when its turn came, or
+    /// none was known. No failure, so wake the key again.
+    NoRoom,
     /// The process ended by itself or by a signal from elsewhere.
     Exited(ExitStatus),
     /// Its status is unknown: an earlier supervisor started it, or something
@@ -157,6 +160,7 @@ impl fmt::Display for GoneCause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Spawn(e) | Self::NoMemory(e) => write!(f, "cannot start: {e}"),
+            Self::NoRoom => f.write_str("the container has no free memory to start it"),
             Self::Exited(status) => write!(f, "{status}"),
             Self::ReapedElsewhere => f.write_str("reaped elsewhere, exit status unknown"),
             // Quoted: the text may come from the child.
@@ -476,6 +480,7 @@ enum Drain {
 /// A ready child on its thread.
 struct Watch {
     detector: HangDetector,
+    id: ChildId,
     next_grant: Instant,
     drain: Drain,
     /// The standstills up to which the connection is known to have survived.
@@ -483,8 +488,9 @@ struct Watch {
 }
 
 impl Watch {
-    fn new(now: Instant, since: u32) -> Self {
+    fn new(id: ChildId, now: Instant, since: u32) -> Self {
         Self {
+            id,
             detector: HangDetector::new(now),
             next_grant: now + TICK,
             drain: Drain::No,
@@ -505,6 +511,19 @@ fn leave_all<T>(others: Vec<(Old, Running, GoneCause)>, adopted: Option<Adopted>
 /// The connection a ready child is watched on: shutting it down for reading ends
 /// the read its thread waits in.
 pub(crate) type Watched = Arc<Mutex<Weak<UnixStream>>>;
+
+#[expect(clippy::expect_used, reason = "the message states the invariant")]
+fn grant_frame(max_bytes: u64, lease: Duration) -> Vec<u8> {
+    let payload = frame::encode_grant_payload(frame::Grant {
+        max_bytes,
+        lease_ms: lease.as_millis() as u32,
+    });
+    let mut out = Vec::new();
+    let grant = frame::TsToRustMessageType::Grant;
+    frame::write_ts_to_rust_frame(&mut out, grant, &payload)
+        .expect("a grant is short and a Vec takes every write");
+    out
+}
 
 /// The thread of one key.
 pub(crate) struct Keeper {
@@ -582,7 +601,7 @@ impl Keeper {
                     let id = earlier.id;
                     // Looking at the others may have outlasted the first grant.
                     let wait = self.patience(connected.since);
-                    let watched = match self.agree(&mut running, connected.stream, wait) {
+                    let watched = match self.agree(id, &mut running, connected.stream, wait) {
                         Ok(connected) => self.watch(id, &mut running, connected),
                         Err(Failed::Paused(_)) if start_over(&mut restarts) => {
                             running.leave();
@@ -630,6 +649,14 @@ impl Keeper {
                     };
                     // Held over the spawn: a successor finds this child or stops it here.
                     let spawned = match claim {
+                        // Again, since a wait may lie between the wake and this.
+                        Claim::Ours(_) if !self.pool.memory.has_room() => {
+                            // Before the event: a wake that follows it is not lost.
+                            self.pool.give_up(&self.key);
+                            let (cause, crash) = (GoneCause::NoRoom, CrashFile::Missing);
+                            self.report(id, cause, Culprit::False, None, crash);
+                            return Some(());
+                        }
                         Claim::Ours(_lock) => self.spawn(id),
                         Claim::TakenOver => return None,
                         Claim::Unknown(e) => Err(e),
@@ -746,6 +773,7 @@ impl Keeper {
         retry_in: Option<Duration>,
         crash: CrashFile,
     ) {
+        self.pool.memory.remove(id);
         let dir = self.pool.layout.child_dir(id);
         let left = match crash {
             CrashFile::Untrusted(_) => "it left a crash line",
@@ -1147,7 +1175,7 @@ impl Keeper {
         wait: Patience,
     ) -> Result<Connected, Failed> {
         self.authenticate(id, running, &stream, &wait)?;
-        self.agree(running, Arc::new(stream), wait)
+        self.agree(id, running, Arc::new(stream), wait)
     }
 
     /// The time for a handshake that begins now.
@@ -1231,13 +1259,19 @@ impl Keeper {
     /// frames in order: its answer shows that it has the grant.
     fn agree(
         &self,
+        id: ChildId,
         running: &mut Running,
         stream: Arc<UnixStream>,
         mut wait: Patience,
     ) -> Result<Connected, Failed> {
         // So half the lease is left once the child is reported.
         wait.end = wait.end.min(self.clock.look() + LEASE / 2);
-        let grant = self.grant_frame();
+        // A child without any grant starts isolates freely, so without a ceiling it
+        // gets a lease that is over.
+        let grant = match self.pool.memory.ceiling(id) {
+            Some(max_bytes) => grant_frame(max_bytes, LEASE),
+            None => grant_frame(0, Duration::ZERO),
+        };
         self.step(running, &wait, || (&*stream).write_all(&grant))?;
         let list = frame::TsToRustMessageType::ListPrefixes;
         let request_id = 1u32;
@@ -1250,6 +1284,9 @@ impl Keeper {
             let answer = self.read_frame(running, &stream, &wait, limit)?;
             // A `StatsPush` comes first, and more may follow.
             if answer.message_type == frame::RustToTsMessageType::StatsPush as u8 {
+                if let Ok(push) = frame::parse_stats_push_payload(&answer.payload) {
+                    self.pool.memory.push(id, &push);
+                }
                 continue;
             }
             if answer.message_type != frame::RustToTsMessageType::ListPrefixesResult as u8 {
@@ -1270,19 +1307,6 @@ impl Keeper {
                 prefixes: Some(prefixes),
             });
         }
-    }
-
-    #[expect(clippy::expect_used, reason = "the message states the invariant")]
-    fn grant_frame(&self) -> Vec<u8> {
-        let payload = frame::encode_grant_payload(frame::Grant {
-            max_bytes: self.pool.limits.fixed_ceiling_bytes,
-            lease_ms: LEASE.as_millis() as u32,
-        });
-        let mut out = Vec::new();
-        let grant = frame::TsToRustMessageType::Grant;
-        frame::write_ts_to_rust_frame(&mut out, grant, &payload)
-            .expect("a grant is short and a Vec takes every write");
-        out
     }
 
     /// Sends a frame to a ready child; false if it finds the child's buffer full
@@ -1330,7 +1354,7 @@ impl Keeper {
             Some(prefixes) => ChildEvent::Adopted { id, pid, prefixes },
             None => ChildEvent::Ready { id, pid },
         });
-        let mut watch = Watch::new(ready, connected.since);
+        let mut watch = Watch::new(id, ready, connected.since);
         let cause = loop {
             let mut wait = Wait::Push(&mut watch);
             let stream = &connected.stream;
@@ -1352,7 +1376,7 @@ impl Keeper {
                     ));
                     // An answer to a `Drain` went with the old connection.
                     self.pool.cancel_idle_end(&self.key, false);
-                    watch = Watch::new(Instant::now(), connected.since);
+                    watch = Watch::new(id, Instant::now(), connected.since);
                     continue;
                 }
                 Err(Failed::Child(cause) | Failed::Paused(cause)) => break cause,
@@ -1363,6 +1387,7 @@ impl Keeper {
                 let Ok(push) = frame::parse_stats_push_payload(&frame.payload) else {
                     continue;
                 };
+                self.pool.memory.push(id, &push);
                 if let Some(hang) = watch.detector.push(Instant::now(), &push.turns) {
                     break GoneCause::Hung(hang);
                 }
@@ -1664,8 +1689,11 @@ impl Keeper {
                         _ => {}
                     }
                     if now >= watch.next_grant {
-                        // One left out is made up for by the next.
-                        self.offer(stream, &self.grant_frame());
+                        // One left out is made up for by the next. Without a
+                        // ceiling none goes out, and the lease runs out.
+                        if let Some(max_bytes) = self.pool.memory.ceiling(watch.id) {
+                            self.offer(stream, &grant_frame(max_bytes, LEASE));
+                        }
                         watch.next_grant = now + TICK;
                     }
                 }
@@ -1765,8 +1793,11 @@ mod tests {
     use super::*;
     use crate::layout::tests::TempDir;
     use crate::layout::{Incarnation, Layout};
+    use crate::memory::tests::Container;
+    use crate::memory::{Memory, Reader};
     use crate::peer::Place;
     use crate::pool::{ChildProgram, PoolLimits, PoolTimes, WakeError};
+    use crate::ContainerMemory;
     use iso4_wire::frame::TurnAge;
     use std::io::{BufRead as _, BufReader};
     #[cfg(target_os = "linux")]
@@ -1817,10 +1848,14 @@ mod tests {
         }
     }
 
-    const LIMITS: PoolLimits = PoolLimits {
-        max_children: 100,
-        fixed_ceiling_bytes: CEILING,
-    };
+    const LIMITS: PoolLimits = PoolLimits { max_children: 100 };
+
+    /// No container limit, and a machine whose line is [`CEILING`]: what one child
+    /// may hold whatever it reports.
+    fn machine() -> io::Result<ContainerMemory> {
+        let total = Some(CEILING / 9 * 10);
+        Ok(ContainerMemory::at(Path::new("/no such root"), b"", total))
+    }
 
     fn script(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1842,12 +1877,25 @@ mod tests {
     }
 
     fn pool_in(dir: TempDir, incarnation: Incarnation, name: &str, times: PoolTimes) -> Pool {
+        pool_on(dir, incarnation, name, times, machine)
+    }
+
+    fn pool_on(
+        dir: TempDir,
+        incarnation: Incarnation,
+        name: &str,
+        times: PoolTimes,
+        memory: impl FnMut() -> io::Result<ContainerMemory> + Send + 'static,
+    ) -> Pool {
         let layout = Layout::new(&dir.0);
         let (tx, events) = channel();
         let binary = script(name);
+        let shared = Arc::new(Memory::default());
+        let reader = Reader::start(Arc::clone(&shared), memory).unwrap();
+        let of_pool = layout.clone();
         let prepared =
-            crate::Pool::prepare(incarnation, layout.clone(), binary, LIMITS, tx, times).unwrap();
-        let real = crate::Pool::begin(prepared);
+            crate::Pool::prepare(incarnation, of_pool, binary, LIMITS, tx, times, shared);
+        let real = crate::Pool::begin(prepared.unwrap(), reader);
         Pool {
             real,
             events: Events(events),
@@ -1890,7 +1938,11 @@ mod tests {
 
         /// Listens in the child's place and takes its supervisor connection.
         fn accept(&self) -> (UnixStream, frame::AuthenticatePayload) {
-            let socket = self.layout.socket(FIRST);
+            self.accept_as(FIRST)
+        }
+
+        fn accept_as(&self, id: ChildId) -> (UnixStream, frame::AuthenticatePayload) {
+            let socket = self.layout.socket(id);
             let deadline = Instant::now() + TIMEOUT;
             let listener = loop {
                 match UnixListener::bind(&socket) {
@@ -2001,9 +2053,9 @@ mod tests {
         let arguments = |program: ChildProgram| {
             let dir = TempDir::new("arguments");
             let (tx, events) = channel();
-            let times = times(HOUR, HOUR);
+            let (layout, times) = (Layout::new(&dir.0), times(HOUR, HOUR));
             let pool =
-                crate::Pool::start_with(Layout::new(&dir.0), program, LIMITS, tx, times).unwrap();
+                crate::Pool::start_with(layout, program, LIMITS, tx, times, machine).unwrap();
             pool.wake(KEY).unwrap();
             events.recv_timeout(TIMEOUT).unwrap();
             let all = std::fs::read_to_string(dir.0.join("arguments")).unwrap();
@@ -2048,13 +2100,13 @@ mod tests {
         let (stream, mut child) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         let mut sent = 0;
-        while (&stream).write_all(&keeper.grant_frame()).is_ok() {
+        while (&stream).write_all(&grant_frame(CEILING, LEASE)).is_ok() {
             sent += 1;
         }
         stream.set_nonblocking(false).unwrap();
         let (tx, done) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(keeper.offer(&stream, &keeper.grant_frame()));
+            let _ = tx.send(keeper.offer(&stream, &grant_frame(CEILING, LEASE)));
         });
         assert_eq!(done.recv_timeout(TIMEOUT), Ok(false));
         // What did go out is whole.
@@ -2093,6 +2145,289 @@ mod tests {
         }
         assert!(since.elapsed() >= TICK * 6 && since.elapsed() < TICK * 8 + LEASE / 2);
         pool.stop();
+    }
+
+    /// A pool over `script` that reads this container, with nothing woken yet.
+    fn pool_of(container: &Container, script: &str, times: PoolTimes) -> Pool {
+        let dir = TempDir::new("container");
+        let incarnation = Layout::new(&dir.0).next_incarnation().unwrap();
+        pool_on(dir, incarnation, script, times, container.reader())
+    }
+
+    /// Reads grants until one has this ceiling.
+    fn wait_for_ceiling(stream: &mut UnixStream, max_bytes: u64) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let grant = read_grant(stream).unwrap();
+            assert_eq!(grant.lease_ms, 10_000);
+            if grant.max_bytes == max_bytes {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{grant:?}, not {max_bytes}");
+        }
+    }
+
+    /// Until the pool refuses another key, or no longer does.
+    fn wait_for_room(pool: &Pool, room: bool) {
+        wait_until("another room", || pool.real.has_room() == room);
+    }
+
+    #[test]
+    fn a_ceiling_follows_the_container_and_starts_anew_with_each_child() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, Duration::ZERO));
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        container.uses(700);
+        wait_for_ceiling(&mut stream, CEILING - 700);
+        let stats = frame::encode_stats_push_payload(&frame::StatsPush {
+            rss_bytes: 500,
+            ..Default::default()
+        });
+        let push = frame::RustToTsMessageType::StatsPush;
+        frame::write_rust_to_ts_frame(&mut stream, push, &stats).unwrap();
+        wait_for_ceiling(&mut stream, CEILING - 200);
+
+        std::fs::write(pool.layout.child_dir(FIRST).join("exit"), "").unwrap();
+        pool.gone();
+        pool.wake();
+        let (mut stream, _) = pool.accept_as(SECOND);
+        let id = SECOND.to_wire().unwrap();
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        assert_eq!(read_grant(&mut stream).unwrap().max_bytes, CEILING - 700);
+        // Before the answer counts too.
+        let list = frame::read_ts_to_rust_frame(&mut stream).unwrap();
+        frame::write_rust_to_ts_frame(&mut stream, push, &stats).unwrap();
+        std::thread::sleep(TICK * 3);
+        answer_list(&mut stream, list.payload).unwrap();
+        assert_eq!(read_grant(&mut stream).unwrap().max_bytes, CEILING - 200);
+        pool.stop();
+    }
+
+    /// Without a container limit the use is what the children report.
+    #[test]
+    fn what_a_gone_child_reported_takes_no_room_from_the_next() {
+        let (pool, mut stream) = ready_pool_of("sleeps.sh", Duration::ZERO);
+        let stats = frame::encode_stats_push_payload(&frame::StatsPush {
+            rss_bytes: CEILING,
+            ..Default::default()
+        });
+        let push = frame::RustToTsMessageType::StatsPush;
+        frame::write_rust_to_ts_frame(&mut stream, push, &stats).unwrap();
+        wait_for_room(&pool, false);
+        std::fs::write(pool.layout.child_dir(FIRST).join("exit"), "").unwrap();
+        pool.gone();
+        wait_for_room(&pool, true);
+        pool.wake();
+        let (mut stream, _) = pool.accept_as(SECOND);
+        let id = SECOND.to_wire().unwrap();
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        assert_eq!(read_grant(&mut stream).unwrap().max_bytes, CEILING);
+        pool.stop();
+    }
+
+    #[test]
+    fn no_grant_goes_out_while_the_container_cannot_be_read() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        container.cannot_be_read();
+        let since = Instant::now();
+        stream.set_read_timeout(Some(TICK * 4)).unwrap();
+        while let Ok(grant) = read_grant(&mut stream) {
+            assert_eq!(grant.max_bytes, CEILING);
+            assert!(since.elapsed() < TICK * 6, "grants go on");
+        }
+        // The child's thread goes on.
+        push(&mut stream, &[]).unwrap();
+        container.has_room_up_to(CEILING);
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(read_grant(&mut stream).unwrap().max_bytes, CEILING);
+        quiet(&pool, TICK);
+        pool.stop();
+    }
+
+    #[test]
+    fn a_child_that_comes_while_the_container_cannot_be_read_gets_a_lease_that_is_over() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (mut stream, _) = pool.accept();
+        container.cannot_be_read();
+        std::thread::sleep(TICK * 3);
+        let id = FIRST.to_wire().unwrap();
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        let over = frame::Grant {
+            max_bytes: 0,
+            lease_ms: 0,
+        };
+        assert_eq!(read_grant(&mut stream).unwrap(), over);
+        let list = frame::read_ts_to_rust_frame(&mut stream).unwrap();
+        answer_list(&mut stream, list.payload).unwrap();
+        let ready = pool.events.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(ready, ChildEvent::Ready { id: FIRST, .. }));
+        container.has_room_up_to(CEILING);
+        let grant = read_grant(&mut stream).unwrap();
+        assert_eq!((grant.max_bytes, grant.lease_ms), (CEILING, 10_000));
+        pool.stop();
+    }
+
+    #[test]
+    fn without_room_only_a_key_without_a_child_is_refused() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        pool.wake();
+        let (mut stream, _) = pool.accept();
+        container.uses(CEILING);
+        wait_for_room(&pool, false);
+        // Being started, then ready.
+        pool.wake();
+        let id = FIRST.to_wire().unwrap();
+        say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        assert_eq!(read_grant(&mut stream).unwrap().max_bytes, 0);
+        let list = frame::read_ts_to_rust_frame(&mut stream).unwrap();
+        answer_list(&mut stream, list.payload).unwrap();
+        let ready = pool.events.recv_timeout(TIMEOUT).unwrap();
+        let ChildEvent::Ready { id: FIRST, pid } = ready else {
+            panic!("expected Ready, got {ready:?}");
+        };
+        pool.wake();
+        let other = || pool.real.wake("another key");
+        assert_eq!(other(), Err(WakeError::NoMemory));
+        assert!(matches!(pool.real.wake(""), Err(WakeError::BadKey(_))));
+        // What holds for good is said first.
+        pool.layout.next_incarnation().unwrap();
+        drop(stream);
+        let taken = pool.events.recv_timeout(TIMEOUT);
+        // SAFETY: plain syscall; nobody has reaped the child.
+        unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGKILL) };
+        assert_eq!(taken, Ok(ChildEvent::TakenOver));
+        assert_eq!(other(), Err(WakeError::TakenOver));
+    }
+
+    #[test]
+    fn a_full_pool_says_so_also_without_room() {
+        let container = Container::new(CEILING);
+        let (dir, tx) = (TempDir::new("fullness"), channel().0);
+        let (layout, binary) = (Layout::new(&dir.0), script("sleeps.sh"));
+        let (limits, times) = (PoolLimits { max_children: 1 }, times(HOUR, HOUR));
+        let memory = container.reader();
+        let pool = crate::Pool::start_with(layout, binary, limits, tx, times, memory).unwrap();
+        pool.wake(KEY).unwrap();
+        container.uses(CEILING);
+        wait_until("no room", || !pool.has_room());
+        assert_eq!(pool.wake("another key"), Err(WakeError::Full));
+    }
+
+    fn refused_for_memory(n: u64) -> ChildGone {
+        let id = ChildId { incarnation: 1, n };
+        ChildGone {
+            crash: CrashFile::Missing,
+            ..left_over(id, GoneCause::NoRoom, Culprit::False)
+        }
+    }
+
+    #[test]
+    fn a_start_after_the_wait_of_a_failure_needs_room_too_and_is_no_failure_without() {
+        let container = Container::new(CEILING);
+        let first_wait = Duration::from_secs(1);
+        let pool = pool_of(&container, "exits.sh", times(HOUR, first_wait));
+        pool.wake();
+        assert_eq!(pool.gone().retry_in, Some(first_wait));
+        pool.wake();
+        container.uses(CEILING);
+        assert_eq!(pool.gone(), refused_for_memory(2));
+        assert!(!pool.layout.child_dir(SECOND).exists());
+        // The key has no child, and nothing starts one.
+        assert_eq!(pool.real.wake(KEY), Err(WakeError::NoMemory));
+        quiet(&pool, TICK * 2);
+        container.uses(0);
+        wait_for_room(&pool, true);
+        pool.wake();
+        let gone = pool.gone();
+        // The second failure, not the third.
+        assert_eq!((gone.id.n, gone.retry_in), (3, Some(first_wait * 2)));
+        pool.stop();
+    }
+
+    #[test]
+    fn a_start_after_an_idle_end_needs_room_too() {
+        let container = Container::new(CEILING);
+        let pool = pool_of(
+            &container,
+            "sleeps.sh",
+            PoolTimes {
+                idle: IDLE,
+                ..times(HOUR, HOUR)
+            },
+        );
+        pool.wake();
+        let (pool, mut stream) = ready_of(pool);
+        std::thread::sleep(IDLE);
+        push_idle(&mut stream, IDLE);
+        assert!(drain_comes(&mut stream, TIMEOUT));
+        pool.wake();
+        container.uses(CEILING);
+        wait_for_room(&pool, false);
+        answer_drain(&mut stream, frame::DrainStatus::Drained);
+        let drained = pool.events.recv_timeout(TIMEOUT);
+        assert_eq!(drained, Ok(ChildEvent::Drained { id: FIRST }));
+        assert_eq!(pool.gone().cause, GoneCause::Idle);
+        assert_eq!(pool.gone(), refused_for_memory(2));
+        assert_eq!(pool.real.wake(KEY), Err(WakeError::NoMemory));
+        assert_eq!(pool.stop(), []);
+    }
+
+    #[test]
+    fn the_reader_of_the_container_ends_with_the_pool() {
+        let container = Container::new(CEILING);
+        let (mut open, held) = (container.reader(), Arc::new(()));
+        let of_reader = Arc::clone(&held);
+        let memory = move || {
+            let _ = &of_reader;
+            open()
+        };
+        let dir = TempDir::new("reader");
+        let incarnation = Layout::new(&dir.0).next_incarnation().unwrap();
+        let pool = pool_on(dir, incarnation, "sleeps.sh", times(HOUR, HOUR), memory);
+        pool.wake();
+        wait_for(&pool.layout.child_dir(FIRST));
+        assert_eq!(Arc::strong_count(&held), 2);
+        pool.stop();
+        assert_eq!(Arc::strong_count(&held), 1);
+    }
+
+    const LOGS_ONCE: &str = "ISO4_TEST_LOGS_ONCE";
+
+    #[test]
+    fn a_container_that_cannot_be_read_is_logged_once_and_so_is_its_end() {
+        if std::env::var_os(LOGS_ONCE).is_none() {
+            let name = "a_container_that_cannot_be_read_is_logged_once_and_so_is_its_end";
+            let mut process = alone(name, LOGS_ONCE, Path::new(""));
+            let mut log = String::new();
+            let mut stderr = process.0.stderr.take().unwrap();
+            stderr.read_to_string(&mut log).unwrap();
+            assert!(process.0.wait().unwrap().success(), "{log}");
+            let lines: Vec<&str> = log.lines().filter(|l| l.contains("container")).collect();
+            let [begin, end, again] = lines[..] else {
+                panic!("{log}");
+            };
+            assert!(begin.contains("cannot read") && begin.contains("memory.max"));
+            assert!(end.contains("read again") && again.contains("cannot read"));
+            return;
+        }
+        let container = Container::new(CEILING);
+        container.cannot_be_read();
+        let pool = pool_of(&container, "sleeps.sh", times(HOUR, HOUR));
+        std::thread::sleep(TICK * 4);
+        container.has_room_up_to(CEILING);
+        wait_for_room(&pool, true);
+        std::thread::sleep(TICK * 3);
+        container.cannot_be_read();
+        // The lines still have to be written, too.
+        std::thread::sleep(TICK * 4);
+        drop(pool);
     }
 
     #[test]
@@ -3795,7 +4130,7 @@ mod tests {
         std::fs::write(dir.0.join("fake"), exe.to_str().unwrap()).unwrap();
         let (tx, events) = channel();
         let (layout, binary) = (Layout::new(&dir.0), script("fake.sh"));
-        let pool = crate::Pool::start_with(layout, binary, LIMITS, tx, AT_ONCE).unwrap();
+        let pool = crate::Pool::start_with(layout, binary, LIMITS, tx, AT_ONCE, machine).unwrap();
         pool.wake("answers-1").unwrap();
         let ready = events.recv_timeout(TIMEOUT).unwrap().event;
         let ChildEvent::Ready { id, pid } = ready else {
@@ -4567,12 +4902,9 @@ mod tests {
         let mut first = layout.next_incarnation().unwrap();
         child_dir_of(&layout, first.next_child().unwrap(), "dead");
         let (tx, events) = channel();
-        let limits = PoolLimits {
-            max_children: 1,
-            ..LIMITS
-        };
+        let limits = PoolLimits { max_children: 1 };
         let (binary, times) = (script("exits.sh"), times(HOUR, HOUR));
-        let pool = crate::Pool::start_with(layout, binary, limits, tx, times).unwrap();
+        let pool = crate::Pool::start_with(layout, binary, limits, tx, times, machine).unwrap();
         for key in ["dead", "a", "b"] {
             if key != "dead" {
                 let deadline = Instant::now() + TIMEOUT;
@@ -4663,7 +4995,8 @@ mod tests {
         let (tx, events) = channel();
         let times = times(HOUR, Duration::from_millis(1));
         let layout = Layout::new(&dir.0);
-        let pool = crate::Pool::start_with(layout, script("fake.sh"), LIMITS, tx, times).unwrap();
+        let pool =
+            crate::Pool::start_with(layout, script("fake.sh"), LIMITS, tx, times, machine).unwrap();
         for key in ["silent-1", "silent-2", "exits-1", "exits-2", "freezes-1"] {
             pool.wake(key).unwrap();
         }
@@ -4728,12 +5061,10 @@ mod tests {
         let _listener = UnixListener::bind(layout.socket(unjudged)).unwrap();
 
         let (tx, events) = channel();
-        let limits = PoolLimits {
-            max_children: 2,
-            ..LIMITS
-        };
+        let limits = PoolLimits { max_children: 2 };
         let (binary, times) = (script("exits.sh"), times(HOUR, HOUR));
-        let pool = crate::Pool::start_with(layout.clone(), binary, limits, tx, times).unwrap();
+        let pool =
+            crate::Pool::start_with(layout.clone(), binary, limits, tx, times, machine).unwrap();
         // More were found than are allowed: all stay, and none is added.
         assert_eq!(pool.wake("new"), Err(WakeError::Full));
         assert_eq!(pool.wake(&healthy(0)), Ok(()));
@@ -4829,8 +5160,15 @@ mod tests {
             ..times(SHORT, HOUR)
         };
         let layout_of_pool = layout.clone();
-        let pool =
-            crate::Pool::start_with(layout_of_pool, script("exits.sh"), LIMITS, tx, times).unwrap();
+        let pool = crate::Pool::start_with(
+            layout_of_pool,
+            script("exits.sh"),
+            LIMITS,
+            tx,
+            times,
+            machine,
+        )
+        .unwrap();
         let next = || {
             let event = events.recv_timeout(TIMEOUT).unwrap();
             (event.key, event.event)
@@ -4972,15 +5310,13 @@ mod tests {
         child_dir(&layout, id);
         let _listener = UnixListener::bind(layout.socket(id)).unwrap();
         let (tx, events) = channel();
-        let limits = PoolLimits {
-            max_children: 1,
-            ..LIMITS
-        };
+        let limits = PoolLimits { max_children: 1 };
         let times = PoolTimes {
             look_again: IDLE,
             ..times(HOUR, HOUR)
         };
-        let pool = crate::Pool::start_with(layout, script("exits.sh"), limits, tx, times).unwrap();
+        let pool = crate::Pool::start_with(layout, script("exits.sh"), limits, tx, times, machine)
+            .unwrap();
         let events = Events(events);
         for look in 0..3 {
             if look > 0 {
@@ -5018,8 +5354,15 @@ mod tests {
             look_again: Duration::ZERO,
             ..times(HOUR, HOUR)
         };
-        let pool =
-            crate::Pool::start_with(layout.clone(), script("fake.sh"), LIMITS, tx, times).unwrap();
+        let pool = crate::Pool::start_with(
+            layout.clone(),
+            script("fake.sh"),
+            LIMITS,
+            tx,
+            times,
+            machine,
+        )
+        .unwrap();
         let count = |adopted: bool| {
             let deadline = Instant::now() + TIMEOUT;
             for _ in 0..HEALTHY + usize::from(adopted) {
@@ -5063,7 +5406,7 @@ mod tests {
         let start = || {
             let (tx, events) = channel();
             let (layout, times) = (layout.clone(), times(HOUR, HOUR));
-            crate::Pool::start_with(layout, script("exits.sh"), LIMITS, tx, times)
+            crate::Pool::start_with(layout, script("exits.sh"), LIMITS, tx, times, machine)
                 .map(|pool| (pool, Events(events)))
         };
         let error = start().map(|_| ()).unwrap_err();
@@ -5101,6 +5444,34 @@ mod tests {
         pool.wake();
         wait_for(&pool.layout.child_dir(SECOND));
         pool.stop();
+    }
+
+    #[test]
+    fn a_first_reading_that_hangs_keeps_nobody_from_the_directory() {
+        let dir = TempDir::new("hangs");
+        let layout = Layout::new(&dir.0);
+        let (begun, begins) = channel();
+        let (release, released) = channel::<()>();
+        let memory = move || {
+            let _ = begun.send(());
+            let _ = released.recv();
+            machine()
+        };
+        let (of_pool, (tx, _events)) = (layout.clone(), channel());
+        let start = std::thread::spawn(move || {
+            let (binary, times) = (script("sleeps.sh"), times(HOUR, HOUR));
+            crate::Pool::start_with(of_pool, binary, LIMITS, tx, times, memory)
+        });
+        begins.recv_timeout(TIMEOUT).unwrap();
+        let (taken, takes) = channel();
+        let of_other = layout.clone();
+        std::thread::spawn(move || taken.send(of_other.next_incarnation().unwrap().number()));
+        let other = takes.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        let pool = start.join().unwrap();
+        assert_eq!(other, Ok(1));
+        drop(pool.unwrap());
+        assert_eq!(layout.next_incarnation().unwrap().number(), 3);
     }
 
     /// Runs the test `name` alone in a process of its own with `variable` set.
@@ -5221,14 +5592,36 @@ mod tests {
         let id = layout.next_incarnation().unwrap().next_child().unwrap();
         child_dir(&layout, id);
         let (tx, events) = channel();
-        let limits = PoolLimits {
-            max_children: 2,
-            ..LIMITS
+        let limits = PoolLimits { max_children: 2 };
+        let (binary, times) = (script("exits.sh"), times(HOUR, HOUR));
+        // Without its own thread the pool does not start and takes no incarnation.
+        let (none, unstarted) = (channel().0, layout.clone());
+        let failed = without_threads(|| {
+            crate::Pool::start_with(unstarted, binary.clone(), limits, none, times, machine)
+        });
+        assert!(failed.is_err());
+        let incarnation = layout.next_incarnation().unwrap();
+        assert_eq!(incarnation.number(), 2);
+        // The second reading shows that the thread of the pool runs.
+        let (reads, read) = channel();
+        let mut first = true;
+        let memory = move || {
+            reads.send(()).unwrap();
+            match std::mem::take(&mut first) {
+                true => Err(io::Error::other("a test")),
+                false => machine(),
+            }
         };
+        let shared = Arc::new(Memory::default());
+        let reader = Reader::start(Arc::clone(&shared), memory).unwrap();
+        let prepared =
+            crate::Pool::prepare(incarnation, layout, binary, limits, tx, times, shared).unwrap();
+        for _ in 0..2 {
+            read.recv_timeout(TIMEOUT).unwrap();
+        }
+        wait_until("a reading", || prepared.has_room());
         let (pool, wakes) = without_threads(|| {
-            let (layout, binary) = (layout.clone(), script("exits.sh"));
-            let pool = crate::Pool::start_with(layout, binary, limits, tx, times(HOUR, HOUR));
-            let pool = pool.unwrap();
+            let pool = crate::Pool::begin(prepared, reader);
             let wakes = [KEY, "another key", "another key"].map(|key| pool.wake(key));
             (pool, wakes)
         });

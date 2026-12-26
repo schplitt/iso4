@@ -5,6 +5,7 @@ mod decider;
 mod hang;
 mod layout;
 mod log;
+mod memory;
 mod peer;
 mod pool;
 mod slot;

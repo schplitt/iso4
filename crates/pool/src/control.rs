@@ -8,7 +8,9 @@ use std::process::ExitStatus;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use iso4_pool::{ChildEvent, ChildGone, ChildId, GoneCause, HostProcess, Layout, Pool, PoolEvent};
+use iso4_pool::{
+    ChildEvent, ChildGone, ChildId, GoneCause, HostProcess, Layout, Pool, PoolEvent, WakeError,
+};
 use iso4_wire::frame::write_frame;
 
 /// How often the host process is looked at. Its end mostly shows at once, by
@@ -32,6 +34,7 @@ enum Input {
 }
 
 /// One message to the host, as `docs/protocol.md` §9 lays it out.
+#[derive(PartialEq, Eq)]
 struct Message {
     kind: u8,
     payload: Vec<u8>,
@@ -49,7 +52,8 @@ impl Message {
         let mut payload = id.to_be_bytes().to_vec();
         payload.push(was_ready.into());
         payload.push(matches!(gone.cause, GoneCause::Version(_)).into());
-        payload.push(matches!(gone.cause, GoneCause::NoMemory(_)).into());
+        let no_memory = matches!(gone.cause, GoneCause::NoMemory(_) | GoneCause::NoRoom);
+        payload.push(no_memory.into());
         let (kind, value) = match &gone.cause {
             GoneCause::Exited(status) => exit_of(*status),
             _ => (0, 0),
@@ -62,8 +66,8 @@ impl Message {
         Self { kind: 2, payload }
     }
 
-    fn unavailable(text: &str) -> Self {
-        let mut payload = Vec::new();
+    fn unavailable(no_memory: bool, text: &str) -> Self {
+        let mut payload = vec![no_memory.into()];
         push_text(&mut payload, text);
         Self { kind: 3, payload }
     }
@@ -189,13 +193,18 @@ impl Serving {
             if wake_at.is_some_and(|at| at <= now) {
                 wake_at = match self.pool.wake_without_key() {
                     Ok(()) => None,
-                    Err(iso4_pool::WakeError::TakenOver) => return End::TakenOver,
-                    Err(e @ iso4_pool::WakeError::Blocked) => {
-                        self.unavailable(&e.to_string());
+                    Err(WakeError::TakenOver) => return End::TakenOver,
+                    Err(e @ WakeError::Blocked) => {
+                        self.unavailable(false, &e.to_string());
                         Some(now + LOOK_AGAIN)
                     }
+                    // No failure: room can come at any time, and a look is cheap.
+                    Err(e @ WakeError::NoMemory) => {
+                        self.unavailable(true, &e.to_string());
+                        Some(now + RETRY_FIRST)
+                    }
                     Err(e) => {
-                        self.unavailable(&e.to_string());
+                        self.unavailable(false, &e.to_string());
                         let at = now + retry;
                         retry = (retry * 2).min(RETRY_LONGEST);
                         Some(at)
@@ -230,7 +239,7 @@ impl Serving {
                     ChildEvent::Blocked { .. } => {
                         self.ready = None;
                         let text = "an old process may still run, so no other starts";
-                        self.unavailable(text);
+                        self.unavailable(false, text);
                         wake_at = Some(Instant::now() + LOOK_AGAIN);
                     }
                     ChildEvent::Drained { .. } => {}
@@ -249,10 +258,14 @@ impl Serving {
         }
     }
 
-    fn unavailable(&mut self, text: &str) {
+    fn unavailable(&mut self, no_memory: bool, text: &str) {
+        let message = Message::unavailable(no_memory, text);
+        if self.state.last() == Some(&message) {
+            return;
+        }
         // Only an end before it stays of what was told.
         self.state.retain(|message| message.kind == 2);
-        self.tell(Message::unavailable(text));
+        self.tell(message);
     }
 
     fn join(&mut self, stream: UnixStream) {

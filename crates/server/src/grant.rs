@@ -56,7 +56,14 @@ fn check(held: Held, ask: &Ask, now: Instant, rss: Option<u64>) -> Result<(), St
             now.duration_since(held.lease_ends).as_millis()
         ));
     }
-    // Only the lease holds then, as the engine's own lines are off then too.
+    if held.max_bytes == 0 {
+        return Err(
+            "no capacity for a new isolate: the memory ceiling set by this process's supervisor \
+             is 0 MB; warm instances keep serving"
+                .to_string(),
+        );
+    }
+    // Any other ceiling is off then, as the engine's own lines are.
     let Some(rss) = rss else {
         return Ok(());
     };
@@ -125,6 +132,14 @@ mod tests {
         let unreadable = |now| check(held, &ask(AskKind::OneOff, 300, 0), now, None);
         assert_eq!(unreadable(now), Ok(()));
         assert!(unreadable(held.lease_ends).unwrap_err().contains("lease"));
+        let none = Held {
+            max_bytes: 0,
+            ..held
+        };
+        for cap in [0, 128] {
+            let refusal = check(none, &ask(AskKind::OneOff, cap, 0), now, None);
+            assert!(refusal.unwrap_err().contains("memory ceiling"));
+        }
     }
 
     #[test]

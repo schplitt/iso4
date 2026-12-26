@@ -303,9 +303,14 @@ warm instance already serving runs fails with `ERR_CAPACITY_MEMORY`. `maxConcurr
 memory.
 The default is derived from the memory available to the process
 (container-aware), so most hosts never set it: 80 % of the container limit
-minus `hostReserveMb`, the memory this host process uses (Node itself is not
-metered) — set it to the host's peak, raise it when the host caches heavily,
+minus `hostReserveMb`, the memory this host process uses (this line does not
+meter Node) — set it to the host's peak, raise it when the host caches heavily,
 `0` to hand the sandbox the whole limit.
+
+In a container with a memory limit, everything in it counts as well, Node
+included. A run that needs a new isolate also fails with `ERR_CAPACITY_MEMORY`
+if its heap ceiling does not fit under 90 % of the limit, and so does the start
+of a new sandbox process while the container is above that.
 
 Above the budget sits the admission line, and a run that needs a new isolate
 whose heap ceiling would cross it fails with `ERR_CAPACITY_MEMORY` rather than
@@ -510,7 +515,8 @@ A sandbox process that dies is a failed result too, not a thrown error:
 - `ERR_CHILD_CRASHED`: the process exited while the run was in it.
 - `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
   the process was not seen to exit; or no process can be started right now.
-  If the system has no memory left for one, it is `ERR_CAPACITY_MEMORY`.
+  If the system or the container has no memory left for one, it is
+  `ERR_CAPACITY_MEMORY`.
 
 The sandbox goes on: a new process starts by itself, `sandbox.alive` stays
 `true`, and runs that were still waiting use the new one. Prepared code is sent

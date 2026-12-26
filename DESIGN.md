@@ -3392,15 +3392,17 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 `iso4-pool` is a library without V8, and the program `iso4-supervisor` over it,
 which keeps one `iso4-v8` child for one `createSandbox()`. The library holds the
 pool directory helpers, the `Pool` that runs one child per key on demand (across
-a restart of the supervisor), the hang detector, and the reader of the
-container's memory and the memory decider, which nothing calls yet. **It must not ship with more than one
-child before there is a limit on the memory of all of them together.** Each
-child pushes a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
+a restart of the supervisor) and shares out the container's memory, and the hang
+detector. **It must not ship with more than one child before the limit on the
+memory of all of them together is complete.** Today a full container gets no new
+isolates and no new children; what is still missing is that children give memory
+back when asked, and a last resort if that is not enough. Each child pushes a
+`StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, how
 long no run has been in flight (background work after a result is not idle,
 a refused run does not count), the age and wall cap of every turn running
-now, and a short status text. The first three are the decider's input; the
+now, and a short status text. The first two are the decider's input; the
 idle time ends a child; the turns let a supervisor tell a stuck child from a
 busy one; the text is for people only. The push has its own thread and waits
 on no turn.
@@ -3436,7 +3438,9 @@ on no turn.
 - **It keeps the child wanted.** It wakes it at the start and after every end,
   and the pool waits as below. While an old process blocks the start it
   looks again every 5 s; without a thread for the child it tries again after
-  250 ms, doubling to 30 s. It says so to the host.
+  250 ms, doubling to 30 s. While the container has no free memory for a child
+  it tries again every 250 ms: that is no failure. It says so to the host, and
+  apart whether memory is the reason.
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
   the top; one directory per child, named by its id, holding the child's
   `key`, `lock` and `process` files, its `sock` and its `crash` file (the
@@ -3522,6 +3526,12 @@ on no turn.
 - **`max_children` bounds the keys with a child.** It has no default. Above
   it a new key is refused, and no child is ended to make room. A key that
   waits after a failure without a wake takes no room.
+- **Without free memory no child starts.** `wake` then refuses a key without a
+  child, with an error of its own; a key with a child, or with one being
+  started, is answered as ever. A start that comes later than its wake (after
+  the wait of a failure, or after an idle end) is checked again at that moment.
+  Without room it does not happen: the event says so, it is no failure and has
+  no wait after it, and the host wakes again.
 - **An idle child is drained, never just killed.** After 120 s without a run
   (`idleMs` of the push; background work is a run) and without a wake, the
   pool sends `Drain` (`docs/protocol.md` §5.12). A busy child stays, and a
@@ -3639,14 +3649,17 @@ on no turn.
   gets through says how many. Lines still waiting when the process ends are
   lost.
 - **A child holds a memory ceiling on a lease.** The pool sends each child a
-  `Grant` (`docs/protocol.md` §5.15) every tick: a ceiling in bytes, and a
-  lease of 10 s. A run that needs a new isolate is refused with
-  `ERR_CAPACITY_MEMORY` if the child's RSS plus the caps still starting plus
-  its own cap would cross the ceiling, or once the lease ran out. Warm
-  instances serve either way, so a silent supervisor costs the runs that
-  need a new isolate and no others; the next grant ends that, also after a pause of the machine. The
-  child's own lines (§13.2.1) stay on beside it. RSS counts memory outside
-  V8 too, but only once it is used, and only a new isolate is checked.
+  `Grant` (`docs/protocol.md` §5.15) every tick, but none while the container's
+  memory cannot be read (below): a ceiling in bytes, and a lease of 10 s. A run
+  that needs a new isolate is refused with `ERR_CAPACITY_MEMORY` if the child's
+  RSS plus the caps still starting plus its own cap would cross the ceiling, or
+  once the lease ran out. Warm instances serve either way, so a silent
+  supervisor costs the runs that need a new isolate and no others; the next grant
+  ends that, also after a pause of the machine. A ceiling of 0 refuses new isolates also where the
+  child cannot read its RSS; any other one is off then. The child's own lines
+  (§13.2.1) stay on beside it. RSS
+  counts memory outside V8 too, but only once it is used, and only a new isolate
+  is checked.
 - **The first grant comes before ready.** After the handshake the pool sends
   the grant, then a `ListPrefixes`, and reports the child ready or adopted
   only after the answer, which has to come within half a lease. The child
@@ -3654,11 +3667,30 @@ on no turn.
   ceiling. At an adoption both are sent once more after the other old children
   were looked at, which can outlast a lease; until then the child may refuse
   new isolates.
-- **The ceiling is a fixed number** that whoever starts the pool chooses,
-  the same for every child. The pool does not adapt it to the number of
-  children or to the container's limit, so several children can together
-  hold more than the container has. `iso4-supervisor` sets none: its one child
-  keeps to its own lines.
+- **A child may hold what it holds now plus all free room.** Free room is the
+  line minus the container's use (both below); at or above the line there is
+  none, and then every ceiling is 0: a child may hold less by now than it last
+  reported, and that memory may be taken. No ceiling is over the line, for the
+  same reason. No part is set aside per key, and nothing is held back for the
+  cap of a run, since the child adds that itself before it compares. A child
+  whose memory is not known yet, because it was just started or adopted, gets
+  the free room alone until its first push with an RSS. If a child cannot read
+  its RSS, its last known numbers stay. Several children may be let into
+  the same room at once, so together they can pass the line.
+- **One thread reads the container's memory every tick** and works out the
+  ceilings from it and the newest push of each child; no child can hold it up.
+  Each key's thread sends its child the newest ceiling. The first reading is
+  taken before the pool takes its incarnation, so one that hangs keeps no other
+  supervisor from the directory, and the pool does not start without this
+  thread. Dropping the pool ends it, waiting at most 2 s for a reading that
+  hangs; after that the thread stays until its read returns.
+- **Without a reading nobody gets room.** While readings fail no ceiling is
+  sent, nor one from a reading more than 1 s old, so each lease runs out by
+  itself: warm instances keep serving and no child starts an isolate. No child
+  starts once the last good reading is over 10 s old. A child that is at its
+  handshake meanwhile gets a lease that is already over, since one without
+  any grant would start isolates freely. The next good reading ends all that.
+  The log says once that it began and once that it is over.
 - **The container's memory is read from its cgroup,** limit and use anew at
   each reading, since a container can be resized while it runs. On v2 that is
   the process's own group (`/proc/self/cgroup`), or the root of
@@ -3680,20 +3712,21 @@ on no turn.
   read, the reading fails; no other number takes its place. Without a container
   limit the use is the sum of the RSS the children report, against the
   machine's total. That counts shared pages once per child and leaves out the
-  host and everything else on the machine.
+  host and everything else on the machine. A child that blocks its key
+  stays in this sum with its last report, also after its end, until a wake of
+  that key makes the pool look again.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
-  bytes it could evict, its largest per-isolate cap) and one reading of the
-  container's working set against the admission line. The room it hands
-  out is the line minus the working set, minus the largest cap of any
-  child as a margin, minus the full target of every pending shed (held
-  until a stats push shows the whole drop), floored at zero. Output, per tick:
-  - a grant ceiling per child: its RSS plus an equal share of that room;
+  bytes it could evict) and one reading of the container's working set against
+  the line. It has two parts:
+  - the free room and a grant ceiling per child, as above. The full target of
+    every pending shed is taken off the room, until a stats push shows the
+    whole drop;
   - shed requests, only while the working set is over the line: a child
     without one in flight is asked to free excess × its RSS ÷ the working
     set, capped at its idle bytes; a request still unmet after four pushes
     may be issued again on a later tick that is still over the line,
-    keeping its unfreed part even above current idle bytes;
-  - a spawn freeze when that room is zero.
+    keeping its unfreed part even above current idle bytes. The pool does not
+    use this part yet, so nothing is taken off the room.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
   (`docs/protocol.md` §5.1 and §5.10). A supervisor can drain a child (it

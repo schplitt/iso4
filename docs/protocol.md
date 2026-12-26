@@ -1641,7 +1641,8 @@ held back.
 There is no answer. Frames on one connection are handled in order, so the
 answer to a later frame on the same connection shows that the grant was set,
 for runs on every connection; a short lease may be over by the time the
-answer is read. Where the runtime cannot read its RSS, only the lease holds.
+answer is read. Where the runtime cannot read its RSS, only the lease and a
+ceiling of 0 hold.
 A `node` peer's `Grant` is logged and ignored. A malformed one closes the
 connection of either peer, and so does one from a supervisor that a higher
 incarnation has replaced; neither changes anything.
@@ -1879,11 +1880,11 @@ same directory takes it over.
 
 **Supervisor → host** uses the envelope of §1 with types of its own:
 
-| Byte   | Message       | When                                                                         |
-| ------ | ------------- | ---------------------------------------------------------------------------- |
-| `0x01` | `Ready`       | A process takes connections, or a new supervisor has taken it over.          |
-| `0x02` | `Gone`        | A process is gone: collected, or its pid with its start time does not exist. |
-| `0x03` | `Unavailable` | None can be started right now; the supervisor goes on trying.                |
+| Byte   | Message       | When                                                                                                                                              |
+| ------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0x01` | `Ready`       | A process takes connections, or a new supervisor has taken it over.                                                                               |
+| `0x02` | `Gone`        | A process is gone: collected, or its pid with its start time does not exist. Also if one could not be started; its `id` then never had a process. |
+| `0x03` | `Unavailable` | None can be started right now; the supervisor goes on trying.                                                                                     |
 
 A new connection first gets the last `Gone`, if there was one, and what followed
 it. The supervisor starts the next process by itself after every `Gone`, and only
@@ -1905,10 +1906,17 @@ earlier process is gone.
 | `id`           | `u64`    |                                                                                   |
 | `wasReady`     | `bool`   | This supervisor reported it `Ready` before.                                       |
 | `otherVersion` | `bool`   | The program is of another version than the supervisor.                            |
-| `noMemory`     | `bool`   | The system has no memory left to start it.                                        |
+| `noMemory`     | `bool`   | The system or the container has no memory left to start it.                       |
 | `exitKind`     | `u8`     | `0 = unknown`, `1 = exit code`, `2 = signal`. Unknown if the supervisor ended it. |
 | `exitValue`    | `u32`    | The code or the signal, else 0.                                                   |
 | `retryMs`      | `u32`    | How long the next start waits.                                                    |
 | `text`         | `String` | The reason, for people.                                                           |
 
-`Unavailable` carries one `String`, the reason.
+`Unavailable`:
+
+| Field      | Encoding | Notes                                                             |
+| ---------- | -------- | ----------------------------------------------------------------- |
+| `noMemory` | `bool`   | The container has no free memory for a process, or none is known. |
+| `text`     | `String` | The reason, for people.                                           |
+
+It is sent once while the reason stays the same.
