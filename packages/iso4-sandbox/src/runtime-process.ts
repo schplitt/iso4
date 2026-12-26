@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import type { RuntimeIpcClient } from './client'
 import type { RuntimeStatsPayload, SupervisorEvent } from './ipc'
-import { ConnectionRegistry } from './pool'
+import { ConnectionRegistry, closeWhenQuiescent } from './pool'
 import type { Supervision } from './supervisor'
 
 /**
@@ -94,6 +94,22 @@ export class RuntimeProcess {
     return (await this.openStats()).stats()
   }
 
+  /**
+   * It ends on purpose, once its connections are closed.
+   */
+  async leave(): Promise<void> {
+    await Promise.all([this.connections.leave(), this.leaveStats()])
+  }
+
+  /**
+   * Close the connection for `stats()`; the next `stats()` opens another.
+   */
+  async leaveStats(): Promise<void> {
+    const open = this.statsClient
+    this.statsClient = undefined
+    await open?.then(closeWhenQuiescent, () => {})
+  }
+
   async closeStats(): Promise<void> {
     await this.statsClient?.then((client) => client.dispose(), () => {})
   }
@@ -116,8 +132,9 @@ export class RuntimeProcess {
    * {@link exited}, after giving the exit {@link EXIT_WAIT_MS} to be reported,
    * or {@link CATCH_UP_WAIT_MS}.
    * @param connection identifies the lost connection
+   * @param soon it hung up on a new connection, which a process does that is about to exit
    */
-  async exitedAfterLoss(connection: object): Promise<boolean> {
+  async exitedAfterLoss(connection: object, soon = false): Promise<boolean> {
     if (this.exited || this.over)
       return this.exited
     let wait = this.waits.get(connection)
@@ -129,7 +146,7 @@ export class RuntimeProcess {
           this.pending.delete(settle)
           resolve()
         }
-        timer = setTimeout(settle, this.supervision.catchingUp ? CATCH_UP_WAIT_MS : EXIT_WAIT_MS)
+        timer = setTimeout(settle, soon || this.supervision.catchingUp ? CATCH_UP_WAIT_MS : EXIT_WAIT_MS)
         this.pending.add(settle)
       })
       this.waits.set(connection, wait)

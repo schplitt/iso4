@@ -1447,7 +1447,9 @@ run started or the message was dropped. From then on:
 - every fresh run (`Run`, `PrefixRun`) on any connection is refused with
   `ERR_CAPACITY_CPU` ("this child is draining and takes no new runs"), an
   unknown prefix included; only a `Run` with a wrong key still gets the key's
-  error;
+  error. The host knows the refusal by this text, closes its connections to the
+  child and sends the run once more, to the next child, unless it carries a
+  streamed body, whose start may be read already;
 - a new connection, a supervisor's included, is closed before its handshake;
   one that has not authenticated yet counts as new: it is closed once it
   authenticates or its handshake times out (a wrong version or probe may
