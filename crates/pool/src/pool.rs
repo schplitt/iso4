@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::layout::{check_key, is_absent, ChildId, Incarnation, Layout};
 use crate::log::log;
-use crate::peer::Place;
+use crate::peer::{HostProcess, Place};
 use crate::slot::{ChildEvent, Keeper, Old};
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
@@ -33,6 +33,33 @@ pub struct PoolLimits {
     /// over this. Every child gets the whole number: together they may hold
     /// `max_children` times as much, and nothing here prevents that.
     pub fixed_ceiling_bytes: u64,
+}
+
+/// The program of the children and what it gets on its command line.
+#[derive(Debug, Clone)]
+pub struct ChildProgram {
+    /// The path of `iso4-v8`.
+    pub path: PathBuf,
+    /// Both lines of a child's own memory limit; without one it takes its default.
+    pub warm_budget_bytes: Option<u64>,
+    pub host_reserve_bytes: Option<u64>,
+    /// The children end by themselves once this process is gone.
+    pub host: Option<HostProcess>,
+    /// Leave no thread to the host: for a pool with one child that has it to
+    /// itself.
+    pub all_cores: bool,
+}
+
+impl From<PathBuf> for ChildProgram {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            warm_budget_bytes: None,
+            host_reserve_bytes: None,
+            host: None,
+            all_cores: false,
+        }
+    }
 }
 
 /// What tests shorten.
@@ -113,27 +140,27 @@ pub struct Pool {
 impl Pool {
     /// Takes the next incarnation of the pool directory and adopts the children
     /// that earlier ones left there, also more than `max_children`. It waits for
-    /// none of them: the events tell. `binary` is the path of `iso4-v8`.
+    /// none of them: the events tell. `program` is what they run.
     pub fn start(
         layout: Layout,
-        binary: PathBuf,
+        program: impl Into<ChildProgram>,
         limits: PoolLimits,
         events: Sender<PoolEvent>,
     ) -> io::Result<Self> {
-        Self::start_with(layout, binary, limits, events, PoolTimes::default())
+        Self::start_with(layout, program, limits, events, PoolTimes::default())
     }
 
     #[doc(hidden)]
     pub fn start_with(
         layout: Layout,
-        binary: PathBuf,
+        program: impl Into<ChildProgram>,
         limits: PoolLimits,
         events: Sender<PoolEvent>,
         times: PoolTimes,
     ) -> io::Result<Self> {
         let directory = layout.clone();
         let prepared = directory.next_incarnation_after(|incarnation| {
-            Self::prepare(incarnation, layout, binary, limits, events, times)
+            Self::prepare(incarnation, layout, program, limits, events, times)
         })?;
         Ok(Self::begin(prepared))
     }
@@ -143,7 +170,7 @@ impl Pool {
     pub(crate) fn prepare(
         incarnation: Incarnation,
         layout: Layout,
-        binary: PathBuf,
+        program: impl Into<ChildProgram>,
         limits: PoolLimits,
         events: Sender<PoolEvent>,
         times: PoolTimes,
@@ -169,7 +196,7 @@ impl Pool {
                 }
             }
         }
-        let shared = Shared::new(incarnation, layout, binary, limits, events, times)?;
+        let shared = Shared::new(incarnation, layout, program, limits, events, times)?;
         // All before the first thread: a child found counts from the start.
         for (key, earlier) in keys {
             let entry = Entry {
@@ -313,9 +340,9 @@ pub(crate) struct Prepared {
 pub(crate) struct Shared {
     pub(crate) layout: Layout,
     pub(crate) incarnation: u64,
-    pub(crate) binary: PathBuf,
-    /// Each child's `--cores`.
-    pub(crate) cores: usize,
+    pub(crate) program: ChildProgram,
+    /// Each child's `--cores`; without it a child uses all.
+    pub(crate) cores: Option<usize>,
     pub(crate) limits: PoolLimits,
     pub(crate) times: PoolTimes,
     pub(crate) events: Sender<PoolEvent>,
@@ -412,18 +439,19 @@ impl Shared {
     pub(crate) fn new(
         incarnation: Incarnation,
         layout: Layout,
-        binary: PathBuf,
+        program: impl Into<ChildProgram>,
         limits: PoolLimits,
         events: Sender<PoolEvent>,
         times: PoolTimes,
     ) -> io::Result<Self> {
+        let program = program.into();
         // Counts the container's CPU quota and the affinity mask on Linux.
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Self {
             layout,
             incarnation: incarnation.number(),
-            binary,
-            cores: child_cores(threads),
+            cores: (!program.all_cores).then(|| child_cores(threads)),
+            program,
             limits,
             times,
             events,

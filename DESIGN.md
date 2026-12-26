@@ -3486,8 +3486,14 @@ on no turn.
   is not ended for being idle.
   An idle end has no wait after it; a crash before the exit stays a crash.
   Grants and the hang detector go on throughout.
+- **The children get the host's own numbers.** `ChildProgram` names the
+  binary, the memory budget and the host reserve, and the process whose end
+  ends the children. That one is known by its pid and its start time
+  (`--node-pid`, `--node-start`), so a later process with its pid never keeps
+  a child alive.
 - **`--cores` is the CPU threads the container may use minus one,** at least
-  1, so that one stays for the host. On Linux that counts the CPU quota and
+  1, so that one stays for the host. A pool with one child can leave it all of
+  them (`all_cores`). On Linux that counts the CPU quota and
   the affinity mask, not the machine. With a single thread a child still
   gets one core, so one key can take the only slot. The children share the
   CPU without any other rule between them.

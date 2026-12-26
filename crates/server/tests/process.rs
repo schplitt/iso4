@@ -420,6 +420,39 @@ fn the_child_stays_up_while_node_lives() {
 }
 
 #[test]
+fn a_process_that_only_has_the_pid_of_node_ends_the_child() {
+    let node = fake_node();
+    let pid = node.0.id().to_string();
+    let dir = fresh_dir();
+    let socket = dir.join("sock");
+    let mut args = vec!["--socket", socket.to_str().unwrap(), "--id", "1"];
+    args.extend(["--node-pid", &pid, "--node-start", "1"]);
+    let output = run_to_exit(&args);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(&format!("node host pid {pid} is gone")),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_child_stays_up_while_node_lives_with_its_start_time() {
+    let node = fake_node();
+    let pid = node.0.id().to_string();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let (_, fields) = stat.rsplit_once(')').unwrap();
+    let start = fields.split_whitespace().nth(19).unwrap();
+    let (mut spawned, _stream) = spawn(&["--node-pid", &pid, "--node-start", start]);
+    assert_eq!(
+        exit_within(&mut spawned.child, Duration::from_secs(3)),
+        None
+    );
+}
+
+#[test]
 fn the_child_exits_with_a_run_spinning() {
     let mut node = fake_node();
     let (mut spawned, mut stream) = spawn(&["--node-pid", &node.0.id().to_string()]);
