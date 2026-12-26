@@ -3477,6 +3477,24 @@ Fixed limits, for both: a value of 2 MB, the same for a stored row, SQL text of 
 100 parameters, 5 compound selects, expressions 100 deep, 127 function arguments, a
 `LIKE` pattern of 50 bytes, triggers 10 deep, 25,000 operations in a compiled statement.
 
+**Stopping a statement** (`stop.rs`). The caller of `Database::query` gives a check. SQLite
+asks it every 100 steps, before it reads a page from storage, and whenever it wants memory:
+one step can handle many values of 2 MB. After a yes that memory is refused once, so the
+statement ends, and what SQLite asks for to roll back is granted. SQLite marks the memory
+it can do without (`SQLITE_TESTCTRL_BENIGN_MALLOC_HOOKS`); that is not refused, since the
+statement would go on. The check belongs to the
+thread that runs the statement, so no other database in the process is touched.
+`Database::interrupter` ends a statement from another thread, for the steps between two rows
+that need no memory. All of this ends as `SQLITE_INTERRUPT`, and nothing of the statement is
+saved. It takes at most 100 ms, or 1 s inside one function call with very many large values.
+
+SQLite's own `instr`, `replace`, `trim`, `ltrim`, `rtrim`, `unhex`, `LIKE` and `GLOB` can
+take up to minutes in one step without asking for memory. `functions.rs` has them again,
+with the same results and a check. `json_patch` and `jsonb_patch` are refused for the same
+reason. **SQLite uses an index only for its own `LIKE` and `GLOB`**, so `x LIKE 'abc%'` reads
+the whole table, on a column with `COLLATE NOCASE` too; `x >= 'abc' AND x < 'abd'` uses the
+index. An `fts5` table with the `trigram` tokenizer still answers both from its index.
+
 ### 18.5 The storage program
 
 `iso4-storage-server --data <dir> --control <path>` is the only process that
@@ -3567,7 +3585,8 @@ const { rows } = await env.db.query('SELECT x FROM t WHERE id = ?', [7])
 **Internal for now.** `--storage-socket <path>` lets the storage program connect to
 the sandbox process there; the path must lie in the directory of `--socket`.
 Without the flag nothing is bound and a `Precompile` with a database fails. The
-flag is for tests. It is not ready for release: SQL has no limits yet.
+flag is for tests. It is not ready for release: the memory SQL uses and the size of a
+result have no limits yet.
 
 **The prefix names its database.** `Precompile` carries the worker, the store and
 the owner number (`docs/protocol.md` §5.2). They are not part of the code hash, but
@@ -3612,7 +3631,9 @@ no bridge call and does not count as one.
 
 **It runs in the turn.** SQLite runs on the thread of the customer code, inside the
 call: its CPU time is the run's. Waiting for storage counts as wall time only, and
-a save holds the thread until it is on disk.
+a save holds the thread until it is on disk. When the run reaches a limit, also the
+grace limit, or is aborted, the statement is stopped (§18.4) and the call stays open, so the run always
+ends with that limit and never with an error of the query.
 
 **One connection per database and process**, for all copies of all prefixes with
 that database. Who comes first is served first. A copy waits at most until its own

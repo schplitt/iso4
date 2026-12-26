@@ -51,6 +51,10 @@ jobs:
       - name: Test
         run: pnpm test:run
 
+      # How soon a statement stops is checked in full only with optimisation.
+      - name: SQL stop times
+        run: cargo test --manifest-path crates/Cargo.toml --release -p iso4-sqlite --test stops
+
       - name: Lint
         run: pnpm lint
 

@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use iso4_storage::{Error, OpenStore, Page, Save, PAGE_SIZE};
 use rusqlite::ffi;
 
+use crate::stop;
+
 pub const NAME: &CStr = c"iso4";
 
 /// The Unix epoch as SQLite counts time: milliseconds of the Julian day.
@@ -65,6 +67,10 @@ pub fn with_file<T>(file: File, open: impl FnOnce() -> rusqlite::Result<T>) -> r
 /// Makes this file layer the only one in the process, so that no SQL, such as
 /// `ATTACH 'file:x?vfs=unix'`, reaches one that opens real files.
 fn register() -> c_int {
+    let rc = stop::hook_memory();
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
     let vfs = Box::leak(Box::new(ffi::sqlite3_vfs {
         iVersion: 2,
         szOsFile: size_of::<Handle>() as c_int,
@@ -170,6 +176,10 @@ impl File {
         if page > self.stored {
             out.fill(0);
             return ffi::SQLITE_OK;
+        }
+        // One step can read the whole database, such as DROP TABLE.
+        if stop::must_stop_now() {
+            return ffi::SQLITE_INTERRUPT;
         }
         let read = match <&mut Page>::try_from(&mut *out) {
             Ok(whole) => self.session.read(page, whole),

@@ -173,9 +173,16 @@ pub fn refusal(source: Source, action: c_int, a: &str, b: &str, database: &str) 
             "PRAGMA {a} is not allowed, only {}",
             PRAGMAS.join(", ")
         )),
+        ffi::SQLITE_FUNCTION if b.eq_ignore_ascii_case("rtreecheck") => {
+            Some("rtreecheck is not allowed: there are no rtree tables".into())
+        }
         ffi::SQLITE_FUNCTION if b.eq_ignore_ascii_case("load_extension") => {
             Some("extensions are not allowed".into())
         }
+        ffi::SQLITE_FUNCTION if contains(&["json_patch", "jsonb_patch"], b) => Some(format!(
+            "{b} is not allowed: with large values it cannot be stopped; use json_set and \
+             json_remove"
+        )),
         // The same as a table: SQLite runs the PRAGMA inside, as fts5 does.
         ffi::SQLITE_READ if callers && a.eq_ignore_ascii_case("pragma_data_version") => {
             Some(format!("{a} is not allowed"))
