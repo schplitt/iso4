@@ -1,62 +1,64 @@
 import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
+import { HandshakeError } from './client'
+import { VERSION } from './ipc'
 import type { SandboxOptions } from './types'
-
-interface PlatformBinaryPackage {
-  packageName: string
-  binarySpecifier: string
-}
 
 export function resolveRuntimeBinary(options: SandboxOptions = {}): string {
   if (options.binaryPath) {
-    return options.binaryPath
+    // Fixed now: a later start must not depend on the working directory of
+    // that time. A bare name is looked up on the PATH.
+    return options.binaryPath.includes('/') ? resolve(options.binaryPath) : options.binaryPath
   }
-
-  const platformPackage = platformBinaryPackage()
-  let binaryPath: string
-
-  try {
-    binaryPath = fileURLToPath(import.meta.resolve(platformPackage.binarySpecifier))
-  } catch {
-    throw new Error(
-      `Missing iso4-v8 binary package for ${process.platform}/${process.arch}: `
-      + `${platformPackage.packageName}. Install it with:\n\n`
-      + `  npm install ${platformPackage.packageName}\n\n`
-      + 'or pass SandboxOptions.binaryPath.',
-    )
-  }
-
-  if (!existsSync(binaryPath)) {
-    throw new Error(
-      `The iso4-v8 binary package ${platformPackage.packageName} is installed, `
-      + `but its binary was not found at ${binaryPath}.`,
-    )
-  }
-
-  return binaryPath
+  return resolveProgram('iso4-v8', '\n\nor pass SandboxOptions.binaryPath.')
 }
 
-function platformBinaryPackage(): PlatformBinaryPackage {
-  if (process.platform === 'darwin' && process.arch === 'arm64') {
-    return {
-      packageName: '@iso4/v8-darwin-arm64',
-      binarySpecifier: '@iso4/v8-darwin-arm64/bin/iso4-v8',
+/**
+ * The program that keeps the sandbox process. `binaryPath` does not name it.
+ */
+export function resolveSupervisorBinary(): string {
+  return resolveProgram('iso4-supervisor', '')
+}
+
+function resolveProgram(name: string, otherwise: string): string {
+  const packageName = platformPackageName()
+  let path: string
+  try {
+    path = fileURLToPath(import.meta.resolve(`${packageName}/bin/${name}`))
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') {
+      throw new HandshakeError(
+        `version mismatch: @iso4/sandbox is ${VERSION}, and the installed ${packageName} has no ${name}. `
+        + 'Install @iso4/sandbox and @iso4/v8-* at the same version.',
+        'ERR_VERSION_MISMATCH',
+      )
     }
+    throw new Error(
+      `Missing iso4-v8 binary package for ${process.platform}/${process.arch}: `
+      + `${packageName}. Install it with:\n\n`
+      + `  npm install ${packageName}${otherwise}`,
+    )
   }
-  if (process.platform === 'linux' && process.arch === 'arm64') {
-    return {
-      packageName: '@iso4/v8-linux-arm64-gnu',
-      binarySpecifier: '@iso4/v8-linux-arm64-gnu/bin/iso4-v8',
-    }
+
+  if (!existsSync(path)) {
+    throw new Error(
+      `The iso4-v8 binary package ${packageName} is installed, `
+      + `but its program ${name} was not found at ${path}.`,
+    )
   }
-  if (process.platform === 'linux' && process.arch === 'x64') {
-    return {
-      packageName: '@iso4/v8-linux-x64-gnu',
-      binarySpecifier: '@iso4/v8-linux-x64-gnu/bin/iso4-v8',
-    }
-  }
+  return path
+}
+
+function platformPackageName(): string {
+  if (process.platform === 'darwin' && process.arch === 'arm64')
+    return '@iso4/v8-darwin-arm64'
+  if (process.platform === 'linux' && process.arch === 'arm64')
+    return '@iso4/v8-linux-arm64-gnu'
+  if (process.platform === 'linux' && process.arch === 'x64')
+    return '@iso4/v8-linux-x64-gnu'
 
   throw new Error(
     `Unsupported platform: ${process.platform}/${process.arch}. `
