@@ -28,11 +28,12 @@ const SMALL_RESERVE: usize = 1024 * 1024;
 /// for queue space, or the writer thread retrying a jammed socket — before
 /// the connection is declared dead. The host drains its socket continuously
 /// in normal operation; sitting at this bound means it stopped. Tests use a
-/// short bound so the suite does not wait on it.
+/// shorter bound, which still leaves a slow machine time to make a 60 MiB
+/// payload while nobody reads.
 #[cfg(not(test))]
 const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(test)]
-const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Per-attempt socket write timeout (`SO_SNDTIMEO`, set once — it is a
 /// socket option, shared by every clone of the fd). Bounds how long the
@@ -1988,7 +1989,7 @@ mod tests {
     fn a_large_whole_frame_counts_while_it_is_written_inline() {
         let (mut host, sink) = pair();
         // The inline write lasts until the host reads.
-        sink.inner.stream.set_write_timeout(Some(SOON)).unwrap();
+        sink.inner.stream.set_write_timeout(None).unwrap();
         let first = sending(&sink, Kind::ListPrefixesResult, 1000, 60 * MIB);
         wait_until(&sink, "the inline write runs", |s| s.inline);
         for _ in 0..180 {

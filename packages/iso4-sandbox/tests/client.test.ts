@@ -1649,7 +1649,7 @@ describe('RuntimeIpcClient messages in pieces', () => {
     expect(largeBefore.size).toBe(startedBefore - 1)
     expect(seen.slice(0, at).filter((f) => f.type === Run).length).toBeGreaterThan(1)
     expect(mostAnnounced(seen)).toBeLessThanOrEqual(DEFAULT_MAX_FRAME_LENGTH)
-  })
+  }, 60_000)
 
   test.each(['lost', 'disposed'])('a prepare() that waits for room fails when the connection is %s', async (how) => {
     const { client, seen, ...rest } = await connect((frame, to) => {

@@ -6,7 +6,6 @@
  */
 
 import { Buffer } from 'node:buffer'
-import type { ChildProcess } from 'node:child_process'
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -17,13 +16,11 @@ import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
 import type { CallResult, PrecompiledPrefix, RunResult, Sandbox } from '../src/index.js'
 import { PIECE_DATA_BYTES, RustToTsMessageTypes, TsToRustMessageTypes } from '../src/ipc.js'
-import { paused } from './paused.js'
 
 const MiB = 1024 * 1024
 const NO_CAPS = { maxExportBytes: 0, maxBridgeCallBytes: 0 }
 
 interface Internals {
-  proc: ChildProcess
   pool: { connections: { connections: { client: RuntimeIpcClient }[] } }
 }
 
@@ -264,6 +261,8 @@ describe('large values', () => {
       const firstPiece = pauseAt(Piece, 1)
       const large = prefix.call({ export: 'make', args: [16_000_000] })
       await firstPiece
+      // Node reads on until its own buffer is full; only then does the socket hold the runtime up.
+      await vi.waitFor(() => expect(socket.readableLength).toBeGreaterThanOrEqual(socket.readableHighWaterMark), { timeout: 4_000, interval: 1 })
       const small = other.call({ export: 'default', args: [5] })
       await smallIs({ idle: 0, busy: 1 })
       // Its code runs only once its `Started` is out, the second one here.
@@ -447,25 +446,21 @@ describe('large values', () => {
   }, 120_000)
 
   test('a run that times out while its answer is still going out leaves the connection usable', async () => {
-    const { proc } = sandbox as unknown as Internals
-    const pieces = watchPieces(() => {})
-    const answer = bytes(60_000_000)
+    await stillWorks()
+    const [client] = clients(sandbox)
+    // Holds the rest of the answer back until the time is over.
+    const pieces = watchPieces(() => client!.socket.cork())
+    onTestFinished(() => client!.socket.uncork())
     const run = prefix.call({
       export: 'answered',
       limits: { wallTimeMs: 1000 },
       globals: {
-        // The runtime reads none of the answer until the time is over.
-        give: async () => {
-          try {
-            await paused(proc)
-          } finally {
-            setTimeout(() => proc.kill('SIGCONT'), 1200)
-          }
-          return answer
-        },
+        give: () => bytes(60_000_000),
       },
     })
-    expect(await run).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_WALL_TIMEOUT' } })
+    const result = await run
+    client!.socket.uncork()
+    expect(result).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_WALL_TIMEOUT' } })
     expectDropped(pieces)
     await stillWorks()
     const value = bytes(4 * MiB)
