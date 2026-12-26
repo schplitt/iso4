@@ -52,7 +52,7 @@ fn query(
     params: &[ValueRef<'_>],
 ) -> Result<(Table, Counters), QueryError> {
     let mut table = Table::default();
-    let counters = db.query(NOW, sql, params, &mut table)?;
+    let counters = db.query(NOW, sql, params, &|| false, &mut table)?;
     Ok((table, counters))
 }
 
@@ -313,7 +313,7 @@ fn a_refused_row_leaves_nothing_behind() {
         };
         let sql = "INSERT INTO t VALUES (1), (2) RETURNING n";
         assert_eq!(
-            db.query(NOW, sql, &[], &mut table),
+            db.query(NOW, sql, &[], &|| false, &mut table),
             Err(QueryError::Refused)
         );
         assert_eq!(count(&db, "SELECT count(*) FROM t"), 0);
@@ -366,7 +366,7 @@ fn sql_sees_the_given_time() {
         assert_eq!(table.rows, [[Value::Text("2026-01-02 03:04:05".into())]]);
         // The next statement gets its own time.
         let mut later = Table::default();
-        db.query(NOW + 1000, "SELECT unixepoch()", &[], &mut later)
+        db.query(NOW + 1000, "SELECT unixepoch()", &[], &|| false, &mut later)
             .unwrap();
         assert_eq!(later.rows, [[Value::Integer(NOW / 1000 + 1)]]);
     });
@@ -416,6 +416,9 @@ fn refused_statements_are_refused_in_any_spelling() {
             ),
             ("SELECT load_extension('a')", "extensions"),
             ("SELECT Load_Extension('a', 'b') WHERE 0", "extensions"),
+            ("SELECT rtreecheck('t')", "rtree"),
+            ("SELECT json_patch('{}', '{}')", "json_set"),
+            ("SELECT JSONB_patch('{}', '{}')", "json_set"),
             ("CREATE VIRTUAL TABLE a USING rtree(i, b, c)", "'rtree'"),
             ("CREATE VIRTUAL TABLE a USING fts3(x)", "'fts3'"),
             ("CREATE VIRTUAL TABLE a USING \"DbStat\"", "'DbStat'"),

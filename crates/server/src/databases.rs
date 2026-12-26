@@ -176,10 +176,18 @@ impl Stored {
             })?,
         };
         let params: Vec<ValueRef<'_>> = statement.params.iter().map(to_sqlite).collect();
-        let done =
-            connection
-                .database
-                .query(query.now_ms, statement.sql, &params, &mut Output(rows));
+        let interrupter = connection.database.interrupter();
+        query
+            .run
+            .on_end(Some(Box::new(move || interrupter.interrupt())));
+        let done = connection.database.query(
+            query.now_ms,
+            statement.sql,
+            &params,
+            &|| query.run.over() || Instant::now() >= query.deadline,
+            &mut Output(rows),
+        );
+        query.run.on_end(None);
         // Whatever SQLite says, this connection is of no more use. Without it,
         // the next query opens the database again.
         if let Some(e) = connection.database.failure() {

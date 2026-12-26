@@ -6,7 +6,8 @@ use rusqlite::{ffi, Connection, Statement, StatementStatus};
 
 use crate::hooks::Hooks;
 use crate::rules::{self, MAX_VALUE};
-use crate::{storage_failed, vfs, Database};
+use crate::stop::{self, Stop};
+use crate::{interrupted, storage_failed, vfs, Database};
 
 /// Takes what a statement returns. The values are only borrowed; after the
 /// first [`Refused`] nothing more comes.
@@ -95,7 +96,8 @@ impl From<rusqlite::Error> for QueryError {
 
 impl Database {
     /// Runs one statement. For all of it, SQL sees `now_ms` (Unix time) as the
-    /// current time.
+    /// current time. Once `stop` says so, the statement ends with
+    /// `SQLITE_INTERRUPT` and nothing of it is saved; it is asked often.
     ///
     /// As with [`Database::run`], look at [`Database::failure`] after an error.
     pub fn query(
@@ -103,6 +105,7 @@ impl Database {
         now_ms: i64,
         sql: &str,
         params: &[ValueRef<'_>],
+        stop: &dyn Fn() -> bool,
         output: &mut impl Output,
     ) -> Result<Counters, QueryError> {
         // SQLite would stop reading there and run what came before.
@@ -111,9 +114,12 @@ impl Database {
         }
         let _clock = vfs::Clock::set(now_ms);
         let _rules = self.hooks.rules();
+        let _stop = Stop::set(stop);
         let counters = run(&self.connection, &self.hooks, sql, params, output).map_err(|e| {
             match self.hooks.refused() {
                 Some(why) => QueryError::Blocked(why),
+                // SQLite may call it something else, such as out of memory.
+                None if stop::told() && e != QueryError::Refused => interrupted().into(),
                 None => e,
             }
         })?;
@@ -150,6 +156,10 @@ fn run(
                     code: Some("SQLITE_TOOBIG"),
                 });
             }
+        }
+        // SQLite copies them, up to 200 MB in all.
+        if stop::must_stop() {
+            return Err(interrupted().into());
         }
         statement.raw_bind_parameter(i + 1, *param)?;
     }
@@ -211,9 +221,14 @@ fn transaction<T>(
         connection.execute_batch("COMMIT")?;
         Ok(done)
     });
-    // Some errors have ended the transaction already.
-    if done.is_err() && !connection.is_autocommit() {
-        let _ = connection.execute_batch("ROLLBACK");
+    stop::end();
+    // Some errors have ended the transaction already. The interrupt for a stop
+    // comes from another thread and can also hit the rollback.
+    while done.is_err() && !connection.is_autocommit() {
+        match connection.execute_batch("ROLLBACK") {
+            Err(e) if e.sqlite_error_code() == Some(ffi::ErrorCode::OperationInterrupted) => {}
+            _ => break,
+        }
     }
     done
 }

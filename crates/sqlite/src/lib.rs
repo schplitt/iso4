@@ -4,9 +4,11 @@
 //! The first [`Database::open`] takes SQLite's own file layers out for the
 //! whole process: no other user of the same SQLite can open a file afterwards.
 
+mod functions;
 mod hooks;
 mod query;
 mod rules;
+mod stop;
 mod vfs;
 
 use std::fmt;
@@ -19,6 +21,7 @@ use rusqlite::{ffi, Connection, OpenFlags};
 pub use query::{Counters, Output, QueryError, Refused};
 pub use rules::MAX_VALUE;
 pub use rusqlite::types::ValueRef;
+pub use rusqlite::InterruptHandle;
 
 #[derive(Debug)]
 pub enum Error {
@@ -91,6 +94,11 @@ impl Database {
         Ok(done)
     }
 
+    /// Ends, from any thread, the statement that runs now, before its next row.
+    pub fn interrupter(&self) -> InterruptHandle {
+        self.connection.get_interrupt_handle()
+    }
+
     /// The storage failure that ended this database, if one did: SQLite only
     /// reports an I/O error. Every later read from storage and save fails too.
     ///
@@ -100,6 +108,10 @@ impl Database {
     pub fn failure(&self) -> Option<&iso4_storage::Error> {
         self.failure.get()
     }
+}
+
+fn interrupted() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_INTERRUPT), None)
 }
 
 fn storage_failed() -> rusqlite::Error {
@@ -121,5 +133,7 @@ fn configure(connection: Connection) -> rusqlite::Result<Connection> {
          PRAGMA cache_spill=OFF;",
     )?;
     rules::install(&connection);
+    functions::install(&connection)?;
+    stop::install(&connection);
     Ok(connection)
 }
