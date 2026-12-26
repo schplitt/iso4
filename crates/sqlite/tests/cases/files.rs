@@ -52,6 +52,9 @@ fn sqlite_opens_no_file() {
     // The counter counts.
     assert!(Connection::open(outside).is_err());
     assert!(OPENED.swap(0, Ordering::Relaxed) > 0);
+    // Our file layer wants to be there before SQLite starts.
+    // SAFETY: no connection is open.
+    assert_eq!(unsafe { ffi::sqlite3_shutdown() }, ffi::SQLITE_OK);
 
     let storage = Storage::open(&dir.0).unwrap();
     let worker = storage.create_worker().unwrap();
