@@ -4,7 +4,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use iso4_wire::frame::MAX_KEY_BYTES;
@@ -28,7 +28,7 @@ pub struct ChildId {
 impl ChildId {
     /// The id as `--id` and `Hello` carry it: the incarnation in the upper 32
     /// bits, `n` in the lower.
-    pub(crate) fn to_wire(self) -> io::Result<u64> {
+    pub fn to_wire(self) -> io::Result<u64> {
         match (u32::try_from(self.incarnation), u32::try_from(self.n)) {
             (Ok(incarnation), Ok(n)) => Ok(u64::from(incarnation) << 32 | u64::from(n)),
             _ => Err(io::Error::new(
@@ -79,6 +79,38 @@ pub struct Layout {
 impl Layout {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
+    }
+
+    /// The supervisor program's socket, `docs/protocol.md` §9.
+    pub fn control(&self) -> PathBuf {
+        self.root.join("ctl.sock")
+    }
+
+    /// Removes the directory of a pool that is over, unless a later incarnation
+    /// took it or is just taking it. A child that is left keeps it: only what
+    /// the pool itself put there goes.
+    pub fn remove(&self, incarnation: u64) -> io::Result<()> {
+        let _lock = match self.recorded(|lock| Ok(lock.try_lock()?)) {
+            Ok((lock, last)) if last == incarnation => lock,
+            Ok(_) => return Ok(()),
+            Err(e) if is_absent(&e) || e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for name in [
+            "ctl.sock",
+            "incarnation.tmp",
+            "incarnation",
+            "incarnation.lock",
+        ] {
+            match fs::remove_file(self.root.join(name)) {
+                Err(e) if !is_absent(&e) => return Err(e),
+                _ => {}
+            }
+        }
+        match fs::remove_dir(&self.root) {
+            Err(e) if !is_absent(&e) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub fn child_dir(&self, id: ChildId) -> PathBuf {
@@ -184,9 +216,15 @@ impl Layout {
         self.recorded(|lock| Ok(lock.try_lock_shared()?))
     }
 
-    fn recorded(&self, lock_with: fn(&File) -> io::Result<()>) -> io::Result<(File, u64)> {
-        let lock = File::create(self.root.join("incarnation.lock"))?;
+    fn recorded(&self, lock_with: impl FnOnce(&File) -> io::Result<()>) -> io::Result<(File, u64)> {
+        let lock_path = self.root.join("incarnation.lock");
+        let lock = File::create(&lock_path)?;
         lock_with(&lock)?;
+        // An owner that ended meanwhile removed the file, and the lock on it
+        // keeps no other out.
+        if lock.metadata()?.ino() != fs::metadata(&lock_path)?.ino() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         let path = self.root.join("incarnation");
         let last = match fs::read_to_string(&path) {
             Ok(text) => text.trim_end_matches('\n').parse::<u64>().map_err(|e| {
@@ -487,6 +525,37 @@ pub(crate) mod tests {
             "3\n"
         );
         assert!(!tmp.0.join("incarnation.tmp").exists());
+    }
+
+    #[test]
+    fn only_the_owner_removes_the_directory() {
+        let tmp = TempDir::new("remove");
+        let root = tmp.0.join("pool");
+        fs::create_dir(&root).unwrap();
+        let layout = Layout::new(&root);
+        let old = layout.next_incarnation().unwrap().number();
+        let new = layout.next_incarnation().unwrap().number();
+        fs::write(layout.control(), "").unwrap();
+        layout.remove(old).unwrap();
+        assert!(layout.control().exists());
+        assert_eq!(layout.recorded(|_| Ok(())).unwrap().1, new);
+        // One that waits while it is removed gets nothing.
+        let waiting = layout.recorded(|_| {
+            fs::rename(root.join("incarnation.lock"), root.join("gone")).unwrap();
+            fs::write(root.join("incarnation.lock"), "").unwrap();
+            fs::remove_file(root.join("gone")).unwrap();
+            Ok(())
+        });
+        assert_eq!(waiting.unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Another one is just taking it.
+        let taking = File::open(root.join("incarnation.lock")).unwrap();
+        taking.lock().unwrap();
+        layout.remove(new).unwrap();
+        assert!(layout.control().exists());
+        taking.unlock().unwrap();
+        layout.remove(new).unwrap();
+        assert!(!root.exists());
+        layout.remove(new).unwrap();
     }
 
     #[test]
