@@ -947,7 +947,8 @@ export interface Sandbox {
   stats: () => Promise<SandboxStats>
 
   /**
-   * Tear down the Rust process. Outstanding prefixes are invalidated.
+   * End the sandbox process and resolve once it is gone. Runs that are going
+   * or waiting reject; outstanding prefixes are invalidated.
    */
   dispose: () => Promise<void>
 
@@ -956,6 +957,10 @@ export interface Sandbox {
    */
   [Symbol.asyncDispose]: () => Promise<void>
 
+  /**
+   * `true` until `dispose()`. A sandbox process that dies does not end the
+   * sandbox: a new one takes its place, see `ERR_CHILD_CRASHED`.
+   */
   readonly alive: boolean
 }
 
@@ -1979,20 +1984,26 @@ export type RunErrorCode =
      */
   | 'ERR_PROTOCOL_DESYNC'
     /**
-     * The sandbox process exited before the run finished, or had already
-     * exited when the run was sent. Host-detected; telemetry is zero.
-     * `started: false` means no sandbox code ran and the run can be repeated.
-     * The process does not come back: {@link Sandbox.alive} is `false`, and
-     * a repeat needs a new `createSandbox()`. Which run ended the process is
-     * not known.
+     * The sandbox process exited before the run finished. Host-detected;
+     * telemetry is zero. `started: false` means no sandbox code ran and the
+     * run can be repeated; iso4 repeats none by itself. The sandbox goes on
+     * with a new process: runs that were still waiting get it, and a repeat
+     * does too. Which run ended the process is not known.
+     *
+     * A process that is stuck for some seconds is ended as well. One long
+     * native call can do that, such as a search through a huge string, which
+     * no limit interrupts.
      */
   | 'ERR_CHILD_CRASHED'
     /**
      * The connection to the sandbox process was lost or could not be opened,
-     * and the process was not seen to exit. That is not proof that it lives.
+     * and the process was not seen to exit, or no process can be started.
+     * The first is not proof that it lives.
      * Causes: another run on the same connection was hard-aborted and got no
      * answer in time, an answer to a host call could not be sent, this host
-     * stopped reading, or it has no free file handles. The message carries
+     * stopped reading, or it has no free file handles. While no process can
+     * be started runs fail with this at once; iso4 goes on trying every 250 ms
+     * to 30 s. The message carries
      * the cause. Host-detected; telemetry is zero. `started: false` means no
      * sandbox code ran and the run can be repeated; the next run opens a new
      * connection.

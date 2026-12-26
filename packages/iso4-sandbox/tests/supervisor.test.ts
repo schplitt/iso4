@@ -15,7 +15,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vite
 import * as binary from '../src/binary.js'
 import { createSandbox } from '../src/index.js'
 import type { Sandbox } from '../src/index.js'
-import { paused, processOf, socketPathOf } from './internals.js'
+import { VERSION } from '../src/ipc.js'
+import { paused, processOf, socketPathOf, supervisorOf, supervisorPid } from './internals.js'
 
 vi.mock('../src/binary.js', { spy: true })
 vi.mock('node:child_process', { spy: true })
@@ -51,18 +52,6 @@ function runs(pid: number): boolean {
   } catch {
     return false
   }
-}
-
-/**
- * The supervisor whose pool directory holds this socket.
- * @param socketPath
- */
-function supervisorPid(socketPath: string): number {
-  const pool = join(socketPath, '../..')
-  const lines = execFileSync('ps', ['-axww', '-o', 'pid=,args='], { encoding: 'utf8' }).split('\n')
-  const line = lines.find((entry) => entry.includes(` --dir ${pool} `))
-  expect(line).toBeDefined()
-  return Number.parseInt(line!, 10)
 }
 
 /**
@@ -162,6 +151,35 @@ describe('an install that does not work', () => {
     })
   })
 
+  test('no memory left for the sandbox process', async () => {
+    // A supervisor that says so: `Gone` with `noMemory`.
+    const path = join(dir, 'no-memory.mjs')
+    await writeFile(path, `#!${process.execPath}
+      import { createServer } from 'node:net'
+      // id, wasReady, otherVersion, noMemory, exitKind, exitValue, retryMs, text
+      const payload = Buffer.alloc(24)
+      payload[7] = 1
+      payload[10] = 1
+      const text = Buffer.from('cannot start: no memory')
+      payload.writeUInt32BE(text.length, 20)
+      const gone = Buffer.concat([payload, text])
+      const length = Buffer.alloc(5)
+      length.writeUInt32BE(gone.length + 1)
+      length[4] = 2
+      createServer((socket) => {
+        socket.write(Buffer.concat([length, gone]))
+        socket.resume().once('end', () => process.exit(0))
+      }).listen(process.argv[process.argv.indexOf('--dir') + 1] + '/ctl.sock', () => {
+        process.stdout.end('${VERSION}\\nready\\n')
+      })
+    `)
+    await chmod(path, 0o755)
+    await expect(withSupervisor(path)).rejects.toMatchObject({
+      code: 'ERR_CAPACITY_MEMORY',
+      message: expect.stringContaining('cannot start: no memory'),
+    })
+  })
+
   test('a sandbox program of another version', async () => {
     // Its greeting is laid out differently past the version.
     const path = join(dir, 'other-v8.mjs')
@@ -200,7 +218,7 @@ describe('what the programs inherit', () => {
     const sandbox = await createSandbox()
     try {
       expect(spawn).toHaveBeenCalled()
-      for (const pid of [supervisorPid(socketPathOf(sandbox)), processOf(sandbox).pid]) {
+      for (const pid of [supervisorPid(sandbox), processOf(sandbox).pid]) {
         const open = readdirSync(`/proc/${pid}/fd`).map((name) => {
           try {
             return { name, target: readlinkSync(`/proc/${pid}/fd/${name}`) }
@@ -244,7 +262,7 @@ describe('a supervisor that dies', () => {
 
   async function newSupervisor(socketPath: string, old: number): Promise<number> {
     return vi.waitFor(() => {
-      const pid = supervisorPid(socketPath)
+      const pid = supervisorOf(socketPath)
       expect(pid).not.toBe(old)
       return pid
     }, { timeout: 5_000, interval: 10 })
@@ -260,7 +278,7 @@ describe('a supervisor that dies', () => {
       open = resolve
     })
     const running = sandbox.run({ code: 'await hold(); export default 1', globals: { hold: () => held } })
-    let supervisor = supervisorPid(socketPathOf(sandbox))
+    let supervisor = supervisorPid(sandbox)
     for (let round = 0; round < 3; round++) {
       process.kill(supervisor, 'SIGKILL')
       expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
@@ -283,7 +301,7 @@ describe('a supervisor that dies', () => {
     const sandbox = await createSandbox()
     const { pid } = processOf(sandbox)
     const pool = join(socketPathOf(sandbox), '../..')
-    process.kill(supervisorPid(socketPathOf(sandbox)), 'SIGKILL')
+    process.kill(supervisorPid(sandbox), 'SIGKILL')
     await sandbox.dispose()
     expect(existsSync(pool)).toBe(false)
     await isGone(pid)
@@ -294,7 +312,7 @@ describe('a supervisor that dies', () => {
     const sandbox = await createSandbox()
     const { pid } = processOf(sandbox)
     const pool = join(socketPathOf(sandbox), '../..')
-    const supervisor = supervisorPid(socketPathOf(sandbox))
+    const supervisor = supervisorPid(sandbox)
     await rm(link)
     process.kill(supervisor, 'SIGKILL')
     // Time for a try or two.
@@ -313,7 +331,7 @@ describe('a supervisor that dies', () => {
     const sandboxes = [await createSandbox(), await createSandbox()]
     const [stopped, other] = sandboxes.map(processOf)
     const noted = join(socketPathOf(sandboxes[1]!), '../process')
-    const supervisors = sandboxes.map((sandbox) => supervisorPid(socketPathOf(sandbox)))
+    const supervisors = sandboxes.map(supervisorPid)
     await rm(link)
     for (const supervisor of supervisors)
       process.kill(supervisor, 'SIGKILL')
@@ -330,12 +348,35 @@ describe('a supervisor that dies', () => {
     await isGone(other!.pid)
   })
 
+  test('the next one gets a new directory and process when the old ones are gone', async () => {
+    const link = await removable()
+    const real = await readlink(link)
+    const sandbox = await createSandbox()
+    const { pid } = processOf(sandbox)
+    const prefix = await sandbox.prepare({ id: 'p', code: 'export default () => 1' })
+    const pool = join(socketPathOf(sandbox), '../..')
+    const supervisor = supervisorPid(sandbox)
+    await rm(link)
+    process.kill(supervisor, 'SIGKILL')
+    process.kill(pid, 'SIGKILL')
+    await rm(pool, { recursive: true })
+    await symlink(real, link)
+    await vi.waitFor(async () => {
+      expect(await prefix.call({ export: 'default' })).toMatchObject({ value: 1 })
+    }, { timeout: 5_000, interval: 50 })
+    expect(processOf(sandbox).pid).not.toBe(pid)
+    const next = join(socketPathOf(sandbox), '../..')
+    expect(next).not.toBe(pool)
+    await sandbox.dispose()
+    expect(existsSync(next)).toBe(false)
+  })
+
   test('one that can be started again later takes the process over then', async () => {
     const link = await removable()
     const real = await readlink(link)
     const sandbox = await createSandbox()
     const { pid } = processOf(sandbox)
-    const supervisor = supervisorPid(socketPathOf(sandbox))
+    const supervisor = supervisorPid(sandbox)
     await rm(link)
     process.kill(supervisor, 'SIGKILL')
     await new Promise((resolve) => {
@@ -373,7 +414,7 @@ describe('a host that ends', () => {
       const sandbox = await createSandbox()
       const result = await sandbox.run({ code: 'export default 1' })
       if (!result.ok) throw new Error(result.error.message)
-      const { pid, socketPath } = sandbox.runtime
+      const { pid, socketPath } = sandbox.processes.process
       console.log(JSON.stringify({ pid, socketPath }))
       await new Promise((resolve) => process.stdin.once('data', resolve))
       process.stdin.destroy()
@@ -389,7 +430,7 @@ describe('a host that ends', () => {
       proc.once('exit', () => reject(new Error('the host ended early')))
     })
     const { pid, socketPath } = JSON.parse(line) as Left
-    const left = { pid, socketPath, supervisor: supervisorPid(socketPath) }
+    const left = { pid, socketPath, supervisor: supervisorOf(socketPath) }
     // It goes on only now, so all it started could be seen.
     const said = new Promise<unknown>((resolve) => {
       proc.stdout!.once('data', resolve)
@@ -410,7 +451,7 @@ describe('a host that ends', () => {
     const { left, closed } = await host(`
       await sandbox.dispose()
       const { existsSync } = await import('node:fs')
-      if (existsSync(sandbox.runtime.socketPath.slice(0, -'/1.1/sock'.length))) process.exitCode = 9
+      if (existsSync(sandbox.processes.process.socketPath.slice(0, -'/1.1/sock'.length))) process.exitCode = 9
     `)
     expect(await closed).toBe(0)
     await nothingLeft(left)
@@ -437,8 +478,8 @@ describe('a host that ends', () => {
     const { left, closed } = await host(`
       const { default: cp } = await import('node:child_process')
       setTimeout(() => {
-        sandbox.supervision.options.path = '/nowhere'
-        process.kill(Number(cp.execFileSync('pgrep', ['-f', 'iso4-supervisor --dir ' + sandbox.supervision.options.dir])), 'SIGKILL')
+        sandbox.processes.supervision.options.path = '/nowhere'
+        process.kill(Number(cp.execFileSync('pgrep', ['-f', 'iso4-supervisor --dir ' + sandbox.processes.supervision.options.dir])), 'SIGKILL')
         setTimeout(() => process.exit(0), 300)
       }, 500)
     `)
@@ -454,7 +495,7 @@ describe('a host that ends', () => {
       const { createSandbox } = await import(${JSON.stringify(src)})
       const sandbox = await createSandbox()
       const result = await sandbox.run({ code: 'export default 1' })
-      const { pid, socketPath } = sandbox.runtime
+      const { pid, socketPath } = sandbox.processes.process
       parentPort.postMessage({ ok: result.ok, pid, socketPath })
       setInterval(() => {}, 1000)
     `, { eval: true, execArgv: ['--import', hooks, '--input-type=module'] })
@@ -463,7 +504,7 @@ describe('a host that ends', () => {
       worker.once('error', reject)
     })
     expect(ok).toBe(true)
-    const left = { pid, socketPath, supervisor: supervisorPid(socketPath) }
+    const left = { pid, socketPath, supervisor: supervisorOf(socketPath) }
     await worker.terminate()
     await nothingLeft(left)
     expect((await mine.run({ code: 'export default 1' })).ok).toBe(true)
@@ -491,7 +532,7 @@ describe('a host that ends', () => {
         const result = await sandbox.run({ code: 'export default 1' })
         if (!result.ok) throw new Error(result.error.message)
         await sandbox.dispose()
-        if (existsSync(sandbox.runtime.socketPath.slice(0, -'/1.1/sock'.length))) throw new Error('the directory is left')
+        if (existsSync(sandbox.processes.process.socketPath.slice(0, -'/1.1/sock'.length))) throw new Error('the directory is left')
       }
       await new Promise((resolve) => setTimeout(resolve, 100))
       console.log(readdirSync('/proc').filter((name) => Number(name) > 0).join())
