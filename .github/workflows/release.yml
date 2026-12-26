@@ -85,13 +85,15 @@ jobs:
       - run: |
           ISO4_VERSION=$(node -p "require('./packages/iso4-sandbox/package.json').version") \
           cargo build --release \
-            --manifest-path crates/Cargo.toml --package iso4-server
+            --manifest-path crates/Cargo.toml --package iso4-server --package iso4-pool
       - if: runner.os == 'macOS'
-        run: codesign --sign - --force crates/target/release/iso4-v8
+        run: codesign --sign - --force crates/target/release/iso4-v8 crates/target/release/iso4-supervisor
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iso4-v8-${{ matrix.platform }}
-          path: crates/target/release/iso4-v8
+          path: |
+            crates/target/release/iso4-v8
+            crates/target/release/iso4-supervisor
           if-no-files-found: error
 
   publish:
@@ -120,8 +122,10 @@ jobs:
           for platform in darwin-arm64 linux-x64-gnu linux-arm64-gnu; do
             dest="packages/iso4-v8-${platform}/bin"
             mkdir -p "$dest"
-            cp ".artifacts/iso4-v8-${platform}/iso4-v8" "$dest/iso4-v8"
-            chmod +x "$dest/iso4-v8"
+            for program in iso4-v8 iso4-supervisor; do
+              cp ".artifacts/iso4-v8-${platform}/${program}" "$dest/${program}"
+              chmod +x "$dest/${program}"
+            done
           done
       - name: Publish to npm + create GitHub Releases
         uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
