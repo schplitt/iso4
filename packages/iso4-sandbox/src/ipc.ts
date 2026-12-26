@@ -1218,8 +1218,9 @@ export function encodePrecompilePayload(options: PrecompilePayloadOptions): { pa
   const payload = writer
     .writeGlobalDefs(options.globals ?? [])
     .writeImports(options.imports ?? [])
+    .writeU8(0) // database: Node never sends one
     .toBuffer()
-  const hash = prefixHash(payload.subarray(codeStart, codeEnd), payload.subarray(shapeStart))
+  const hash = prefixHash(payload.subarray(codeStart, codeEnd), payload.subarray(shapeStart, -1))
   hash.copy(payload, 4)
   return { payload, hash }
 }

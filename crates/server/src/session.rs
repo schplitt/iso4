@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 
 use iso4_core::trace;
 use iso4_core::{
-    Addr, Caller, Engine, HostLink, Inbound, LinkError, NoopObserver, Outbound, Refusal, RunHandle,
+    Addr, Caller, Engine, HostLink, Inbound, LinkError, NoopObserver, Outbound, PrepareDatabase,
+    Refusal, RunHandle,
 };
 use iso4_types as types;
 
+use crate::databases::Databases;
 use crate::outbox::Outbox;
 use crate::wire;
 use iso4_wire::frame as ipc;
@@ -349,6 +351,7 @@ pub fn handle_client(
     engine: Arc<Engine>,
     child: Arc<ipc::ChildFacts>,
     conns: Arc<Connections>,
+    databases: Arc<Databases>,
 ) {
     // ── Step 1 & 2: authenticate ──────────────────────────────────────────
 
@@ -601,17 +604,25 @@ pub fn handle_client(
                 let what = || format!("Precompile of prefix id {:?}", payload.id);
                 let error = match check_key(child.key.as_deref(), payload.key.as_deref(), what) {
                     Err(message) => Some(Refusal::Internal(message).to_payload()),
-                    Ok(()) => engine
-                        .prepare(
-                            payload.id,
-                            payload.code,
-                            payload.filename,
-                            payload.heap,
-                            payload.globals,
-                            payload.imports,
-                            payload.hash,
-                            None,
-                        )
+                    Ok(()) => payload
+                        .database
+                        .map(|id| databases.get(id))
+                        .transpose()
+                        .and_then(|database| {
+                            engine.prepare(
+                                payload.id,
+                                payload.code,
+                                payload.filename,
+                                payload.heap,
+                                payload.globals,
+                                payload.imports,
+                                payload.hash,
+                                database.map(|binding| PrepareDatabase {
+                                    binding,
+                                    brand_key: &caller.brand_key,
+                                }),
+                            )
+                        })
                         .err()
                         .map(|e| e.to_payload()),
                 };
@@ -914,8 +925,9 @@ mod tests {
     fn handshake_as(payload: Vec<u8>, child: Arc<ipc::ChildFacts>) -> Option<ipc::RustToTsFrame> {
         let (mut host, runtime) = UnixStream::pair().unwrap();
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
-        let server =
-            std::thread::spawn(move || handle_client(runtime, engine, child, Arc::default()));
+        let server = std::thread::spawn(move || {
+            handle_client(runtime, engine, child, Arc::default(), Arc::default())
+        });
 
         ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Authenticate, &payload)
             .unwrap();
@@ -949,7 +961,7 @@ mod tests {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let child = facts(key);
         std::thread::spawn(move || {
-            handle_client(runtime, engine, child, conns);
+            handle_client(runtime, engine, child, conns, Arc::default());
             let _ = done_tx.send(());
         });
         (host, done_rx)
@@ -1471,7 +1483,7 @@ mod tests {
         ));
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
-            handle_client(runtime, engine, facts(None), Arc::default());
+            handle_client(runtime, engine, facts(None), Arc::default(), Arc::default());
             let _ = done_tx.send(());
         });
         ipc::write_ts_to_rust_frame(
@@ -1565,6 +1577,7 @@ mod tests {
             }
         }
         v.extend_from_slice(&shape_fields);
+        v.push(0); // no database
         v
     }
 
