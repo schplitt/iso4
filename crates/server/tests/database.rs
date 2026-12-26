@@ -376,6 +376,33 @@ fn a_limit_ends_the_sql_that_runs() {
     }
 }
 
+#[test]
+fn a_result_too_large_is_an_error_and_saves_nothing() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    // SQLite collects what a write returns, in its own memory.
+    let out = host.json(
+        "p",
+        "await env.db.query('CREATE TABLE t (x)'); \
+         const rows = (n) => `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${n})`; \
+         const write = 'INSERT INTO t SELECT i FROM n RETURNING zeroblob(1000000)'; \
+         const code = (sql) => env.db.query(sql).then(() => 'no error', (e) => e.code); \
+         const codes = [await code(rows(100) + 'SELECT zeroblob(1000000) FROM n'), await code(rows(100) + write)]; \
+         const held = new Uint8Array(100000000); \
+         codes.push(await code(rows(40) + write)); \
+         return [codes, held.length, (await env.db.query('SELECT count(*) FROM t')).raw[0][0]]",
+    );
+    let code = "ERR_DB_RESULT_TOO_LARGE";
+    assert_eq!(
+        out,
+        format!(r#"[["{code}","ERR_DB_QUERY","{code}"],100000000,0]"#)
+    );
+}
+
 /// The one that holds the database waits for a storage program that does not
 /// move. Those behind it leave at their own limits, and others are not touched.
 #[test]

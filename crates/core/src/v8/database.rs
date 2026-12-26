@@ -15,7 +15,7 @@ use crate::database::{
 use crate::errors::RunError;
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
 use crate::v8::globals::{data_global_value, define_global};
-use crate::v8::isolate::with_short_isolate;
+use crate::v8::isolate::{free_memory, with_short_isolate};
 use crate::v8::runtable::{attributed_state, slot_table};
 use crate::v8::ReasonCell;
 
@@ -28,6 +28,13 @@ const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 const ERR_QUERY: &str = "ERR_DB_QUERY";
 const ERR_BLOCKED: &str = "ERR_DB_BLOCKED";
 const ERR_INT_PRECISION: &str = "ERR_DB_INT_PRECISION";
+const ERR_TOO_LARGE: &str = "ERR_DB_RESULT_TOO_LARGE";
+const ERR_TRANSACTION: &str = "ERR_DB_TRANSACTION_UNSUPPORTED";
+
+/// A result up to this size is not measured against the free memory.
+const SMALL_RESULT: u64 = 64 << 10;
+/// The largest result of a sandbox without a memory limit.
+const UNCAPPED_RESULT: u64 = 64 << 20;
 
 fn reserved(what: &str) -> RunError {
     RunError::ReservedName(format!(
@@ -109,18 +116,41 @@ pub(super) fn install_env_db(
         define_global(scope, ENV, env.into(), true)?;
         env
     };
-    let query = v8::Function::builder(query_callback)
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope)
-        .ok_or_else(failed)?;
-    let query_key = key_string(scope, "query").ok_or_else(failed)?;
-    query.set_name(query_key);
     let db = v8::Object::new(scope);
-    db.create_data_property(scope, query_key.into(), query.into())
-        .and_then(|_| env.create_data_property(scope, db_key, db.into()))
+    let functions = [
+        ("query", v8::Function::builder(query_callback)),
+        ("transaction", v8::Function::builder(transaction_callback)),
+    ];
+    for (name, function) in functions {
+        let function = function
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope)
+            .ok_or_else(failed)?;
+        let name = key_string(scope, name).ok_or_else(failed)?;
+        function.set_name(name);
+        db.create_data_property(scope, name.into(), function.into())
+            .ok_or_else(failed)?;
+    }
+    env.create_data_property(scope, db_key, db.into())
         .filter(|done| *done)
         .ok_or_else(failed)?;
     Ok(())
+}
+
+/// Other libraries offer it, so it says what to do instead.
+fn transaction_callback(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue,
+) {
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    rv.set(resolver.get_promise(scope).into());
+    let message = "env.db.transaction() is not supported: customer code cannot hold the database. \
+                   Use env.db.batch(), which saves several statements together or not at all.";
+    let error = db_error(scope, ERR_TRANSACTION, message, None);
+    resolver.reject(scope, error);
 }
 
 impl RunEnd for ReasonCell {
@@ -197,6 +227,11 @@ fn query_callback(
         names: Vec::new(),
         rows: Vec::new(),
         refused: None,
+        size: Size {
+            used: 0,
+            limit: SMALL_RESULT,
+            measured: Measured::No,
+        },
     };
     let done = database.query(&query, &mut rows);
     // From here on the database is free, and customer code may run.
@@ -205,6 +240,7 @@ fn query_callback(
         names,
         rows,
         refused,
+        size,
     } = rows;
     // The milliseconds that `Date.now()` counts, not some from here on: a query
     // is no finer clock than others.
@@ -241,6 +277,14 @@ fn query_callback(
             }
             Some(Unfit::NoMemory) => {
                 db_error(scope, ERR_QUERY, "a value does not fit into memory", None)
+            }
+            Some(Unfit::TooLarge) => {
+                let message = format!(
+                    "the result is larger than {:.1} MB, half of the memory the sandbox has left; \
+                     nothing was saved. Read fewer rows or columns, for example with LIMIT",
+                    size.limit as f64 / f64::from(1 << 20)
+                );
+                db_error(scope, ERR_TOO_LARGE, &message, None)
             }
             // The termination takes over once this callback returns.
             Some(Unfit::RunEnds) | None => return,
@@ -369,7 +413,60 @@ enum Unfit {
     /// In this column.
     Integer(usize),
     NoMemory,
+    /// The result as a whole.
+    TooLarge,
     RunEnds,
+}
+
+/// How much memory a result takes, about, and how much it may.
+struct Size {
+    used: u64,
+    limit: u64,
+    /// How the limit came about.
+    measured: Measured,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Measured {
+    No,
+    /// With garbage counted as used.
+    Roughly,
+    Exactly,
+}
+
+impl Size {
+    /// Counts `more` bytes before they are used.
+    fn grow(&mut self, scope: &mut v8::PinScope, more: u64) -> Result<(), Unfit> {
+        while self.used + more > self.limit {
+            let collect = match self.measured {
+                Measured::No => false,
+                Measured::Roughly => true,
+                Measured::Exactly => return Err(Unfit::TooLarge),
+            };
+            let free = free_memory(scope, collect);
+            self.limit = free.map_or(UNCAPPED_RESULT, |free| (free + self.used) / 2);
+            self.measured = if collect || free.is_none() {
+                Measured::Exactly
+            } else {
+                Measured::Roughly
+            };
+        }
+        self.used += more;
+        Ok(())
+    }
+}
+
+/// About what V8 needs for a value besides its place in the row.
+fn size_of_value(value: &SqlValue<'_>) -> u64 {
+    match value {
+        SqlValue::Null => 0,
+        SqlValue::Integer(_) | SqlValue::Real(_) => 16,
+        // Two bytes a character unless all are Latin-1.
+        SqlValue::Text(text) if text.is_ascii() => 24 + text.len() as u64,
+        SqlValue::Text(text) => 24 + 2 * text.len() as u64,
+        // The array, its buffer and what the allocator adds.
+        SqlValue::Blob(bytes) => 256 + bytes.len() as u64,
+    }
 }
 
 /// Turns rows into arrays as SQLite steps through them.
@@ -378,6 +475,7 @@ struct Rows<'a, 's, 'i> {
     names: Vec<v8::Local<'s, v8::String>>,
     rows: Vec<v8::Local<'s, v8::Value>>,
     refused: Option<Unfit>,
+    size: Size,
 }
 
 impl Rows<'_, '_, '_> {
@@ -416,14 +514,20 @@ impl QueryRows for Rows<'_, '_, '_> {
         let built = {
             v8::escapable_handle_scope!(let inner, self.scope);
             let mut row = Vec::with_capacity(values.len());
-            let mut unfit = None;
+            // The array, and one place for each value.
+            let empty = 48 + 8 * values.len() as u64;
+            let mut unfit = self.size.grow(inner, empty).err();
             for (column, value) in values.enumerate() {
-                match to_js(inner, column, value) {
+                if unfit.is_some() {
+                    break;
+                }
+                let made = match self.size.grow(inner, size_of_value(&value)) {
+                    Ok(()) => to_js(inner, column, value),
+                    Err(why) => Err(why),
+                };
+                match made {
                     Ok(value) => row.push(value),
-                    Err(why) => {
-                        unfit = Some(why);
-                        break;
-                    }
+                    Err(why) => unfit = Some(why),
                 }
             }
             match unfit {
@@ -915,6 +1019,102 @@ mod tests {
         assert!(longer < compared / 3, "{longer} of {compared}");
     }
 
+    /// Rows of `value`, until they are refused or there are `most`.
+    fn many(value: SqlValue<'static>, most: usize) -> (Arc<StandIn>, Arc<AtomicUsize>) {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&taken);
+        let database = stand_in(move |_, out| {
+            count.store(0, Ordering::SeqCst);
+            out.columns(&mut ["x"].into_iter()).unwrap();
+            for _ in 0..most {
+                out.row(&mut [value].into_iter())
+                    .map_err(|_| QueryError::Refused)?;
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(vec![QueryCounters::default()])
+        });
+        (database, taken)
+    }
+
+    #[test]
+    fn a_result_too_large_for_the_sandbox_is_an_error_and_the_run_goes_on() {
+        static LARGE: [u8; 1_000_000] = [b'a'; 1_000_000];
+        const MB: usize = 1 << 20;
+        let run = |body: &str, database: &Arc<StandIn>, memory_mb| {
+            let code = format!("export async function f() {{ {body} }}");
+            attempt(
+                &code,
+                &[],
+                Some(Arc::clone(database)),
+                memory_mb,
+                Limits {
+                    cpu_time_ms: 60_000,
+                    wall_time_ms: 60_000,
+                    ..Limits::default()
+                },
+            )
+            .and_then(|outcome| outcome.result)
+            .map(|out| value_of(&out))
+            .map_err(|failure| failure.error)
+            .unwrap()
+        };
+        let body = "const { code } = await env.db.query('').catch((e) => e); \
+             const { message } = await env.db.query('').catch((e) => e); \
+             return code + '|' + message";
+        let (text, blob) = (SqlValue::Text(&LARGE), SqlValue::Blob(&LARGE));
+        for (memory_mb, limit_mb, value) in [
+            (32, 16, text),
+            (32, 16, blob),
+            (32, 16, SqlValue::Text(b"some words")),
+            (32, 16, SqlValue::Integer(1 << 40)),
+            (32, 16, SqlValue::Null),
+            (128, 64, text),
+            (128, 64, blob),
+            (0, 64, text),
+            (0, 64, blob),
+        ] {
+            let each = 56 + size_of_value(&value) as usize;
+            let (database, taken) = many(value, usize::MAX);
+            let WireValue::String(out) = run(body, &database, memory_mb) else {
+                panic!("no text")
+            };
+            assert!(
+                out.starts_with("ERR_DB_RESULT_TOO_LARGE|the result is larger than "),
+                "{memory_mb} MB: {out}"
+            );
+            let taken = taken.load(Ordering::SeqCst) * each;
+            assert!(
+                taken <= limit_mb * MB && taken + 2 * MB > limit_mb * MB * 7 / 8,
+                "{memory_mb} MB, {each} bytes a row: {taken}"
+            );
+        }
+
+        // Garbage of the run itself is no reason to refuse.
+        let (database, _) = many(SqlValue::Text(&LARGE), 8);
+        let out = run(
+            "let rows = 0; for (let i = 0; i < 50; i++) rows += (await env.db.query('')).raw.length; \
+             return rows",
+            &database,
+            32,
+        );
+        assert_eq!(out, WireValue::Number(400.0));
+    }
+
+    #[test]
+    fn a_transaction_is_refused_and_batch_named() {
+        let database = nothing();
+        let out = text(
+            "let called = false; \
+             const promise = env.db.transaction(() => { called = true }); \
+             return await promise.catch((e) => [called, e.code, e.message].join('|'))",
+            &database,
+        );
+        assert!(
+            out.starts_with("false|ERR_DB_TRANSACTION_UNSUPPORTED|") && out.contains("batch()"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn an_integer_beyond_a_number_is_an_error() {
         let limit = MAX_SAFE_INTEGER + 1;
@@ -1138,43 +1338,22 @@ mod tests {
         assert_eq!(out.background.expect("a grace phase ran").error, None);
     }
 
+    /// V8 ends a run only in JavaScript, so the rows have to look themselves.
     #[test]
-    fn a_value_that_does_not_fit_into_memory_is_an_error_with_a_code() {
-        let database = stand_in(|_, out| {
-            out.columns(&mut ["x"].into_iter())
-                .and_then(|()| out.row(&mut [SqlValue::Blob(&vec![0; 64 << 20])].into_iter()))
-                .map_err(|_| QueryError::Refused)?;
-            Ok(vec![QueryCounters::default()])
-        });
-        let code = "export const f = () => env.db.query('').then(() => 'no error', \
-                      (e) => [e.name, e.code, e.message].join('|'))";
-        let outcome = attempt(code, &[], Some(database), 32, Limits::default())
-            .map_err(|failure| failure.error)
-            .unwrap();
-        let out = outcome.result.map_err(|failure| failure.error).unwrap();
-        assert_eq!(
-            value_of(&out),
-            WireValue::String("Error|ERR_DB_QUERY|a value does not fit into memory".into())
+    fn rows_stop_when_the_run_is_over() {
+        let (database, taken) = many(SqlValue::Null, usize::MAX);
+        let limits = Limits {
+            cpu_time_ms: 20,
+            ..Limits::default()
+        };
+        let error = call(
+            "return (await env.db.query('')).raw.length",
+            &database,
+            limits,
         );
-    }
-
-    /// V8 checks the heap only when JavaScript runs, so the rows have to.
-    #[test]
-    fn rows_stop_when_the_run_is_over_its_memory() {
-        let database = stand_in(|_, out| {
-            out.columns(&mut ["x"].into_iter())
-                .map_err(|_| QueryError::Refused)?;
-            for _ in 0..100_000_000 {
-                out.row(&mut [SqlValue::Text(&[b'x'; 1000])].into_iter())
-                    .map_err(|_| QueryError::Refused)?;
-            }
-            Ok(vec![QueryCounters::default()])
-        });
-        let code = "export async function f() { return (await env.db.query('')).raw.length }";
-        let outcome = attempt(code, &[], Some(database), 32, Limits::default())
-            .map_err(|failure| failure.error)
-            .unwrap();
-        let error = outcome.result.map(|_| ()).map_err(|failure| failure.error);
-        assert!(matches!(error, Err(RunError::MemoryLimit)), "{error:?}");
+        assert!(matches!(error, Err(RunError::CpuTimeout)), "{error:?}");
+        // Far from the largest result.
+        let taken = taken.load(Ordering::SeqCst);
+        assert!(taken > 0 && taken < 1_000_000, "{taken}");
     }
 }

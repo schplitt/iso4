@@ -1322,6 +1322,16 @@ pub(super) fn memory_reading(isolate: &mut v8::Isolate) -> MemoryReading {
     }
 }
 
+/// What is left up to the hard line, garbage counted as used unless `collect`;
+/// `None`: uncapped. A collection can end the run.
+pub(super) fn free_memory(isolate: &mut v8::Isolate, collect: bool) -> Option<u64> {
+    let line = isolate.get_slot::<HeapLine>()?.0;
+    if collect {
+        isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+    }
+    Some(line.saturating_sub(memory_reading(isolate).memory))
+}
+
 /// Sets a warm instance's soft line (`0`: none).
 pub(super) fn set_soft_line(isolate: &mut v8::Isolate, soft_memory_mb: u32) {
     if soft_memory_mb > 0 {
