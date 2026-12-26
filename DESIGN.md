@@ -3466,6 +3466,8 @@ connection, so `Database::query` refuses what would leave something on it:
 - Pragmas, also as table functions, except these, which only read:
   `foreign_key_check`, `foreign_key_list`, `index_info`, `index_list`, `index_xinfo`,
   `integrity_check`, `quick_check`, `table_info`, `table_list`, `table_xinfo`.
+- `changes()` and `total_changes()`, which count for the whole connection; `meta.changes`
+  of the result has the number.
 - Virtual tables except `fts5` and `fts5vocab`. `json_each` and `json_tree` work.
 - Tables whose names start with `_iso4_`, in any case of letters, also through a view,
   a trigger, the content of an `fts5` table, a rename or a `PRAGMA`.
@@ -3618,8 +3620,8 @@ of this is in `core/src/v8/database.rs`.
 The result is `{ columns, raw, rows, meta }`. `raw` holds an array per row, `rows` an
 object per row and is built when it is first read. `meta` holds `changes`,
 `lastInsertRowid` (0 if the statement itself inserted nothing), `rowsRead`,
-`rowsWritten` and `durationMs`. SQL's own `last_insert_rowid()` belongs to the
-connection, which all copies share, so it can be the row of another copy.
+`rowsWritten` and `durationMs`. All copies share one connection, but SQL's own
+`last_insert_rowid()` gives the last row the same run inserted, 0 without one.
 `rowsRead` is a lower bound: SQLite counts the steps of full scans, not rows it
 finds through an index and then drops.
 

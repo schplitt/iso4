@@ -145,6 +145,8 @@ pub(super) struct RunCallState {
     pub(super) observer: Arc<dyn Observer>,
     /// This run's address on observer messages.
     pub(super) addr: Addr,
+    /// The last row the run inserted into its database.
+    pub(super) last_rowid: Cell<i64>,
 }
 
 impl RunCallState {
@@ -167,6 +169,7 @@ impl RunCallState {
             stubs: RefCell::new(HashMap::new()),
             observer,
             addr,
+            last_rowid: Cell::new(0),
         })
     }
 }

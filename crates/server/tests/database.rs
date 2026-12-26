@@ -106,6 +106,26 @@ fn copies_that_count_up_one_number_lose_no_step() {
     assert_eq!(last, format!("[[{}]]", RUNS * STEPS));
 }
 
+/// SQL's own `last_insert_rowid()` is about the run, not about the connection.
+#[test]
+fn a_run_sees_the_last_row_it_inserted_itself() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    let last = "(await env.db.query('SELECT last_insert_rowid()')).raw[0][0]";
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let own = format!(
+        "const before = {last}; await env.db.query('INSERT INTO t VALUES (1)'); \
+         await new Promise((r) => setTimeout(r, 1)); return [before, {last}]"
+    );
+    assert_eq!(host.json("p", &own), "[0,1]");
+    assert_eq!(host.json("p", &own), "[0,2]");
+    assert_eq!(host.json("p", &format!("return {last}")), "0");
+}
+
 #[test]
 fn values_and_errors_are_as_documented() {
     let storage = Storage::start();

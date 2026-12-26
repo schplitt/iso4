@@ -183,6 +183,10 @@ pub fn refusal(source: Source, action: c_int, a: &str, b: &str, database: &str) 
             "{b} is not allowed: with large values it cannot be stopped; use json_set and \
              json_remove"
         )),
+        // Other copies of the program change it too, and it would be a clock.
+        ffi::SQLITE_FUNCTION if contains(&["changes", "total_changes"], b) => Some(format!(
+            "{b}() is not allowed: use meta.changes of the result"
+        )),
         // The same as a table: SQLite runs the PRAGMA inside, as fts5 does.
         ffi::SQLITE_READ if callers && a.eq_ignore_ascii_case("pragma_data_version") => {
             Some(format!("{a} is not allowed"))

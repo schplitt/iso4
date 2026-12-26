@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use common::{claim_and_open, count, exec, in_four_parts, Rng, TempDir};
-use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, ValueRef};
+use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, Run, ValueRef};
 use iso4_storage::Storage;
 use rusqlite::types::Value;
 
@@ -55,7 +55,12 @@ fn run(
     params: &[ValueRef<'_>],
     stop: &dyn Fn() -> bool,
 ) -> Result<Counters, QueryError> {
-    db.query(0, sql, params, &stop, &mut Nothing)
+    let of = Run {
+        now_ms: 0,
+        stop,
+        last_rowid: &Cell::new(0),
+    };
+    db.query(&of, sql, params, &mut Nothing)
 }
 
 fn with_database(name: &str, test: impl FnOnce(&Database)) {

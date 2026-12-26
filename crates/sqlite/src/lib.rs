@@ -18,7 +18,7 @@ use iso4_storage::OpenStore;
 use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags};
 
-pub use query::{Counters, Output, QueryError, Refused};
+pub use query::{Counters, Output, QueryError, Refused, Run};
 pub use rules::MAX_VALUE;
 pub use rusqlite::types::ValueRef;
 pub use rusqlite::InterruptHandle;
