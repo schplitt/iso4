@@ -413,7 +413,7 @@ describe('ConnectionRegistry', () => {
 
 describe('RunPool composition', () => {
   test('never runs more than the slot capacity, even when acquires race', async () => {
-    const pool = new RunPool(2, 1000, async () => fakeClient())
+    const pool = new RunPool(2, 1000, new ConnectionRegistry(async () => fakeClient()))
 
     let peak = 0
     let open = 0
@@ -430,7 +430,7 @@ describe('RunPool composition', () => {
   })
 
   test('hands the run its queue wait, undefined when it never queued', async () => {
-    const pool = new RunPool(1, 1000, async () => fakeClient())
+    const pool = new RunPool(1, 1000, new ConnectionRegistry(async () => fakeClient()))
     const seen: Array<number | undefined> = []
 
     const first = pool.withClient(async (_client, queueWaitMs) => {
@@ -452,7 +452,7 @@ describe('RunPool composition', () => {
     // The fakes never report load, so every run packs onto the first
     // connection — multiplexing, not one socket per run.
     const connect = vi.fn(async () => fakeClient())
-    const pool = new RunPool(2, 1000, connect)
+    const pool = new RunPool(2, 1000, new ConnectionRegistry(connect))
     expect(pool.openConnections).toBe(0)
 
     const first = hold(pool)
@@ -478,7 +478,7 @@ describe('RunPool composition', () => {
     const connect = vi.fn()
       .mockResolvedValueOnce(full)
       .mockResolvedValueOnce(fresh)
-    const pool = new RunPool(8, 1000, connect)
+    const pool = new RunPool(8, 1000, new ConnectionRegistry(connect))
 
     const seen: RuntimeIpcClient[] = []
     await pool.withClient(async (c) => {
@@ -499,7 +499,7 @@ describe('RunPool composition', () => {
     const connect = vi.fn()
       .mockRejectedValueOnce(new Error('child is gone'))
       .mockResolvedValueOnce(fresh)
-    const pool = new RunPool(1, 1000, connect)
+    const pool = new RunPool(1, 1000, new ConnectionRegistry(connect))
 
     await expect(pool.withClient(async (c) => c)).rejects.toThrow(/child is gone/)
     // The slot was given back, so the next call is not stuck behind the failure.
@@ -512,7 +512,7 @@ describe('RunPool composition', () => {
     const connect = vi.fn()
       .mockResolvedValueOnce(dying)
       .mockResolvedValueOnce(fresh)
-    const pool = new RunPool(1, 1000, connect)
+    const pool = new RunPool(1, 1000, new ConnectionRegistry(connect))
 
     const held = hold(pool, () => {
       dying.usable = false
@@ -534,7 +534,7 @@ describe('RunPool composition', () => {
     // free right there — admission caps foreground execution, and the grace
     // frames ride the shared connection without holding capacity.
     const client = fakeClient()
-    const pool = new RunPool(1, 1000, vi.fn().mockResolvedValue(client))
+    const pool = new RunPool(1, 1000, new ConnectionRegistry(vi.fn().mockResolvedValue(client)))
 
     // Simulate the grace phase: the run is still routed on the connection
     // after its caller resolved.
@@ -547,16 +547,15 @@ describe('RunPool composition', () => {
   })
 
   test('dispose rejects queued callers', async () => {
-    const pool = new RunPool(1, 1000, async () => fakeClient())
+    const pool = new RunPool(1, 1000, new ConnectionRegistry(async () => fakeClient()))
     const held = hold(pool)
     await held.started
     const queued = pool.withClient(async (c) => c)
 
-    const disposed = pool.dispose()
+    pool.dispose()
     await expect(queued).rejects.toThrow(/runtime disposed/)
 
     held.release()
     await held.done
-    await disposed
   })
 })

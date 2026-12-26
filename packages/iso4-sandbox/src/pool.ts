@@ -422,9 +422,14 @@ export class RunPool {
   private readonly slots: SlotPool
   private readonly connections: ConnectionRegistry
 
-  constructor(maxConcurrentRuns: number, maxQueuedRuns: number, connect: ConnectFn) {
+  /**
+   * @param maxConcurrentRuns
+   * @param maxQueuedRuns
+   * @param connections of the process the runs go to, which ends them
+   */
+  constructor(maxConcurrentRuns: number, maxQueuedRuns: number, connections: ConnectionRegistry) {
     this.slots = new SlotPool(maxConcurrentRuns, maxQueuedRuns)
-    this.connections = new ConnectionRegistry(connect)
+    this.connections = connections
   }
 
   get queueDepth(): number {
@@ -483,8 +488,10 @@ export class RunPool {
     }
   }
 
-  async dispose(): Promise<void> {
+  /**
+   * Refuses every run that waits for a slot, and every later one.
+   */
+  dispose(): void {
     this.slots.dispose()
-    await this.connections.dispose()
   }
 }
