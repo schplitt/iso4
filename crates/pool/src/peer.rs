@@ -6,12 +6,8 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
-/// How long a killed process may take to disappear.
-pub(crate) const KILL_WAIT: Duration = Duration::from_secs(5);
-
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Peer {
     pid: i32,
     start: u64,
@@ -27,14 +23,80 @@ enum Record {
     Unreadable,
 }
 
+/// Where a pid and a start time mean anything: this boot of the machine and
+/// this pid namespace. A reused namespace number does no harm: the start time
+/// counts from the boot, so it differs then. On macOS both are zero, since the
+/// start time there is the wall clock and tells boots apart itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub(crate) boot: [u8; BOOT_BYTES],
+    pub(crate) namespace: u64,
+}
+
+/// The length of Linux's boot id as text.
+pub(crate) const BOOT_BYTES: usize = 36;
+
+impl Place {
+    pub(crate) fn here() -> io::Result<Self> {
+        imp::place()
+    }
+}
+
+/// What became of a process noted earlier.
+#[derive(Debug)]
+pub(crate) enum Noted {
+    Gone,
+    Lives(Peer),
+    /// It may live, and it must not be signalled.
+    Unclear(io::Error),
+}
+
 impl Peer {
+    /// A child of this process that is not reaped; `None` if it has ended.
+    pub(crate) fn of_child(pid: u32) -> io::Result<Option<Self>> {
+        let pid = i32::try_from(pid).map_err(io::Error::other)?;
+        match imp::record(pid) {
+            Record::Start(start) => Ok(Some(Self { pid, start })),
+            Record::Dead => Ok(None),
+            Record::Unreadable => Err(io::Error::other(format!("pid {pid} is not readable"))),
+        }
+    }
+
+    /// `None` for a pid that no child can have.
+    pub(crate) fn from_parts(pid: u32, start: u64) -> Option<Self> {
+        let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+        Some(Self { pid, start })
+    }
+
+    pub(crate) fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Judges a process noted at `place`, seen from `here`.
+    pub(crate) fn judge(self, place: &Place, here: &Place) -> Noted {
+        if place != here {
+            return Noted::Gone;
+        }
+        match imp::record(self.pid) {
+            Record::Start(start) if start == self.start => Noted::Lives(self),
+            Record::Start(_) | Record::Dead => Noted::Gone,
+            Record::Unreadable => Noted::Unclear(io::Error::other(format!(
+                "pid {} is not readable",
+                self.pid
+            ))),
+        }
+    }
+
     /// The process that listens at the other end of `stream`, on which it has
-    /// sent nothing yet. `ConnectionReset` if it closed the connection.
+    /// sent nothing yet. `ConnectionReset` if it closed the connection,
+    /// `InvalidData` if it did send something, `Unsupported` if its pid is one
+    /// that no child has here. Any other error says nothing about it.
     pub(crate) fn of(stream: &UnixStream) -> io::Result<Self> {
         let pid = imp::listener_pid(stream)?;
         // 0: a process of another pid namespace.
         if pid <= 0 || u32::try_from(pid) == Ok(std::process::id()) {
-            return Err(io::Error::other(format!("pid {pid} is no child's")));
+            let text = format!("pid {pid} is no child's");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, text));
         }
         match imp::record(pid) {
             Record::Start(start) => {
@@ -66,19 +128,6 @@ impl Peer {
             // SAFETY: plain syscall; the pid was just seen with its start time.
             unsafe { libc::kill(self.pid, signal) };
         }
-    }
-
-    /// Kills the process if the pid is still its own; true once it is gone.
-    pub(crate) fn kill(&self) -> bool {
-        self.signal(libc::SIGKILL);
-        let deadline = Instant::now() + KILL_WAIT;
-        while !self.is_gone() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        true
     }
 }
 
@@ -124,7 +173,10 @@ fn still_open(mut stream: &UnixStream) -> io::Result<()> {
     match read {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
         Ok(0) => Err(io::ErrorKind::ConnectionReset.into()),
-        Ok(_) => Err(io::Error::other("it spoke before the handshake")),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it spoke before the handshake",
+        )),
         Err(e) => Err(e),
     }
 }
@@ -151,7 +203,19 @@ fn socket_option<T>(stream: &UnixStream, level: i32, name: i32, mut value: T) ->
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{io, Record, UnixStream};
+    use super::{io, Place, Record, UnixStream};
+    use std::os::unix::fs::MetadataExt as _;
+
+    pub(super) fn place() -> io::Result<Place> {
+        let boot = std::fs::read("/proc/sys/kernel/random/boot_id")?;
+        Ok(Place {
+            boot: boot
+                .trim_ascii_end()
+                .try_into()
+                .map_err(|_| io::Error::other("the boot id has an unknown form"))?,
+            namespace: std::fs::metadata("/proc/self/ns/pid")?.ino(),
+        })
+    }
 
     pub(super) const SOCKET_TYPE: i32 = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
 
@@ -196,7 +260,14 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{io, Record, UnixStream};
+    use super::{io, Place, Record, UnixStream, BOOT_BYTES};
+
+    pub(super) fn place() -> io::Result<Place> {
+        Ok(Place {
+            boot: [0; BOOT_BYTES],
+            namespace: 0,
+        })
+    }
 
     pub(super) const SOCKET_TYPE: i32 = libc::SOCK_STREAM;
 
@@ -225,7 +296,11 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
-    use super::{io, Record, UnixStream};
+    use super::{io, Place, Record, UnixStream};
+
+    pub(super) fn place() -> io::Result<Place> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     pub(super) const SOCKET_TYPE: i32 = libc::SOCK_STREAM;
 
@@ -243,6 +318,7 @@ mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     /// A process that ends with 7 once its stdin closes, and its start time.
     fn process() -> (Child, i32, u64) {
@@ -266,7 +342,8 @@ mod tests {
             start: start - 1,
         };
         earlier.signal(libc::SIGABRT);
-        assert!(earlier.kill(), "the earlier process is gone");
+        earlier.signal(libc::SIGKILL);
+        assert!(earlier.is_gone());
         // Its own exit, not a signal's. `wait` closes stdin.
         assert_eq!(child.wait().unwrap().code(), Some(7));
     }
@@ -274,10 +351,47 @@ mod tests {
     #[test]
     fn a_process_with_the_same_start_time_is_killed() {
         let (mut child, pid, start) = process();
+        let peer = Peer { pid, start };
+        assert!(!peer.is_gone());
+        peer.signal(libc::SIGKILL);
         // Dead as soon as it is a zombie: nobody has to reap it first.
-        assert!(Peer { pid, start }.kill());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !peer.is_gone() {
+            assert!(Instant::now() < deadline, "still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert_eq!(imp::record(pid), Record::Dead);
+    }
+
+    #[test]
+    fn a_noted_process_lives_only_with_its_start_time_in_its_place() {
+        let (mut child, pid, start) = process();
+        let here = Place::here().unwrap();
+        let judge = |start: u64, place: &Place| Peer { pid, start }.judge(place, &here);
+        assert!(matches!(judge(start, &here), Noted::Lives(p) if p == Peer { pid, start }));
+        assert!(matches!(judge(start - 1, &here), Noted::Gone));
+        let mut other = here.clone();
+        other.boot[0] ^= 1;
+        assert!(matches!(judge(start, &other), Noted::Gone));
+        let mut other = here.clone();
+        other.namespace += 1;
+        assert!(matches!(judge(start, &other), Noted::Gone));
+        child.wait().unwrap();
+        assert!(matches!(judge(start, &here), Noted::Gone));
+        assert_eq!(Peer::from_parts(0, 1), None);
+        assert_eq!(Peer::from_parts(u32::MAX, 1), None);
+    }
+
+    #[test]
+    fn a_peer_that_speaks_first_and_one_that_is_no_child_are_told_apart() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        still_open(&stream).unwrap();
+        io::Write::write_all(&mut peer, b"x").unwrap();
+        let spoke = still_open(&stream).unwrap_err();
+        assert_eq!(spoke.kind(), io::ErrorKind::InvalidData);
+        let own = Peer::of(&stream).unwrap_err();
+        assert_eq!(own.kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
