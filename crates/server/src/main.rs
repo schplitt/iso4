@@ -32,6 +32,7 @@ fn main() {
         cores,
         max_waiting,
         node_pid,
+        node_start,
         child,
         tick,
     } = parse_args();
@@ -41,7 +42,7 @@ fn main() {
     crash::install(&socket_path, child.key.as_deref());
 
     // Opened before the file lock, which hides `/proc/<pid>`.
-    let node = node_pid.and_then(process::open_node);
+    let node = node_pid.and_then(|pid| process::open_node(pid, node_start));
 
     let grants = Arc::new(grant::Grants::default());
 
@@ -153,6 +154,7 @@ struct Args {
     cores: Option<NonZeroUsize>,
     max_waiting: Option<NonZeroUsize>,
     node_pid: Option<i32>,
+    node_start: Option<u64>,
     child: ipc::ChildFacts,
     tick: std::time::Duration,
 }
@@ -167,6 +169,7 @@ fn parse_args() -> Args {
     let mut max_waiting: Option<NonZeroUsize> = None;
     let mut tick = session::DEFAULT_TICK;
     let mut node_pid: Option<i32> = None;
+    let mut node_start: Option<u64> = None;
     let mut key: Option<String> = None;
     let mut id: Option<u64> = None;
     let mut kind = ipc::ChildKind::None;
@@ -281,6 +284,21 @@ fn parse_args() -> Args {
                 }
                 i += 2;
             }
+            "--node-start" if i + 1 < args.len() => {
+                // The start time that tells the process of `--node-pid` from a
+                // later one with its pid, as this system counts it.
+                match args[i + 1].parse::<u64>() {
+                    Ok(n) => node_start = Some(n),
+                    Err(_) => {
+                        iso4_core::log!(
+                            "[iso4-v8] --node-start must be a non-negative integer, got {:?}",
+                            args[i + 1]
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                i += 2;
+            }
             "--key" if i + 1 < args.len() => {
                 // Every Run and Precompile must carry this key; absent = keyless.
                 let value = &args[i + 1];
@@ -350,6 +368,7 @@ fn parse_args() -> Args {
         cores,
         max_waiting,
         node_pid,
+        node_start,
         child: ipc::ChildFacts { id, kind, key },
         tick,
     }

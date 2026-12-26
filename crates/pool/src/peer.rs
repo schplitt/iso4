@@ -52,7 +52,8 @@ pub(crate) enum Noted {
 }
 
 impl Peer {
-    /// A child of this process that is not reaped; `None` if it has ended.
+    /// A child of this process that is not reaped, or its parent; `None` if it
+    /// has ended.
     pub(crate) fn of_child(pid: u32) -> io::Result<Option<Self>> {
         let pid = i32::try_from(pid).map_err(io::Error::other)?;
         match imp::record(pid) {
@@ -128,6 +129,36 @@ impl Peer {
             // SAFETY: plain syscall; the pid was just seen with its start time.
             unsafe { libc::kill(self.pid, signal) };
         }
+    }
+}
+
+/// The process whose end ends a pool, by its pid and start time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostProcess(Peer);
+
+impl HostProcess {
+    /// The process that started this one; `None` if that has ended.
+    pub fn parent() -> io::Result<Option<Self>> {
+        // SAFETY: plain syscall.
+        let parent = || unsafe { libc::getppid() }.unsigned_abs();
+        let pid = parent();
+        let found = Peer::of_child(pid)?;
+        // Still the parent, so the start time is its own.
+        Ok(found.filter(|_| parent() == pid).map(Self))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+
+    /// Only for a comparison on this machine.
+    pub fn start(&self) -> u64 {
+        self.0.start()
+    }
+
+    /// False if it cannot be told.
+    pub fn is_gone(&self) -> bool {
+        self.0.is_gone()
     }
 }
 

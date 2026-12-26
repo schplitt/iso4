@@ -20,7 +20,7 @@ use iso4_wire::frame;
 use crate::hang::{Hang, HangDetector, PAUSE, TICK};
 use crate::layout::{is_absent, is_locked, open_file, read_process, ChildId};
 use crate::log::log;
-use crate::peer::{self, Noted, Peer};
+use crate::peer::{self, HostProcess, Noted, Peer};
 use crate::pool::{PoolEvent, Shared};
 
 /// The longest frame of a ready child: a `StatsPush` with thousands of turns.
@@ -1398,7 +1398,7 @@ impl Keeper {
             .write(true)
             .create_new(true)
             .open(self.pool.layout.crash(id))?;
-        let mut command = Command::new(&self.pool.binary);
+        let mut command = Command::new(&self.pool.program.path);
         command
             .arg("--socket")
             .arg(self.pool.layout.socket(id))
@@ -1409,9 +1409,21 @@ impl Keeper {
         if !self.key.is_empty() {
             command.arg("--key").arg(&self.key);
         }
+        let program = &self.pool.program;
+        let host = program.host.as_ref();
+        let numbers = [
+            ("--cores", self.pool.cores.map(|n| n as u64)),
+            ("--warm-budget-bytes", program.warm_budget_bytes),
+            ("--host-reserve-bytes", program.host_reserve_bytes),
+            ("--node-pid", host.map(|host| host.pid().into())),
+            ("--node-start", host.map(HostProcess::start)),
+        ];
+        for (flag, value) in numbers {
+            if let Some(value) = value {
+                command.arg(flag).arg(value.to_string());
+            }
+        }
         let child = command
-            .arg("--cores")
-            .arg(self.pool.cores.to_string())
             .env_clear()
             .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_child_env)))
             .stdin(lock)
@@ -1722,7 +1734,7 @@ mod tests {
     use crate::layout::tests::TempDir;
     use crate::layout::{Incarnation, Layout};
     use crate::peer::Place;
-    use crate::pool::{PoolLimits, PoolTimes, WakeError};
+    use crate::pool::{ChildProgram, PoolLimits, PoolTimes, WakeError};
     use iso4_wire::frame::TurnAge;
     use std::io::{BufRead as _, BufReader};
     #[cfg(target_os = "linux")]
@@ -1935,6 +1947,42 @@ mod tests {
         answer.extend([0, 0, 0, 0, 64, 0, 0, 0, 87]);
         let result = frame::RustToTsMessageType::ListPrefixesResult;
         frame::write_rust_to_ts_frame(stream, result, &answer)
+    }
+
+    #[test]
+    fn a_child_gets_the_numbers_its_program_names() {
+        let arguments = |program: ChildProgram| {
+            let dir = TempDir::new("arguments");
+            let (tx, events) = channel();
+            let times = times(HOUR, HOUR);
+            let pool =
+                crate::Pool::start_with(Layout::new(&dir.0), program, LIMITS, tx, times).unwrap();
+            pool.wake(KEY).unwrap();
+            events.recv_timeout(TIMEOUT).unwrap();
+            let all = std::fs::read_to_string(dir.0.join("arguments")).unwrap();
+            let (_, numbers) = all.trim_end().split_once(" --key a key").unwrap();
+            numbers.to_string()
+        };
+        let program = ChildProgram::from(script("arguments.sh"));
+        let cores = arguments(program.clone());
+        assert!(cores.starts_with(" --cores "), "{cores}");
+        assert_eq!(cores.split_whitespace().count(), 2);
+        let host = HostProcess::parent().unwrap().unwrap();
+        assert!(!host.is_gone());
+        let (pid, start) = (host.pid(), host.start());
+        let all = arguments(ChildProgram {
+            warm_budget_bytes: Some(1),
+            host_reserve_bytes: Some(2),
+            host: Some(host),
+            all_cores: true,
+            ..program
+        });
+        assert_eq!(
+            all,
+            format!(
+                " --warm-budget-bytes 1 --host-reserve-bytes 2 --node-pid {pid} --node-start {start}"
+            )
+        );
     }
 
     #[test]
