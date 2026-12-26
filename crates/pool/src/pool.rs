@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::layout::{check_key, is_absent, ChildId, Incarnation, Layout};
 use crate::log::log;
 use crate::peer::{HostProcess, Place};
-use crate::slot::{ChildEvent, Keeper, Old};
+use crate::slot::{ChildEvent, Keeper, Old, Watched};
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -236,7 +237,9 @@ impl Pool {
         }
         if !keyless.is_empty() {
             let shared = Arc::clone(&pool.shared);
-            let clean = move |stop| Keeper::new(shared, String::new(), stop).clean(keyless);
+            let clean = move |stop, watched| {
+                Keeper::new(shared, String::new(), stop, watched).clean(keyless);
+            };
             let started = start_worker(&mut pool.shared.state().workers, clean);
             if let Err(e) = started {
                 log(format_args!("directories without a key are left: {e}"));
@@ -307,7 +310,9 @@ impl Pool {
     /// Under the state's lock, so the thread sees the phase set after this.
     fn start_thread(&self, workers: &mut Vec<Worker>, key: &str) -> io::Result<()> {
         let (shared, key) = (Arc::clone(&self.shared), key.to_string());
-        start_worker(workers, move |stop| Keeper::new(shared, key, stop).run())
+        start_worker(workers, move |stop, watched| {
+            Keeper::new(shared, key, stop, watched).run();
+        })
     }
 }
 
@@ -325,7 +330,7 @@ impl Drop for Pool {
             // All are told before the first is waited for, and the new ones before
             // they get the state.
             let workers = std::mem::take(&mut state.workers);
-            let threads: Vec<_> = workers.into_iter().map(|w| w.thread).collect();
+            let threads: Vec<_> = workers.into_iter().map(Worker::tell).collect();
             drop(state);
             for thread in threads {
                 let _ = thread.join();
@@ -369,8 +374,21 @@ struct State {
 
 struct Worker {
     /// Dropped to stop the thread.
-    _stop: Sender<Infallible>,
+    stop: Sender<Infallible>,
+    watched: Watched,
     thread: JoinHandle<()>,
+}
+
+impl Worker {
+    /// Stops the thread, at once if it waits for a ready child.
+    fn tell(self) -> JoinHandle<()> {
+        drop(self.stop);
+        let watched = self.watched.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(stream) = watched.upgrade() {
+            let _ = stream.shutdown(Shutdown::Read);
+        }
+        self.thread
+    }
 }
 
 /// A key with a child, or one that failed lately.
@@ -608,15 +626,20 @@ impl Shared {
 
 fn start_worker(
     workers: &mut Vec<Worker>,
-    work: impl FnOnce(Receiver<Infallible>) + Send + 'static,
+    work: impl FnOnce(Receiver<Infallible>, Watched) + Send + 'static,
 ) -> io::Result<()> {
     let (stop, stopped) = channel();
+    let watched = Watched::default();
     let thread = std::thread::Builder::new()
         .name("iso4-child".to_string())
-        .spawn(move || work(stopped))?;
+        .spawn({
+            let watched = Arc::clone(&watched);
+            move || work(stopped, watched)
+        })?;
     workers.retain(|w| !w.thread.is_finished());
     workers.push(Worker {
-        _stop: stop,
+        stop,
+        watched,
         thread,
     });
     Ok(())
