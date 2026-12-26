@@ -146,7 +146,9 @@ iso4/                              ← workspace root
     sqlite/                        ← iso4-sqlite (lib, no V8): SQLite on a storage session
       src/
         lib.rs                     ← Database: opens SQLite on a session, runs SQL
-        vfs.rs                     ← SQLite's file layer: pages from the session, one save per commit
+        hooks.rs                   ← the connection's authorizer and update hook: which rowid a statement itself inserted
+        query.rs                   ← Database::query: one statement, plain values, counters, error names
+        vfs.rs                     ← SQLite's file layer: pages from the session, one save per commit; SQL's clock
 ```
 
 ### `crates/`
@@ -186,9 +188,9 @@ crates yet, except tests.
   which workers, and what one process can cost the others. A sandbox process
   can send it anything, so it must not panic (a release build aborts, for
   everybody) nor wait for a process while it holds something shared.
-- **`iso4-sqlite`** owns SQLite and its file layer. It opens no file: pages
-  come from an `iso4_storage::OpenStore`. The first open removes SQLite's own
-  file layers for the whole process.
+- **`iso4-sqlite`** owns SQLite, its file layer and the rules for a statement.
+  It opens no file: pages come from an `iso4_storage::OpenStore`. The first open
+  removes SQLite's own file layers for the whole process.
 
 ### `packages/iso4-sandbox`
 

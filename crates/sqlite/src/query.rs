@@ -1,0 +1,340 @@
+//! One statement with plain values: what it returns, what it changed, and the
+//! names of SQLite's error codes.
+
+use rusqlite::types::ValueRef;
+use rusqlite::{ffi, Connection, Statement, StatementStatus};
+
+use crate::hooks::Hooks;
+use crate::{storage_failed, vfs, Database};
+
+/// Takes what a statement returns. The values are only borrowed; after the
+/// first [`Refused`] nothing more comes.
+pub trait Output {
+    /// Once, before the first row, also if there is no row.
+    fn columns(&mut self, names: &mut dyn ExactSizeIterator<Item = &str>) -> Result<(), Refused>;
+    /// As many values as there are columns.
+    fn row(
+        &mut self,
+        values: &mut dyn ExactSizeIterator<Item = ValueRef<'_>>,
+    ) -> Result<(), Refused>;
+}
+
+/// The [`Output`] does not take a value; it knows why itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Rows the statement itself inserted, changed or deleted.
+    pub changes: u64,
+    /// 0 if the statement inserted nothing.
+    pub last_insert_rowid: i64,
+    /// At least this many: the steps of full scans, or the rows returned if
+    /// those are more. SQLite does not count rows it finds through an index.
+    pub rows_read: u64,
+    /// `changes` and what triggers and foreign keys changed.
+    pub rows_written: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryError {
+    Failed {
+        message: String,
+        /// The name of SQLite's extended code; none if SQLite never saw the
+        /// statement or its values.
+        code: Option<&'static str>,
+    },
+    /// The [`Output`] refused a value. Nothing of the statement is saved.
+    Refused,
+}
+
+impl QueryError {
+    fn before_sqlite(message: impl Into<String>) -> Self {
+        Self::Failed {
+            message: message.into(),
+            code: None,
+        }
+    }
+}
+
+impl From<Refused> for QueryError {
+    fn from(_: Refused) -> Self {
+        Self::Refused
+    }
+}
+
+impl From<rusqlite::Error> for QueryError {
+    fn from(e: rusqlite::Error) -> Self {
+        let (error, message) = match e {
+            rusqlite::Error::SqliteFailure(error, message) => (error, message),
+            // Its own text repeats the whole statement.
+            rusqlite::Error::SqlInputError { error, msg, .. } => (error, Some(msg)),
+            rusqlite::Error::MultipleStatement => {
+                return Self::before_sqlite("only one statement can run at a time")
+            }
+            rusqlite::Error::Empty => return Self::before_sqlite("there is no SQL statement"),
+            other => return Self::before_sqlite(other.to_string()),
+        };
+        Self::Failed {
+            message: message
+                .unwrap_or_else(|| ffi::code_to_str(error.extended_code.get()).to_owned()),
+            code: Some(code_name(error.extended_code.get())),
+        }
+    }
+}
+
+impl Database {
+    /// Runs one statement. For all of it, SQL sees `now_ms` (Unix time) as the
+    /// current time.
+    ///
+    /// As with [`Database::run`], look at [`Database::failure`] after an error.
+    pub fn query(
+        &self,
+        now_ms: i64,
+        sql: &str,
+        params: &[ValueRef<'_>],
+        output: &mut impl Output,
+    ) -> Result<Counters, QueryError> {
+        // SQLite would stop reading there and run what came before.
+        if sql.contains('\0') {
+            return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
+        }
+        let _clock = vfs::Clock::set(now_ms);
+        let counters = run(&self.connection, &self.hooks, sql, params, output)?;
+        if self.failure().is_some() {
+            return Err(storage_failed().into());
+        }
+        Ok(counters)
+    }
+}
+
+fn run(
+    connection: &Connection,
+    hooks: &Hooks,
+    sql: &str,
+    params: &[ValueRef<'_>],
+    output: &mut impl Output,
+) -> Result<Counters, QueryError> {
+    let mut statement = hooks.prepare(connection, sql)?;
+    let expected = statement.parameter_count();
+    if params.len() != expected {
+        return Err(QueryError::before_sqlite(format!(
+            "the statement takes {expected} parameters, {} were given",
+            params.len()
+        )));
+    }
+    for (i, param) in params.iter().enumerate() {
+        statement.raw_bind_parameter(i + 1, *param)?;
+    }
+    let written_before = connection.total_changes();
+    statement.reset_status(StatementStatus::FullscanStep);
+    let (returned, scanned) = if !statement.readonly() && statement.column_count() > 0 {
+        transaction(connection, || step(statement, output))?
+    } else {
+        step(statement, output)?
+    };
+    let rows_written = connection.total_changes() - written_before;
+    // Only a statement that changes rows sets SQLite's own number anew.
+    let changes = if rows_written == 0 {
+        0
+    } else {
+        connection.changes()
+    };
+    Ok(Counters {
+        changes,
+        last_insert_rowid: hooks.last_insert_rowid(connection, changes),
+        // The first row of a scan is no step.
+        rows_read: returned.max(if scanned == 0 { 0 } else { scanned + 1 }),
+        rows_written,
+    })
+}
+
+/// Saves what `work` changes only if it succeeds. On its own, a statement that
+/// writes and returns rows is saved also when its rows are not read to the end.
+fn transaction<T>(
+    connection: &Connection,
+    work: impl FnOnce() -> Result<T, QueryError>,
+) -> Result<T, QueryError> {
+    if !connection.is_autocommit() {
+        return work();
+    }
+    connection.execute_batch("BEGIN")?;
+    let done = work().and_then(|done| {
+        connection.execute_batch("COMMIT")?;
+        Ok(done)
+    });
+    // Some errors have ended the transaction already.
+    if done.is_err() && !connection.is_autocommit() {
+        let _ = connection.execute_batch("ROLLBACK");
+    }
+    done
+}
+
+/// Runs the statement to its end. The rows it returned, and the steps of its
+/// full scans.
+fn step(mut statement: Statement<'_>, output: &mut impl Output) -> Result<(u64, u64), QueryError> {
+    let mut returned = 0;
+    let mut rows = statement.raw_query();
+    while let Some(row) = rows.next()? {
+        // Only right after the first step: it may compile the statement again.
+        let statement: &Statement<'_> = row.as_ref();
+        if returned == 0 {
+            output.columns(&mut statement.column_names())?;
+        }
+        returned += 1;
+        output.row(&mut Values {
+            row,
+            at: 0,
+            count: statement.column_count(),
+        })?;
+    }
+    drop(rows);
+    if returned == 0 {
+        output.columns(&mut statement.column_names())?;
+    }
+    let scanned = statement.reset_status(StatementStatus::FullscanStep) as u64;
+    Ok((returned, scanned))
+}
+
+struct Values<'a> {
+    row: &'a rusqlite::Row<'a>,
+    at: usize,
+    count: usize,
+}
+
+impl<'a> Iterator for Values<'a> {
+    type Item = ValueRef<'a>;
+
+    fn next(&mut self) -> Option<ValueRef<'a>> {
+        if self.at == self.count {
+            return None;
+        }
+        // Fails only for a column that does not exist.
+        let value = self.row.get_ref(self.at).ok()?;
+        self.at += 1;
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.count - self.at, Some(self.count - self.at))
+    }
+}
+
+impl ExactSizeIterator for Values<'_> {}
+
+macro_rules! names {
+    ($code:expr, $($name:ident)*) => {
+        match $code {
+            $(ffi::$name => Some(stringify!($name)),)*
+            _ => None,
+        }
+    };
+}
+
+fn code_name(code: i32) -> &'static str {
+    known_name(code)
+        .or_else(|| known_name(code & 0xff))
+        .unwrap_or("SQLITE_ERROR")
+}
+
+fn known_name(code: i32) -> Option<&'static str> {
+    names!(code,
+        SQLITE_ERROR
+        SQLITE_INTERNAL
+        SQLITE_PERM
+        SQLITE_ABORT
+        SQLITE_BUSY
+        SQLITE_LOCKED
+        SQLITE_NOMEM
+        SQLITE_READONLY
+        SQLITE_INTERRUPT
+        SQLITE_IOERR
+        SQLITE_CORRUPT
+        SQLITE_NOTFOUND
+        SQLITE_FULL
+        SQLITE_CANTOPEN
+        SQLITE_PROTOCOL
+        SQLITE_EMPTY
+        SQLITE_SCHEMA
+        SQLITE_TOOBIG
+        SQLITE_CONSTRAINT
+        SQLITE_MISMATCH
+        SQLITE_MISUSE
+        SQLITE_NOLFS
+        SQLITE_AUTH
+        SQLITE_FORMAT
+        SQLITE_RANGE
+        SQLITE_NOTADB
+        SQLITE_ERROR_MISSING_COLLSEQ
+        SQLITE_ERROR_RETRY
+        SQLITE_ERROR_SNAPSHOT
+        SQLITE_ERROR_RESERVESIZE
+        SQLITE_ERROR_KEY
+        SQLITE_ERROR_UNABLE
+        SQLITE_IOERR_READ
+        SQLITE_IOERR_SHORT_READ
+        SQLITE_IOERR_WRITE
+        SQLITE_IOERR_FSYNC
+        SQLITE_IOERR_DIR_FSYNC
+        SQLITE_IOERR_TRUNCATE
+        SQLITE_IOERR_FSTAT
+        SQLITE_IOERR_UNLOCK
+        SQLITE_IOERR_RDLOCK
+        SQLITE_IOERR_DELETE
+        SQLITE_IOERR_BLOCKED
+        SQLITE_IOERR_NOMEM
+        SQLITE_IOERR_ACCESS
+        SQLITE_IOERR_CHECKRESERVEDLOCK
+        SQLITE_IOERR_LOCK
+        SQLITE_IOERR_CLOSE
+        SQLITE_IOERR_DIR_CLOSE
+        SQLITE_IOERR_SHMOPEN
+        SQLITE_IOERR_SHMSIZE
+        SQLITE_IOERR_SHMLOCK
+        SQLITE_IOERR_SHMMAP
+        SQLITE_IOERR_SEEK
+        SQLITE_IOERR_DELETE_NOENT
+        SQLITE_IOERR_MMAP
+        SQLITE_IOERR_GETTEMPPATH
+        SQLITE_IOERR_CONVPATH
+        SQLITE_IOERR_VNODE
+        SQLITE_IOERR_AUTH
+        SQLITE_IOERR_BEGIN_ATOMIC
+        SQLITE_IOERR_COMMIT_ATOMIC
+        SQLITE_IOERR_ROLLBACK_ATOMIC
+        SQLITE_IOERR_DATA
+        SQLITE_IOERR_CORRUPTFS
+        SQLITE_IOERR_IN_PAGE
+        SQLITE_IOERR_BADKEY
+        SQLITE_IOERR_CODEC
+        SQLITE_CANTOPEN_NOTEMPDIR
+        SQLITE_CANTOPEN_ISDIR
+        SQLITE_CANTOPEN_FULLPATH
+        SQLITE_CANTOPEN_CONVPATH
+        SQLITE_CANTOPEN_DIRTYWAL
+        SQLITE_CANTOPEN_SYMLINK
+        SQLITE_CORRUPT_VTAB
+        SQLITE_CORRUPT_SEQUENCE
+        SQLITE_CORRUPT_INDEX
+        SQLITE_READONLY_RECOVERY
+        SQLITE_READONLY_CANTLOCK
+        SQLITE_READONLY_ROLLBACK
+        SQLITE_READONLY_DBMOVED
+        SQLITE_READONLY_CANTINIT
+        SQLITE_READONLY_DIRECTORY
+        SQLITE_ABORT_ROLLBACK
+        SQLITE_CONSTRAINT_CHECK
+        SQLITE_CONSTRAINT_COMMITHOOK
+        SQLITE_CONSTRAINT_FOREIGNKEY
+        SQLITE_CONSTRAINT_FUNCTION
+        SQLITE_CONSTRAINT_NOTNULL
+        SQLITE_CONSTRAINT_PRIMARYKEY
+        SQLITE_CONSTRAINT_TRIGGER
+        SQLITE_CONSTRAINT_UNIQUE
+        SQLITE_CONSTRAINT_VTAB
+        SQLITE_CONSTRAINT_ROWID
+        SQLITE_CONSTRAINT_PINNED
+        SQLITE_CONSTRAINT_DATATYPE
+        SQLITE_AUTH_USER
+    )
+}

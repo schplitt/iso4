@@ -3448,9 +3448,12 @@ writes too and may fail until there is room.
   every `Database::run` fails, although pages in SQLite's cache could still
   answer. Open the database again. `Database::failure` tells the reason, since
   SQLite only reports an I/O error.
-- SQL runs only through `Database::run`, because SQLite can hide a failed save:
-  a statement with `RETURNING` that is not read to its end saves when it is
-  dropped, and nobody sees the error of that.
+- SQL runs only through `Database::run` and `Database::query`, because SQLite can
+  hide a failed save: a statement with `RETURNING` that is not read to its end
+  saves when it is dropped, and nobody sees the error of that.
+- `Database::query` runs one statement with plain values. One that writes and
+  returns rows gets a transaction of its own, so nothing is saved if the caller
+  refuses a row. SQL sees the time the caller gives as the current time.
 
 ### 18.5 The storage program
 
