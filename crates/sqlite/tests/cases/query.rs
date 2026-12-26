@@ -1,6 +1,6 @@
 //! One statement with plain values.
 
-use crate::common::{claim_and_open, count, TempDir};
+use crate::common::{claim_and_open, count, exec, TempDir};
 use crate::side::Storage;
 use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, ValueRef};
 use rusqlite::types::Value;
@@ -369,5 +369,251 @@ fn sql_sees_the_given_time() {
         db.query(NOW + 1000, "SELECT unixepoch()", &[], &mut later)
             .unwrap();
         assert_eq!(later.rows, [[Value::Integer(NOW / 1000 + 1)]]);
+    });
+}
+
+fn blocked(db: &Database, sql: &str) -> String {
+    match query(db, sql, &[]).map(|(_, counters)| counters) {
+        Err(QueryError::Blocked(why)) => why,
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+#[test]
+fn refused_statements_are_refused_in_any_spelling() {
+    with_database("query-blocked", |db| {
+        query(db, "CREATE TABLE t (x)", &[]).unwrap();
+        for (sql, why) in [
+            ("BEGIN", "BEGIN"),
+            ("/* a */ bEgIn -- b\n IMMEDIATE;", "BEGIN"),
+            ("COMMIT", "BEGIN"),
+            ("END TRANSACTION", "BEGIN"),
+            ("ROLLBACK", "BEGIN"),
+            ("SAVEPOINT a", "SAVEPOINT"),
+            ("RELEASE a", "SAVEPOINT"),
+            ("ROLLBACK TO a", "SAVEPOINT"),
+            ("EXPLAIN BEGIN", "BEGIN"),
+            ("ATTACH '' AS a", "ATTACH"),
+            ("aTTaCH/**/DATABASE ':memory:' AS a", "ATTACH"),
+            ("ATTACH 'a' || 'b' AS a", "ATTACH"),
+            ("DETACH main", "DETACH"),
+            ("VACUUM INTO 'copy'", "VACUUM INTO"),
+            ("vacuum/**/main INTO 'a' || 'b'", "VACUUM INTO"),
+            ("VACUUM INTO ''", "VACUUM INTO"),
+            ("-- a\n vAcuum temp /**/ iNTo (SELECT '')", "VACUUM INTO"),
+            ("VACUUM INTO NULL", "VACUUM INTO"),
+            ("; /**/;\u{feff}\x0c;--\n vacuum INTO ''", "VACUUM INTO"),
+            ("CREATE TEMP TABLE a (x)", "temporary"),
+            ("CREATE TEMPORARY TABLE a AS SELECT 1", "temporary"),
+            ("CREATE TABLE temp.a (x)", "temporary"),
+            ("CREATE TABLE \"TEMP\".a (x)", "temporary"),
+            ("CREATE TEMP VIEW a AS SELECT 1", "temporary"),
+            ("CREATE VIEW temp.a AS SELECT 1", "temporary"),
+            ("CREATE VIRTUAL TABLE temp.a USING fts5(x)", "temporary"),
+            (
+                "CREATE TEMP TRIGGER a AFTER INSERT ON t BEGIN SELECT 1; END",
+                "temporary",
+            ),
+            ("SELECT load_extension('a')", "extensions"),
+            ("SELECT Load_Extension('a', 'b') WHERE 0", "extensions"),
+            ("CREATE VIRTUAL TABLE a USING rtree(i, b, c)", "'rtree'"),
+            ("CREATE VIRTUAL TABLE a USING fts3(x)", "'fts3'"),
+            ("CREATE VIRTUAL TABLE a USING \"DbStat\"", "'DbStat'"),
+            ("PRAGMA cache_size", "cache_size"),
+            ("pragma /**/ main . Cache_Size = 5", "Cache_Size"),
+            ("PRAGMA journal_mode(OFF)", "journal_mode"),
+            ("PRAGMA writable_schema=1", "writable_schema"),
+            ("PRAGMA user_version", "user_version"),
+            ("PRAGMA data_version", "data_version"),
+            ("SELECT * FROM pragma_data_version", "pragma_data_version"),
+            ("SELECT * FROM pragma_cache_size", "cache_size"),
+            ("SELECT * FROM pragma_hard_heap_limit", "hard_heap_limit"),
+        ] {
+            let text = blocked(db, sql);
+            assert!(text.contains(why), "{sql}: {text}");
+        }
+        assert_eq!(
+            code(db, "SELECT * FROM dbstat"),
+            Some("SQLITE_ERROR"),
+            "usable without creating it"
+        );
+        // Nothing of it is left behind.
+        let names = "SELECT group_concat(name) FROM sqlite_schema";
+        let (table, _) = query(db, names, &[]).unwrap();
+        assert_eq!(table.rows, [[Value::Text("t".into())]]);
+    });
+}
+
+#[test]
+fn a_long_vacuum_is_no_vacuum_into() {
+    with_database("query-long-vacuum", |db| {
+        let long =
+            |sql: &str, bytes: usize| format!("{sql}/*{}*/", "x".repeat(bytes - sql.len() - 4));
+        query(db, &long("VACUUM", 100_000), &[]).unwrap();
+        assert!(blocked(db, &long("VACUUM INTO ''", 100_000)).contains("VACUUM INTO"));
+        // The limit of the SQL is the same afterwards.
+        for sql in ["VACUUM", "SELECT 1"] {
+            let done = query(db, &long(sql, 100_001), &[]).map(|_| ());
+            let too_long = matches!(
+                done,
+                Err(QueryError::Failed {
+                    code: Some("SQLITE_TOOBIG"),
+                    ..
+                })
+            );
+            assert!(too_long, "{sql}: {done:?}");
+        }
+    });
+}
+
+#[test]
+fn what_is_allowed_still_works() {
+    with_database("query-allowed", |db| {
+        for sql in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x UNIQUE, _iso4_column)",
+            "INSERT INTO t VALUES (1, 'begin', 'attach')",
+            "UPDATE t SET _iso4_column = 2",
+            "SELECT _iso4_column FROM t",
+            "CREATE VIRTUAL TABLE f USING fts5(x)",
+            "INSERT INTO f VALUES ('one two')",
+            "SELECT * FROM f WHERE f MATCH 'two'",
+            "CREATE VIRTUAL TABLE v USING fts5vocab('f', 'row')",
+            "SELECT * FROM v",
+            "SELECT * FROM json_each('[1]'), json_tree('[1]')",
+            "PRAGMA table_info(t)",
+            "PRAGMA main.index_list('t')",
+            "PRAGMA integrity_check",
+            "SELECT * FROM pragma_table_xinfo('t')",
+            "ALTER TABLE t RENAME TO u",
+            "ALTER TABLE u ADD COLUMN y",
+            "ANALYZE",
+            "REINDEX",
+            "VACUUM",
+            ";/* into */ VACUUM",
+            "UPDATE u SET y = 'vacuum into'",
+            "DROP TABLE u",
+        ] {
+            if let Err(e) = query(db, sql, &[]) {
+                panic!("{sql}: {e:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn tables_of_the_runtime_are_out_of_reach() {
+    with_database("query-reserved", |db| {
+        exec(
+            db,
+            "CREATE TABLE t (x);
+             CREATE TABLE _iso4_kv (x);
+             CREATE INDEX kv_x ON _iso4_kv (x);
+             INSERT INTO _iso4_kv VALUES ('secret');
+             CREATE VIEW v AS SELECT * FROM _iso4_kv;
+             CREATE TRIGGER g AFTER UPDATE ON t BEGIN DELETE FROM _iso4_kv; END;",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT * FROM _iso4_kv",
+            "SELECT count(*) FROM main.\"_ISO4_kv\"",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM [_iso4_kv])",
+            "SELECT * FROM v",
+            "INSERT INTO _iso4_kv VALUES (1)",
+            "UPDATE _iso4_kv SET x = 1",
+            "UPDATE t SET x = 1",
+            "DELETE FROM _iso4_kv",
+            "DROP TABLE _iso4_kv",
+            "DROP INDEX kv_x",
+            "CREATE TABLE _iso4_new (x)",
+            "CREATE TABLE copy AS SELECT * FROM _iso4_kv",
+            "CREATE VIEW _Iso4_v AS SELECT 1",
+            "CREATE INDEX _iso4_i ON t (x)",
+            "CREATE INDEX i ON _iso4_kv (x)",
+            "CREATE TRIGGER h AFTER INSERT ON _iso4_kv BEGIN SELECT 1; END",
+            "ALTER TABLE _iso4_kv RENAME TO kv",
+            "ALTER TABLE _iso4_kv ADD COLUMN y",
+            "ALTER TABLE t RENAME TO _iso4_t",
+            "ALTER TABLE t RENAME TO \"_ISO4_t\"",
+            "CREATE VIRTUAL TABLE _iso4_f USING fts5(x)",
+            "PRAGMA table_info(_iso4_kv)",
+            "PRAGMA main.index_list('_ISO4_kv')",
+            "SELECT * FROM pragma_table_xinfo('_iso4_kv')",
+        ] {
+            let text = blocked(db, sql);
+            assert!(text.contains("belong to the runtime"), "{sql}: {text}");
+        }
+        let sql = "SELECT * FROM pragma_table_info(?)";
+        let done = query(db, sql, &[ValueRef::Text(b"_iso4_kv")]).map(|_| ());
+        assert!(matches!(done, Err(QueryError::Blocked(_))), "{done:?}");
+        // Another table can name it as its content, and reads it only later.
+        let reads = [
+            "CREATE VIRTUAL TABLE f USING fts5(x, content='_iso4_kv')",
+            "INSERT INTO f (f) VALUES ('rebuild')",
+            "SELECT x FROM f",
+        ]
+        .map(|sql| query(db, sql, &[]).map(|(table, _)| table.rows));
+        assert!(reads.iter().any(Result::is_err), "{reads:?}");
+        assert!(!format!("{reads:?}").contains("secret"));
+
+        for sql in ["ANALYZE t", "VACUUM"] {
+            query(db, sql, &[]).unwrap();
+        }
+        assert_eq!(count(db, "SELECT count(*) FROM _iso4_kv"), 1);
+    });
+}
+
+#[test]
+fn a_statement_has_fixed_limits() {
+    with_database("query-limits", |db| {
+        let list = |n: usize| vec!["1"; n].join(",");
+        assert!(query(db, &format!("SELECT {}", list(100)), &[]).is_ok());
+        for sql in [
+            format!("SELECT {}", list(101)),
+            format!("SELECT 1 /* {} */", " ".repeat(100_000)),
+            "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 \
+             UNION ALL SELECT 6"
+                .into(),
+            format!("SELECT {}1{}", "(1+".repeat(101), ")".repeat(101)),
+            "SELECT ?101".into(),
+            format!("SELECT 'a' LIKE '{}'", "%".repeat(51)),
+            format!("SELECT max({})", list(128)),
+        ] {
+            let start = &sql[..sql.len().min(60)];
+            assert!(query(db, &sql, &[]).is_err(), "{start}");
+        }
+    });
+}
+
+#[test]
+fn a_value_has_at_most_two_megabytes() {
+    const MB2: usize = 2_000_000;
+    with_database("query-value", |db| {
+        let too_big = |result: Result<(Table, Counters), QueryError>| match result.map(|r| r.1) {
+            Err(QueryError::Failed { message, code }) => {
+                assert_eq!(code, Some("SQLITE_TOOBIG"));
+                assert!(message.contains("at most 2 MB"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        };
+        query(db, "CREATE TABLE t (x)", &[]).unwrap();
+        let insert = "INSERT INTO t VALUES (?)";
+        let fits = vec![b'a'; MB2];
+        for value in [ValueRef::Text(&fits), ValueRef::Blob(&fits)] {
+            query(db, insert, &[value]).unwrap();
+        }
+        let (table, _) = query(db, "SELECT x FROM t LIMIT 1", &[]).unwrap();
+        assert!(matches!(&table.rows[0][0], Value::Text(text) if text.len() == MB2));
+
+        let large = vec![b'a'; MB2 + 100_000];
+        for value in [ValueRef::Text(&large), ValueRef::Blob(&large)] {
+            too_big(query(db, insert, &[value]));
+        }
+        too_big(query(db, "SELECT zeroblob(3000000)", &[]));
+        too_big(query(db, "SELECT x || x FROM t", &[]));
+        too_big(query(db, "UPDATE t SET x = zeroblob(3000000)", &[]));
+        assert_eq!(
+            count(db, "SELECT count(*) FROM t WHERE length(x) = 2000000"),
+            2
+        );
     });
 }

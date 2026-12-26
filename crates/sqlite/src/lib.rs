@@ -6,6 +6,7 @@
 
 mod hooks;
 mod query;
+mod rules;
 mod vfs;
 
 use std::fmt;
@@ -16,6 +17,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags};
 
 pub use query::{Counters, Output, QueryError, Refused};
+pub use rules::MAX_VALUE;
 pub use rusqlite::types::ValueRef;
 
 #[derive(Debug)]
@@ -118,5 +120,6 @@ fn configure(connection: Connection) -> rusqlite::Result<Connection> {
          PRAGMA temp_store=MEMORY;
          PRAGMA cache_spill=OFF;",
     )?;
+    rules::install(&connection);
     Ok(connection)
 }

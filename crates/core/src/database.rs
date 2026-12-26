@@ -69,6 +69,8 @@ pub enum QueryError {
         /// Which of the statements it was, counted from 0.
         statement: Option<usize>,
     },
+    /// SQL that is not allowed, and why. Customer code reads it.
+    Blocked(String),
     /// The [`QueryRows`] refused a value. Nothing of the query is saved.
     Refused,
 }
