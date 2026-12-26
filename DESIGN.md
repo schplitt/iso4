@@ -235,7 +235,7 @@ host hands it over by name.
   │      │                                                  │    
   │      ▼                                                  │    
   │   @iso4/sandbox (this package, TypeScript)              │    
-  │      ├─ spawns the Rust V8 binary once per process       │   
+  │      ├─ has iso4-supervisor keep one V8 process (§17)    │   
   │      ├─ multiplexes runs onto isolates via UDS           │   
   │      ├─ owns the imports/globals registry per-run        │   
   │      └─ enforces export size + serialization rules       │   
@@ -3376,9 +3376,9 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 ## 17. Pool supervisor (`iso4-pool`)
 
 `iso4-pool` is a library without V8, and the program `iso4-supervisor` over it,
-which keeps one `iso4-v8` child; `@iso4/sandbox` does not start it yet. The
-library holds the pool directory helpers, the `Pool` that runs one child per key on demand
-(across a restart of the supervisor), the hang detector and the memory
+which keeps one `iso4-v8` child for one `createSandbox()`. The library holds the
+pool directory helpers, the `Pool` that runs one child per key on demand (across
+a restart of the supervisor), the hang detector and the memory
 decider, which nothing calls yet. **It must not ship with more than one
 child before there is a limit on the memory of all of them together.** Each
 child pushes a `StatsPush` to its supervisor peers every tick (`--tick-ms`,

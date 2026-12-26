@@ -3,8 +3,9 @@
  * connections, and how it ended.
  */
 
-import type { ChildProcess } from 'node:child_process'
+import { constants } from 'node:os'
 import type { RuntimeIpcClient } from './client'
+import type { SupervisorEvent } from './ipc'
 import { ConnectionRegistry } from './pool'
 import type { ConnectFn } from './pool'
 
@@ -15,7 +16,7 @@ import type { ConnectFn } from './pool'
 const EXIT_WAIT_MS = 500
 
 export class RuntimeProcess {
-  readonly proc: ChildProcess
+  readonly pid: number
   readonly socketPath: string
   /**
    * What runs share. `stats()` has a connection of its own.
@@ -27,26 +28,35 @@ export class RuntimeProcess {
   private readonly waits = new WeakMap<object, Promise<void>>()
   private readonly pending = new Set<() => void>()
   private over = false
+  private end: string | undefined
 
-  constructor(proc: ChildProcess, socketPath: string, connect: ConnectFn) {
-    this.proc = proc
-    this.socketPath = socketPath
+  constructor(ready: Extract<SupervisorEvent, { type: 'ready' }>, connect: ConnectFn) {
+    this.pid = ready.pid
+    this.socketPath = ready.socketPath
     this.connections = new ConnectionRegistry(connect)
-    proc.once('exit', () => this.endWaits())
+  }
+
+  /**
+   * The supervisor saw that it is gone.
+   * @param gone
+   */
+  ended(gone: Extract<SupervisorEvent, { type: 'gone' }>): void {
+    this.end = endText(gone)
+    this.endWaits()
   }
 
   /**
    * `true` is proof, `false` only means no exit was seen.
    */
   get exited(): boolean {
-    return this.proc.exitCode !== null || this.proc.signalCode !== null
+    return this.end !== undefined
   }
 
   /**
    * How it ended, for messages.
    */
   get exitText(): string {
-    return `exit code ${this.proc.exitCode}, signal ${this.proc.signalCode}`
+    return this.end ?? 'still running'
   }
 
   /**
@@ -84,12 +94,23 @@ export class RuntimeProcess {
   }
 
   /**
-   * End the process and its connections.
+   * Close its connections; the supervisor ends the process.
    * @param statsClient the connection outside the registry
    */
   async dispose(statsClient: RuntimeIpcClient): Promise<void> {
     await this.connections.dispose()
     await statsClient.dispose()
-    this.proc.kill()
   }
+}
+
+/**
+ * How a process ended, for messages.
+ * @param gone
+ */
+export function endText(gone: Extract<SupervisorEvent, { type: 'gone' }>): string {
+  if (gone.exit === undefined)
+    return gone.text
+  const { code, signal } = gone.exit
+  const name = Object.entries(constants.signals).find(([, value]) => value === signal)?.[0]
+  return `exit code ${code}, signal ${name ?? signal}`
 }

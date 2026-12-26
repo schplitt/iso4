@@ -1,6 +1,6 @@
-import type { ChildProcess } from 'node:child_process'
 import type { Socket } from 'node:net'
 import { execFileSync } from 'node:child_process'
+import process from 'node:process'
 import { expect, vi } from 'vitest'
 import type { RuntimeIpcClient } from '../src/client.js'
 import type { Sandbox } from '../src/index.js'
@@ -15,7 +15,7 @@ export interface SandboxProcess {
 }
 
 interface Runtime {
-  proc: ChildProcess
+  pid: number
   socketPath: string
   connections: {
     connect: () => Promise<RuntimeIpcClient>
@@ -28,11 +28,23 @@ function runtimeOf(sandbox: Sandbox): Runtime {
 }
 
 export function processOf(sandbox: Sandbox): SandboxProcess {
-  const { proc } = runtimeOf(sandbox)
+  const { pid } = runtimeOf(sandbox)
   return {
-    pid: proc.pid!,
-    kill: (signal) => proc.kill(signal),
-    running: () => proc.exitCode === null && proc.signalCode === null,
+    pid,
+    kill: (signal) => {
+      try {
+        process.kill(pid, signal)
+      } catch {
+        // Already gone.
+      }
+    },
+    running: () => {
+      try {
+        return process.kill(pid, 0)
+      } catch {
+        return false
+      }
+    },
   }
 }
 

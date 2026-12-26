@@ -5,6 +5,8 @@
 // interleaved base/head vitest processes in packages/iso4-sandbox (first pair
 // dropped as warm-up), and prints a Mann-Whitney U table, Holm-corrected.
 // Usage: pnpm bench:ab <base-ref> [vitest args...]   Never run in CI.
+// The host and the supervisor are the ones of this checkout for both sides, so
+// the base must be a commit whose iso4-v8 the supervisor can start.
 import { spawnSync } from 'node:child_process'
 import type { SpawnSyncOptions } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -77,7 +79,9 @@ if (existsSync(baseTree)) {
 progress(`building base ${baseSha.slice(0, 12)} in ${baseTree}`)
 const baseBin = build(baseTree)
 progress('building head in this tree')
-const headBin = build(repoRoot)
+// Also installs both programs: the host takes iso4-supervisor from the platform package.
+run('pnpm', ['build:native'], { cwd: repoRoot, stdio: ['ignore', process.stderr, 'inherit'] })
+const headBin = join(repoRoot, 'crates', 'target', 'release', 'iso4-v8')
 progress('builds done')
 
 // The codec benches start no child; with no filter, select every other bench file.

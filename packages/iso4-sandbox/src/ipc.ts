@@ -1129,6 +1129,63 @@ class PayloadWriter {
   }
 }
 
+// ── The supervisor's control socket (docs/protocol.md §9) ──────────────────
+
+/**
+ * How a process ended; exactly one of the two is set, as on a `ChildProcess`.
+ */
+export interface ProcessExit {
+  code: number | null
+  signal: number | null
+}
+
+export type SupervisorEvent =
+  | { type: 'ready', id: bigint, pid: number, socketPath: string }
+  | {
+    type: 'gone'
+    id: bigint
+    wasReady: boolean
+    otherVersion: boolean
+    noMemory: boolean
+    /**
+     * Absent if the supervisor ended it or did not see how it ended.
+     */
+    exit?: ProcessExit
+    retryMs: number
+    text: string
+  }
+  | { type: 'unavailable', text: string }
+
+/**
+ * Decode one message of the supervisor.
+ * @param messageType
+ * @param payload
+ */
+export function decodeSupervisorEvent(messageType: number, payload: Uint8Array): SupervisorEvent {
+  const reader = new PayloadReader(payload)
+  const readId = (): bigint => Buffer.from(reader.readRawBytes(8)).readBigUInt64BE(0)
+  let event: SupervisorEvent
+  if (messageType === 1) {
+    event = { type: 'ready', id: readId(), pid: reader.readU32(), socketPath: reader.readString() }
+  } else if (messageType === 2) {
+    const id = readId()
+    const wasReady = reader.readBool()
+    const otherVersion = reader.readBool()
+    const noMemory = reader.readBool()
+    const exitKind = reader.readU8()
+    const exitValue = reader.readU32()
+    event = { type: 'gone', id, wasReady, otherVersion, noMemory, retryMs: reader.readU32(), text: reader.readString() }
+    if (exitKind !== 0)
+      event.exit = exitKind === 1 ? { code: exitValue, signal: null } : { code: null, signal: exitValue }
+  } else if (messageType === 3) {
+    event = { type: 'unavailable', text: reader.readString() }
+  } else {
+    throw new PayloadDecodeError(`unknown supervisor message type ${formatByte(messageType)}`)
+  }
+  reader.assertDone()
+  return event
+}
+
 // ── Payload reader ─────────────────────────────────────────────────────────
 
 /**
