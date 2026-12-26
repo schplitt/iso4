@@ -23,6 +23,17 @@ pub struct Statement<'a> {
     pub params: &'a [SqlValue<'a>],
 }
 
+/// More than this is refused in any case.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryLimits {
+    /// Of the SQL text, in bytes.
+    pub sql: usize,
+    pub params: usize,
+    /// Of one text or blob.
+    pub bytes: usize,
+    pub bytes_together: usize,
+}
+
 /// Statements that are saved together or not at all.
 pub struct Query<'a> {
     pub statements: &'a [Statement<'a>],
@@ -101,6 +112,8 @@ pub trait Database: Send + Sync {
         query: &Query<'_>,
         rows: &mut dyn QueryRows,
     ) -> Result<Vec<QueryCounters>, QueryError>;
+    /// What the caller checks before it copies parameters.
+    fn limits(&self) -> QueryLimits;
 }
 
 /// What [`crate::Engine::prepare`] needs for a prefix with a database.

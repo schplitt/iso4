@@ -1329,6 +1329,10 @@ mod tests {
         ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
             Ok(Vec::new())
         }
+
+        fn limits(&self) -> crate::database::QueryLimits {
+            unreachable!("nothing asks for it")
+        }
     }
 
     fn with_no_database(id: types::DatabaseId, brand_key: &str) -> PrepareDatabase<'_> {

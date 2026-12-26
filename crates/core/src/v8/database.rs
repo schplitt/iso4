@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::database::{
-    Interrupt, Query, QueryCounters, QueryError, QueryRows, RowsRefused, RunEnd, SqlValue,
-    Statement,
+    Interrupt, Query, QueryCounters, QueryError, QueryLimits, QueryRows, RowsRefused, RunEnd,
+    SqlValue, Statement,
 };
 use crate::errors::RunError;
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
@@ -186,8 +186,13 @@ fn query_callback(
     };
     rv.set(resolver.get_promise(scope).into());
 
-    let params = match read_params(scope, &args) {
+    let params = match read_params(scope, &args, database.limits()) {
         Ok(params) => params,
+        Err(NoParams::TooLarge(message, sqlite_code)) => {
+            let error = db_error(scope, ERR_QUERY, &message, Some(sqlite_code));
+            resolver.reject(scope, error);
+            return;
+        }
         Err(NoParams::Wrong(message)) => {
             let error = db_error(scope, ERR_QUERY, &message, None);
             resolver.reject(scope, error);
@@ -332,6 +337,8 @@ impl Param {
 
 enum NoParams {
     Wrong(String),
+    /// With the code SQLite has for it.
+    TooLarge(String, &'static str),
     /// Reading them ran customer code, which threw this.
     Thrown(v8::Global<v8::Value>),
     RunEnds,
@@ -341,9 +348,13 @@ enum NoParams {
 fn read_params(
     scope: &mut v8::PinScope,
     args: &v8::FunctionCallbackArguments,
+    limits: QueryLimits,
 ) -> Result<Vec<Param>, NoParams> {
-    if !args.get(0).is_string() {
-        return Err(NoParams::Wrong("the SQL must be a string".into()));
+    let sql = v8::Local::<v8::String>::try_from(args.get(0))
+        .map_err(|_| NoParams::Wrong("the SQL must be a string".into()))?;
+    if sql.length() > limits.sql {
+        let message = format!("the SQL can have at most {} bytes", limits.sql);
+        return Err(NoParams::TooLarge(message, "SQLITE_TOOBIG"));
     }
     let list = args.get(1);
     if list.is_undefined() {
@@ -351,8 +362,16 @@ fn read_params(
     }
     let list = v8::Local::<v8::Array>::try_from(list)
         .map_err(|_| NoParams::Wrong("the parameters must be an array".into()))?;
+    // Many entries can be one large value, which the sandbox holds only once.
+    if list.length() as usize > limits.params {
+        return Err(NoParams::Wrong(format!(
+            "a statement takes at most {} parameters, {} were given",
+            limits.params,
+            list.length()
+        )));
+    }
     v8::tc_scope!(let tc, scope);
-    let mut params = Vec::new();
+    let mut values = Vec::new();
     for i in 0..list.length() {
         let Some(value) = list.get_index(tc, i) else {
             return Err(match tc.exception() {
@@ -360,12 +379,51 @@ fn read_params(
                 _ => NoParams::RunEnds,
             });
         };
+        values.push(value);
+    }
+    // No customer code runs from here on: a getter that queries again would hold
+    // one more set of copies each time.
+    let mut params = Vec::new();
+    let mut together = 0;
+    for (i, value) in values.into_iter().enumerate() {
+        let bytes = size_of_param(tc, value, limits.bytes);
+        if bytes > limits.bytes {
+            let message = format!(
+                "parameter {}: a value can have at most {} MB",
+                i + 1,
+                limits.bytes >> 20
+            );
+            return Err(NoParams::TooLarge(message, "SQLITE_TOOBIG"));
+        }
+        together += bytes;
+        if together > limits.bytes_together {
+            let message = format!(
+                "the parameters together are larger than {} MB",
+                limits.bytes_together >> 20
+            );
+            return Err(NoParams::TooLarge(message, "SQLITE_NOMEM"));
+        }
         params.push(
             read_param(tc, value)
                 .map_err(|what| NoParams::Wrong(format!("parameter {}: {what}", i + 1)))?,
         );
     }
     Ok(params)
+}
+
+/// How many bytes [`read_param`] copies, or some number above `limit`.
+fn size_of_param(scope: &mut v8::PinScope, value: v8::Local<v8::Value>, limit: usize) -> usize {
+    if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+        // Counting bytes first makes one piece of a text put together from many.
+        match text.length() {
+            units if units > limit => units,
+            _ => text.utf8_length(scope),
+        }
+    } else if let Ok(bytes) = v8::Local::<v8::Uint8Array>::try_from(value) {
+        bytes.byte_length()
+    } else {
+        0
+    }
 }
 
 /// Converts nothing that would call customer code, such as `toString`.
@@ -774,10 +832,22 @@ mod tests {
             self.params
                 .lock()
                 .unwrap()
-                .extend(statement.params.iter().map(|param| format!("{param:?}")));
+                .extend(statement.params.iter().map(|param| match param {
+                    SqlValue::Blob(bytes) if bytes.len() > 1000 => "large".into(),
+                    _ => format!("{param:?}"),
+                }));
             let answer = (self.answer)(query, rows);
             self.held.store(false, Ordering::SeqCst);
             answer
+        }
+
+        fn limits(&self) -> QueryLimits {
+            QueryLimits {
+                sql: 100_000,
+                params: 100,
+                bytes: 2 << 20,
+                bytes_together: 64 << 20,
+            }
         }
     }
 
@@ -1098,6 +1168,56 @@ mod tests {
             32,
         );
         assert_eq!(out, WireValue::Number(400.0));
+    }
+
+    #[test]
+    fn a_getter_that_queries_again_adds_no_copies() {
+        let database = nothing();
+        let used = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let peak = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            peak.and_then(|kb| kb.trim().trim_end_matches(" kB").parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let before = used();
+        // 41 calls inside each other, with 32 MB of parameters each.
+        let out = text(
+            "const mb = new Uint8Array(1 << 20); let left = 40; \
+             const ask = () => { \
+               const list = Array(32).fill(mb); \
+               Object.defineProperty(list, 32, { get() { if (left-- > 0) ask(); return 1 } }); \
+               return env.db.query('', list) }; \
+             await ask(); return 'done'",
+            &database,
+        );
+        assert_eq!(out, "done");
+        assert_eq!(database.queries.load(Ordering::SeqCst), 41);
+        let more = used().saturating_sub(before) >> 10;
+        assert!(more < 600, "{more} MB more");
+    }
+
+    /// One value can be in the list many times, and only its copies are large.
+    #[test]
+    fn parameters_are_refused_before_they_are_copied() {
+        let database = nothing();
+        let out = text(
+            "const mb = new Uint8Array(1 << 20); const out = []; \
+             for (const list of [Array(1e6).fill(mb), [new Uint8Array((2 << 20) + 1)], \
+                 ['\u{e9}'.repeat((1 << 20) + 1)], Array(65).fill(mb), Array(64).fill(mb)]) \
+               out.push(await env.db.query('', list).then(() => 'ok', (e) => e.sqliteCode + ' ' + e.message)); \
+             await env.db.query('x'.repeat(100_001)).catch((e) => out.push(e.sqliteCode + ' ' + e.message)); \
+             return out.join('|')",
+            &database,
+        );
+        assert_eq!(
+            out,
+            "undefined a statement takes at most 100 parameters, 1000000 were given\
+             |SQLITE_TOOBIG parameter 1: a value can have at most 2 MB\
+             |SQLITE_TOOBIG parameter 1: a value can have at most 2 MB\
+             |SQLITE_NOMEM the parameters together are larger than 64 MB|ok\
+             |SQLITE_TOOBIG the SQL can have at most 100000 bytes"
+        );
+        assert_eq!(database.queries.load(Ordering::SeqCst), 1);
     }
 
     #[test]
