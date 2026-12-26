@@ -3512,14 +3512,17 @@ program that is starting, and learns the number of the last save. A save whose
 bytes were not all sent does not exist. One that was sent and not answered is
 reported as `Unconfirmed` with its number. It exists if the store, opened again, is
 at that number and nobody else saved since: with another session of the owner, or a
-new owner, the number may be theirs. At an earlier number it does not exist yet; it
-can still come until the next save or claim.
+new owner, the number may be theirs. The save can also still be under way. So a process
+that has such a save closes only its own half of the connection, and opens the store
+again only once the storage program has closed the other half, which it does after its
+last save there. Then an earlier number means that the save does not exist.
 The storage program remembers no attached process, so after it restarts they have
 to be attached again.
 
 **Time.** The caller sets a point in time (`Deadline`) for all that its open
 stores do: waiting for a connection, sending, waiting for the answer. After it
-the open store is dead, so that a late answer is never taken for another one.
+the open store is dead, so that a late answer is never taken for another one. Whoever
+waits looks at that point every 100 ms, so it can also be moved to end a wait.
 
 **One process against the others.** Each connection has a thread, and none waits
 for a process while it holds something another one needs. A process has at most 64

@@ -99,8 +99,7 @@ pub enum LinkError {
     /// The connection or the caller's time ended before this save was
     /// answered. It exists if the store, opened again, is at this number and
     /// nobody else saved since: with another session of this owner or a new
-    /// owner, the number may be theirs. At an earlier number it does not exist
-    /// yet; it can still come until the next save or claim.
+    /// owner, the number may be theirs. At an earlier number it does not exist.
     Unconfirmed { save: u64 },
 }
 

@@ -10,8 +10,12 @@ use std::time::{Duration, Instant};
 
 use iso4_storage::{Error, LinkError};
 
+/// How often a wait looks whether its deadline has changed.
+const LOOK: Duration = Duration::from_millis(100);
+
 /// Until when the caller waits for storage. Clones share it: keep one, and set
-/// it anew before each call that may use the database.
+/// it anew before each call that may use the database. A time that has passed
+/// ends a wait that has begun, within 0.1 s.
 #[derive(Clone, Debug)]
 pub struct Deadline(Arc<Mutex<Instant>>);
 
@@ -30,6 +34,11 @@ impl Deadline {
         at.checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
             .ok_or(LinkError::TimedOut)
+    }
+
+    /// How long to wait before asking again; never zero.
+    pub(crate) fn look_again(&self) -> Result<Duration, LinkError> {
+        self.left().map(|left| left.min(LOOK))
     }
 }
 
@@ -102,8 +111,8 @@ fn new_socket() -> io::Result<UnixStream> {
 
 fn failed(e: &io::Error) -> Result<(), LinkError> {
     match e.kind() {
-        ErrorKind::Interrupted => Ok(()),
-        ErrorKind::WouldBlock | ErrorKind::TimedOut => Err(LinkError::TimedOut),
+        // The deadline tells whether to go on.
+        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut => Ok(()),
         _ => Err(LinkError::Lost),
     }
 }
@@ -114,7 +123,7 @@ pub(crate) fn send(
     deadline: &Deadline,
 ) -> Result<(), LinkError> {
     while !bytes.is_empty() {
-        let left = deadline.left()?;
+        let left = deadline.look_again()?;
         let sent = stream
             .set_write_timeout(Some(left))
             .and_then(|()| stream.write(bytes));
@@ -132,7 +141,7 @@ pub(crate) fn receive(
     deadline: &Deadline,
 ) -> Result<(), LinkError> {
     while !out.is_empty() {
-        let left = deadline.left()?;
+        let left = deadline.look_again()?;
         let read = stream
             .set_read_timeout(Some(left))
             .and_then(|()| stream.read(out));
@@ -143,6 +152,33 @@ pub(crate) fn receive(
         }
     }
     Ok(())
+}
+
+/// Whether the other side has closed it, without waiting. A late answer before
+/// the end is dropped.
+pub(crate) fn has_ended(stream: &UnixStream) -> bool {
+    let mut dropped = [0u8; 64];
+    // An answer to a save is short. Whoever sends without end holds nobody here.
+    for _ in 0..4 {
+        // SAFETY: a valid socket, and a local buffer of the stated size.
+        let read = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                dropped.as_mut_ptr().cast(),
+                dropped.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        match read {
+            0 => return true,
+            1.. => {}
+            _ => match failed(&io::Error::last_os_error()) {
+                Ok(()) => return false,
+                Err(_) => return true,
+            },
+        }
+    }
+    false
 }
 
 #[cfg(test)]
