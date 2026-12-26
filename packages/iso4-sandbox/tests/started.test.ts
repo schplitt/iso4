@@ -108,7 +108,8 @@ async function reroute(
   const real = connections.connect
   const sockets: Socket[] = []
   const socketPath = join(dir, `${crypto.randomUUID().slice(0, 8)}.sock`)
-  const server = createServer((socket) => {
+  // Once paused, a stand-in reads at most one chunk more, whatever the socket holds.
+  const server = createServer({ highWaterMark: 1 }, (socket) => {
     sockets.push(socket)
     socket.on('error', () => {})
     const reader = new FrameReader()
