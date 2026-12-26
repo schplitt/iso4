@@ -206,7 +206,9 @@ impl Stored {
                 "the database failed during the query: {why}; {saved}"
             )));
         }
-        turn.connection = Some(connection);
+        if !connection.database.is_stuck() {
+            turn.connection = Some(connection);
+        }
         done.map(|counters| QueryCounters {
             changes: counters.changes,
             last_insert_rowid: counters.last_insert_rowid,
