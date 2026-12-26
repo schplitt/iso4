@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use iso4_core::{
-    Database, DatabaseBinding, Query, QueryCounters, QueryError, QueryRows, RowsRefused, RunError,
-    SqlValue, Statement,
+    Database, DatabaseBinding, Query, QueryCounters, QueryError, QueryLimits, QueryRows,
+    RowsRefused, RunError, SqlValue, Statement,
 };
 use iso4_sqlite::ValueRef;
 use iso4_storage::{Error, LinkError, Refusal, StoreId, WorkerId};
@@ -244,6 +244,15 @@ impl Database for Stored {
             .ok_or_else(|| failed("other queries kept the database busy for too long".into()))?;
         self.run(&mut turn, query, statement, rows)
             .map(|counters| vec![counters])
+    }
+
+    fn limits(&self) -> QueryLimits {
+        QueryLimits {
+            sql: iso4_sqlite::MAX_SQL,
+            params: iso4_sqlite::MAX_PARAMS,
+            bytes: iso4_sqlite::MAX_VALUE,
+            bytes_together: iso4_sqlite::MAX_MEMORY as usize,
+        }
     }
 }
 

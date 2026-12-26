@@ -14,6 +14,9 @@ pub const MAX_VALUE: usize = 2 * 1024 * 1024;
 /// The longest SQL text, in bytes.
 pub const MAX_SQL: usize = 100_000;
 
+/// The most parameters of a statement.
+pub const MAX_PARAMS: usize = 100;
+
 /// What SQLite may use in this process, in bytes. It has one limit for all
 /// databases, and no way to take the cache of one for another.
 pub const MAX_MEMORY: i64 = 64 * 1024 * 1024;
@@ -28,7 +31,7 @@ const LIMITS: [(c_int, c_int); 11] = [
     (ffi::SQLITE_LIMIT_VDBE_OP, 25_000),
     (ffi::SQLITE_LIMIT_FUNCTION_ARG, 127),
     (ffi::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 50),
-    (ffi::SQLITE_LIMIT_VARIABLE_NUMBER, 100),
+    (ffi::SQLITE_LIMIT_VARIABLE_NUMBER, MAX_PARAMS as c_int),
     (ffi::SQLITE_LIMIT_TRIGGER_DEPTH, 10),
     // VACUUM attaches one itself; ATTACH is refused.
     (ffi::SQLITE_LIMIT_ATTACHED, 1),

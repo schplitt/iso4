@@ -3646,6 +3646,10 @@ the run goes on after the error, and a statement that writes has saved nothing. 
 garbage as used; where that decides, it collects once first. `rows` is made later, by the
 customer's code, and counts like anything else that code makes.
 
+**The SQL text and the parameters** are checked before they are copied out of the sandbox:
+their number, the size of each, and that all together fit into SQLite's memory. All are read
+before the first is copied, because reading one can run customer code that queries again.
+
 `env.db.transaction()` always fails with `ERR_DB_TRANSACTION_UNSUPPORTED` and points to
 `batch()`: customer code never holds the database.
 
