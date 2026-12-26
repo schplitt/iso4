@@ -506,6 +506,7 @@ describe('messages in pieces', () => {
 
 describe('Authenticate payload', () => {
   const descriptorToken = new Uint8Array(16).fill(0xAB)
+  const member = new Uint8Array(16).fill(0xCD)
 
   test('auth payload roundtrip preserves version, probe and token', () => {
     const probe = serializationProbe()
@@ -514,6 +515,7 @@ describe('Authenticate payload', () => {
       role: PeerRole.Node,
       probe,
       descriptorToken,
+      member,
     })
     const auth = decodeAuthenticatePayload(payload)
 
@@ -521,6 +523,18 @@ describe('Authenticate payload', () => {
     expect(auth.role).toBe(PeerRole.Node)
     expect(Buffer.from(auth.probe)).toEqual(probe)
     expect(Buffer.from(auth.descriptorToken)).toEqual(Buffer.from(descriptorToken))
+    expect(Buffer.from(auth.member!)).toEqual(Buffer.from(member))
+  })
+
+  test('a member number comes from a node peer only, and has 16 bytes', () => {
+    const auth = { version: VERSION, probe: serializationProbe(), descriptorToken }
+    const node = encodeAuthenticatePayload({ ...auth, role: PeerRole.Node, member })
+    expect([...node.subarray(-17)]).toEqual([1, ...member])
+    expect(encodeAuthenticatePayload({ ...auth, role: PeerRole.Supervisor, member: undefined }).at(-1)).toBe(0)
+    for (const wrong of [{ role: PeerRole.Node, member: undefined }, { role: PeerRole.Supervisor, member }])
+      expect(() => decodeAuthenticatePayload(encodeAuthenticatePayload({ ...auth, ...wrong }))).toThrow(/from a node peer only/)
+    expect(() => decodeAuthenticatePayload(node.subarray(0, -1))).toThrow('Authenticate payload truncated (member)')
+    expect(() => encodeAuthenticatePayload({ ...auth, role: PeerRole.Node, member: new Uint8Array(8) })).toThrow(/member number must be exactly 16 bytes/)
   })
 
   test('auth payload rejects a wrong-size descriptor token', () => {
@@ -529,6 +543,7 @@ describe('Authenticate payload', () => {
       role: PeerRole.Node,
       probe: serializationProbe(),
       descriptorToken: new Uint8Array(8),
+      member,
     })).toThrow(/descriptor token must be exactly 16 bytes/)
   })
 
@@ -559,6 +574,7 @@ describe('Authenticate payload', () => {
       role: PeerRole.Supervisor,
       probe: serializationProbe(),
       descriptorToken,
+      member: undefined,
     })
     expect(payload.readUInt32BE(0)).toBe(12)
     expect(payload.subarray(4, 16).toString()).toBe('1.2.3-next.4')
@@ -574,6 +590,7 @@ describe('Authenticate payload', () => {
       role: PeerRole.Node,
       probe: serializationProbe(),
       descriptorToken,
+      member,
     })
     payload[4 + VERSION.length] = 2
     expect(() => decodeAuthenticatePayload(payload)).toThrow(/unknown peer role 2/)

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use iso4_types::{
     resolve_heap_lines, BandPolicy, CallSpec, HeapLimits, HostGlobalDef, HostModuleNode,
-    ImportBinding, ImportModule, ImportRebind, PrefixRunRequest, RunLimits, RunRequest,
+    ImportBinding, ImportModule, ImportRebind, MemberId, PrefixRunRequest, RunLimits, RunRequest,
     TerminateMode, DEFAULT_CPU_TIME_MS, DEFAULT_GRACE_MS, DEFAULT_MAX_BRIDGE_CALLS,
     DEFAULT_MAX_BRIDGE_CALL_BYTES, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STDERR_BYTES,
     DEFAULT_MAX_STDOUT_BYTES, DEFAULT_MEMORY_MB, DEFAULT_WALL_TIME_MS, DESCRIPTOR_TOKEN_LEN,
@@ -216,6 +216,7 @@ pub type RustToTsFrame = TypedFrame<RustToTsMessageType>;
 /// - `Optional<u64>` incarnation (supervisor only)
 /// - `u32` probe length + probe bytes
 /// - `u32` token length + token bytes (exactly 16)
+/// - `Optional<[u8;16]>` member (node always, supervisor never)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatePayload {
     pub version: String,
@@ -232,6 +233,9 @@ pub struct AuthenticatePayload {
     /// [`DESCRIPTOR_TOKEN_LEN`] bytes; the host sends the
     /// same token on every connection of one sandbox.
     pub descriptor_token: Vec<u8>,
+    /// Which sandbox object a node peer belongs to: its prefixes are held for
+    /// this number, on all its connections. A supervisor has none.
+    pub member: Option<MemberId>,
 }
 
 /// Read a single raw frame from `reader` using the default frame-length cap.
@@ -469,6 +473,13 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
     let descriptor_token = r
         .read_bytes(token_len)
         .map_err(truncated("descriptor token"))?;
+    let member = r.read_optional_member().map_err(truncated("member"))?;
+    if member.is_some() != (role == PeerRole::Node) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Authenticate must carry a member number from a node peer only",
+        ));
+    }
     if r.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -481,6 +492,7 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
         incarnation,
         probe,
         descriptor_token,
+        member,
     })
 }
 
@@ -502,6 +514,13 @@ pub fn encode_authenticate_payload(auth: &AuthenticatePayload) -> Vec<u8> {
     payload.extend_from_slice(&auth.probe);
     payload.extend_from_slice(&(auth.descriptor_token.len() as u32).to_be_bytes());
     payload.extend_from_slice(&auth.descriptor_token);
+    match auth.member {
+        Some(MemberId(member)) => {
+            payload.push(1);
+            payload.extend_from_slice(&member);
+        }
+        None => payload.push(0),
+    }
     payload
 }
 
@@ -779,6 +798,21 @@ impl<'a> PayloadReader<'a> {
             1 => {
                 let bytes = self.read_bytes(8)?;
                 Ok(Some(u64::from_be_bytes(bytes.try_into().expect("8 bytes"))))
+            }
+            b => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid optional presence byte: {b:#04x}"),
+            )),
+        }
+    }
+
+    fn read_optional_member(&mut self) -> io::Result<Option<MemberId>> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => {
+                let mut member = [0; 16];
+                member.copy_from_slice(&self.read_bytes(16)?);
+                Ok(Some(MemberId(member)))
             }
             b => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1741,6 +1775,7 @@ mod tests {
             incarnation: None,
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
+            member: Some(MemberId([0xcd; 16])),
         };
 
         let payload = encode_authenticate_payload(&auth);
@@ -1757,6 +1792,7 @@ mod tests {
             incarnation: None,
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
+            member: Some(MemberId([0xcd; 16])),
         };
         let mut v = encode_authenticate_payload(&auth);
         v.extend_from_slice(b"extra");
@@ -1848,6 +1884,7 @@ mod tests {
                 incarnation: None,
                 probe: vec![0xff, 0x0f, 0x30],
                 descriptor_token: vec![0xab; wrong_len],
+                member: Some(MemberId([0xcd; 16])),
             };
             let err = parse_authenticate_payload(&encode_authenticate_payload(&auth)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "len {wrong_len}");
@@ -1874,6 +1911,46 @@ mod tests {
     }
 
     #[test]
+    fn authenticate_payload_takes_a_member_number_from_a_node_peer_only() {
+        let auth = |role, member| {
+            encode_authenticate_payload(&AuthenticatePayload {
+                version: VERSION.to_string(),
+                role,
+                incarnation: None,
+                probe: vec![0xff, 0x0f, 0x30],
+                descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
+                member,
+            })
+        };
+        let member = Some(MemberId([0xcd; 16]));
+        let node = auth(PeerRole::Node, member);
+        assert_eq!(node[node.len() - 17], 1, "present");
+        assert_eq!(&node[node.len() - 16..], &[0xcd; 16]);
+        for (payload, message) in [
+            (
+                auth(PeerRole::Node, None),
+                "Authenticate must carry a member number from a node peer only",
+            ),
+            (
+                auth(PeerRole::Supervisor, member),
+                "Authenticate must carry a member number from a node peer only",
+            ),
+            (
+                node[..node.len() - 1].to_vec(),
+                "Authenticate payload truncated (member)",
+            ),
+            (
+                node[..node.len() - 17].to_vec(),
+                "Authenticate payload truncated (member)",
+            ),
+        ] {
+            let err = parse_authenticate_payload(&payload).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), message);
+        }
+    }
+
+    #[test]
     fn authenticate_payload_roundtrips_the_supervisor_role() {
         let auth = AuthenticatePayload {
             version: VERSION.to_string(),
@@ -1881,6 +1958,7 @@ mod tests {
             incarnation: None,
             probe: vec![0x01],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
+            member: None,
         };
         let payload = encode_authenticate_payload(&auth);
         let role_at = 4 + VERSION.len();
@@ -1897,6 +1975,7 @@ mod tests {
             incarnation: Some(0x0102_0304_0506_0708),
             probe: vec![0x01],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
+            member: None,
         };
         let payload = encode_authenticate_payload(&auth);
         assert_eq!(&payload[0..4], &12u32.to_be_bytes());
@@ -1939,6 +2018,7 @@ mod tests {
             incarnation: None,
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
+            member: Some(MemberId([0xcd; 16])),
         });
         v[4 + VERSION.len()] = 2;
         let err = parse_authenticate_payload(&v).unwrap_err();

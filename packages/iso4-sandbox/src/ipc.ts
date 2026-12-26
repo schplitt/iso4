@@ -202,7 +202,18 @@ export interface AuthenticatePayload {
    * sends the same token.
    */
   descriptorToken: Uint8Array
+  /**
+   * The sandbox's member number, exactly {@link MEMBER_LEN} bytes: the runtime
+   * keeps prefixes per number, as long as one connection with it is open.
+   * Node always sends one, a supervisor never.
+   */
+  member: Uint8Array | undefined
 }
+
+/**
+ * Exact byte length of {@link AuthenticatePayload.member}.
+ */
+export const MEMBER_LEN = 16
 
 /**
  * Handshake status the runtime reports on its `Hello` frame.
@@ -761,7 +772,7 @@ export function decodeRustToTsFrame(bytes: Uint8Array): RustToTsFrame {
  * Encode an `Authenticate` payload per `docs/protocol.md` §5.1:
  * `String version`, `u8 role`, `Optional<u64> incarnation` (always absent), then
  * `u32 probeLength + probe bytes`, then `u32 tokenLength + descriptor token
- * bytes` (exactly 16).
+ * bytes` (exactly 16), then `Optional<16 bytes> member`.
  * @param auth
  */
 export function encodeAuthenticatePayload(
@@ -772,13 +783,19 @@ export function encodeAuthenticatePayload(
       `descriptor token must be exactly ${DESCRIPTOR_TOKEN_LEN} bytes, got ${auth.descriptorToken.byteLength}`,
     )
   }
-  return new PayloadWriter()
+  if (auth.member !== undefined && auth.member.byteLength !== MEMBER_LEN)
+    throw new Error(`member number must be exactly ${MEMBER_LEN} bytes, got ${auth.member.byteLength}`)
+  const writer = new PayloadWriter()
     .writeString(auth.version)
     .writeU8(auth.role)
     .writeU8(0) // incarnation: absent
     .writeLengthPrefixedBytes(auth.probe)
     .writeLengthPrefixedBytes(auth.descriptorToken)
-    .toBuffer()
+  if (auth.member === undefined)
+    writer.writeU8(0)
+  else
+    writer.writeU8(1).writeBytes(auth.member)
+  return writer.toBuffer()
 }
 
 export function decodeAuthenticatePayload(
@@ -820,10 +837,18 @@ export function decodeAuthenticatePayload(
     )
   }
   const descriptorToken = truncated('descriptor token', () => reader.readRawBytes(tokenLength))
+  const memberPresent = truncated('member', () => reader.readU8())
+  if (memberPresent !== 0 && memberPresent !== 1) {
+    throw new Error(`invalid optional presence byte: ${memberPresent}`)
+  }
+  const member = memberPresent === 1 ? truncated('member', () => reader.readRawBytes(MEMBER_LEN)) : undefined
+  if ((member !== undefined) !== (role === PeerRole.Node)) {
+    throw new Error('Authenticate must carry a member number from a node peer only')
+  }
   if (reader.remaining > 0) {
     throw new Error('Authenticate payload has trailing bytes')
   }
-  return { version, role, probe, descriptorToken }
+  return { version, role, probe, descriptorToken, member }
 }
 
 /**

@@ -20,6 +20,7 @@ import { ProcessKeeper } from './process-keeper'
 import type { RuntimeProcess } from './runtime-process'
 import { ProcessUnavailableError, makePoolDir } from './supervisor'
 import {
+  MEMBER_LEN,
   PayloadDecodeError,
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
@@ -174,6 +175,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   // descriptors this host actually emitted. Never surfaced to sandbox code.
   const descriptorToken = randomBytes(DESCRIPTOR_TOKEN_LEN)
   const brandKey = brandKeyForToken(descriptorToken)
+  // On every connection too: the runtime keeps this sandbox's prefixes under it.
+  const member = randomBytes(MEMBER_LEN)
 
   let pool: RunPool | undefined
   // One counter for every connection, so `run=N` names one run.
@@ -193,6 +196,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   }, (process) => RuntimeIpcClient.connect({
     socketPath: process.socketPath,
     descriptorToken,
+    member,
     runIds,
     // Every Result carries the runtime's current allowance; an explicit
     // maxConcurrentRuns pins the number and ignores it. So does one of a
@@ -760,14 +764,16 @@ class PrefixHold {
   payload: Buffer | undefined
   /**
    * The cold-start failure a handle saw since the last `prepare()`, and the
-   * process it was in, which knows it. The next one does not, and would
-   * evaluate the code again.
+   * {@link RuntimeProcess.memory} that has it. The next one does not, and
+   * would evaluate the code again.
    */
-  broken: { error: RunError, process: RuntimeProcess | undefined } | undefined
+  broken: { error: RunError, memory: object } | undefined
   /**
-   * Processes that have the prefix, or the request on its way to them.
+   * Processes that got the prefix, with the {@link RuntimeProcess.memory} it
+   * is in and the connection it was sent on; `pending` while the request is on
+   * its way.
    */
-  readonly stored = new WeakMap<RuntimeProcess, true | Promise<void>>()
+  readonly stored = new WeakMap<RuntimeProcess, { memory: object, client?: RuntimeIpcClient | undefined, pending?: Promise<void> }>()
   /**
    * Processes a request was sent to. A lost reply must still dispose what was stored.
    */
@@ -792,8 +798,8 @@ class PrefixNotRestoredError extends Error {
 class PrefixAlreadyBrokenError extends Error {}
 
 /**
- * Give the process of `client` a prefix that an earlier one had. `undefined`
- * if it has it. Settles as well when the process ends meanwhile.
+ * Give the process of `client` a prefix that it does not have, or may have
+ * dropped. `undefined` if it has it. Settles as well when the process ends meanwhile.
  * @param hold
  * @param client
  * @param processes
@@ -803,16 +809,26 @@ function restorePrefix(hold: PrefixHold, client: RuntimeIpcClient, processes: Pr
   const { payload } = hold
   if (process === undefined || payload === undefined)
     return undefined
+  const { memory } = process
   const stored = hold.stored.get(process)
-  if (stored !== undefined)
-    return stored === true ? undefined : stored
+  // Also one that began in an earlier memory: `dropPrefix` waits for one only.
+  if (stored?.pending !== undefined)
+    return stored.pending
+  if (stored?.memory === memory)
+    return undefined
+  // This sandbox never was without a connection since, so the process still has
+  // it. Another member may have seen it break: sent again it would be evaluated again.
+  if (stored?.client?.usable) {
+    stored.memory = memory
+    return undefined
+  }
   hold.sent.add(process)
   const restored = (async () => {
     try {
       const result = decodePrecompileResultPayload(await client.precompileAgain(payload))
       if (!result.ok)
         throw new PrefixNotRestoredError(result.error as RunError)
-      hold.stored.set(process, true)
+      hold.stored.set(process, { memory, client })
     } catch (error) {
       hold.stored.delete(process)
       const lost = error instanceof ConnectionLostError
@@ -820,7 +836,7 @@ function restorePrefix(hold: PrefixHold, client: RuntimeIpcClient, processes: Pr
         throw error
     }
   })()
-  hold.stored.set(process, restored)
+  hold.stored.set(process, { memory, pending: restored })
   return restored
 }
 
@@ -1090,6 +1106,7 @@ class SandboxImpl implements Sandbox {
         connection = client
         const process = this.processes.ownerOf(client)!
         hold.sent.add(process)
+        const { memory } = process
         const { reply, hash, payload } = await client.precompile({
           id,
           code: options.code,
@@ -1105,7 +1122,9 @@ class SandboxImpl implements Sandbox {
 
         hold.payload = payload
         hold.broken = undefined
-        hold.stored.set(process, true)
+        // One on its way sets it itself, and `dropPrefix` has to find it.
+        if (hold.stored.get(process)?.pending === undefined)
+          hold.stored.set(process, { memory, client })
         return new PrefixImpl<G, M>(id, hash, this.pool, this.processes, hold, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
         // The runtime compares the code with what the other handles hold.
       }, undefined, undefined, (client) => restorePrefix(hold, client, this.processes))
@@ -1135,9 +1154,7 @@ class SandboxImpl implements Sandbox {
     const send = (): Promise<boolean> => this.pool.withClient(async (client) =>
       this.processes.ownerOf(client) !== process || client.disposePrefix(id))
     const disposed = Promise.race([process.gone, (async () => {
-      const stored = hold.stored.get(process)
-      if (stored !== true)
-        await stored?.catch(() => {})
+      await hold.stored.get(process)?.pending?.catch(() => {})
       if (await send() || !this.alive)
         return
       await send().catch(() => false)
@@ -1256,11 +1273,11 @@ implements Prefix<G, M> {
   /**
    * Remember the prefix-stage failure that broke this prefix. Disposal wins.
    * @param error the stored cold-start failure
-   * @param client the connection of the call that learned it
+   * @param memory where the call that learned it was sent
    */
-  private markBroken(error: RunError, client?: RuntimeIpcClient): void {
-    if (client !== undefined)
-      this.hold.broken = { error, process: this.processes.ownerOf(client) }
+  private markBroken(error: RunError, memory?: object): void {
+    if (memory !== undefined)
+      this.hold.broken = { error, memory }
     if (this._status !== 'ready')
       return
     this._status = 'broken'
@@ -1360,6 +1377,7 @@ implements Prefix<G, M> {
           if (open.controller.signal.aborted)
             throw open.controller.signal.reason
           open.sent = true
+          const memory = this.processes.ownerOf(client)?.memory
           const raw = await client.prefixRun({
             prefixId: this.id,
             hash: this.hash,
@@ -1384,11 +1402,11 @@ implements Prefix<G, M> {
           if (decoded.status === 'failed' && (decoded.error.code as string) === 'ERR_PREFIX_BROKEN') {
           // The runtime remembered a cold start this client did not see.
             if (completion.prefixCause !== undefined)
-              this.markBroken(completion.prefixCause, client)
+              this.markBroken(completion.prefixCause, memory)
             throw this.brokenError(completion.prefixCause ?? this._error)
           }
           if (decoded.status === 'failed' && decoded.error.stage === 'prefix')
-            this.markBroken(decoded.error, client)
+            this.markBroken(decoded.error, memory)
           if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
             throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
           // waitUntil — see the note in SandboxImpl.run.
@@ -1407,7 +1425,7 @@ implements Prefix<G, M> {
           return withQueueWait(decoded, queueWaitMs)
         }, options.signal, hardAbortSignal, (client) => {
           const { broken } = this.hold
-          return broken === undefined || broken.process === this.processes.ownerOf(client)
+          return broken === undefined || broken.memory === this.processes.ownerOf(client)?.memory
             ? restorePrefix(this.hold, client, this.processes)
             : Promise.reject(new PrefixAlreadyBrokenError('the prefix is broken', { cause: broken.error }))
         })

@@ -61,6 +61,11 @@ export interface RuntimeIpcClientOptions {
    */
   descriptorToken: Uint8Array
   /**
+   * The sandbox's member number (16 random bytes), the same on every
+   * connection: the runtime keeps the sandbox's prefixes under it.
+   */
+  member: Uint8Array
+  /**
    * Called with the concurrency allowance carried by every `Result`.
    * `createSandbox` points it at the run pool; `0` means the runtime has no
    * opinion yet.
@@ -317,6 +322,10 @@ export class RuntimeIpcClient {
    */
   private broken = false
   /**
+   * `dispose()` ended a connection that still worked.
+   */
+  closedInOrder = false
+  /**
    * The peer closed its end of the socket.
    */
   private peerEnded = false
@@ -474,6 +483,7 @@ export class RuntimeIpcClient {
             role: PeerRole.Node,
             probe: serializationProbe(),
             descriptorToken: options.descriptorToken,
+            member: options.member,
           }),
         ),
       )
@@ -1032,7 +1042,8 @@ export class RuntimeIpcClient {
 
     this.disposed = true
     // `Close` tells the runtime this is an orderly close; a torn-down connection ends without it.
-    if (!this.broken && !this.socket.destroyed)
+    this.closedInOrder = !this.broken && !this.socket.destroyed
+    if (this.closedInOrder)
       this.socket.write(encodeTsToRustFrame(TsToRustMessageTypes.Close, new Uint8Array(0)))
     this.socket.end()
     await new Promise<void>((resolve) => {

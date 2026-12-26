@@ -498,7 +498,7 @@ fn bench_engine(c: &mut Criterion) {
     use iso4_core::testing::{channel_link, engine, testval};
     use iso4_core::{Addr, Caller, Engine, Inbound, NoopObserver, Outbound, RunHandle};
     use iso4_types::{
-        CallSpec, HeapLimits, HostGlobalDef, PrefixRunRequest, RunLimits, RunRequest,
+        CallSpec, HeapLimits, HostGlobalDef, MemberId, PrefixRunRequest, RunLimits, RunRequest,
     };
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
@@ -506,11 +506,13 @@ fn bench_engine(c: &mut Criterion) {
     init_platform();
     let engine: Arc<Engine> = Arc::new(engine(0, 0));
     let (link, host) = channel_link();
+    let member = MemberId([1; 16]);
     let caller = Caller {
         link,
         observer: Arc::new(NoopObserver),
         call_ids: Arc::new(AtomicU32::new(0)),
         brand_key: String::new(),
+        member,
     };
     let next = |host: &crossbeam_channel::Receiver<(Addr, Outbound)>| {
         host.recv_timeout(Duration::from_secs(10))
@@ -575,6 +577,7 @@ fn bench_engine(c: &mut Criterion) {
     let warm_prefix = "warm".to_string();
     engine
         .prepare(
+            member,
             warm_prefix.clone(),
             "export function f(){ return 1 }".to_string(),
             None,
@@ -601,6 +604,7 @@ fn bench_engine(c: &mut Criterion) {
     let bridge_prefix = "bridge".to_string();
     engine
         .prepare(
+            member,
             bridge_prefix.clone(),
             "export async function f(){ return await tool() }".to_string(),
             None,
@@ -643,6 +647,7 @@ fn bench_engine(c: &mut Criterion) {
         observer: Arc::new(NoopObserver),
         call_ids: Arc::new(AtomicU32::new(0)),
         brand_key: String::new(),
+        member,
     };
     for kb in [1usize, 54, 216] {
         let mut code = String::new();
@@ -675,6 +680,7 @@ fn bench_engine(c: &mut Criterion) {
         let prefix_id = format!("cold{kb}k");
         cold_engine
             .prepare(
+                member,
                 prefix_id.clone(),
                 code,
                 None,
@@ -714,12 +720,12 @@ fn bench_engine(c: &mut Criterion) {
                 cold_run(run_id);
             });
         });
-        cold_engine.dispose_prefix(&prefix_id);
+        cold_engine.dispose_prefix(member, &prefix_id);
     }
 
     group.finish();
-    engine.dispose_prefix(&warm_prefix);
-    engine.dispose_prefix(&bridge_prefix);
+    engine.dispose_prefix(member, &warm_prefix);
+    engine.dispose_prefix(member, &bridge_prefix);
 }
 
 // ── Criterion config ───────────────────────────────────────────────────────

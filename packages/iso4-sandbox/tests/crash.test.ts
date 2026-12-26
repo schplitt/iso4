@@ -413,6 +413,7 @@ describe('a process that ends on purpose', () => {
       role: PeerRole.Supervisor,
       probe: serializationProbe(),
       descriptorToken: new Uint8Array(DESCRIPTOR_TOKEN_LEN),
+      member: undefined,
     })
     // With the incarnation of its supervisor, 1.
     const at = 4 + Buffer.byteLength(VERSION) + 1
@@ -471,4 +472,96 @@ describe('a process that ends on purpose', () => {
       expect(sent).toHaveBeenCalledTimes(2)
     })
   }, 20_000)
+})
+
+describe('connections that end while the process lives', () => {
+  /**
+   * Every connection opened from here on, and the options it was opened with.
+   */
+  function watchConnections(): { clients: RuntimeIpcClient[], members: Uint8Array[] } {
+    const clients: RuntimeIpcClient[] = []
+    const members: Uint8Array[] = []
+    const real = RuntimeIpcClient.connect
+    vi.spyOn(RuntimeIpcClient, 'connect').mockImplementation(async (options) => {
+      members.push(options.member)
+      const client = await real.call(RuntimeIpcClient, options)
+      clients.push(client)
+      return client
+    })
+    return { clients, members }
+  }
+
+  function destroy(client: RuntimeIpcClient): void {
+    (client as unknown as { socket: { destroy: () => void } }).socket.destroy()
+  }
+
+  test('every connection of a sandbox sends its member number, and another sandbox another one', async () => {
+    const { members } = watchConnections()
+    await withSandbox({ maxConcurrentRuns: 2 * RUNS_PER_CONNECTION }, async (sb) => {
+      await Promise.all(Array.from({ length: 2 * RUNS_PER_CONNECTION }, () => sb.run({ code: 'export default 1' })))
+      // The one for `stats()` and two for the runs.
+      expect(members.length).toBeGreaterThanOrEqual(3)
+      expect(members[0]!.byteLength).toBe(16)
+      expect(new Set(members.map((member) => Buffer.from(member).toString('hex'))).size).toBe(1)
+      const before = members.length
+      await withSandbox({}, async () => {})
+      expect(Buffer.from(members[before]!)).not.toEqual(Buffer.from(members[0]!))
+    })
+  })
+
+  test.each([
+    ['cut', (client: RuntimeIpcClient) => destroy(client)],
+    ['closed', (client: RuntimeIpcClient) => client.dispose()],
+  ])('prepared code works again after all connections were %s', async (_, end) => {
+    const { clients } = watchConnections()
+    await withSandbox({}, async (sb) => {
+      const { pid } = processOf(sb)
+      const prefix = await sb.prepare({ id: 'p', code: 'let n = 0; export default () => ++n' })
+      expect(await prefix.call({ export: 'default' })).toMatchObject({ value: 1 })
+      const again = vi.spyOn(RuntimeIpcClient.prototype, 'precompileAgain')
+      for (const client of clients)
+        await end(client)
+      // Time for the process to see it, and drop the prefix.
+      await sleep(200)
+      expect(await prefix.call({ export: 'default' })).toMatchObject({ ok: true, value: 1 })
+      expect(await prefix.call({ export: 'default' })).toMatchObject({ ok: true, value: 2 })
+      expect(again).toHaveBeenCalledTimes(1)
+      for (const client of clients)
+        await end(client)
+      await sleep(200)
+      // Dropped already: the dispose is answered, and the id is free.
+      await prefix.dispose()
+      const next = await sb.prepare({ id: 'p', code: 'export default () => 5' })
+      expect(await next.call({ export: 'default' })).toMatchObject({ ok: true, value: 5 })
+      expect(processOf(sb).pid).toBe(pid)
+    })
+  })
+
+  test('a closed connection beside an open one costs no request', async () => {
+    const { clients } = watchConnections()
+    await withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'let n = 0; export default () => ++n' })
+      const again = vi.spyOn(RuntimeIpcClient.prototype, 'precompileAgain')
+      // The first one is for `stats()` and stays.
+      await clients[1]!.dispose()
+      expect(await prefix.call({ export: 'default' })).toMatchObject({ value: 1 })
+      expect(again).not.toHaveBeenCalled()
+    })
+  })
+
+  test('a broken prefix is not evaluated again after all connections ended', async () => {
+    const { clients } = watchConnections()
+    await withSandbox({}, async (sb) => {
+      const options = { id: 'p', code: 'throw new Error("boom"); export default () => 1' }
+      const first = await sb.prepare(options)
+      const second = await sb.prepare(options)
+      expect(await first.call({ export: 'default' })).toMatchObject({ ok: false, error: { stage: 'prefix' } })
+      const again = vi.spyOn(RuntimeIpcClient.prototype, 'precompileAgain')
+      for (const client of clients)
+        destroy(client)
+      await sleep(200)
+      await expect(second.call({ export: 'default' })).rejects.toMatchObject({ code: 'ERR_PREFIX_BROKEN' })
+      expect(again).not.toHaveBeenCalled()
+    })
+  })
 })

@@ -54,11 +54,13 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
     )
     .ok();
     let (link, host) = iso4_core::testing::channel_link();
+    let member = types::MemberId([1; 16]);
     let caller = Caller {
         link,
         observer: Arc::new(NoopObserver),
         call_ids: Arc::new(AtomicU32::new(0)),
         brand_key: String::new(),
+        member,
     };
     let heap = types::HeapLimits {
         soft_memory_mb: 0,
@@ -68,6 +70,7 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
     for id in prefixes {
         engine
             .prepare(
+                member,
                 id.to_string(),
                 "export async function f(n) { let s = 0; for (let i = 0; i < n; i++) { \
                  await new Promise((r) => setTimeout(r, 1)); s += i } return s }"

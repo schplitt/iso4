@@ -1555,7 +1555,7 @@ direction. Both tables start at `0x01`.
 | `0x02` | `Run`            | Start a sandboxed execution in a fresh isolate                         |
 | `0x03` | `Precompile`     | Store prefix code under a `PrefixId` (nothing is evaluated, §16.4)      |
 | `0x04` | `PrefixRun`      | Execute against a prepared prefix (served by a warm instance, §13.2.1) |
-| `0x05` | `DisposePrefix`  | Drop a stored prefix and its instances; answered once dropped          |
+| `0x05` | `DisposePrefix`  | Give up a stored prefix; the last hold drops it and its instances      |
 | `0x06` | `BridgeResponse` | Reply to a `BridgeCall` from Rust                                      |
 | `0x07` | `Terminate`      | Abort a run — soft (turn-boundary abandon) or hard (mid-turn kill) by mode byte; Rust replies with an `ERR_ABORTED` result (§14.7) |
 | `0x08` | `Stats`          | Ask for a registry snapshot (empty payload)                            |
@@ -2220,7 +2220,7 @@ the code and filename, then the globals (data blobs included) and imports,
 as encoded on the `Precompile` frame. Request id and limits are not in it.
 The runtime recomputes it over the bytes it received (a mismatch is a
 malformed frame, closing the connection) and stores it with the prefix.
-Every `PrefixRun` carries it; a run whose id the runtime does not hold, or
+Every `PrefixRun` carries it; a run whose id its sandbox does not hold, or
 holds with another hash, fails with `ERR_PREFIX_UNKNOWN` (docs/protocol.md
 §5.2).
 
@@ -2246,15 +2246,35 @@ When the connection ends before the answer, the dispose is sent once more, if
 the same process still runs; with the process the prefix is gone too. A
 process that never got the prefix gets no dispose. A `Precompile` that still meets the old prefix is
 answered by the held-id rules.
-Warm instances carry the prefix's alias, so a run of a reused id never
-joins an instance that evaluated the old code. Other
+Warm instances are kept by the version's alias, not by id, so a run of a
+reused id never joins an instance that evaluated the old code. Other
 code or other heap lines under a held id throw the setup error
 `ERR_PREFIX_ID_TAKEN`, whose message names which; the held prefix stays.
 A held broken prefix prepared again with the same code and heap lines is
 rebuilt instead: the runtime stores it afresh under a new alias, so a
 failure that does not repeat clears (workerd likewise drops an aborted
 worker and loads it afresh). A handle that saw the failure keeps its own
-`'broken'` status. One version per id.
+`'broken'` status.
+
+**Versions and members.** One sandbox object is one **member** of the runtime:
+it draws a random member number, and every connection sends it at the
+handshake (docs/protocol.md §5.1). The runtime's store keeps versions, a
+version being an id, a code hash and the resolved heap lines. Each member
+holds at most one version per id, so the rules above are those inside one
+sandbox. Members with the same version share it, its warm instances and its
+code cache; members with other code or heap lines under one id each have
+their own next to it. A run finds its version through its member. A broken
+version is broken for all its holders, and a rebuild is for all of them. A
+version goes with its last hold, and a member's holds go with its last
+connection. The heap lines are not part of the hash: an unset `memoryMb` and
+an explicit default give the same version.
+
+When every connection to a process that still runs may have ended at some
+moment, the client sends the code again before the next call. It does not while
+the connection that it sent the code on is still open, whatever became of the
+others. Sending it once too often changes nothing, unless another member saw the
+prefix break: then it is evaluated once more. A prefix a handle saw break is not
+sent again.
 
 ### 11.4 Rebinding rules
 
