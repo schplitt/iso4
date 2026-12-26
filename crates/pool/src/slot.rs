@@ -1,4 +1,4 @@
-//! One child, kept running: adoption or spawn, supervisor handshake, exit,
+//! The child of one key, kept running: adoption or spawn, supervisor handshake, exit,
 //! respawn.
 
 use std::convert::Infallible;
@@ -6,7 +6,6 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write as _};
 use std::net::Shutdown;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -18,7 +17,7 @@ use iso4_types::DESCRIPTOR_TOKEN_LEN;
 use iso4_wire::frame;
 
 use crate::hang::{Hang, HangDetector, TICK};
-use crate::layout::{ChildId, Incarnation, Layout};
+use crate::layout::{check_key, open_file, ChildId, Incarnation, Layout};
 use crate::peer::{self, Peer, KILL_WAIT};
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
@@ -155,8 +154,8 @@ impl fmt::Display for GoneCause {
     }
 }
 
-/// Keeps one child running until dropped, first a live one that an earlier
-/// supervisor left in the pool directory. This process must not ignore SIGCHLD
+/// Keeps the child of one key running until dropped, first a live one that an
+/// earlier supervisor left in the pool directory. This process must not ignore SIGCHLD
 /// or wait for children it did not start. The drop kills the child, reaps it
 /// and removes its directory before it returns; dropping only the receiver of
 /// the events stops nothing. Once another supervisor took the directory over,
@@ -173,13 +172,17 @@ impl ChildSlot {
     /// `incarnation`. The child starts no isolate whose cap would take its own
     /// resident memory over `fixed_ceiling_bytes`. The slot sends that number
     /// unchanged: it looks at no other child and at no limit of the machine.
+    /// An empty `key`, one over [`frame::MAX_KEY_BYTES`] and one with a zero
+    /// byte are errors.
     pub fn start(
         layout: Layout,
         incarnation: Incarnation,
         binary: PathBuf,
+        key: String,
         fixed_ceiling_bytes: u64,
         events: Sender<ChildEvent>,
     ) -> io::Result<Self> {
+        check_key(&key)?;
         // An incarnation too high for the wire would fail every spawn.
         let first = ChildId {
             incarnation: incarnation.number(),
@@ -193,6 +196,7 @@ impl ChildSlot {
             layout,
             incarnation,
             binary,
+            key,
             fixed_ceiling_bytes,
             events,
             HANDSHAKE_DEADLINE,
@@ -200,10 +204,12 @@ impl ChildSlot {
         )
     }
 
+    #[expect(clippy::too_many_arguments, reason = "`start` plus what tests shorten")]
     fn start_with(
         layout: Layout,
         incarnation: Incarnation,
         binary: PathBuf,
+        key: String,
         fixed_ceiling_bytes: u64,
         events: Sender<ChildEvent>,
         handshake_deadline: Duration,
@@ -214,6 +220,7 @@ impl ChildSlot {
             layout,
             incarnation,
             binary,
+            key,
             fixed_ceiling_bytes,
             events,
             handshake_deadline,
@@ -365,17 +372,6 @@ fn read_crash(crash: Option<&File>) -> CrashFile {
     }
 }
 
-/// Opens a crash file by its path, where the child could have put anything:
-/// no link is followed and nothing blocks.
-fn open_crash(path: &Path) -> Option<File> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
-}
-
 /// How long ago the child was started: its crash file is created just before.
 /// Zero if the clock went back.
 fn crash_age(crash: &File) -> Duration {
@@ -422,6 +418,8 @@ struct Keeper {
     layout: Layout,
     incarnation: Incarnation,
     binary: PathBuf,
+    /// Never logged.
+    key: String,
     fixed_ceiling_bytes: u64,
     events: Sender<ChildEvent>,
     handshake_deadline: Duration,
@@ -551,8 +549,10 @@ impl Keeper {
         }));
         // After the event: a stderr nobody reads can block.
         log(format_args!("{line}"));
-        if dir.exists() {
-            log(format_args!("cannot remove {}", dir.display()));
+        for dir in [dir, self.layout.dead_dir(id)] {
+            if dir.exists() {
+                log(format_args!("cannot remove {}", dir.display()));
+            }
         }
         Some(())
     }
@@ -621,9 +621,9 @@ impl Keeper {
         finish
     }
 
-    /// Takes over what an earlier supervisor left: adopts the newest child that
-    /// completes the handshake and ends the others. Holds only while the pool
-    /// has one slot: with one child per key, the others are not surplus.
+    /// Takes over what an earlier supervisor left of this slot's key: adopts the
+    /// newest child that completes the handshake and ends the others. Children
+    /// of other keys, going by their key files, are not touched.
     fn adopt(&self) -> Option<Option<(ChildId, Running, Connected)>> {
         let ids = match self.layout.children() {
             Ok(ids) => ids,
@@ -636,6 +636,17 @@ impl Keeper {
         let mut others = Vec::new();
         let earlier = |id: &ChildId| id.incarnation < self.incarnation.number();
         for id in ids.into_iter().rev().filter(earlier) {
+            match self.layout.read_key(id) {
+                Ok(key) if key == self.key => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    log(format_args!(
+                        "the key of child {id} is not readable, {} is left: {e}",
+                        self.layout.child_dir(id).display()
+                    ));
+                    continue;
+                }
+            }
             let found = self.reach(id);
             // It may have ended while this one was looked at.
             let ended = |(_, running, _): &mut (_, Running, _)| running.over();
@@ -693,7 +704,7 @@ impl Keeper {
 
     /// Connects to an earlier supervisor's child, or removes what a dead one left.
     fn reach(&self, id: ChildId) -> Found {
-        let crash = open_crash(&self.layout.crash(id));
+        let crash = open_file(&self.layout.crash(id)).ok();
         let mut dir = ChildDir {
             path: self.layout.child_dir(id),
             keep: false,
@@ -703,7 +714,7 @@ impl Keeper {
         loop {
             let connected = peer::connect(&self.layout.socket(id))
                 .and_then(|stream| Ok((Peer::of(&stream)?, stream)));
-            let error = match connected {
+            let mut error = match connected {
                 Ok((peer, stream)) => {
                     let running = Running {
                         process: Process::Adopted(peer),
@@ -733,8 +744,8 @@ impl Keeper {
                     let since = *refused_since.get_or_insert_with(Instant::now);
                     dead = since.elapsed() >= DEAD_AFTER;
                 }
-                // A child still starting may even now bind: only an empty directory
-                // goes, and without it the bind fails and the child exits.
+                // A child still starting may even now bind. The directory goes only
+                // once that is impossible: the bind then fails and the child exits.
                 io::ErrorKind::NotFound => {
                     let age = crash.as_ref().map(crash_age);
                     let wait = if self.stopped_within(Duration::ZERO) {
@@ -746,15 +757,39 @@ impl Keeper {
                     if age.is_none_or(|age| age >= self.handshake_deadline)
                         || started.elapsed() >= wait
                     {
-                        let only_crash = std::fs::read_dir(&dir.path).is_ok_and(|mut d| {
-                            d.all(|e| e.is_ok_and(|e| e.file_name() == "crash"))
+                        let never_bound = std::fs::read_dir(&dir.path).is_ok_and(|mut d| {
+                            d.all(|e| {
+                                e.is_ok_and(|e| {
+                                    ["crash", "key"].map(Into::into).contains(&e.file_name())
+                                })
+                            })
                         });
-                        if only_crash {
-                            let _ = std::fs::remove_file(self.layout.crash(id));
-                            dead = std::fs::remove_dir(&dir.path).is_ok();
-                        }
+                        let blocked = never_bound.then(|| self.layout.block_socket(id));
                         // Bound just now: connect to it after all.
                         give_up = !self.layout.socket(id).exists();
+                        match blocked {
+                            Some(Ok(())) => {
+                                give_up = true;
+                                let aside = self.layout.dead_dir(id);
+                                if let Err(e) = std::fs::rename(&dir.path, &aside) {
+                                    let mut text = format!("moving it aside failed: {e}");
+                                    // Left there, it keeps a starting child from binding.
+                                    if let Err(e) = std::fs::remove_file(self.layout.socket(id)) {
+                                        text +=
+                                            &format!("; removing its blocked socket failed: {e}");
+                                    }
+                                    error = io::Error::other(text);
+                                } else {
+                                    dead = true;
+                                    dir.path = aside;
+                                }
+                            }
+                            Some(Err(e)) if e.kind() != io::ErrorKind::AlreadyExists => {
+                                error =
+                                    io::Error::other(format!("blocking its socket failed: {e}"));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 // Its queue is full, or it closed the connection at once: alive.
@@ -901,6 +936,8 @@ impl Keeper {
             path: self.layout.create_child_dir(id)?,
             keep: false,
         };
+        // Before the crash file: without that one, no child was started.
+        self.layout.write_key(id, &self.key)?;
         let crash = File::options()
             .read(true)
             .write(true)
@@ -913,6 +950,8 @@ impl Keeper {
             .arg(wire_id.to_string())
             .arg("--tick-ms")
             .arg(TICK.as_millis().to_string())
+            .arg("--key")
+            .arg(&self.key)
             .env_clear()
             .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_child_env)))
             .stdin(Stdio::null())
@@ -982,6 +1021,10 @@ impl Keeper {
                 "child {} answered for child {expected}",
                 hello.child.id
             )));
+        }
+        if hello.child.key.as_ref() != Some(&self.key) {
+            let text = "the child does not name the key it was started with";
+            return Err(GoneCause::Handshake(text.to_string()));
         }
         Ok(())
     }
@@ -1170,6 +1213,7 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(30);
     const HOUR: Duration = Duration::from_secs(3600);
     const CEILING: u64 = 123_456_789;
+    const KEY: &str = "a key";
 
     /// A slot over a script from `testdata/`, in a pool directory of its own.
     /// `slot` comes first: it stops before the directory goes.
@@ -1201,6 +1245,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("testdata")
                 .join(script),
+            KEY.to_string(),
             CEILING,
             tx,
             handshake_deadline,
@@ -1273,10 +1318,20 @@ mod tests {
     };
 
     fn say_hello(stream: &mut UnixStream, status: frame::HelloStatus, id: u64, message: &str) {
+        say_hello_with_key(stream, status, id, message, Some(KEY));
+    }
+
+    fn say_hello_with_key(
+        stream: &mut UnixStream,
+        status: frame::HelloStatus,
+        id: u64,
+        message: &str,
+        key: Option<&str>,
+    ) {
         let facts = frame::ChildFacts {
             id,
             kind: frame::ChildKind::None,
-            key: None,
+            key: key.map(str::to_string),
         };
         let hello = frame::encode_hello_payload(status, &facts, &[], message);
         frame::write_rust_to_ts_frame(stream, frame::RustToTsMessageType::Hello, &hello).unwrap();
@@ -1317,6 +1372,7 @@ mod tests {
             incarnation: layout.next_incarnation().unwrap(),
             layout,
             binary: PathBuf::new(),
+            key: KEY.to_string(),
             fixed_ceiling_bytes: CEILING,
             events: channel().0,
             handshake_deadline: HOUR,
@@ -1724,7 +1780,65 @@ mod tests {
         let layout = Layout::new(&dir.0);
         let incarnation = layout.next_incarnation().unwrap();
         let (tx, _events) = channel();
-        assert!(ChildSlot::start(layout, incarnation, PathBuf::new(), CEILING, tx).is_err());
+        let key = KEY.to_string();
+        assert!(ChildSlot::start(layout, incarnation, PathBuf::new(), key, CEILING, tx).is_err());
+    }
+
+    #[test]
+    fn a_key_no_child_can_be_started_with_is_refused_at_the_start() {
+        let dir = TempDir::new("refused");
+        let layout = Layout::new(&dir.0);
+        let start = |key: &str| {
+            let incarnation = layout.next_incarnation().unwrap();
+            let (layout, key) = (layout.clone(), key.to_string());
+            ChildSlot::start(
+                layout,
+                incarnation,
+                PathBuf::new(),
+                key,
+                CEILING,
+                channel().0,
+            )
+        };
+        let longest = "k".repeat(frame::MAX_KEY_BYTES);
+        for key in ["", "a\0b", &format!("{longest}k")] {
+            let err = start(key).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(start(&longest).is_ok());
+    }
+
+    #[test]
+    fn the_key_file_is_complete_when_the_child_starts() {
+        // The script copies the file to its crash file, then its `--key`.
+        let pool = pool("copies-key.sh", HOUR, HOUR);
+        let mut seen = (KEY.len() as u32).to_be_bytes().to_vec();
+        seen.extend(KEY.as_bytes());
+        seen.resize(4 + frame::MAX_KEY_BYTES, 0);
+        seen.extend(KEY.as_bytes());
+        assert_eq!(pool.gone().crash, CrashFile::Untrusted(seen));
+        pool.stop();
+    }
+
+    #[test]
+    fn a_child_that_names_another_key_or_none_is_killed() {
+        let cause = "the child does not name the key it was started with";
+        let cause = GoneCause::Handshake(cause.to_string());
+        for key in [Some("another key"), None] {
+            let pool = pool("sleeps.sh", HOUR, HOUR);
+            let (mut stream, _) = pool.accept();
+            let id = FIRST.to_wire().unwrap();
+            say_hello_with_key(&mut stream, frame::HelloStatus::Ok, id, "", key);
+            assert_eq!(pool.gone().cause, cause);
+            pool.stop();
+        }
+        for mode in ["other key", "no key"] {
+            let (pool, mut fakes) = restart(&[mode], HOUR);
+            let gone = left_over(fakes[0].id, cause.clone(), Culprit::Unknown);
+            assert_eq!(pool.gone(), gone);
+            assert!(fakes[0].killed());
+            pool.stop();
+        }
     }
 
     #[test]
@@ -1770,6 +1884,11 @@ mod tests {
                 "other version" => {
                     let status = frame::HelloStatus::VersionMismatch;
                     say_hello(&mut stream, status, id, "another version");
+                }
+                "other key" | "no key" => {
+                    let key = (mode == "other key").then_some("another key");
+                    let status = frame::HelloStatus::Ok;
+                    say_hello_with_key(&mut stream, status, id, "", key);
                 }
                 _ => {
                     say_hello(&mut stream, frame::HelloStatus::Ok, id, "");
@@ -1825,6 +1944,13 @@ mod tests {
         }
     }
 
+    /// The directory of a child of an earlier supervisor, with its key file.
+    fn child_dir(layout: &Layout, id: ChildId) -> PathBuf {
+        let dir = layout.create_child_dir(id).unwrap();
+        layout.write_key(id, KEY).unwrap();
+        dir
+    }
+
     /// A live child of an earlier supervisor, in its own directory.
     struct Fake {
         id: ChildId,
@@ -1834,7 +1960,7 @@ mod tests {
     impl Fake {
         fn start(layout: &Layout, incarnation: &mut Incarnation, mode: &str) -> Self {
             let id = incarnation.next_child().unwrap();
-            layout.create_child_dir(id).unwrap();
+            child_dir(layout, id);
             File::create(layout.crash(id)).unwrap();
             let process = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "slot::tests::fake_child"])
@@ -1989,7 +2115,7 @@ mod tests {
             // This process listens itself, so its own pid comes back.
             let listen = |first: &mut Incarnation| {
                 let id = first.next_child().unwrap();
-                layout.create_child_dir(id).unwrap();
+                child_dir(&layout, id);
                 (id, UnixListener::bind(layout.socket(id)).unwrap())
             };
             let mut unconfirmed = unconfirmed_first.then(|| listen(&mut first));
@@ -2026,7 +2152,7 @@ mod tests {
         let older = Fake::start(&layout, &mut first, "answers");
         // Looks like a child still starting: the slot waits for its socket.
         let starting = first.next_child().unwrap();
-        layout.create_child_dir(starting).unwrap();
+        child_dir(&layout, starting);
         File::create(layout.crash(starting)).unwrap();
         let newest = Fake::start(&layout, &mut first, "exits");
         let second = layout.next_incarnation().unwrap();
@@ -2044,7 +2170,7 @@ mod tests {
         let dir = TempDir::new("unexpected");
         let layout = Layout::new(&dir.0);
         let id = layout.next_incarnation().unwrap().next_child().unwrap();
-        let path = layout.create_child_dir(id).unwrap();
+        let path = child_dir(&layout, id);
         std::fs::write(path.join("other"), "").unwrap();
         File::create(layout.crash(id))
             .unwrap()
@@ -2054,6 +2180,71 @@ mod tests {
         let pool = pool_in(dir, second, "exits.sh", HOUR, HOUR);
         assert_eq!(pool.gone().id.to_string(), "2.1");
         assert!(path.join("other").exists() && layout.crash(id).exists());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_moved_aside_stays_whole() {
+        let dir = TempDir::new("keepskey");
+        let layout = Layout::new(&dir.0);
+        let id = layout.next_incarnation().unwrap().next_child().unwrap();
+        child_dir(&layout, id);
+        File::create(layout.crash(id))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        // Not empty, so the rename fails.
+        std::fs::create_dir_all(layout.dead_dir(id).join("other")).unwrap();
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "exits.sh", HOUR, HOUR);
+        assert_eq!(pool.gone().id.to_string(), "2.1");
+        assert_eq!(layout.read_key(id).unwrap(), KEY);
+        assert!(layout.crash(id).exists());
+        assert!(!layout.socket(id).exists(), "a starting child cannot bind");
+    }
+
+    #[test]
+    fn children_of_another_key_or_without_a_key_file_are_left_alone() {
+        let dir = TempDir::new("otherkey");
+        let layout = Layout::new(&dir.0);
+        let mut first = layout.next_incarnation().unwrap();
+        let mut own = Fake::start(&layout, &mut first, "answers");
+        let rekey = |id: ChildId, key: Option<&str>| {
+            std::fs::remove_file(layout.key(id)).unwrap();
+            if let Some(key) = key {
+                layout.write_key(id, key).unwrap();
+            }
+        };
+        let mut others = [Some("another key"), None].map(|key| {
+            let fake = Fake::start(&layout, &mut first, "answers");
+            rekey(fake.id, key);
+            fake
+        });
+        // A dead one, which would be removed if it had this key.
+        let dead = first.next_child().unwrap();
+        child_dir(&layout, dead);
+        rekey(dead, Some("another key"));
+
+        let second = layout.next_incarnation().unwrap();
+        let pool = pool_in(dir, second, "exits.sh", HOUR, HOUR);
+        assert_eq!(pool.adopted().0, own.id);
+        drop(pool.slot);
+        assert!(own.killed());
+        let sent: Vec<ChildEvent> = pool.events.iter().collect();
+        assert!(
+            matches!(&sent[..], [ChildEvent::Gone(gone)] if gone.id == own.id),
+            "{sent:?}"
+        );
+        assert!(layout.child_dir(dead).exists());
+        for fake in &mut others {
+            assert!(fake.alive());
+            // It serves its first connection only: nobody connected before.
+            let mut stream = UnixStream::connect(layout.socket(fake.id)).unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let authenticate = frame::TsToRustMessageType::Authenticate;
+            frame::write_ts_to_rust_frame(&mut stream, authenticate, &[]).unwrap();
+            let hello = frame::read_rust_to_ts_frame(&mut stream).unwrap();
+            assert_eq!(hello.message_type, frame::RustToTsMessageType::Hello);
+        }
     }
 
     #[test]
@@ -2186,11 +2377,12 @@ mod tests {
         let dir = TempDir::new("dead");
         let layout = Layout::new(&dir.0);
         let mut first = layout.next_incarnation().unwrap();
-        let ids = [(); 3].map(|()| first.next_child().unwrap());
+        let ids = [(); 4].map(|()| first.next_child().unwrap());
         for id in ids {
-            layout.create_child_dir(id).unwrap();
+            child_dir(&layout, id);
         }
-        // Killed before its bind, after it, and with a link for a crash file.
+        // Killed before its bind, after it, with a link for a crash file, and
+        // never started.
         std::fs::write(layout.crash(ids[0]), "early").unwrap();
         let early = File::options()
             .write(true)
@@ -2204,6 +2396,7 @@ mod tests {
         let second = layout.next_incarnation().unwrap();
         let pool = pool_in(dir, second, "exits.sh", HOUR, HOUR);
         for (id, crash) in [
+            (ids[3], CrashFile::Missing),
             (ids[2], CrashFile::Missing),
             (ids[1], CrashFile::Missing),
             (ids[0], CrashFile::Untrusted(b"early".to_vec())),
