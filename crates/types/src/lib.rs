@@ -11,7 +11,7 @@ pub const DESCRIPTOR_TOKEN_LEN: usize = 16;
 
 /// Whom a hold on prepared code belongs to: one sandbox object of the host,
 /// on all its connections. Random, drawn by the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemberId(pub [u8; 16]);
 
 /// Default resource limits. The runtime owns its safety posture: the TS client

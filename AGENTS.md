@@ -114,6 +114,7 @@ iso4/                              ← workspace root
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
         session.rs                 ← per-connection frame glue: handshake, demux, the connection's HostLink
         outbox.rs                  ← the connection's outbound frame queue and writer thread
+        shares.rs                  ← the running places split between members: peaks, parts, `SlotLimit`
         wire.rs                    ← encoders for what the engine sends back (results, stats, prefix lists)
     wire/                          ← iso4-wire (lib, no V8, no sockets): the child's frame codec
       src/

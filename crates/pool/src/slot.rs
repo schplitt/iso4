@@ -1621,6 +1621,7 @@ impl Keeper {
             probe: Vec::new(),
             descriptor_token,
             member: None,
+            pinned: false,
         });
         let authenticate = frame::TsToRustMessageType::Authenticate;
         self.step(running, wait, || {

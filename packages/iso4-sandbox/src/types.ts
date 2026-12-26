@@ -621,6 +621,11 @@ export interface SandboxOptions {
    * the host app, or because you know the workload better than a
    * measurement of it would.
    *
+   * It counts for this sandbox object alone. When several share one runtime
+   * process, a number set by hand is used as it is, also when all of them
+   * together exceed what the runtime would run at once; the sandboxes without
+   * one share what is left, at least one run each.
+   *
    * An admission number, not a socket count and not an isolate count: the
    * runs spread over a variable number of shared isolates, and co-resident
    * runs share that isolate's `memoryMb` heap cap between them.
@@ -755,30 +760,37 @@ export interface SandboxOptions {
 
 /**
  * A point-in-time capacity/usage snapshot from `sandbox.stats()`.
- * The runtime-side numbers are mutually consistent (taken under one
- * registry lock); `queueDepth` is a separate host-side read taken after
- * the round trip. All of it is stale the moment it returns —
+ *
+ * `activeRuns`, `queueDepth`, `slotLimit` and `openConnections` are those of
+ * the sandbox object you ask. Everything else, all about memory and warm
+ * instances, is that of the whole runtime process, which several sandbox
+ * objects can share.
+ *
+ * The process's numbers are mutually consistent (taken under one
+ * registry lock); those of the sandbox are separate reads. All of it is stale the moment it returns —
  * diagnostics, not synchronization.
  */
 export interface SandboxStats {
   /**
-   * Runs executing right now: one-off `run()`s plus prefix runs on warm
-   * instances. Several prefix runs may share one instance, so
-   * this can exceed the busy-instance count.
+   * This sandbox's runs executing right now: one-off `run()`s plus prefix
+   * runs on warm instances, those with `waitUntil` work left included. Several
+   * prefix runs may share one instance, so this can exceed the busy-instance
+   * count.
    */
   activeRuns: number
   /**
-   * Callers queued for a free run slot (`maxConcurrentRuns` runs are
+   * This sandbox's callers queued for a free run slot (`slotLimit` runs are
    * already executing).
    */
   queueDepth: number
   /**
-   * Runs admitted concurrently right now. Follows the runtime's own figure
-   * as the workload changes, unless `maxConcurrentRuns` pinned it.
+   * Runs this sandbox admits concurrently right now. Follows the runtime's
+   * own figure as the workload changes, or this sandbox's part of it when
+   * several share the process, unless `maxConcurrentRuns` pinned it.
    */
   slotLimit: number
   /**
-   * Host-side count of runtime connections as the pool tracks them (the
+   * This sandbox's connections to the runtime as its pool tracks them (the
    * dedicated `stats()` control connection not included). Runs are
    * multiplexed onto shared connections — several concurrent runs per
    * connection, another opened only when all are at the internal
@@ -791,16 +803,16 @@ export interface SandboxStats {
    */
   openConnections: number
   /**
-   * Resident warm instances — busy plus idle. Bounded by memory (the RSS
+   * Resident warm instances of the process — busy plus idle. Bounded by memory (the RSS
    * mark), not by a count.
    */
   warmInstances: number
   /**
-   * Idle warm instances ready to serve their prefix without a cold start.
+   * Idle warm instances of the process, ready to serve their prefix without a cold start.
    */
   idleInstances: number
   /**
-   * Summed memory of the idle instances in bytes (objects plus buffers, as
+   * Summed memory of the process's idle instances in bytes (objects plus buffers, as
    * {@link RunSuccess.memoryBytes}), each measured after its last call —
    * or, where the runtime's idle settle is switched on, after the
    * collection a parked instance runs, which is the smaller and truer
@@ -834,8 +846,9 @@ export interface SandboxStats {
    */
   underPressure: boolean
   /**
-   * Per-prefix instance counts, keyed by prefix id — saturation of a single
-   * hot prefix is diagnosable here.
+   * Per-prefix instance counts of the process, keyed by prefix id —
+   * saturation of a single hot prefix is diagnosable here. Prefixes of other
+   * sandboxes on the process are in it, summed under one id.
    */
   prefixes: Record<string, { idle: number, busy: number }>
 }

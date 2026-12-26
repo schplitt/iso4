@@ -1586,9 +1586,10 @@ TS → Rust byte: `0x14`.
 | `0x0F` | `DrainResult`      | Answer to `Drain`: drained, busy, or refused                           |
 | `0x10` | `Started`          | A run's code is about to run (§5.2)                    |
 | `0x11` | `Piece`            | One piece of a large run message (§6.4)                |
+| `0x12` | `SlotLimit`        | How many runs this sandbox may have in flight (§6.4.2) |
 
 `0x07`–`0x0B` are `RunComplete` and the streaming frames (`docs/protocol.md`
-§2.2). Next free Rust → TS byte: `0x12`.
+§2.2). Next free Rust → TS byte: `0x13`.
 
 There is **no `StdioChunk` frame**: `console.*` output is buffered in the
 runtime and rides inside the `Result` frame, so a run's stdout/stderr arrive
@@ -1683,6 +1684,11 @@ see §13.2.1. Outside the pool the host
 keeps one dedicated control connection for `Stats`, so a snapshot answers
 while every run slot is busy; `stats()` reports the host-side connection
 count as `openConnections` and the live admission number as `slotLimit`.
+Those two, `activeRuns` and `queueDepth` are the numbers of the sandbox object
+that asks. All others (warm and idle instances, idle memory, budget, RSS,
+admission line, pressure, prefixes) are the whole process's, also when other
+sandbox objects use it. The runtime counts `activeRuns` per member, over all
+its connections and with runs that only have `waitUntil` work left.
 
 **Core loops.** One-off runs and warm instances share one thread per core
 (the same quota-aware count the allowance seed uses) and one ready queue, as
@@ -1804,16 +1810,16 @@ cold-start value within a few runs; before completion 32 one recompute may
 grow the number to at most 50x the larger of the current number and the core
 count, while shrinking is never capped.
 
-**The runtime grants, the host enforces.** Every `Result` frame carries the
-current number, so the host is at most one run behind for four bytes on a
-frame it already reads — no poll, no second channel. It is an allowance the
+**The runtime grants, the host enforces.** While one sandbox object uses the
+process, every `Result` frame carries the current number, so the host is at
+most one run behind for four bytes on a frame it already reads — no poll, no
+second channel. It is an allowance the
 host holds, not tickets it spends: the host admits while its in-flight
 count is below the number, and a completing run frees its own share with no
 message. Enforcement stays host-side because that is the last point where
 saying "not yet" is free — nothing serialized, no connection held, and
-cancelling is dropping an entry from an array. (When several host threads
-share one child, the count has to become global and admission moves with
-it; that is the multi-thread host's problem, not this one's.)
+cancelling is dropping an entry from an array. Several sandbox objects on one
+process each enforce their own part of the number (§6.4.2).
 
 **Shrinking never interrupts a run.** Runs already executing finish; each
 completion walks the in-flight count down towards the new number instead of
@@ -1829,6 +1835,48 @@ run** in v1: Rust sends one `BridgeCall`, waits for `BridgeResponse`,
 then continues. No intra-run multiplexing. This is fine because the
 bridge is fast (~30–100µs) and in-isolate JS is blocked during the
 wait anyway.
+
+#### 6.4.2 Several members split the number
+
+The number is one for the process, however many members (§11.3) use it. Each
+member without a pin gets a part, worked out in `crates/server/src/shares.rs`
+from what every member had in flight at most in the last 0.5 to 1 s, its peak:
+
+- What pinned members (`maxConcurrentRuns`) had in flight is taken off first.
+  Their own number is used as it is and never lowered, also when all together
+  are more than the total.
+- A member that ran something gets what the others leave. Each of them keeps
+  its peak, but never more than an even part, so two that flood get half each.
+- A member that ran nothing gets the even part, so it can start at once.
+- Nobody gets less than one place.
+
+With one member there is no split: it reads the number off its `Result`s, no
+other frame is sent, and a run costs it a few atomic operations more. With
+several, a `Result` carries 0 and the runtime sends `SlotLimit` (docs/protocol.md
+§5.17) on one connection of the member, so an idle member hears of a change
+too and an older number cannot overtake a newer one. A new member starts with
+one run per core, like every sandbox, until its first `SlotLimit`, which
+follows the handshake.
+
+A thread that exists only while there are several members works out the parts,
+every 100 ms while something runs and at once when a member joins, leaves or
+starts its first run after a pause. It counts the peak and not the moment
+because short runs come and go thousands of times a second while their peak
+stays; for the same reason a change of less than an eighth of the last number,
+rounded down, is not sent. A
+member gets at most one message per look, and looks are at least 10 ms apart.
+The message goes to the connection's writer thread, so a member that does not
+read holds up neither the others nor the engine.
+
+**Promised:** every member can always run something; a member that runs more
+than its even part is told a lower number about 100 ms after another starts to
+need places, unless the change is one of the small ones that are not sent; what a member no longer uses goes to the others after about a
+second, and at once when its last connection ends. **Not promised:** that the
+runs of all members never exceed the total. A lower number ends no run, so
+long runs keep their places until they end, and each part assumes that the
+others stay as they are: members that grow at the same moment, a new one and
+pinned ones can exceed the total together. The memory lines (§13.2.1) and the
+places for waiting runs hold regardless.
 
 ---
 

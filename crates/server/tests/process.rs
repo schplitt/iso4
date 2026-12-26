@@ -110,12 +110,16 @@ fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
 
 /// The handshake from `closed_stderr.rs`: the version, role node, no
 /// incarnation, a format-15 null probe, a 16-byte token, a
-/// member number. Returns the `Hello` frame body.
+/// member number, not pinned. Returns the `Hello` frame body.
 fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     authenticate_member(stream, [0xCD; 16])
 }
 
 fn authenticate_member(stream: &mut UnixStream, member: [u8; 16]) -> Vec<u8> {
+    authenticate_pinned(stream, member, false)
+}
+
+fn authenticate_pinned(stream: &mut UnixStream, member: [u8; 16], pinned: bool) -> Vec<u8> {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
     auth.extend_from_slice(VERSION.as_bytes());
@@ -127,6 +131,7 @@ fn authenticate_member(stream: &mut UnixStream, member: [u8; 16]) -> Vec<u8> {
     auth.extend_from_slice(&[0xAB; 16]);
     auth.push(1);
     auth.extend_from_slice(&member);
+    auth.push(u8::from(pinned));
     stream.write_all(&frame(0x01, &auth)).unwrap();
     let hello = read_frame(stream);
     assert_eq!(hello[..2], [0x05, 0], "Hello, status ok");
@@ -424,6 +429,143 @@ fn places_are_kept_for_the_other_members_while_they_are_connected() {
     b.read_to_end(&mut end).unwrap();
     let text = first_refusal(&mut a);
     assert!(text.contains("4 runs already wait for a CPU"), "{text}");
+}
+
+fn join(spawned: &Spawned, member: u8, pinned: bool) -> UnixStream {
+    let mut stream = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_pinned(&mut stream, [member; 16], pinned);
+    stream
+}
+
+/// Starts runs that wait for longer than the test lasts.
+fn start_waiting(stream: &mut UnixStream, run_ids: std::ops::RangeInclusive<u32>) {
+    for run_id in run_ids {
+        let code = "await new Promise((r) => setTimeout(r, 25000)); export default 1";
+        send_run_id(stream, run_id, code, None);
+    }
+}
+
+/// The next frame but `Started`.
+fn next_answer(stream: &mut UnixStream) -> Vec<u8> {
+    loop {
+        let body = read_frame(stream);
+        if body[0] != 0x10 {
+            return body;
+        }
+    }
+}
+
+/// `activeRuns`; nothing but `Started` may come before the answer.
+fn active_runs(stream: &mut UnixStream) -> u32 {
+    stream.write_all(&frame(0x08, &[])).unwrap();
+    let body = next_answer(stream);
+    assert_eq!(body[0], 0x06, "StatsResult");
+    u32::from_be_bytes(body[1..5].try_into().unwrap())
+}
+
+/// The next `SlotLimit`: the number, and whether several members share.
+fn slot_limit(stream: &mut UnixStream) -> (u32, bool) {
+    let body = next_answer(stream);
+    assert_eq!((body[0], body.len()), (0x12, 6), "SlotLimit");
+    let limit = u32::from_be_bytes(body[1..5].try_into().unwrap());
+    (limit, body[5] == 1)
+}
+
+/// Reads `SlotLimit`s, each lower than the one before, down to `limit`.
+fn comes_down_to(stream: &mut UnixStream, mut from: u32, limit: u32) {
+    while from != limit {
+        let (now, shared) = slot_limit(stream);
+        assert!(shared && now < from && now >= limit, "{from}, then {now}");
+        from = now;
+    }
+}
+
+/// The number on the `Result` of a run that ends at once.
+fn result_allowance(stream: &mut UnixStream, run_id: u32) -> u32 {
+    send_run_id(stream, run_id, "export default 1", None);
+    let body = next_answer(stream);
+    assert_eq!(body[0], 0x02, "Result");
+    u32::from_be_bytes(body[5..9].try_into().unwrap())
+}
+
+#[test]
+fn a_member_alone_gets_the_number_with_its_results_and_no_other_frame() {
+    let (spawned, mut a) = spawn(&["--cores", "4"]);
+    authenticate(&mut a);
+    let mut again = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate(&mut again);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    assert!(result_allowance(&mut a, 1) >= 4);
+    start_waiting(&mut a, 2..=5);
+    assert_eq!(active_runs(&mut a), 4);
+    assert_eq!(active_runs(&mut again), 4, "on every connection of it");
+}
+
+/// Four places, and no run ends, so the number for the whole process stays.
+#[test]
+fn a_flooding_member_comes_down_for_a_second_one_and_goes_up_again() {
+    let (spawned, _first) = spawn(&["--cores", "4"]);
+    let mut a = join(&spawned, 1, false);
+    start_waiting(&mut a, 1..=4);
+    assert_eq!(active_runs(&mut a), 4);
+
+    let mut b = join(&spawned, 2, false);
+    assert_eq!(slot_limit(&mut b), (2, true));
+    assert_eq!(slot_limit(&mut a), (4, true), "the second one runs nothing");
+    start_waiting(&mut b, 1..=2);
+    comes_down_to(&mut a, 4, 2);
+    assert_eq!((active_runs(&mut a), active_runs(&mut b)), (4, 2));
+
+    drop(b);
+    assert_eq!(slot_limit(&mut a), (4, false), "alone again");
+    assert_eq!(active_runs(&mut a), 4);
+}
+
+#[test]
+fn an_idle_member_is_told_too() {
+    let (spawned, _first) = spawn(&["--cores", "4"]);
+    let mut idle = join(&spawned, 1, false);
+    assert_eq!(active_runs(&mut idle), 0);
+    let _b = join(&spawned, 2, false);
+    assert_eq!(slot_limit(&mut idle), (2, true));
+    let c = join(&spawned, 3, false);
+    assert_eq!(slot_limit(&mut idle), (1, true));
+    drop(c);
+    assert_eq!(slot_limit(&mut idle), (2, true));
+}
+
+#[test]
+fn what_a_pinned_member_runs_is_taken_from_the_others() {
+    let (spawned, _first) = spawn(&["--cores", "4"]);
+    let mut a = join(&spawned, 1, false);
+    let mut pinned = join(&spawned, 2, true);
+    assert_eq!(slot_limit(&mut a), (4, true), "it runs nothing yet");
+    start_waiting(&mut pinned, 1..=6);
+    comes_down_to(&mut a, 4, 1);
+    assert_eq!(active_runs(&mut pinned), 6, "and it is told nothing");
+    drop(pinned);
+    assert_eq!(slot_limit(&mut a), (4, false));
+}
+
+#[test]
+fn a_result_carries_no_number_while_several_members_share() {
+    let (spawned, _first) = spawn(&["--cores", "4"]);
+    let mut a = join(&spawned, 1, false);
+    let b = join(&spawned, 2, false);
+    assert_eq!(slot_limit(&mut a), (2, true));
+    // Its first run moves its own number, which can come before the Result.
+    send_run_id(&mut a, 1, "export default 1", None);
+    let result = loop {
+        let body = next_answer(&mut a);
+        if body[0] == 0x02 {
+            break body;
+        }
+    };
+    assert_eq!(result[5..9], [0; 4]);
+    drop(b);
+    while slot_limit(&mut a).1 {}
+    assert!(result_allowance(&mut a, 2) >= 4);
 }
 
 /// A throwaway process standing in for Node; killed and reaped on drop.
