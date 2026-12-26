@@ -1960,7 +1960,7 @@ iso4/
 
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
 depends on `types`; `wire` depends on `types`; `types` depends on nothing in
-the repository; `pool` never depends on `core`. What each crate owns:
+the repository; `pool` depends on `wire` and `types`, never on `core`. What each crate owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
   prefix store, web globals, console, the value codec, the memory meter, the
@@ -3361,7 +3361,8 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 
 `iso4-pool` is a library without V8 for a future supervisor of several
 `iso4-v8` children; no supervisor process ships yet. What it holds today
-are the pool directory helpers and the memory decider. Each child pushes
+are the pool directory helpers, the slot that keeps one child running and
+the memory decider. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, and the
@@ -3377,10 +3378,28 @@ child from a busy one; the text is for people only. The push has its own thread 
 - **Child ids never repeat within a pool directory.** An id is
   `<incarnation>.<n>`: `Layout::next_incarnation` takes the next number
   recorded in the directory, and `Incarnation::next_child` counts `n` up
-  from 1 within it.
+  from 1 within it. On `--id` and in `Hello` it is one `u64`: the
+  incarnation in the upper 32 bits, `n` in the lower.
 - **No torn files.** The `incarnation` file is written to a temporary
   file, synced, renamed into place, and the directory synced, so a crash
   leaves the old contents or the new.
+- **One child per slot, always replaced.** A `ChildSlot` starts a child
+  with the environment of §1.2 and the host's stderr, connects as its
+  supervisor with its incarnation, and reports it ready after the child's
+  `Hello`. A child without a valid `Hello` 10 s after its start, or one
+  that closes the connection and is still there 2 s later, is killed; the
+  slot never signals a process it has not just seen running. After
+  every end the next child starts, under a new id, after 250 ms, doubling
+  to 30 s; it never gives up, and a child that was ready for 10 minutes
+  starts the wait over. Dropping the slot kills its child and returns once
+  it is reaped. A supervisor that is itself killed leaves the child running.
+- **An end is reported once the process is reaped and its directory
+  removed:** the cause, the wait before the next start, whether a run is to
+  blame (no for a child that never was ready or was stopped, otherwise
+  unknown), and the first 1,024 bytes of its `crash` file, or that it is
+  empty or missing. Those bytes are untrusted: code that escaped the sandbox
+  can write to the file. Nothing is decided from them. A directory that
+  cannot be removed is logged and left.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
   bytes it could evict, its largest per-isolate cap) and one reading of the
   container's working set against the admission line. The room it hands

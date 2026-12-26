@@ -2,6 +2,8 @@
 
 mod decider;
 mod layout;
+mod slot;
 
 pub use decider::{ChildStats, Decider, Decision, PodReading};
 pub use layout::{ChildId, Incarnation, Layout};
+pub use slot::{ChildEvent, ChildGone, ChildSlot, CrashFile, Culprit, GoneCause};

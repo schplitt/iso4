@@ -534,6 +534,53 @@ pub fn encode_hello_payload(
     payload
 }
 
+/// What a peer reads from a `Hello`; the probe is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloPayload {
+    pub status: HelloStatus,
+    pub child: ChildFacts,
+    pub message: String,
+}
+
+/// Parse a `Hello` payload (the supervisor's side). One of another version is
+/// an error: only its front can be read.
+pub fn parse_hello_payload(payload: &[u8]) -> io::Result<HelloPayload> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut r = PayloadReader::new(payload);
+    let status = r.read_u8()?;
+    let version = r.read_string()?;
+    if version != VERSION {
+        return Err(invalid(format!(
+            "iso4 version mismatch: the child is {version}, this side is {VERSION}"
+        )));
+    }
+    let status = match status {
+        0 => HelloStatus::Ok,
+        1 => HelloStatus::VersionMismatch,
+        2 => HelloStatus::V8FormatMismatch,
+        3 => HelloStatus::StaleIncarnation,
+        other => return Err(invalid(format!("unknown Hello status {other}"))),
+    };
+    let id = r.read_u64()?;
+    let kind = match r.read_u8()? {
+        0 => ChildKind::None,
+        1 => ChildKind::Prefix,
+        2 => ChildKind::Oneoff,
+        3 => ChildKind::Quarantine,
+        other => return Err(invalid(format!("unknown child kind {other}"))),
+    };
+    let key = r.read_optional_string()?;
+    let probe_len = r.read_u32()? as usize;
+    r.read_bytes(probe_len)?;
+    let message = r.read_string()?;
+    r.assert_done()?;
+    Ok(HelloPayload {
+        status,
+        child: ChildFacts { id, kind, key },
+        message,
+    })
+}
+
 // ── Payload reader ────────────────────────────────────────────────────────────
 
 /// Minimal cursor used for parsing fixed-format payloads.
@@ -1837,6 +1884,49 @@ mod tests {
         assert_eq!(&payload[11..15], &1u32.to_be_bytes());
         assert_eq!(payload[15], 0xff);
         assert_eq!(&payload[16..], &0u32.to_be_bytes());
+    }
+
+    #[test]
+    fn a_hello_is_read_back_and_a_malformed_one_is_an_error() {
+        let child = ChildFacts {
+            id: 9,
+            kind: ChildKind::Prefix,
+            key: Some("k1".to_string()),
+        };
+        let status = HelloStatus::StaleIncarnation;
+        let payload = encode_hello_payload(status, &child, &[0xff, 0x0f, 0x30], "no");
+        assert_eq!(
+            parse_hello_payload(&payload).unwrap(),
+            HelloPayload {
+                status,
+                child,
+                message: "no".to_string()
+            }
+        );
+        for cut in 0..payload.len() {
+            assert!(
+                parse_hello_payload(&payload[..cut]).is_err(),
+                "cut at {cut}"
+            );
+        }
+        let mut long = payload.clone();
+        long.push(0);
+        assert!(parse_hello_payload(&long).is_err());
+        let mut bad_status = payload.clone();
+        bad_status[0] = 4;
+        assert!(parse_hello_payload(&bad_status).is_err());
+        let mut bad_kind = payload;
+        bad_kind[1 + 4 + VERSION.len() + 8] = 4;
+        assert!(parse_hello_payload(&bad_kind).is_err());
+    }
+
+    #[test]
+    fn a_hello_of_another_version_is_named_without_reading_its_rest() {
+        let mut payload = vec![HelloStatus::VersionMismatch as u8];
+        push_string(&mut payload, "9.9.9");
+        payload.push(0xee);
+        let err = parse_hello_payload(&payload).unwrap_err().to_string();
+        assert!(err.contains("the child is 9.9.9"), "{err}");
     }
 
     #[test]
