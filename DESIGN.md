@@ -3467,9 +3467,11 @@ on no turn.
   tries once more to end such a process, also one found during the drop, then
   leaves it.
 - **A failure makes the next start wait:** 250 ms, doubling to 30 s; a wake
-  before that starts the child when the wait is over. A child that was ready
-  for 10 minutes starts the wait over, and so do 10 minutes without a failure
-  while the key has no child. Failures of at most 1,024 keys without a child
+  before that starts the child when the wait is over. Starts that failed and
+  children that ended after they were ready count apart. A start that works
+  starts the first wait over; a child that was ready for 10 minutes the second.
+  Both start over after 10 minutes without a failure while the key has no
+  child. Failures of at most 1,024 keys without a child
   are remembered; above that the oldest is forgotten.
 - **`max_children` bounds the keys with a child.** It has no default. Above
   it a new key is refused, and no child is ended to make room. A key that

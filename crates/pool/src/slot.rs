@@ -134,6 +134,9 @@ pub enum GoneCause {
     /// connected anew; killed. The text may be the child's own: escape it before
     /// showing it.
     Handshake(String),
+    /// The program is of another version than this pool; killed. The text holds
+    /// the version the child named: escape it before showing it.
+    Version(String),
     /// The connection closed or broke after `Ready` but the process stayed;
     /// killed.
     ConnectionLost,
@@ -156,6 +159,7 @@ impl fmt::Display for GoneCause {
             Self::ReapedElsewhere => f.write_str("reaped elsewhere, exit status unknown"),
             // Quoted: the text may come from the child.
             Self::Handshake(e) => write!(f, "handshake failed: {e:?}"),
+            Self::Version(e) => write!(f, "another version: {e:?}"),
             Self::ConnectionLost => f.write_str(
                 "its supervisor connection was lost but it kept running, \
                  so it was killed and its runs are lost",
@@ -1504,6 +1508,15 @@ impl Keeper {
                 answer.message_type
             ))));
         }
+        // First: the rest may be laid out differently in another version.
+        let version = frame::parse_hello_version(&answer.payload)
+            .map_err(|e| GoneCause::Handshake(e.to_string()))?;
+        if version != frame::VERSION {
+            return Err(Failed::Child(GoneCause::Version(format!(
+                "iso4 version mismatch: the child is {version}, this side is {}",
+                frame::VERSION
+            ))));
+        }
         let hello = frame::parse_hello_payload(&answer.payload)
             .map_err(|e| GoneCause::Handshake(e.to_string()))?;
         if hello.status != frame::HelloStatus::Ok {
@@ -1906,6 +1919,21 @@ mod tests {
         say_hello_with_key(stream, status, id, message, Some(KEY))
     }
 
+    /// Only its front is laid out like this version's.
+    fn say_hello_of_another_version(stream: &mut UnixStream) -> io::Result<()> {
+        let mut hello = vec![frame::HelloStatus::VersionMismatch as u8];
+        hello.extend(5u32.to_be_bytes());
+        hello.extend(b"0.0.0");
+        frame::write_rust_to_ts_frame(stream, frame::RustToTsMessageType::Hello, &hello)
+    }
+
+    fn another_version() -> GoneCause {
+        GoneCause::Version(format!(
+            "iso4 version mismatch: the child is 0.0.0, this side is {}",
+            frame::VERSION
+        ))
+    }
+
     fn say_hello_with_key(
         stream: &mut UnixStream,
         status: frame::HelloStatus,
@@ -2165,9 +2193,22 @@ mod tests {
             let (mut stream, _) = pool.accept();
             say_hello(&mut stream, status, id, "refused").unwrap();
             let gone = pool.gone();
-            assert!(matches!(gone.cause, GoneCause::Handshake(_)), "{gone:?}");
+            assert!(
+                matches!(gone.cause, GoneCause::Handshake(_)),
+                "{status:?}: {}",
+                gone.cause
+            );
             pool.stop();
         }
+    }
+
+    #[test]
+    fn a_hello_of_another_version_is_told_apart() {
+        let pool = pool("sleeps.sh", HOUR, HOUR);
+        let (mut stream, _) = pool.accept();
+        say_hello_of_another_version(&mut stream).unwrap();
+        assert_eq!(pool.gone().cause, another_version());
+        pool.stop();
     }
 
     /// A `sleeps.sh` child made ready by the test, and its connection.
@@ -2540,8 +2581,7 @@ mod tests {
                     return Err(io::ErrorKind::ConnectionReset.into());
                 }
                 "other version" => {
-                    let status = frame::HelloStatus::VersionMismatch;
-                    say_hello(stream, status, id, "another version")?;
+                    say_hello_of_another_version(stream)?;
                 }
                 "other key" | "no key" => {
                     let key = (mode == "other key").then_some("another key");
@@ -2898,11 +2938,10 @@ mod tests {
         let (pool, mut fakes) = restart(&modes, Duration::from_secs(3));
         // Noted: the adoption still runs.
         pool.wake();
-        for (n, text) in [
-            (1, "VersionMismatch: another version"),
-            (0, "no answer in time"),
+        for (n, cause) in [
+            (1, another_version()),
+            (0, GoneCause::Handshake("no answer in time".to_string())),
         ] {
-            let cause = GoneCause::Handshake(text.to_string());
             assert_eq!(pool.gone(), left_over(fakes[n].id, cause, Culprit::Unknown));
             assert!(fakes[n].killed());
         }

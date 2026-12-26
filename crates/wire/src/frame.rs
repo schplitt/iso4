@@ -545,6 +545,13 @@ pub struct HelloPayload {
     pub message: String,
 }
 
+/// The version a `Hello` names, readable from any version of the program.
+pub fn parse_hello_version(payload: &[u8]) -> io::Result<String> {
+    let mut r = PayloadReader::new(payload);
+    r.read_u8()?;
+    r.read_string()
+}
+
 /// Parse a `Hello` payload (the supervisor's side). One of another version is
 /// an error: only its front can be read.
 pub fn parse_hello_payload(payload: &[u8]) -> io::Result<HelloPayload> {
@@ -2006,6 +2013,7 @@ mod tests {
         let mut payload = vec![HelloStatus::VersionMismatch as u8];
         push_string(&mut payload, "9.9.9");
         payload.push(0xee);
+        assert_eq!(parse_hello_version(&payload).unwrap(), "9.9.9");
         let err = parse_hello_payload(&payload).unwrap_err().to_string();
         assert!(err.contains("the child is 9.9.9"), "{err}");
     }
