@@ -116,8 +116,10 @@ iso4/                              ← workspace root
       src/
         frame.rs                   ← envelope, message types, handshake, the payloads that need no V8
         pieces.rs                  ← large run messages in pieces: the piece header, the receiver that joins them (no IO)
-    pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
+    pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic, and its program iso4-supervisor
       src/
+        main.rs                    ← the program: arguments, start lines, leaving the host's process group
+        control.rs                 ← the program: `ctl.sock`, one membership per connection, the end
         lib.rs                     ← the export list
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (key, lock, process, sock, crash)
@@ -148,8 +150,9 @@ Five crates. `server` → `core` → `types`; `server` → `wire` → `types`;
 - **`iso4-server`** owns the Unix socket, the frame protocol in
   `docs/protocol.md` (through `iso4-wire`), the handshake, the
   per-connection demux and writer. It has no lib target.
-- **`iso4-pool`** owns the pool supervisor's logic (DESIGN §17): its
-  children and their records on disk. It never links V8, so it never
+- **`iso4-pool`** owns the pool supervisor (DESIGN §17): its children, their
+  records on disk, and the program `iso4-supervisor` that keeps one child for
+  one host object and tells it over `ctl.sock` (`docs/protocol.md` §9). It never links V8, so it never
   depends on `core`.
 
 ### `packages/iso4-sandbox`

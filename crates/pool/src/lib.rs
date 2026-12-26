@@ -12,6 +12,8 @@ pub use decider::{ChildStats, Decider, Decision, PodReading};
 pub use hang::Hang;
 pub use iso4_wire::frame::{HeldPrefix, TurnAge};
 pub use layout::{ChildId, Incarnation, Layout};
+#[doc(hidden)]
+pub use log::log;
 pub use peer::HostProcess;
 #[doc(hidden)]
 pub use pool::PoolTimes;

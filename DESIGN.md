@@ -1968,7 +1968,7 @@ iso4/
     wire/                           ← iso4-wire (lib, no V8, no sockets): the child's frame codec
     server/                         ← iso4-server (bin iso4-v8): socket frontend for Node
       src/
-    pool/                           ← iso4-pool (lib, no V8): the pool supervisor's logic (§17)
+    pool/                           ← iso4-pool (lib and bin iso4-supervisor, no V8): the pool supervisor (§17)
   scripts/
     prepare-v8.ts                   ← unpacks + patches the v8 crate into crates/vendor
     build-native.ts                 ← cargo build + copy the binary into the platform package
@@ -1989,8 +1989,8 @@ the repository; `pool` depends on `wire` and `types`, never on `core`. What each
   process without V8 can speak the child wire.
 - `iso4-server` owns the Unix socket, the handshake, the per-connection
   demux and writer, and the encoders that take engine types.
-- `iso4-pool` owns the pool supervisor's logic: its children and their
-  records on disk (§17). It never links V8.
+- `iso4-pool` owns the pool supervisor: its children, their records on disk
+  and the program that tells a host about its child (§17). It never links V8.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
 
@@ -3375,9 +3375,9 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 ```
 ## 17. Pool supervisor (`iso4-pool`)
 
-`iso4-pool` is a library without V8 for a future supervisor of several
-`iso4-v8` children; no supervisor process ships yet. What it holds today are
-the pool directory helpers, the `Pool` that runs one child per key on demand
+`iso4-pool` is a library without V8, and the program `iso4-supervisor` over it,
+which keeps one `iso4-v8` child; `@iso4/sandbox` does not start it yet. The
+library holds the pool directory helpers, the `Pool` that runs one child per key on demand
 (across a restart of the supervisor), the hang detector and the memory
 decider, which nothing calls yet. **It must not ship with more than one
 child before there is a limit on the memory of all of them together.** Each
@@ -3391,6 +3391,27 @@ idle time ends a child; the turns let a supervisor tell a stuck child from a
 busy one; the text is for people only. The push has its own thread and waits
 on no turn.
 
+- **The program.** `iso4-supervisor` runs a pool of one child without a key
+  for one host object and tells the host about it over `ctl.sock` in the pool
+  directory (`docs/protocol.md` §9), never the other way round. The host starts
+  it with the environment of a child. It checks that the host is its parent,
+  starts itself anew in a session of its own and lets the first process end, so
+  the host has no child left to collect. A host that is process 1 is where
+  orphans go; there it stays the host's child. It closes every descriptor it
+  inherited but the first three. Its stdout carries two lines, the version and
+  `ready` or the reason, and is closed after them; stderr is the host's.
+- **It ends with the last connection.** When the host closes its side, ends or
+  is killed, the program kills the child, reaps it, removes the pool directory
+  and only then closes its own side. It ends the same way if the host process,
+  known by pid and start time, is gone, or if nobody connects for 10 s after
+  its start. Killed itself, it leaves the child running for the next one on the
+  same directory; so does one that finds a newer one there. It removes the
+  directory only under `incarnation.lock` and while the number in it is its
+  own.
+- **It keeps the child wanted.** It wakes it at the start and after every end,
+  and the pool waits as below. While an old process blocks the start it
+  looks again every 5 s; without a thread for the child it tries again after
+  250 ms, doubling to 30 s. It says so to the host.
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
   the top; one directory per child, named by its id, holding the child's
   `key`, `lock` and `process` files, its `sock` and its `crash` file (the
@@ -3597,8 +3618,8 @@ on no turn.
   lease of 10 s. A run that needs a new isolate is refused with
   `ERR_CAPACITY_MEMORY` if the child's RSS plus the caps still starting plus
   its own cap would cross the ceiling, or once the lease ran out. Warm
-  instances serve either way, so a silent supervisor costs cold starts, not
-  calls; the next grant ends that, also after a pause of the machine. The
+  instances serve either way, so a silent supervisor costs the runs that
+  need a new isolate and no others; the next grant ends that, also after a pause of the machine. The
   child's own lines (§13.2.1) stay on beside it. RSS counts memory outside
   V8 too, but only once it is used, and only a new isolate is checked.
 - **The first grant comes before ready.** After the handshake the pool sends
@@ -3611,7 +3632,8 @@ on no turn.
 - **The ceiling is a fixed number** that whoever starts the pool chooses,
   the same for every child. The pool does not adapt it to the number of
   children or to the container's limit, so several children can together
-  hold more than the container has.
+  hold more than the container has. `iso4-supervisor` sets none: its one child
+  keeps to its own lines.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
   bytes it could evict, its largest per-isolate cap) and one reading of the
   container's working set against the admission line. The room it hands
