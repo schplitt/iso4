@@ -156,6 +156,10 @@ fn values_and_errors_are_as_documented() {
              return await env.db.query('INSERT INTO t VALUES (1)').catch((e) => e.sqliteCode)",
             r#""SQLITE_CONSTRAINT_UNIQUE""#,
         ),
+        (
+            "return await env.db.query('/**/ begin').catch((e) => [e, e.message.slice(0, 6)])",
+            r#"[{"code":"ERR_DB_BLOCKED"},"BEGIN,"]"#,
+        ),
         // Refused on its way out, so it must not be there.
         (
             "const e = await env.db.query('INSERT INTO t VALUES (9007199254740993) RETURNING n')\

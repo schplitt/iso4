@@ -3458,6 +3458,25 @@ writes too and may fail until there is room.
   returns rows gets a transaction of its own, so nothing is saved if the caller
   refuses a row. SQL sees the time the caller gives as the current time.
 
+**What a statement may do** (`rules.rs`). All copies of a program share one
+connection, so `Database::query` refuses what would leave something on it:
+
+- `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ATTACH`, `DETACH`, `VACUUM INTO`,
+  temporary tables, views and triggers, and extensions.
+- Pragmas, also as table functions, except these, which only read:
+  `foreign_key_check`, `foreign_key_list`, `index_info`, `index_list`, `index_xinfo`,
+  `integrity_check`, `quick_check`, `table_info`, `table_list`, `table_xinfo`.
+- Virtual tables except `fts5` and `fts5vocab`. `json_each` and `json_tree` work.
+- Tables whose names start with `_iso4_`, in any case of letters, also through a view,
+  a trigger, the content of an `fts5` table, a rename or a `PRAGMA`.
+
+SQLite's authorizer decides, on the compiled statement and not on its text. A plain
+`VACUUM` works. `Database::run` is for the runtime itself and has no such rules.
+
+Fixed limits, for both: a value of 2 MB, the same for a stored row, SQL text of 100,000 bytes, 100 columns,
+100 parameters, 5 compound selects, expressions 100 deep, 127 function arguments, a
+`LIKE` pattern of 50 bytes, triggers 10 deep, 25,000 operations in a compiled statement.
+
 ### 18.5 The storage program
 
 `iso4-storage-server --data <dir> --control <path>` is the only process that
@@ -3586,7 +3605,8 @@ connection, which all copies share, so it can be the row of another copy.
 finds through an index and then drops.
 
 Errors are `Error`s with a `code`: `ERR_DB_QUERY`, with SQLite's own code as
-`sqliteCode` if it comes from there, or `ERR_DB_INT_PRECISION`. While the prefix
+`sqliteCode` if it comes from there, `ERR_DB_BLOCKED` for SQL that is not allowed
+(§18.4), or `ERR_DB_INT_PRECISION`. While the prefix
 evaluates the call is refused like one to the host (`ERR_PREFIX_BRIDGE_CALL`). It is
 no bridge call and does not count as one.
 

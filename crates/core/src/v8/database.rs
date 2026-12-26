@@ -25,6 +25,7 @@ const DB: &str = "db";
 const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 const ERR_QUERY: &str = "ERR_DB_QUERY";
+const ERR_BLOCKED: &str = "ERR_DB_BLOCKED";
 const ERR_INT_PRECISION: &str = "ERR_DB_INT_PRECISION";
 
 fn reserved(what: &str) -> RunError {
@@ -205,6 +206,7 @@ fn query_callback(
             sqlite_code,
             ..
         }) => db_error(scope, ERR_QUERY, &message, sqlite_code),
+        Err(QueryError::Blocked(why)) => db_error(scope, ERR_BLOCKED, &why, None),
         Err(QueryError::Refused) => match refused {
             Some(Unfit::Integer(column)) => {
                 let name = names

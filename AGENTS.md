@@ -150,6 +150,7 @@ iso4/                              ← workspace root
       src/
         lib.rs                     ← Database: opens SQLite on a session, runs SQL
         hooks.rs                   ← the connection's authorizer and update hook: which rowid a statement itself inserted
+        rules.rs                   ← which SQL is refused, and the fixed limits of a statement
         query.rs                   ← Database::query: one statement, plain values, counters, error names
         vfs.rs                     ← SQLite's file layer: pages from the session, one save per commit; SQL's clock
 ```

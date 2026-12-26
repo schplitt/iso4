@@ -5,6 +5,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{ffi, Connection, Statement, StatementStatus};
 
 use crate::hooks::Hooks;
+use crate::rules::{self, MAX_VALUE};
 use crate::{storage_failed, vfs, Database};
 
 /// Takes what a statement returns. The values are only borrowed; after the
@@ -44,6 +45,8 @@ pub enum QueryError {
         /// statement or its values.
         code: Option<&'static str>,
     },
+    /// SQL that is not allowed. Nothing of the statement is saved.
+    Blocked(String),
     /// The [`Output`] refused a value. Nothing of the statement is saved.
     Refused,
 }
@@ -56,6 +59,9 @@ impl QueryError {
         }
     }
 }
+
+/// SQLite only says "string or blob too big".
+const TOO_BIG: &str = "a value, or a row that is stored, can have at most 2 MB";
 
 impl From<Refused> for QueryError {
     fn from(_: Refused) -> Self {
@@ -75,6 +81,10 @@ impl From<rusqlite::Error> for QueryError {
             rusqlite::Error::Empty => return Self::before_sqlite("there is no SQL statement"),
             other => return Self::before_sqlite(other.to_string()),
         };
+        let message = message.map(|text| match text.as_str() {
+            "string or blob too big" => TOO_BIG.to_owned(),
+            _ => text,
+        });
         Self::Failed {
             message: message
                 .unwrap_or_else(|| ffi::code_to_str(error.extended_code.get()).to_owned()),
@@ -100,7 +110,13 @@ impl Database {
             return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
         }
         let _clock = vfs::Clock::set(now_ms);
-        let counters = run(&self.connection, &self.hooks, sql, params, output)?;
+        let _rules = self.hooks.rules();
+        let counters = run(&self.connection, &self.hooks, sql, params, output).map_err(|e| {
+            match self.hooks.refused() {
+                Some(why) => QueryError::Blocked(why),
+                None => e,
+            }
+        })?;
         if self.failure().is_some() {
             return Err(storage_failed().into());
         }
@@ -116,6 +132,9 @@ fn run(
     output: &mut impl Output,
 ) -> Result<Counters, QueryError> {
     let mut statement = hooks.prepare(connection, sql)?;
+    if rules::is_vacuum_into(connection, sql) {
+        return Err(QueryError::Blocked(rules::VACUUM_INTO.into()));
+    }
     let expected = statement.parameter_count();
     if params.len() != expected {
         return Err(QueryError::before_sqlite(format!(
@@ -124,11 +143,31 @@ fn run(
         )));
     }
     for (i, param) in params.iter().enumerate() {
+        if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = param {
+            if bytes.len() > MAX_VALUE {
+                return Err(QueryError::Failed {
+                    message: format!("parameter {}: {TOO_BIG}", i + 1),
+                    code: Some("SQLITE_TOOBIG"),
+                });
+            }
+        }
         statement.raw_bind_parameter(i + 1, *param)?;
     }
     let written_before = connection.total_changes();
     statement.reset_status(StatementStatus::FullscanStep);
-    let (returned, scanned) = if !statement.readonly() && statement.column_count() > 0 {
+    let (returned, scanned) = if hooks.alters() {
+        transaction(connection, || {
+            let before = reserved_names(connection)?;
+            let done = step(statement, output)?;
+            match reserved_names(connection)?
+                .into_iter()
+                .find(|n| !before.contains(n))
+            {
+                Some(name) => Err(QueryError::Blocked(rules::reserved(&name))),
+                None => Ok(done),
+            }
+        })?
+    } else if !statement.readonly() && statement.column_count() > 0 {
         transaction(connection, || step(statement, output))?
     } else {
         step(statement, output)?
@@ -147,6 +186,15 @@ fn run(
         rows_read: returned.max(if scanned == 0 { 0 } else { scanned + 1 }),
         rows_written,
     })
+}
+
+/// The names in the schema that belong to the runtime.
+fn reserved_names(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare("SELECT name FROM main.sqlite_schema")?;
+    let names = statement.query_map([], |row| row.get::<_, String>(0))?;
+    names
+        .filter(|name| name.as_ref().map_or(true, |name| rules::is_reserved(name)))
+        .collect()
 }
 
 /// Saves what `work` changes only if it succeeds. On its own, a statement that

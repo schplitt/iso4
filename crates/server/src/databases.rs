@@ -203,6 +203,7 @@ impl Stored {
             rows_written: counters.rows_written,
         })
         .map_err(|e| match e {
+            iso4_sqlite::QueryError::Blocked(why) => QueryError::Blocked(why),
             iso4_sqlite::QueryError::Refused => QueryError::Refused,
             iso4_sqlite::QueryError::Failed { message, code } => QueryError::Failed {
                 message,
