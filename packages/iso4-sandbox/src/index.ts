@@ -20,6 +20,7 @@ import type { RunIdCounter, RunProgress } from './client'
 import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
 import { QueueFullError, RunPool } from './pool'
+import { RuntimeProcess } from './runtime-process'
 import {
   PayloadDecodeError,
   decodePrecompileResultPayload,
@@ -238,7 +239,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
           ? (allowance) => pool.setSlotLimit(allowance)
           : undefined,
       })
-    pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, connect)
+    const runtime = new RuntimeProcess(proc, socketPath, connect)
+    pool = new RunPool(maxConcurrentRuns, maxQueuedRuns, runtime.connections)
 
     // Dedicated control connection for `stats()`: it never enters the
     // pool, so a capacity snapshot answers even while every run slot is busy —
@@ -247,7 +249,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // still fails here, at creation, instead of at the first run.
     const statsClient = await connectAtStartup(connect, socketPath, proc)
 
-    return new SandboxImpl(proc, pool, statsClient, socketPath, brandKey, options?.memoryMb)
+    return new SandboxImpl(runtime, pool, statsClient, brandKey, options?.memoryMb)
   } catch (error) {
     proc.kill()
     // The runtime leaves its socket directory behind, and nothing else will
@@ -673,82 +675,17 @@ function withQueueWait<T extends RunResult | CallResult>(
 }
 
 /**
- * How long the runs of a lost connection wait for the process's exit: a
- * dying process closes its sockets before its exit is reported.
- */
-const EXIT_WAIT_MS = 500
-
-/**
- * Tells a sandbox process that died from one that only lost a connection.
- */
-class ExitWatch {
-  readonly proc: ChildProcess
-  /**
-   * One wait per lost connection, shared by its runs.
-   */
-  private readonly waits = new WeakMap<object, Promise<void>>()
-  private readonly pending = new Set<() => void>()
-  private over = false
-
-  constructor(proc: ChildProcess) {
-    this.proc = proc
-    proc.once('exit', () => this.end())
-  }
-
-  /**
-   * `true` is proof, `false` only means no exit was seen.
-   */
-  get exited(): boolean {
-    return this.proc.exitCode !== null || this.proc.signalCode !== null
-  }
-
-  /**
-   * {@link exited}, after giving the exit {@link EXIT_WAIT_MS} to be reported.
-   * @param connection identifies the lost connection
-   */
-  async exitedAfterLoss(connection: object): Promise<boolean> {
-    if (this.exited || this.over)
-      return this.exited
-    let wait = this.waits.get(connection)
-    if (wait === undefined) {
-      wait = new Promise((resolve) => {
-        let timer: ReturnType<typeof setTimeout> | undefined
-        const settle = (): void => {
-          clearTimeout(timer)
-          this.pending.delete(settle)
-          resolve()
-        }
-        timer = setTimeout(settle, EXIT_WAIT_MS)
-        this.pending.add(settle)
-      })
-      this.waits.set(connection, wait)
-    }
-    await wait
-    return this.exited
-  }
-
-  /**
-   * End every wait now, and start no other.
-   */
-  end(): void {
-    this.over = true
-    for (const settle of this.pending)
-      settle()
-  }
-}
-
-/**
  * The result for what `run()` or `call()` caught, or `undefined` when the
  * error is one to throw.
  * @param error
  * @param progress what the client learned about the run
- * @param exit
+ * @param runtime the process the run was for
  * @param connection the connection the run was sent on, if it got that far
  */
 async function resultForError(
   error: unknown,
   progress: RunProgress,
-  exit: ExitWatch,
+  runtime: RuntimeProcess,
   connection: object | undefined,
 ): Promise<RunFailure | RunAborted | undefined> {
   if (error instanceof RunAbortedError)
@@ -759,13 +696,13 @@ async function resultForError(
     return hostFailure({ code: 'ERR_PROTOCOL_DESYNC', name: error.name, message: error.message }, progress.started)
   if (error instanceof ConnectionLostError || error instanceof HandshakeError) {
     const crashed = error instanceof ConnectionLostError && error.givenUp
-      ? exit.exited
-      : await exit.exitedAfterLoss(connection ?? error)
+      ? runtime.exited
+      : await runtime.exitedAfterLoss(connection ?? error)
     return hostFailure(crashed
       ? {
           code: 'ERR_CHILD_CRASHED',
           name: 'Error',
-          message: `the sandbox process exited before the run finished (exit code ${exit.proc.exitCode}, signal ${exit.proc.signalCode})`,
+          message: `the sandbox process exited before the run finished (${runtime.exitText})`,
         }
       : {
           code: 'ERR_CHILD_UNREACHABLE',
@@ -853,15 +790,13 @@ function abortedResult(reason: unknown, started: boolean, from?: RunResult | Cal
 // ── SandboxImpl ─────────────────────────────────────────────────────────────
 
 class SandboxImpl implements Sandbox {
-  private readonly proc: ChildProcess
-  private readonly exit: ExitWatch
+  private readonly runtime: RuntimeProcess
   private readonly pool: RunPool
   /**
    * Control connection for `stats()` — outside the pool so a snapshot
    * answers even when every run slot is busy.
    */
   private readonly statsClient: RuntimeIpcClient
-  private readonly socketPath: string
   /**
    * Uniform per-isolate heap cap, set once at `createSandbox` and sent in
    * the heap block of every one-off `Run` and `Precompile` unless overridden.
@@ -892,21 +827,18 @@ class SandboxImpl implements Sandbox {
   private _alive = true
 
   constructor(
-    proc: ChildProcess,
+    runtime: RuntimeProcess,
     pool: RunPool,
     statsClient: RuntimeIpcClient,
-    socketPath: string,
     brandKey: string,
     memoryMb?: number | MemoryLimit,
   ) {
-    this.proc = proc
-    this.exit = new ExitWatch(proc)
+    this.runtime = runtime
     this.pool = pool
     this.statsClient = statsClient
-    this.socketPath = socketPath
     this.brandKey = brandKey
     this.memoryMb = memoryMb
-    proc.once('exit', () => {
+    runtime.proc.once('exit', () => {
       this._alive = false
     })
     // Nothing but `dispose()` stops the runtime, so a host that exits without
@@ -918,9 +850,9 @@ class SandboxImpl implements Sandbox {
     // It is a backstop, not a replacement. A host killed by a signal runs no
     // JavaScript at all, so the only complete answer is calling `dispose()`.
     this.exitHook = () => {
-      this.proc.kill()
+      runtime.proc.kill()
       try {
-        rmSync(dirname(this.socketPath), { recursive: true, force: true })
+        rmSync(dirname(runtime.socketPath), { recursive: true, force: true })
       } catch {
         // already gone, or never created
       }
@@ -1031,7 +963,7 @@ class SandboxImpl implements Sandbox {
       // sources anymore; release them (idempotent with the client's own
       // terminal cleanup on the success paths).
       streams.releaseAll()
-      const result = await resultForError(error, progress, this.exit, connection)
+      const result = await resultForError(error, progress, this.runtime, connection)
       if (result === undefined)
         throw error
       return result
@@ -1167,7 +1099,7 @@ class SandboxImpl implements Sandbox {
         if (!result.ok)
           throw thrownRunError(result.error)
 
-        return new PrefixImpl<G, M>(id, hash, this.pool, this.exit, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
+        return new PrefixImpl<G, M>(id, hash, this.pool, this.runtime, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
       })
     } catch (error) {
       await release().catch(() => {})
@@ -1203,14 +1135,13 @@ class SandboxImpl implements Sandbox {
       return
     this._alive = false
     process.removeListener('exit', this.exitHook)
-    this.exit.end()
-    await this.pool.dispose()
-    await this.statsClient.dispose()
-    this.proc.kill()
+    this.runtime.endWaits()
+    this.pool.dispose()
+    await this.runtime.dispose(this.statsClient)
     // Best-effort cleanup: the Rust process leaves the socket file on disk
     // after it exits. Remove its directory; ignore if it's already gone.
     try {
-      await rm(dirname(this.socketPath), { recursive: true, force: true })
+      await rm(dirname(this.runtime.socketPath), { recursive: true, force: true })
     } catch {
       // already removed or never created - that's fine
     }
@@ -1232,7 +1163,7 @@ implements Prefix<G, M> {
    */
   private readonly hash: Uint8Array
   private readonly pool: RunPool
-  private readonly exit: ExitWatch
+  private readonly runtime: RuntimeProcess
   /**
    * Gives up this handle's hold on the id; the last one disposes the prefix.
    */
@@ -1275,7 +1206,7 @@ implements Prefix<G, M> {
     id: string,
     hash: Uint8Array,
     pool: RunPool,
-    exit: ExitWatch,
+    runtime: RuntimeProcess,
     release: () => Promise<void>,
     declaredGlobals: ReadonlyMap<string, DeclaredGlobal>,
     defaultImportHandlers: ImportHandlerMap,
@@ -1286,7 +1217,7 @@ implements Prefix<G, M> {
     this.id = id
     this.hash = hash
     this.pool = pool
-    this.exit = exit
+    this.runtime = runtime
     this.release = release
     this.declaredGlobals = declaredGlobals
     this.defaultImportHandlers = defaultImportHandlers
@@ -1460,7 +1391,7 @@ implements Prefix<G, M> {
       // Disposed before the send: the same refusal as a call after dispose.
       if (!open.sent && open.controller.signal.aborted)
         throw open.controller.signal.reason
-      const result = await resultForError(error, progress, this.exit, connection)
+      const result = await resultForError(error, progress, this.runtime, connection)
       if (result === undefined)
         throw error
       return result

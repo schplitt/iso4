@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
 import { RunPool } from '../src/pool.js'
+import { processOf } from './internals.js'
 import type { Prefix, Sandbox } from '../src/types.js'
 
 let sandbox: Sandbox
@@ -702,7 +703,7 @@ describe('prefix ids', () => {
       const disposed = p.dispose()
       await vi.waitFor(() => expect(sent).toHaveBeenCalled())
       if (end === 'child killed')
-        (sb as unknown as { proc: { kill: (signal: string) => void } }).proc.kill('SIGKILL')
+        processOf(sb).kill('SIGKILL')
       else
         await sb.dispose()
       await expect(disposed).resolves.toBeUndefined()

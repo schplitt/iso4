@@ -1,0 +1,68 @@
+import type { ChildProcess } from 'node:child_process'
+import type { Socket } from 'node:net'
+import { execFileSync } from 'node:child_process'
+import { expect, vi } from 'vitest'
+import type { RuntimeIpcClient } from '../src/client.js'
+import type { Sandbox } from '../src/index.js'
+
+/**
+ * The sandbox process, as a test reaches it.
+ */
+export interface SandboxProcess {
+  pid: number
+  kill: (signal: 'SIGKILL' | 'SIGSTOP' | 'SIGCONT') => void
+  running: () => boolean
+}
+
+interface Runtime {
+  proc: ChildProcess
+  socketPath: string
+  connections: {
+    connect: () => Promise<RuntimeIpcClient>
+    connections: { client: RuntimeIpcClient }[]
+  }
+}
+
+function runtimeOf(sandbox: Sandbox): Runtime {
+  return (sandbox as unknown as { runtime: Runtime }).runtime
+}
+
+export function processOf(sandbox: Sandbox): SandboxProcess {
+  const { proc } = runtimeOf(sandbox)
+  return {
+    pid: proc.pid!,
+    kill: (signal) => proc.kill(signal),
+    running: () => proc.exitCode === null && proc.signalCode === null,
+  }
+}
+
+export function socketPathOf(sandbox: Sandbox): string {
+  return runtimeOf(sandbox).socketPath
+}
+
+/**
+ * The connections runs share; `connect` can be replaced.
+ * @param sandbox
+ */
+export function connectionsOf(sandbox: Sandbox): Runtime['connections'] {
+  return runtimeOf(sandbox).connections
+}
+
+export function clientsOf(sandbox: Sandbox): { socket: Socket, usable: boolean }[] {
+  return connectionsOf(sandbox).connections.map(({ client }) => client as unknown as { socket: Socket, usable: boolean })
+}
+
+/**
+ * Stop the process and wait until it no longer runs: the signal takes a
+ * moment, and until then it still answers.
+ * @param proc
+ */
+export async function paused(proc: SandboxProcess): Promise<void> {
+  proc.kill('SIGSTOP')
+  await vi.waitFor(() => {
+    expect(execFileSync('ps', ['-o', 'state=', '-p', String(proc.pid)], { encoding: 'utf8' })).toMatch(/^T/)
+  }, { timeout: 5_000, interval: 5 })
+  await new Promise((resolve) => {
+    setTimeout(resolve, 20)
+  })
+}
