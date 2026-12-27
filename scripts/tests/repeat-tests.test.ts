@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { First, Part, Result, Selection, Told, Unit, Verdict } from '../repeat-tests.js'
-import { costOf, deal, describeSelection, hasCpuLimit, judge, limitFor, readCpuStat, readRustResult, readVitestResult, resultOf, rustUnit, selectTests, testLines, turnsLeft, vitestUnit, withResult } from '../repeat-tests.js'
+import { costOf, deal, describeSelection, grouped, hasCpuLimit, judge, limitFor, readCpuStat, readRustResult, readVitestResult, resultOf, rustUnit, selectTests, testLines, turnsLeft, vitestUnit, withResult } from '../repeat-tests.js'
 
 describe('selectTests on real git commits', () => {
   let repo: string
@@ -656,6 +656,31 @@ describe('a result', () => {
     for (const early of ['', '/group\n', `/group\n${stat}`])
       expect(hasCpuLimit(early)).toBe(false)
     expect(() => readCpuStat(`/group\nmax 100000\n${stat}`)).toThrow('instead of "50000 100000"')
+  })
+})
+
+describe('the memory limit of the cgroup this script runs in', () => {
+  const options = (files: Record<string, string>): string[] => {
+    const own = mkdtempSync(join(tmpdir(), 'repeat-cgroup-'))
+    try {
+      for (const [name, text] of Object.entries(files))
+        writeFileSync(join(own, name), text)
+      const { args } = grouped({ cwd: '.', command: 'true', args: [] }, 'file', false, own)
+      return args.slice(0, args.indexOf('--')).filter((a) => a.startsWith('--property'))
+    } finally {
+      rmSync(own, { recursive: true })
+    }
+  }
+
+  test('what is left of it holds for the tests, and the file cache does not count as used', () => {
+    const stat = 'anon 150\nfile 700\ninactive_file 400\nactive_file 200\nworkingset_refault_file 5\n'
+    expect(options({ 'memory.max': '1000\n', 'memory.current': '900\n', 'memory.stat': stat })).toEqual(['--property=MemoryMax=700', '--property=OOMPolicy=stop'])
+  })
+
+  test('without one there is none for the tests either', () => {
+    expect(options({ 'memory.max': 'max\n' })).toEqual([])
+    // The top cgroup has no such file.
+    expect(options({})).toEqual([])
   })
 })
 

@@ -774,16 +774,31 @@ function realSocketBuffer(): number {
   return Number(execFileSync('python3', ['-c', code], { encoding: 'utf8' }))
 }
 
+// The new cgroup lies beside the one of this script, so a memory limit on that one, as `heavy` sets it on a developer's
+// computer, would not hold for the tests. They get what is left of it, without the file cache, which gives way.
+function memoryLimit(own: string): string[] {
+  const max = existsSync(join(own, 'memory.max')) ? readFileSync(join(own, 'memory.max'), 'utf8').trim() : 'max'
+  if (max === 'max')
+    return []
+  const stat = readFileSync(join(own, 'memory.stat'), 'utf8')
+  const cache = [...stat.matchAll(/^(?:in)?active_file (\d+)$/gm)].reduce((sum, [, bytes]) => sum + Number(bytes), 0)
+  const left = Number(max) - (Number(readFileSync(join(own, 'memory.current'), 'utf8')) - cache)
+  // At the limit the whole program ends, not only one of its processes.
+  return [`--property=MemoryMax=${left}`, '--property=OOMPolicy=stop']
+}
+
+const ownCgroup = (): string => `/sys/fs/cgroup${readFileSync('/proc/self/cgroup', 'utf8').trim().replace(/^.*?:.*?:/, '')}`
+
 // The same command in a cgroup of its own, in the slow round with half a processor.
 // The file `group` gets the path of the cgroup, its processor limit and at the end its counters.
-function grouped({ cwd, command, args, env }: Command, group: string, slow: boolean): Command {
+export function grouped({ cwd, command, args, env }: Command, group: string, slow: boolean, own = ownCgroup()): Command {
   const script = 'file=$1; shift; group=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup); { echo "$group"; cat "$group/cpu.max" 2>/dev/null || echo; } > "$file"; "$@"; code=$?; cat "$group/cpu.stat" >> "$file"; exit $code'
   const processors = availableParallelism()
   return {
     cwd,
     command: 'systemd-run',
     // It would turn `$$` into `$`.
-    args: ['--user', '--scope', '--quiet', '--collect', '--expand-environment=no', ...slow ? ['--property=CPUQuota=50%'] : [], '--', 'sh', '-c', script, 'sh', group, command, ...args],
+    args: ['--user', '--scope', '--quiet', '--collect', '--expand-environment=no', ...slow ? ['--property=CPUQuota=50%'] : [], ...memoryLimit(own), '--', 'sh', '-c', script, 'sh', group, command, ...args],
     // Rust and Vitest would count the limit as one processor and run the tests one by one.
     env: { ...env, ...slow ? { RUST_TEST_THREADS: `${processors}`, VITEST_MAX_WORKERS: `${Math.max(1, processors - 1)}` } : {} },
   }
