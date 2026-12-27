@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
-// Runs the test files a PR adds or changes 20 times and lists the tests that failed.
-// Report only: exits 1 only when something is broken, neither for a failed test
-// nor when the time is up (.github/workflows/repeat-tests.yml runs it).
+// Runs the test files a PR adds or changes 20 times (.github/workflows/repeat-tests.yml). Red when a test
+// fails in any round and when not every round ended.
 //
 // node scripts/repeat-tests.ts select <base commit> <head commit> <new directory>
-// node scripts/repeat-tests.ts run <same directory> <minutes since select>
+// node scripts/repeat-tests.ts first <that directory> <minutes since select>
+// node scripts/repeat-tests.ts part <that directory> <number> <deadline>
+// node scripts/repeat-tests.ts summary <that directory> <results of the jobs before>
+//
+// A deadline is in seconds since 1970. `select` and `first` leave `first.json`, each `part` its `part-<number>.json`.
 
 import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import process from 'node:process'
-import { stripVTControlCharacters } from 'node:util'
 
 const ROOT = resolve(import.meta.dirname, '..')
 
@@ -24,6 +26,11 @@ const LIMIT = { seconds: 180, times: 5 }
 const SLOW_LIMIT = { seconds: 480, times: 15 }
 // The second, so that running out of time does not cost it.
 const SLOW_ROUND = 2
+// How much longer a round takes with half of the four processors a runner has, at most.
+const SLOW_FACTOR = 8
+// Rounds differ a little.
+const MARGIN = 1.2
+const MAX_PARTS = 12
 // Half a processor in periods of 100 ms, as cgroup v2 writes it.
 const SLOW_CPU = '50000 100000'
 // What a Unix socket holds on macOS. On Linux only the sender's buffer counts for those.
@@ -293,34 +300,37 @@ export interface Result {
   seconds: number
   // Number of tests that ran, failed ones included.
   tests: number
+  // The names and places of those, from Vitest, where a test can skip itself.
+  ran?: string[]
   // Names of the failed tests, or what else went wrong.
   failed: string[]
   // Chosen files or programs that ran no test.
   empty: string[]
+  // Whether Vitest ends with exit code 1 because of those.
+  emptyFails?: boolean
   // Stopped because the time of the whole run was up.
   cut: boolean
   // Stopped because it passed its own limit.
   hung: boolean
 }
 
-type Outcome = Pick<Result, 'tests' | 'failed' | 'empty'>
+type Outcome = Pick<Result, 'tests' | 'ran' | 'failed' | 'empty' | 'emptyFails'>
 
 // How many seconds a program may take in its next round, by what it did so far.
 export function limitFor(earlier: Result[], slow: boolean): number {
   const { seconds, times } = slow ? SLOW_LIMIT : LIMIT
-  // A round that hung says nothing about how long the program needs.
-  const ended = earlier.find((r) => r.round !== SLOW_ROUND && !r.hung)
-  if (ended)
-    return Math.max(seconds, times * ended.seconds)
-  return earlier.some((r) => r.hung) ? seconds : FIRST_LIMIT
+  const ended = earlier.find((r) => r.round !== SLOW_ROUND && !r.hung && !r.cut)
+  return ended ? Math.max(seconds, times * ended.seconds) : FIRST_LIMIT
 }
 
 // The outcome from the output of a Rust test program.
 export function readRustOutput(output: string, unit: string): Outcome {
   // A test may print the output of another test program, so only the end counts.
   const summary = [...output.matchAll(/^test result: .*?(\d+) passed; (\d+) failed;/gm)].at(-1)
-  if (!summary)
-    return { tests: 0, failed: readCutRustOutput(output, unit), empty: [] }
+  if (!summary) {
+    const { failed, running } = readCutRustOutput(output, unit)
+    return { tests: 0, failed: [...failed, ...running.map((name) => `${name}: did not end`)], empty: [] }
+  }
   const list = output.slice(0, summary.index).split('\nfailures:\n').at(-1)!
   const tests = Number(summary[1]) + Number(summary[2])
   return {
@@ -331,36 +341,57 @@ export function readRustOutput(output: string, unit: string): Outcome {
 }
 
 // The same from Vitest's JSON report. `files` are the chosen ones, which Vitest leaves out if its configuration excludes them.
-export function readVitestReport(json: string, root: string, files: string[]): Outcome {
-  const { testResults } = JSON.parse(json) as { testResults: { name: string, status: string, message: string, assertionResults: { status: string, ancestorTitles: string[], title: string }[] }[] }
-  let tests = 0
+// `reported` are the failures from `readReporter`.
+export function readVitestReport(json: string, root: string, files: string[], reported: string[] = []): Outcome {
+  const { testResults } = JSON.parse(json) as { testResults: { name: string, status: string, message: string, assertionResults: { status: string, ancestorTitles: string[], title: string, location?: { line: number, column: number } | null }[] }[] }
+  const ran: string[] = []
   const failed: string[] = []
   const empty = files.filter((file) => !testResults.some((t) => t.name === `${root}/${file}`))
   for (const { name, status, message, assertionResults } of testResults) {
     const file = name.replace(`${root}/`, '')
     const names = assertionResults.filter((a) => a.status === 'failed').map((a) => [file, ...a.ancestorTitles, a.title].join(' > '))
-    const ran = assertionResults.filter((a) => a.status === 'passed').length + names.length
-    tests += ran
-    if (status === 'failed' && names.length === 0 && !message.startsWith('No test suite found'))
+    const hasRun = ({ status }: { status: string }): boolean => status === 'passed' || status === 'failed'
+    const placed = Map.groupBy(assertionResults, ({ ancestorTitles, title, location }) => `${[file, ...ancestorTitles, title].join(' > ')} (${location?.line}:${location?.column})`)
+    for (const [test, all] of placed) {
+      // A loop can make several tests with one name at one place, in any order.
+      if (all.some(hasRun) && !all.every(hasRun))
+        names.push(`${test}: only some of the tests with this name ran, and there is no telling which`)
+    }
+    const own = [...placed].flatMap(([test, all]) => all.flatMap((a, i) => hasRun(a) ? [`${test} ${i + 1}`] : []))
+    ran.push(...own)
+    // Failed tests alone leave no message, and a failed suite neither.
+    if (status === 'failed' && (message || (names.length === 0 && !reported.some((r) => r.startsWith(`${file} > `)))) && !message.startsWith('No test suite found'))
       names.push(`${file}: the file itself`)
-    if (ran === 0 && names.length === 0)
+    if (own.length === 0 && names.length === 0)
       empty.push(file)
     failed.push(...names)
   }
-  return { tests, failed, empty }
+  return { tests: ran.length, ran, failed: [...new Set([...failed, ...reported])], empty, emptyFails: testResults.length === 0 || testResults.some((t) => t.message.startsWith('No test suite found')) }
 }
 
-// What a process had printed when it was stopped or crashed. Rust: `test name ... FAILED`, and which test a program hangs in.
-export function readCutRustOutput(output: string, unit: string): string[] {
-  const failed = [...output.matchAll(/^test (\S.*) \.\.\. FAILED/gm)].map(([, name]) => `${unit} > ${name}`)
-  const hanging = [...output.matchAll(/^test (\S.*) has been running for over 60 seconds$/gm)].filter(([, name]) => !output.includes(`test ${name} ... `))
-  return [...failed, ...hanging.map(([, name]) => `${unit} > ${name}: did not end`)]
+// The failures that `repeat-reporter.ts` wrote so far. `unit` stands for one without a file.
+export function readReporter(lines: string, root: string, unit: string): string[] {
+  // The last line can be cut off.
+  const names = lines.split('\n').slice(0, -1).map((line) => {
+    const [file, what] = JSON.parse(line) as [string, string]
+    return `${file.replace(`${root}/`, '') || unit}${what}`
+  })
+  return [...new Set(names)]
 }
 
-// The same for Vitest's `× file > name 12ms`, with the file as in its JSON report.
-export function readCutVitestOutput(output: string, directory: string): string[] {
-  return [...stripVTControlCharacters(output).matchAll(/^\s+× (.+?\.(?:test|spec)\.\w+ > .+?)(?: \d+ms)?$/gm)].map(([, name]) => directory === '.' ? name! : `${directory}/${name}`)
+// What the output of a process that was stopped or crashed says: which tests failed and which still ran.
+interface Cut { failed: string[], running: string[] }
+
+// Rust prints `test name ... FAILED`, maybe behind what a child process of another test printed, and after a minute
+// that a test still runs.
+export function readCutRustOutput(output: string, unit: string): Cut {
+  const failed = [...output.matchAll(/test (\S+)(?: - should panic)? \.\.\. FAILED$/gm)]
+  const running = [...output.matchAll(/^test (\S.*) has been running for over 60 seconds$/gm)].filter(([, name]) => !output.includes(`test ${name} ... `))
+  const [names, still] = [failed, running].map((list) => list.map(([, name]) => `${unit} > ${name}`))
+  return { failed: names!, running: still! }
 }
+
+const inMinutes = (seconds: number): string => `${+(seconds / 60).toFixed(1)} minutes`
 
 const roundName = (round: number): string => round === SLOW_ROUND ? `${round} (slow)` : `${round}`
 
@@ -368,7 +399,7 @@ const block = (lines: string[]): string[] => ['```text', ...lines, '```']
 
 export function describeSelection({ chosen, unmatched, removed }: Selection): string {
   const targets = Object.entries(chosen)
-  const lines = [`Report only. Runs the test files this PR adds or changes ${ROUNDS} times, round ${SLOW_ROUND} with half a processor and small socket buffers.`]
+  const lines = [`Runs the test files this PR adds or changes ${ROUNDS} times, round ${SLOW_ROUND} with half a processor and small socket buffers.`]
   if (targets.length > 0) {
     lines.push('', 'Chosen, and the changed file that led to it:', '', ...block(targets.map(([target, reasons]) => {
       const other = reasons.filter((r) => r !== target)
@@ -382,42 +413,151 @@ export function describeSelection({ chosen, unmatched, removed }: Selection): st
   return lines.join('\n')
 }
 
-// `results` holds one entry per process that was started. Throws when not a single test ran although no time was missing.
-export function report(units: string[], results: Result[]): { heading: string, text: string } {
-  const finished = results.filter((r) => !r.cut)
-  const notRun = units.flatMap((unit) => {
-    const missing = Array.from({ length: ROUNDS }, (_, i) => i + 1).filter((round) => !finished.some((r) => r.unit === unit && r.round === round))
-    return missing.length > 0 ? [`${unit}: ${missing.length === ROUNDS ? 'all rounds' : `round ${missing.map(roundName).join(', ')}`}`] : []
+// ---- Turns and parts -----------------------------------------------------
+
+export interface Turn { unit: string, round: number }
+
+// What one job did.
+export interface Part {
+  results: Result[]
+  slowness: string[]
+  // What it left out after a program hung.
+  skipped: Turn[]
+  // What went wrong with the job itself.
+  broken?: string
+}
+
+export interface First extends Part {
+  started: number
+  selection: Selection
+  // The names of the programs, each with the chosen ones it runs. Empty when the build did not end.
+  units: Record<string, string[]>
+  // What did not fit into the first job, for one more job each.
+  parts: Turn[][]
+}
+
+const ended = (r: Result): boolean => !r.cut && !r.hung
+
+// The turns still to run. A program that hung gets no more: the result is red anyway, and it would use up the time.
+// Nor does a round that was cut off, since a failure in it may not have been told yet.
+export function turnsLeft(units: string[], results: Result[]): Turn[] {
+  const open = units.filter((unit) => !results.some((r) => r.unit === unit && r.hung))
+  return Array.from({ length: ROUNDS }, (_, i) => i + 1)
+    .flatMap((round) => open.map((unit) => ({ unit, round })))
+    .filter((turn) => !results.some((r) => r.unit === turn.unit && r.round === turn.round))
+}
+
+// How many seconds a turn may need, by the rounds its program ended.
+export function costOf({ unit, round }: Turn, results: Result[]): number {
+  const own = results.filter((r) => r.unit === unit && ended(r) && r.round !== SLOW_ROUND).map((r) => r.seconds)
+  return own.length === 0 ? FIRST_LIMIT : Math.max(...own) * (round === SLOW_ROUND ? SLOW_FACTOR : 1) * MARGIN
+}
+
+// Deals the turns to as few jobs as can each end theirs in `seconds`, or to the most there may be.
+export function deal(turns: Turn[], results: Result[], seconds: number): Turn[][] {
+  if (turns.length === 0)
+    return []
+  const costs = turns.map((turn) => ({ turn, cost: costOf(turn, results) })).sort((a, b) => b.cost - a.cost)
+  for (let count = 1; ; count++) {
+    const jobs = Array.from({ length: Math.min(count, turns.length) }, () => ({ turns: [] as Turn[], cost: 0 }))
+    for (const { turn, cost } of costs) {
+      const least = jobs.reduce((a, b) => b.cost < a.cost ? b : a)
+      least.turns.push(turn)
+      least.cost += cost
+    }
+    if (count >= Math.min(MAX_PARTS, turns.length) || jobs.every((j) => j.cost <= seconds))
+      return jobs.map((j) => j.turns.sort((a, b) => a.round - b.round))
+  }
+}
+
+// ---- The verdict ---------------------------------------------------------
+
+export interface Verdict {
+  red: boolean
+  // The first one is the headline.
+  reasons: string[]
+  text: string
+}
+
+// `parts` has a gap for each one that left no result, `jobs` is how GitHub says the jobs before ended.
+export function judge(first: First | undefined, parts: (Part | undefined)[], jobs: string[]): Verdict {
+  const reasons: string[] = []
+  const all = [first, ...parts].filter((p) => p !== undefined)
+  for (const { broken } of all) {
+    if (broken !== undefined)
+      reasons.push(`broken: ${broken}`)
+  }
+  if (!first)
+    reasons.push('missing: the first part left no result')
+  parts.forEach((part, i) => {
+    if (!part)
+      reasons.push(`missing: part ${i + 1} of ${parts.length} left no result`)
   })
-  if (finished.length > 0 && notRun.length === 0 && finished.every((r) => r.tests === 0 && r.failed.length === 0))
-    throw new Error('the chosen files ran no test')
+  if (reasons.length === 0 && jobs.some((job) => job !== 'success' && !(job === 'skipped' && parts.length === 0)))
+    reasons.push('broken: a job before this one did not succeed, its log says why')
+  if (!first)
+    return { red: true, reasons: [...reasons, `incomplete: 0 of ${ROUNDS} rounds`], text: '' }
 
-  const rounds = new Map<string, number[]>()
-  for (const { failed, round } of results) {
-    for (const name of new Set(failed))
-      rounds.set(name, [...rounds.get(name) ?? [], round])
+  const { selection } = first
+  const units = Object.keys(first.units)
+  const chosen = Object.keys(selection.chosen)
+  const results = all.flatMap((p) => p.results)
+  const finished = results.filter((r) => !r.cut)
+  const hung = results.filter((r) => r.hung)
+  const skipped = all.flatMap((p) => p.skipped)
+  const most = (unit: string): number => {
+    const own = finished.filter((r) => r.unit === unit)
+    return Math.max(0, new Set(own.flatMap(({ ran = [] }) => ran)).size, ...own.map((r) => r.tests))
   }
-  const empty = new Set(finished.flatMap((r) => r.empty))
-  const heading = finished.length === 0 && rounds.size === 0
-    ? 'Repeated tests: nothing was measured, because the time was up before a round ended'
-    : rounds.size > 0
-      ? `Repeated tests: ${rounds.size} failed at least once`
-      : `Repeated tests: no failure${notRun.length > 0 ? ' in the rounds that ran' : ''}${empty.size > 0 ? `, but ${empty.size} of the chosen ran no test` : ''}`
+  const expected = new Map(units.map((unit) => [unit, most(unit)]))
+  // A round that ran fewer tests than there are left some out, such as one that skips itself now and then.
+  const ran = results.filter((r) => r.hung || (!r.cut && r.tests === expected.get(r.unit)))
+  // By program, or by what was chosen if no program was built.
+  const missing = new Map((units.length > 0 ? units : chosen).map((unit) => [unit, Array.from({ length: ROUNDS }, (_, i) => i + 1).filter((round) => {
+    const isTurn = (t: Turn): boolean => t.unit === unit && t.round === round
+    return results.some((r) => r.cut && isTurn(r)) || ![...ran, ...skipped].some(isTurn)
+  })]))
+  const notRun = [...missing].filter(([, list]) => list.length > 0)
+  const complete = ROUNDS - new Set(notRun.flatMap(([, list]) => list)).size
+  if (complete < ROUNDS)
+    reasons.push(`incomplete: ${complete} of ${ROUNDS} rounds`)
+  if (reasons.length === 0 && finished.length > 0 && finished.every((r) => r.tests === 0 && r.failed.length === 0))
+    reasons.push('broken: the chosen files ran no test')
 
+  const rounds = new Map<string, Set<number>>()
+  for (const { failed, round } of results)
+    failed.forEach((name) => rounds.set(name, (rounds.get(name) ?? new Set()).add(round)))
+  const failed = [...rounds.keys()].sort((a, b) => rounds.get(b)!.size - rounds.get(a)!.size)
+  if (failed.length > 0)
+    reasons.push(`${failed.length} failed at least once`)
+  const red = reasons.length > 0
+
+  const roundList = (list: Iterable<number>): string => [...list].sort((a, b) => a - b).map(roundName).join(', ')
   const lines: string[] = []
-  if (rounds.size > 0) {
-    lines.push('**Failed**, most often first. The output is in the log of this job.', '', ...block([...rounds]
-      .sort(([, a], [, b]) => b.length - a.length)
-      .map(([name, list]) => `${name}: round ${list.map(roundName).join(', ')}`)), '')
-  }
+  if (failed.length > 0)
+    lines.push('**Failed**, most often first. The output is in the log of the job that ran the round.', '', ...block(failed.map((name) => `${name}${/: stopped after \S+ minutes$/.test(name) ? ' in' : ':'} round ${roundList(rounds.get(name)!)}`)), '')
+  const empty = new Set(finished.flatMap((r) => r.empty))
   if (empty.size > 0)
     lines.push('**Ran no test**, although a changed file led to it:', '', ...block([...empty]), '')
-  const hung = finished.filter((r) => r.hung)
   if (hung.length > 0) {
-    lines.push('**Stopped, because it took too long.** The rest of its tests did not run in that round:', '', ...block(hung.map((r) => `${r.unit}: round ${roundName(r.round)}, after ${r.seconds.toFixed(0)} s`)), '')
+    lines.push('**Stopped, because it took too long.** The rest of its tests did not run in that round, and that job gave it no more rounds:', '', ...block(all.flatMap((p) => p.results.filter((r) => r.hung).map((r) => {
+      const lost = p.skipped.filter((t) => t.unit === r.unit).map((t) => t.round)
+      return `${r.unit}: stopped after ${inMinutes(r.seconds)} in round ${roundName(r.round)}${lost.length > 0 ? `, not run because of it: round ${roundList(lost)}` : ''}`
+    }))), '')
   }
   if (notRun.length > 0)
-    lines.push('**Not run to the end**, because the time was up:', '', ...block(notRun), '')
+    lines.push('**Not run to the end**, because the time was up, its job did not end or some of its tests did not run:', '', ...block(notRun.map(([unit, list]) => `${unit}: ${list.length === ROUNDS ? 'all rounds' : `round ${roundList(list)}`}`)), '')
+  const leftOut = new Map<string, number[]>()
+  for (const unit of units) {
+    const own = finished.filter((r) => r.unit === unit && r.ran && !r.hung)
+    for (const test of new Set(own.flatMap((r) => r.ran!))) {
+      const without = own.filter((r) => !r.ran!.includes(test)).map((r) => r.round)
+      if (without.length > 0)
+        leftOut.set(test, without)
+    }
+  }
+  if (leftOut.size > 0)
+    lines.push('**Left out in some rounds**, such as a test that skips itself, with its place:', '', ...block([...leftOut].map(([test, list]) => `${test.replace(/ 1$/, '')}: round ${roundList(list)}`)), '')
   if (finished.length > 0) {
     lines.push('| tests | rounds | tests per round | seconds per round | slow round |', '| --- | ---: | ---: | ---: | ---: |')
     for (const unit of units) {
@@ -427,12 +567,36 @@ export function report(units: string[], results: Result[]): { heading: string, t
       const mean = usual.reduce((sum, r) => sum + r.seconds, 0) / usual.length
       lines.push(`| ${unit} | ${own.length} | ${Math.max(0, ...own.map((r) => r.tests))} | ${usual.length > 0 ? mean.toFixed(1) : '-'} | ${slow ? slow.seconds.toFixed(1) : '-'} |`)
     }
-  }
-  if (finished.length > 0) {
     const minutes = (limit: typeof LIMIT): string => `${limit.seconds / 60} minutes or ${limit.times} times its first normal round that ended, whichever is longer`
     lines.push('', `A program is stopped after ${minutes(LIMIT)}, in the slow round after ${minutes(SLOW_LIMIT)}, and in its first round after ${FIRST_LIMIT / 60} minutes.`)
   }
-  return { heading, text: lines.join('\n').trimEnd() }
+  const slowness = all.flatMap((p) => p.slowness)
+  if (slowness.length > 0)
+    lines.push('', 'The slow round:', '', ...block(slowness))
+  if (!red) {
+    reasons.push(chosen.length === 0
+      ? 'no new or changed tests'
+      : `no failure in ${ROUNDS} rounds${empty.size > 0 ? `, but ${empty.size} of the chosen ran no test` : ''}`)
+  }
+  return { red, reasons, text: lines.join('\n').trimEnd() }
+}
+
+// What a process that ended with `code` or was stopped did. `outcome` is what its output or its
+// report says, `running` the tests it was stopped in.
+export function resultOf(unit: string, round: number, ended: { code: number | null, seconds: number, cut: boolean, hung: boolean }, outcome: Outcome, running: string[] = []): Result {
+  const { code, seconds, cut, hung } = ended
+  const failed = [...outcome.failed]
+  // When the time of the job is up, a test that still runs did nothing wrong.
+  if (hung)
+    failed.push(...(running.length > 0 ? running : [unit]).map((name) => `${name}: stopped after ${inMinutes(seconds)}`))
+  if (!cut && !hung) {
+    if (code === 0 && outcome.tests === 0 && failed.length === 0 && outcome.empty.length === 0)
+      throw new Error(`${unit} ended without an error but left no result`)
+    // The shell in the cgroup turns a signal into an exit code above 128.
+    if (code === null || code > 128 || (code !== 0 && failed.length === 0 && !(code === 1 && outcome.emptyFails)))
+      failed.push(`${unit}: ended with ${code !== null && code > 128 ? `signal ${code - 128}` : `exit code ${code}`}`)
+  }
+  return { unit, round, seconds, cut, hung, ...outcome, failed }
 }
 
 // To the log and, in CI, to the job summary.
@@ -448,10 +612,12 @@ function print(markdown: string): void {
 interface Command { cwd: string, command: string, args: string[], env?: Record<string, string> }
 interface Unit extends Command {
   name: string
+  // The chosen ones it runs.
+  targets: string[]
   // Reads the result of a finished process from its output or from the report it wrote.
   read: (output: string) => Outcome
-  // The failures in the output of a process that was stopped.
-  readCut: (output: string) => string[]
+  // The same when it was stopped.
+  readCut: (output: string) => Cut
 }
 
 // Runs a command with its output in `log` and stops it and all it started at `deadline`.
@@ -490,7 +656,8 @@ async function execute({ cwd, command, args, env }: Command, log: string, deadli
   }).finally(() => clearTimeout(timer))
   // A process a test left behind must not reach into the next round.
   kill()
-  return { code, stopped, seconds: (Date.now() - started) / 1000 }
+  // One that ended by itself just before says how.
+  return { code, stopped: stopped && code === null, seconds: (Date.now() - started) / 1000 }
 }
 
 const tail = (log: string): string => readFileSync(log, 'utf8').split('\n').slice(-300).join('\n')
@@ -522,25 +689,33 @@ async function build(targets: string[], dir: string, deadline: number): Promise<
   // The tests of the packages start the native program and may load built packages.
   if ([...vitest.keys()].some((parent) => parent !== '.') && await step('pnpm', ['build:dev']) === undefined)
     return undefined
-  // The verbose reporter prints a failure at once, so it is there when the time is up in the middle of a file.
   for (const [parent, files] of vitest) {
     const json = join(dir, `vitest-${units.length}.json`)
+    const failures = join(dir, `vitest-${units.length}.failures`)
+    const name = files.length === 1 ? files[0]! : `${files.length} files in ${parent}`
+    // The next round must not read this one's.
+    const reported = (): string[] => {
+      const lines = existsSync(failures) ? readFileSync(failures, 'utf8') : ''
+      rmSync(failures, { force: true })
+      return readReporter(lines, ROOT, name)
+    }
     units.push({
-      name: files.length === 1 ? files[0]! : `${files.length} files in ${parent}`,
+      name,
+      targets: files,
       cwd: join(ROOT, parent),
       command: join(ROOT, parent, 'node_modules/.bin/vitest'),
-      args: ['run', ...files.map((f) => parent === '.' ? f : f.slice(parent.length + 1)), '--reporter=verbose', '--reporter=json', `--outputFile.json=${json}`],
+      args: ['run', ...files.map((f) => parent === '.' ? f : f.slice(parent.length + 1)), '--reporter=verbose', '--reporter=json', `--reporter=${join(ROOT, 'scripts/repeat-reporter.ts')}`, '--includeTaskLocation', `--outputFile.json=${json}`],
+      env: { REPEAT_FAILURES: failures },
       read: () => {
         if (!existsSync(json))
-          return { tests: 0, failed: [], empty: [] }
+          return { tests: 0, failed: reported(), empty: [] }
         const text = readFileSync(json, 'utf8')
-        // The next round must not read this one's.
         rmSync(json)
-        return readVitestReport(text, ROOT, files)
+        return readVitestReport(text, ROOT, files, reported())
       },
-      readCut: (output) => {
+      readCut: () => {
         rmSync(json, { force: true })
-        return readCutVitestOutput(output, parent)
+        return { failed: reported(), running: [] }
       },
     })
   }
@@ -565,10 +740,12 @@ async function build(targets: string[], dir: string, deadline: number): Promise<
         throw new Error(`cargo built no test program for ${target}`)
       for (const { program, source } of found) {
         const name = target === source ? source : `${target} (${basename(source, '.rs')})`
-        units.push({ name, cwd: join(ROOT, crate), command: program, args: [], env: { CARGO_MANIFEST_DIR: join(ROOT, crate) }, read: (output) => readRustOutput(output, name), readCut: (output) => readCutRustOutput(output, name) })
+        units.push({ name, targets: [target], cwd: join(ROOT, crate), command: program, args: [], env: { CARGO_MANIFEST_DIR: join(ROOT, crate) }, read: (output) => readRustOutput(output, name), readCut: (output) => readCutRustOutput(output, name) })
       }
     }
   }
+  if (new Set(units.map((u) => u.name)).size < units.length)
+    throw new Error('two test programs have the same name')
   return units
 }
 
@@ -612,101 +789,148 @@ export function readCpuStat(group: string): string {
   return `cpu.max ${limit}, nr_throttled ${value('nr_throttled')} of nr_periods ${value('nr_periods')}, throttled_usec ${value('throttled_usec')}, usage_usec ${value('usage_usec')}`
 }
 
-async function run(targets: string[], dir: string, deadline: number): Promise<{ heading: string, text: string }> {
-  const units = await build(targets, dir, deadline)
-  if (!units)
-    return { heading: 'Repeated tests: nothing was measured, because the time was up before the build ended', text: '' }
-  const results: Result[] = []
-  const slowness: string[] = []
+let logs = 0
 
-  for (let round = 1; round <= ROUNDS; round++) {
-    const slow = round === SLOW_ROUND
-    const usualBuffer = readFileSync(SOCKET_BUFFER, 'utf8').trim()
-    try {
-      if (slow) {
-        setSocketBuffer(SLOW_SOCKET_BUFFER)
-        const real = realSocketBuffer()
-        if (real !== SLOW_SOCKET_BUFFER)
-          throw new Error(`the slow round has socket buffers of ${real} bytes instead of ${SLOW_SOCKET_BUFFER}`)
-        slowness.push(`socket buffer (SO_SNDBUF of a new Unix socket): ${real} bytes, usually ${usualBuffer}`)
-        console.log(slowness[0])
+// Runs a program once and stops it at `deadline` or at its own limit, which follows from `earlier`.
+async function takeTurn(unit: Unit, round: number, dir: string, earlier: Result[], deadline: number, slowness: string[]): Promise<Result> {
+  const slow = round === SLOW_ROUND
+  const usualBuffer = readFileSync(SOCKET_BUFFER, 'utf8').trim()
+  try {
+    if (slow) {
+      setSocketBuffer(SLOW_SOCKET_BUFFER)
+      const real = realSocketBuffer()
+      if (real !== SLOW_SOCKET_BUFFER)
+        throw new Error(`the slow round has socket buffers of ${real} bytes instead of ${SLOW_SOCKET_BUFFER}`)
+      const line = `socket buffer (SO_SNDBUF of a new Unix socket): ${real} bytes, usually ${usualBuffer}`
+      if (!slowness.includes(line)) {
+        slowness.push(line)
+        console.log(line)
       }
-      for (const [index, unit] of units.entries()) {
-        if (Date.now() >= deadline)
-          break
-        const log = join(dir, `round-${round}-${index}.log`)
-        const group = join(dir, `round-${round}-${index}.cgroup`)
-        const limit = limitFor(results.filter((r) => r.unit === unit.name), slow)
-        const end = Math.min(deadline, Date.now() + limit * 1000)
-        const { code, stopped, seconds } = await execute(grouped(unit, group, slow), log, end, group)
-        const cut = stopped && end === deadline
-        const hung = stopped && !cut
-        if (!stopped && !existsSync(group)) {
-          console.log(tail(log))
-          throw new Error('could not start the tests in a cgroup of their own')
-        }
-        const output = readFileSync(log, 'utf8')
-        const outcome = stopped ? { tests: 0, failed: unit.readCut(output), empty: [] } : unit.read(output)
-        const result: Result = { unit: unit.name, round, seconds, cut, hung, ...outcome }
-        if (hung && !result.failed.some((name) => name.endsWith(': did not end')))
-          result.failed.push(`${unit.name}: did not end`)
-        if (code === 0 && !stopped && outcome.tests === 0 && outcome.failed.length === 0 && outcome.empty.length === 0)
-          throw new Error(`${unit.name} ended without an error but left no result`)
-        // The shell in the cgroup turns a signal into an exit code above 128.
-        if (!stopped && (code === null || code > 128 || (code !== 0 && result.failed.length === 0 && result.empty.length === 0)))
-          result.failed.push(`${unit.name}: ended with ${code !== null && code > 128 ? `signal ${code - 128}` : `exit code ${code}`}`)
-        results.push(result)
-        const ending = cut ? 'stopped, the time is up' : hung ? `stopped, it took too long, ${result.failed.length} failed` : `${result.tests} tests, ${result.failed.length} failed`
-        console.log(`round ${roundName(round)}: ${unit.name}: ${ending}, ${seconds.toFixed(1)} s`)
-        // The time can be up before the cgroup is there and its limit is known.
-        if (slow && (!cut || (existsSync(group) && hasCpuLimit(readFileSync(group, 'utf8'))))) {
-          slowness.push(`${unit.name}: ${readCpuStat(readFileSync(group, 'utf8'))}`)
-          console.log(`  ${slowness.at(-1)}`)
-        }
-        if (cut || result.failed.length > 0)
-          console.log(`::group::Output of round ${roundName(round)}: ${unit.name}\n${tail(log)}\n::endgroup::`)
-      }
-    } finally {
-      if (slow)
-        setSocketBuffer(Number(usualBuffer))
     }
+    const log = join(dir, `turn-${++logs}.log`)
+    const group = join(dir, `turn-${logs}.cgroup`)
+    const limit = limitFor(earlier.filter((r) => r.unit === unit.name), slow)
+    const end = Math.min(deadline, Date.now() + limit * 1000)
+    const { code, stopped, seconds } = await execute(grouped(unit, group, slow), log, end, group)
+    const cut = stopped && end === deadline
+    const hung = stopped && !cut
+    if (!stopped && !existsSync(group)) {
+      console.log(tail(log))
+      throw new Error('could not start the tests in a cgroup of their own')
+    }
+    const output = readFileSync(log, 'utf8')
+    const { running, ...failed } = stopped ? unit.readCut(output) : { running: [], failed: [] }
+    const outcome = stopped ? { tests: 0, empty: [], ...failed } : unit.read(output)
+    const result = resultOf(unit.name, round, { code, seconds, cut, hung }, outcome, running)
+    const ending = cut ? 'stopped, the time is up' : hung ? `stopped, it took too long, ${result.failed.length} failed` : `${result.tests} tests, ${result.failed.length} failed`
+    console.log(`round ${roundName(round)}: ${unit.name}: ${ending}, ${seconds.toFixed(1)} s`)
+    // The time can be up before the cgroup is there and its limit is known.
+    if (slow && (!cut || (existsSync(group) && hasCpuLimit(readFileSync(group, 'utf8'))))) {
+      slowness.push(`${unit.name}: ${readCpuStat(readFileSync(group, 'utf8'))}`)
+      console.log(`  ${slowness.at(-1)}`)
+    }
+    if (cut || result.failed.length > 0)
+      console.log(`::group::Output of round ${roundName(round)}: ${unit.name}\n${tail(log)}\n::endgroup::`)
+    return result
+  } finally {
+    if (slow)
+      setSocketBuffer(Number(usualBuffer))
   }
+}
 
-  const { heading, text } = report(units.map((u) => u.name), results)
-  return { heading, text: slowness.length > 0 ? [text, '', 'The slow round:', '', ...block(slowness)].join('\n') : text }
+// Builds, runs the first two rounds, and the rest too if it fits. What does not is dealt to more jobs.
+async function runFirst(first: First, dir: string, minutes: number): Promise<void> {
+  const deadline = first.started + minutes * 60_000
+  const units = await build(Object.keys(first.selection.chosen), dir, deadline)
+  if (!units)
+    return
+  first.units = Object.fromEntries(units.map((u) => [u.name, u.targets]))
+  const names = Object.keys(first.units)
+  // Another job needs about as long before its first turn.
+  const seconds = (deadline - Date.now() - (MARGIN - 1) * (Date.now() - first.started)) / 1000
+  const { results, slowness } = first
+  for (let turns = turnsLeft(names, results); turns.length > 0; turns = turnsLeft(names, results)) {
+    const [turn] = turns
+    // Another job has more time for what may not fit.
+    const needed = (turn!.round > SLOW_ROUND ? turns : [turn!]).reduce((sum, t) => sum + costOf(t, results), 0)
+    if (needed * 1000 > deadline - Date.now())
+      break
+    results.push(await takeTurn(units.find((u) => u.name === turn!.unit)!, turn!.round, dir, results, deadline, slowness))
+  }
+  const hung = new Set(results.filter((r) => r.hung).map((r) => r.unit))
+  first.skipped = turnsLeft([...hung], results.filter((r) => !r.hung)).filter((t) => !results.some((r) => r.hung && r.unit === t.unit && r.round === t.round))
+  first.parts = deal(turnsLeft(names, results), results, seconds)
+  if (first.parts.length > 0)
+    console.log(`The rest does not fit into this job. ${first.parts.length} more get it.`)
+}
+
+async function runPart(part: Part, turns: Turn[], first: First, dir: string, deadline: number): Promise<void> {
+  const units = await build([...new Set(turns.flatMap((t) => first.units[t.unit]!))], dir, deadline)
+  for (const { unit, round } of units ? turns : []) {
+    if (part.results.some((r) => r.unit === unit && r.hung)) {
+      part.skipped.push({ unit, round })
+      continue
+    }
+    if (Date.now() >= deadline)
+      continue
+    const program = units!.find((u) => u.name === unit)
+    if (!program)
+      throw new Error(`this job did not build ${unit}`)
+    part.results.push(await takeTurn(program, round, dir, [...first.results, ...part.results], deadline, part.slowness))
+  }
 }
 
 if (import.meta.main) {
-  const [command, first, second, third] = process.argv.slice(2)
-  if (command === 'select' && first && second && third) {
-    mkdirSync(third)
-    const selection = selectTests(ROOT, first, second)
-    const count = Object.keys(selection.chosen).length
-    writeFileSync(join(third, 'selection.json'), JSON.stringify({ started: Date.now(), selection }))
-    const text = describeSelection(selection)
-    if (count > 0) {
-      // With tests to run, `run` prints the summary.
-      console.log(text)
-    } else if (selection.unmatched.length > 0) {
-      print(`### Repeated tests: broken, a test file changed but no test was found\n\n${text}`)
-      process.exitCode = 1
-    } else {
-      print(`### Repeated tests: this PR adds or changes no test\n\n${text}`)
-    }
-    const output = process.env['GITHUB_OUTPUT']
-    if (output)
-      appendFileSync(output, `chosen=${count}\n`)
-  } else if (command === 'run' && first && Number(second) > 0) {
-    const { started, selection } = JSON.parse(readFileSync(join(first, 'selection.json'), 'utf8')) as { started: number, selection: Selection }
+  const [command, ...args] = process.argv.slice(2)
+  const [dir = '', second = '', third = ''] = args
+  const readJson = <T>(name: string): T | undefined => existsSync(join(dir, name)) ? JSON.parse(readFileSync(join(dir, name), 'utf8')) as T : undefined
+  const writeOutput = (line: string): void => {
+    if (process.env['GITHUB_OUTPUT'])
+      appendFileSync(process.env['GITHUB_OUTPUT'], `${line}\n`)
+  }
+  // Also after an error, which the summary then names.
+  const keep = async (part: Part, name: string, work: () => Promise<void>): Promise<void> => {
     try {
-      const { heading, text } = await run(Object.keys(selection.chosen), resolve(first), started + Number(second) * 60_000)
-      print([`### ${heading}`, describeSelection(selection), text].join('\n\n').trimEnd())
+      await work()
     } catch (error) {
-      print(`### Repeated tests: broken: ${(error as Error).message}\n\n${describeSelection(selection)}`)
+      part.broken = (error as Error).message
+      console.log(`::error::broken: ${part.broken}`)
+      process.exitCode = 1
+    }
+    writeFileSync(join(dir, name), JSON.stringify(part))
+  }
+
+  if (command === 'select' && args.length === 3) {
+    mkdirSync(third)
+    const selection = selectTests(ROOT, dir, second)
+    const count = Object.keys(selection.chosen).length
+    const first: First = { started: Date.now(), selection, units: {}, parts: [], results: [], slowness: [], skipped: [] }
+    if (count === 0 && selection.unmatched.length > 0) {
+      first.broken = 'a test file changed but no test was found'
+      console.log(`::error::broken: ${first.broken}`)
+      process.exitCode = 1
+    }
+    writeFileSync(join(third, 'first.json'), JSON.stringify(first))
+    console.log(describeSelection(selection))
+    writeOutput(`chosen=${count}`)
+  } else if (command === 'first' && Number(second) > 0) {
+    const first = readJson<First>('first.json')!
+    await keep(first, 'first.json', () => runFirst(first, resolve(dir), Number(second)))
+    writeOutput(`parts=${JSON.stringify(first.parts.map((_, i) => i + 1))}`)
+  } else if (command === 'part' && Number(second) > 0 && Number(third) > 0) {
+    const first = readJson<First>('first.json')!
+    const part: Part = { results: [], slowness: [], skipped: [] }
+    await keep(part, `part-${second}.json`, () => runPart(part, first.parts[Number(second) - 1]!, first, resolve(dir), Number(third) * 1000))
+  } else if (command === 'summary' && args.length === 2) {
+    const first = readJson<First>('first.json')
+    const { red, reasons, text } = judge(first, first?.parts.map((_, i) => readJson<Part>(`part-${i + 1}.json`)) ?? [], second.split(' '))
+    print([`### Repeated tests: ${reasons.join(', ')}`, text, first ? describeSelection(first.selection) : ''].filter((t) => t).join('\n\n'))
+    if (red) {
+      reasons.forEach((reason) => console.log(`::error::${reason}`))
       process.exitCode = 1
     }
   } else {
-    console.error('usage: repeat-tests.ts select <base commit> <head commit> <new directory> | run <same directory> <minutes since select>')
+    console.error('usage: see the head of this file')
     process.exit(1)
   }
 }
