@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use common::{claim_and_open, count, exec, in_four_parts, Rng, TempDir};
-use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, Run, ValueRef};
+use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, Run, Statement, ValueRef};
 use iso4_storage::Storage;
 use rusqlite::types::Value;
 
@@ -217,6 +217,67 @@ fn a_stop_at_any_moment_leaves_nothing_half_done() {
         }
         println!("{stops} stops");
         assert!(stops > 100, "{stops}");
+    });
+}
+
+/// The same for statements that are saved together.
+#[test]
+fn a_stop_takes_back_what_is_saved_together() {
+    with_database("stops-together", |db| {
+        let sql = [
+            "INSERT INTO t SELECT i, randomblob(200) FROM n",
+            "CREATE INDEX t_x ON t (x)",
+            "UPDATE t SET x = randomblob(100) RETURNING id",
+            "SELECT count(*) FROM t",
+            "DROP TABLE n",
+        ];
+        let statements = sql.map(|sql| Statement { sql, params: &[] });
+        let text = sql.join(";");
+        let all = |of: &Run<'_>, batch: bool| {
+            if batch {
+                let done = db.batch_unsaved(of, &statements, &mut Nothing);
+                done.map(|_| ()).map_err(|e| e.error)
+            } else {
+                db.exec_unsaved(of, &text)
+            }
+        };
+        let fill = "CREATE TABLE t (id INTEGER PRIMARY KEY, x); CREATE TABLE n (i);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+             INSERT INTO main.n SELECT i FROM n;";
+        exec(db, fill).unwrap();
+        let state = || {
+            (
+                count(db, "SELECT count(*) FROM t"),
+                count(db, "SELECT group_concat(name) = 't,n' FROM sqlite_schema"),
+            )
+        };
+        for batch in [true, false] {
+            let mut moment = 0_u32;
+            loop {
+                let left = Cell::new(moment);
+                let of = Run {
+                    now_ms: 0,
+                    stop: &|| left.replace(left.get().saturating_sub(1)) == 0,
+                    last_rowid: &Cell::new(0),
+                };
+                let done = all(&of, batch);
+                if done.is_ok() {
+                    break;
+                }
+                let stopped = matches!(&done, Err(QueryError::Failed { code, .. })
+                    if *code == Some("SQLITE_INTERRUPT"));
+                assert!(stopped, "at {moment}: {done:?}");
+                assert!(!db.is_unsaved());
+                assert_eq!(state(), (0, 1), "at {moment}");
+                moment += 1 + moment / 16;
+            }
+            assert!(moment > 100, "{moment}");
+            assert!(db.is_unsaved());
+            db.save().unwrap();
+            check(db);
+            exec(db, "DROP TABLE t").unwrap();
+            exec(db, fill).unwrap();
+        }
     });
 }
 

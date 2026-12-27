@@ -3461,9 +3461,14 @@ writes too and may fail until there is room.
 - `Database::query` runs one statement with plain values. One that writes and
   returns rows gets a transaction of its own, so nothing is saved if the caller
   refuses a row. SQL sees the time the caller gives as the current time.
+- `Database::batch_unsaved` runs several statements with values in one transaction,
+  `Database::exec_unsaved` all statements of one text, without values and rows. Both are
+  one save, or none after an error, a refused row or a stop in any of them. `VACUUM`
+  fails there, because SQLite does not run it in a transaction. A deferred foreign key is
+  checked at the commit, so its error belongs to no statement.
 
 **What a statement may do** (`rules.rs`). All copies of a program share one
-connection, so `Database::query` refuses what would leave something on it:
+connection, so what would leave something on it is refused, in a query, a batch and an exec alike:
 
 - `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `ATTACH`, `DETACH`, `VACUUM INTO`,
   temporary tables, views and triggers, and extensions.
@@ -3483,7 +3488,8 @@ Fixed limits, for both: a value of 2 MB, the same for a stored row, SQL text of 
 100 parameters, 5 compound selects, expressions 100 deep, 127 function arguments, a
 `LIKE` pattern of 50 bytes, triggers 10 deep, 25,000 operations in a compiled statement.
 
-**Stopping a statement** (`stop.rs`). The caller of `Database::query` gives a check. SQLite
+**Stopping a statement** (`stop.rs`). The caller gives a check. It is asked before each
+statement of several. SQLite
 asks it every 100 steps, before it reads a page from storage, and whenever it wants memory:
 one step can handle many values of 2 MB. After a yes that memory is refused once, so the
 statement ends, and what SQLite asks for to roll back is granted. SQLite marks the memory

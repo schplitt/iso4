@@ -8,9 +8,8 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::ValueRef;
-use rusqlite::{ffi, Batch, Connection, Statement};
+use rusqlite::{ffi, Connection};
 
 use crate::rules::{self, Source};
 
@@ -81,12 +80,13 @@ impl Hooks {
         self.state().alters
     }
 
-    /// Compiles the statement that [`Hooks::last_insert_rowid`] is asked about.
-    pub fn prepare<'c>(
+    /// `prepare` compiles the statement that [`Hooks::last_insert_rowid`] is
+    /// asked about.
+    pub fn compile<T>(
         &self,
-        connection: &'c Connection,
-        sql: &str,
-    ) -> rusqlite::Result<Statement<'c>> {
+        connection: &Connection,
+        prepare: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
         let before = connection.last_insert_rowid();
         {
             let mut state = self.state();
@@ -97,15 +97,7 @@ impl Hooks {
                 ..State::default()
             };
         }
-        // `Connection::prepare` takes more of the stack for each further statement.
-        let mut statements = Batch::new(connection, sql);
-        let statement = (|| {
-            let first = statements.next()?.ok_or(rusqlite::Error::Empty)?;
-            match statements.next()? {
-                None => Ok(first),
-                Some(_) => Err(rusqlite::Error::MultipleStatement),
-            }
-        })();
+        let statement = prepare();
         self.state().compiling = false;
         statement
     }

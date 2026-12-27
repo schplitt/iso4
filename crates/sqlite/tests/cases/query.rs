@@ -1,10 +1,12 @@
-//! One statement with plain values.
+//! Statements with plain values, one or several.
 
 use std::cell::Cell;
 
 use crate::common::{claim_and_open, count, exec, TempDir};
 use crate::side::Storage;
-use iso4_sqlite::{Counters, Database, Output, QueryError, Refused, Run, ValueRef};
+use iso4_sqlite::{
+    BatchError, Counters, Database, Output, QueryError, Refused, Run, Statement, ValueRef,
+};
 use rusqlite::types::Value;
 
 /// 2026-01-02 03:04:05.678 UTC.
@@ -441,6 +443,244 @@ fn blocked(db: &Database, sql: &str) -> String {
     }
 }
 
+/// What a batch returns, all rows in one list.
+fn batch(
+    db: &Database,
+    statements: &[(&str, &[ValueRef<'_>])],
+) -> Result<(Vec<Vec<Value>>, Vec<Counters>), BatchError> {
+    let last = db.run(|c| Ok(c.last_insert_rowid())).unwrap();
+    batch_of(db, &Cell::new(last), statements, None)
+}
+
+fn batch_of(
+    db: &Database,
+    last_rowid: &Cell<i64>,
+    statements: &[(&str, &[ValueRef<'_>])],
+    refuse: Option<usize>,
+) -> Result<(Vec<Vec<Value>>, Vec<Counters>), BatchError> {
+    let statements: Vec<_> = statements
+        .iter()
+        .map(|&(sql, params)| Statement { sql, params })
+        .collect();
+    let mut rows = Rows {
+        rows: Vec::new(),
+        tables: 0,
+        refuse,
+    };
+    let counters = db.batch_unsaved(&run(NOW, last_rowid), &statements, &mut rows)?;
+    assert_eq!(rows.tables, statements.len());
+    db.save().unwrap();
+    Ok((rows.rows, counters))
+}
+
+struct Rows {
+    rows: Vec<Vec<Value>>,
+    /// How often columns came.
+    tables: usize,
+    /// Refuse the row of this number, counted from 0.
+    refuse: Option<usize>,
+}
+
+impl Output for Rows {
+    fn columns(&mut self, _: &mut dyn ExactSizeIterator<Item = &str>) -> Result<(), Refused> {
+        self.tables += 1;
+        Ok(())
+    }
+
+    fn row(
+        &mut self,
+        values: &mut dyn ExactSizeIterator<Item = ValueRef<'_>>,
+    ) -> Result<(), Refused> {
+        if self.refuse == Some(self.rows.len()) {
+            return Err(Refused);
+        }
+        self.rows.push(values.map(owned).collect());
+        Ok(())
+    }
+}
+
+fn script(db: &Database, sql: &str) -> Result<(), QueryError> {
+    let last = db.run(|c| Ok(c.last_insert_rowid())).unwrap();
+    db.exec_unsaved(&run(NOW, &Cell::new(last)), sql)?;
+    db.save().unwrap();
+    Ok(())
+}
+
+#[test]
+fn a_batch_is_saved_together_or_not_at_all() {
+    with_database("batch", |db| {
+        script(
+            db,
+            "CREATE TABLE t (n UNIQUE, x);
+             CREATE TRIGGER g BEFORE INSERT ON t WHEN new.n = 99
+             BEGIN SELECT RAISE(ROLLBACK, 'taken back'); END;
+             INSERT INTO t VALUES (0, 'a')",
+        )
+        .unwrap();
+        let state = || {
+            (
+                count(db, "SELECT count(*) FROM t"),
+                count(db, "SELECT count(*) FROM sqlite_schema"),
+            )
+        };
+        let one = [ValueRef::Integer(1)];
+        let good: [(&str, &[ValueRef<'_>]); 3] = [
+            ("INSERT INTO t VALUES (?, 'b')", &one),
+            ("CREATE TABLE other (x)", &[]),
+            ("INSERT INTO other SELECT x FROM t RETURNING x", &[]),
+        ];
+        for (bad, code) in [
+            ("SELEC 1", Some("SQLITE_ERROR")),
+            ("INSERT INTO missing VALUES (1)", Some("SQLITE_ERROR")),
+            (
+                "INSERT INTO t VALUES (7, 'c'), (0, 'c')",
+                Some("SQLITE_CONSTRAINT_UNIQUE"),
+            ),
+            // These two keep the first row, and end the transaction.
+            (
+                "INSERT OR FAIL INTO t VALUES (7, 'c'), (0, 'c')",
+                Some("SQLITE_CONSTRAINT_UNIQUE"),
+            ),
+            (
+                "INSERT OR ROLLBACK INTO t VALUES (7, 'c'), (0, 'c')",
+                Some("SQLITE_CONSTRAINT_UNIQUE"),
+            ),
+            (
+                "INSERT INTO t VALUES (99, 'c')",
+                Some("SQLITE_CONSTRAINT_TRIGGER"),
+            ),
+            ("SELECT ?", None),
+            ("SELECT 1; SELECT 2", None),
+            ("", None),
+            ("SELECT '\0'", None),
+            ("VACUUM", Some("SQLITE_ERROR")),
+        ] {
+            for at in 0..=good.len() {
+                let before = state();
+                let mut statements = good.to_vec();
+                statements.insert(at, (bad, &[]));
+                let failed = batch(db, &statements).unwrap_err();
+                assert_eq!(failed.statement, Some(at), "{bad}: {failed:?}");
+                assert!(
+                    matches!(&failed.error, QueryError::Failed { code: got, .. } if *got == code),
+                    "{bad} at {at}: {failed:?}"
+                );
+                assert!(!db.is_unsaved() && !db.is_stuck());
+                assert_eq!(state(), before, "{bad} at {at}");
+            }
+        }
+        // The caller takes the first statement's row, and not the last one's.
+        let before = state();
+        let taken = [("SELECT 1", [].as_slice()), good[0], ("SELECT 2", &[])];
+        let refused = batch_of(db, &Cell::new(0), &taken, Some(1)).unwrap_err();
+        assert_eq!(
+            refused,
+            BatchError {
+                statement: Some(2),
+                error: QueryError::Refused,
+            }
+        );
+        assert_eq!(state(), before);
+
+        let (rows, counters) = batch(db, &good).unwrap();
+        assert_eq!(rows, [[Value::Text("a".into())], [Value::Text("b".into())]]);
+        let seen = counters.iter().map(|c| (c.changes, c.last_insert_rowid));
+        assert_eq!(seen.collect::<Vec<_>>(), [(1, 2), (0, 0), (2, 2)]);
+        assert_eq!(state().0, 2);
+        assert_eq!(batch(db, &[]).unwrap(), (vec![], vec![]));
+    });
+}
+
+/// SQLite looks at it only in the end, so it is no single statement's.
+#[test]
+fn a_foreign_key_can_fail_the_batch_in_the_end() {
+    with_database("batch-deferred", |db| {
+        script(
+            db,
+            "CREATE TABLE parent (n PRIMARY KEY);
+             CREATE TABLE child (n REFERENCES parent DEFERRABLE INITIALLY DEFERRED)",
+        )
+        .unwrap();
+        let child = ("INSERT INTO child VALUES (1)", [].as_slice());
+        let failed = batch(db, &[child, ("SELECT 1", &[])]).unwrap_err();
+        assert_eq!(failed.statement, None);
+        assert!(
+            matches!(&failed.error, QueryError::Failed { message, code }
+                if *code == Some("SQLITE_CONSTRAINT_FOREIGNKEY")
+                    && message.ends_with("nothing of the batch is saved")),
+            "{failed:?}"
+        );
+        script(db, "INSERT INTO child VALUES (1); SELECT 1").unwrap_err();
+        assert!(!db.is_stuck());
+        assert_eq!(count(db, "SELECT count(*) FROM child"), 0);
+        batch(db, &[child, ("INSERT INTO parent VALUES (1)", &[])]).unwrap();
+        assert_eq!(count(db, "SELECT count(*) FROM child"), 1);
+    });
+}
+
+/// From one statement to the next, and after a failed batch what it was before.
+#[test]
+fn a_batch_keeps_the_last_rowid_of_the_run() {
+    with_database("batch-rowid", |db| {
+        script(db, "CREATE TABLE t (n INTEGER PRIMARY KEY, x)").unwrap();
+        let of_run = Cell::new(0);
+        let insert = (
+            "INSERT INTO t VALUES (5, last_insert_rowid())",
+            [].as_slice(),
+        );
+        let next = (
+            "INSERT INTO t (x) VALUES (last_insert_rowid())",
+            [].as_slice(),
+        );
+        batch_of(db, &of_run, &[insert, next, ("SELEC", &[])], None).unwrap_err();
+        assert_eq!(of_run.get(), 0);
+        batch_of(db, &of_run, &[insert, next], None).unwrap();
+        assert_eq!(of_run.get(), 6);
+        assert_eq!(count(db, "SELECT x FROM t WHERE n = 5"), 0);
+        assert_eq!(count(db, "SELECT x FROM t WHERE n = 6"), 5);
+    });
+}
+
+#[test]
+fn exec_runs_all_statements_or_none() {
+    with_database("exec", |db| {
+        let good = [
+            "CREATE TABLE a (x UNIQUE)",
+            "CREATE TRIGGER g AFTER INSERT ON a WHEN new.x < 3
+             BEGIN INSERT INTO a VALUES (new.x + 10); SELECT 1; END",
+            "INSERT INTO a VALUES (1), (2) RETURNING x",
+            "/* c; */ SELECT * FROM a -- d;",
+        ];
+        for (bad, blocked) in [
+            ("SELEC 1", false),
+            ("INSERT INTO sqlite_schema VALUES (1)", false),
+            ("SELECT ?", false),
+            ("SELECT '\0'", false),
+            ("VACUUM", false),
+            ("ROLLBACK", true),
+            ("VACUUM INTO ''", true),
+        ] {
+            for at in 0..=good.len() {
+                let mut statements = good.to_vec();
+                statements.insert(at, bad);
+                let failed = script(db, &statements.join("\n;")).unwrap_err();
+                assert_eq!(
+                    matches!(failed, QueryError::Blocked(_)),
+                    blocked,
+                    "{bad} at {at}: {failed:?}"
+                );
+                assert!(!db.is_unsaved() && !db.is_stuck());
+                assert_eq!(count(db, "SELECT count(*) FROM sqlite_schema"), 0);
+            }
+        }
+        for nothing in ["", " \n", ";;", "-- only this"] {
+            script(db, nothing).unwrap();
+        }
+        script(db, &format!(";{};;", good.join(";\n"))).unwrap();
+        assert_eq!(count(db, "SELECT sum(x) FROM a"), 26);
+    });
+}
+
 #[test]
 fn a_text_of_many_statements_is_refused_and_no_crash() {
     with_database("many", |db| {
@@ -510,7 +750,14 @@ fn refused_statements_are_refused_in_any_spelling() {
         ] {
             let text = blocked(db, sql);
             assert!(text.contains(why), "{sql}: {text}");
+            // The same among others that are saved together.
+            let failed = batch(db, &[("INSERT INTO t VALUES (1)", &[]), (sql, &[])]).unwrap_err();
+            assert_eq!(failed.statement, Some(1), "{sql}");
+            assert_eq!(failed.error, QueryError::Blocked(text.clone()), "{sql}");
+            let failed = script(db, &format!("INSERT INTO t VALUES (1); {sql}")).unwrap_err();
+            assert_eq!(failed, QueryError::Blocked(text), "{sql}");
         }
+        assert_eq!(count(db, "SELECT count(*) FROM t"), 0);
         assert_eq!(
             code(db, "SELECT * FROM dbstat"),
             Some("SQLITE_ERROR"),
