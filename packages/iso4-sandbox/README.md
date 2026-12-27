@@ -310,7 +310,11 @@ meter Node) — set it to the host's peak, raise it when the host caches heavily
 In a container with a memory limit, everything in it counts as well, Node
 included. A run that needs a new isolate also fails with `ERR_CAPACITY_MEMORY`
 if its heap ceiling does not fit under 90 % of the limit, and so does the start
-of a new sandbox process while the container is above that.
+of a new sandbox process while the container is at or above that. Idle instances are
+dropped meanwhile. If the container still reaches 95 %, the sandbox process is
+ended before the system kills something: its runs fail with
+`ERR_CHILD_CRASHED`, the message names the memory, and a new process starts once
+there is room. A small container that fills very fast can still run out first.
 
 Above the budget sits the admission line, and a run that needs a new isolate
 whose heap ceiling would cross it fails with `ERR_CAPACITY_MEMORY` rather than

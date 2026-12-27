@@ -3,10 +3,10 @@
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Set in the limited process: the limit in bytes.
-const LIMIT_VAR: &str = "ISO4_TEST_MEMORY_LIMIT";
+pub const LIMIT_VAR: &str = "ISO4_TEST_MEMORY_LIMIT";
 
 /// Prints the limit of the cgroup it runs in.
 const PRINT_LIMIT: &str = r#"cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max""#;
@@ -26,7 +26,7 @@ pub fn under_memory_limit(name: &str, limit_bytes: u64) -> Option<PathBuf> {
         assert_eq!(found, (&*limit, &*limit), "never run without the limit");
         return Some(dir);
     }
-    let Some(mut command) = limited(limit_bytes) else {
+    let Some(out) = run_limited(name, limit_bytes, &[]) else {
         // There a skip would go unseen.
         let runner = std::env::var_os("GITHUB_ACTIONS").is_some();
         assert!(!runner, "the runner has to give a memory limit");
@@ -35,19 +35,25 @@ pub fn under_memory_limit(name: &str, limit_bytes: u64) -> Option<PathBuf> {
         let _ = std::io::stderr().write_all(line.as_bytes());
         return None;
     };
-    let out = command
-        .arg("env")
-        .arg(format!("{LIMIT_VAR}={limit_bytes}"))
-        .arg(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture"])
-        .output()
-        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     let errors = String::from_utf8_lossy(&out.stderr);
     println!("{text}{errors}");
     assert!(out.status.success(), "under the limit: {}", out.status);
     assert!(text.contains("1 passed"), "no test has the name {name}");
     None
+}
+
+/// Runs the test `name` once in a process under the limit, however it ends there;
+/// `None` if no limit could be had. `vars` are set there: sudo passes none on.
+pub fn run_limited(name: &str, limit_bytes: u64, vars: &[(&str, u64)]) -> Option<Output> {
+    let out = limited(limit_bytes)?
+        .arg("env")
+        .arg(format!("{LIMIT_VAR}={limit_bytes}"))
+        .args(vars.iter().map(|(name, value)| format!("{name}={value}")))
+        .arg(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--include-ignored", "--nocapture"])
+        .output();
+    Some(out.unwrap())
 }
 
 /// The start of a command line that runs the rest under the limit, once tried.

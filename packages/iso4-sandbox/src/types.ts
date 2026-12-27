@@ -1999,7 +1999,9 @@ export type RunErrorCode =
      *
      * A process that is stuck for some seconds is ended as well. One long
      * native call can do that, such as a search through a huge string, which
-     * no limit interrupts.
+     * no limit interrupts. So is a process in a container whose memory is at
+     * 95 % of its limit, everything in it counted, the host too; the message
+     * says so. Without a container limit none is ended for memory.
      */
   | 'ERR_CHILD_CRASHED'
     /**

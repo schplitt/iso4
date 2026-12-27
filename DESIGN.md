@@ -3394,16 +3394,16 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 which keeps one `iso4-v8` child for one `createSandbox()`. The library holds the
 pool directory helpers, the `Pool` that runs one child per key on demand (across
 a restart of the supervisor) and shares out the container's memory, and the hang
-detector. **It must not ship with more than one child before the limit on the
-memory of all of them together is complete.** Today a full container gets no new
-isolates and no new children; what is still missing is that children give memory
-back when asked, and a last resort if that is not enough. Each child pushes a
-`StatsPush` to its supervisor peers every tick (`--tick-ms`,
-`docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
-largest memory cap of the isolates it holds, their count, its run count, how
-long no run has been in flight (background work after a result is not idle,
-a refused run does not count), the age and wall cap of every turn running
-now, and a short status text. The first two are the decider's input; the
+detector. **The memory of all children together has a limit** where the container
+has one, in three steps: from 90% of it no new isolates and no new children, and
+idle memory is asked back; from 95% the child with the most memory is ended. The
+last step takes some milliseconds, so a small container that fills very fast can
+still run out (below). Each child pushes a `StatsPush` to its supervisor peers
+every tick (`--tick-ms`, `docs/protocol.md` §5.11): its RSS, the bytes its idle
+instances hold, the largest memory cap of the isolates it holds, their count, its
+run count, how long no run has been in flight (background work after a result is
+not idle, a refused run does not count), the age and wall cap of every turn
+running now, and a short status text. The first two are the decider's input; the
 idle time ends a child; the turns let a supervisor tell a stuck child from a
 busy one; the text is for people only. The push has its own thread and waits
 on no turn.
@@ -3678,7 +3678,8 @@ on no turn.
   the free room alone until its first push with an RSS. If a child cannot read
   its RSS, its last known one stays. Several children may be let into
   the same room at once, so together they can pass the line.
-- **One thread reads the container's memory every tick** and works out the
+- **One thread reads the container's memory every tick**, looks in between
+  whether the container is nearly full (below), and works out the
   ceilings from it and the newest push of each child; no child can hold it up.
   Each key's thread sends its child the newest ceiling. The first reading is
   taken before the pool takes its incarnation, so one that hangs keeps no other
@@ -3709,10 +3710,11 @@ on no turn.
   do not fit together, and the whole use counts. Data not yet written to disk
   still counts, and so does shared memory (tmpfs), which the kernel does not
   list as file cache there. File cache that is read repeatedly (the active
-  list) counts too. If the limit is there and any part of the use cannot be
-  read, the reading fails; no other number takes its place. Without a container
-  limit the use is the sum of the RSS the children report, against the
-  machine's total. That counts shared pages once per child and leaves out the
+  list) counts too: room must not be given out for what the kernel would have
+  to take from someone who uses it. If the limit is there and any part of the
+  use cannot be read, the reading fails; no other number takes its place.
+  Without a container limit the use is the sum of the RSS the children report,
+  against the machine's total. That counts shared pages once per child and leaves out the
   host and everything else on the machine. A child that blocks its key
   stays in this sum with its last report, also after its end, until a wake of
   that key makes the pool look again.
@@ -3748,8 +3750,61 @@ on no turn.
   than its newest push calls idle. A reading during which a child was asked, or
   a request was taken back as not sent, is not used, since it does not know of
   that; it only ends the requests of the reading before it that are not sent yet.
-- **Idle children are not ended to make room.** One ends after its idle time
-  only; until then it gives back idle instances like any other child.
+- **In a nearly full container the biggest child is ended.** Refusing and asking
+  back cannot stop isolates that already run and grow, and at its limit the
+  kernel kills something in the container, or all of it. So every 10 ms the
+  thread that reads the container looks whether the use is at 95% of the limit or
+  over. A look reads one number, `memory.current` (or its v1 twin), and compares
+  it with the limit of the last reading. That number counts all file cache, so it
+  ends nobody: over the mark, limit and use are read in full, and only that decides.
+  - *What counts here* is less than for handing out room. Too high a number there
+    only refuses an isolate; here it would end a child that works. So all file cache
+    that is on disk is taken off, the active list as well as the inactive one: the
+    kernel drops both before it kills. Locked files count, since they are on neither
+    list, and so does all that is not on disk yet, also if it was written through a
+    mapping. Of the two values read around the cache numbers the smaller one counts,
+    and nothing if more could be dropped than that: cache that comes or goes
+    meanwhile must end no child. If the result is too low, the next look finds it.
+    A failed reading ends nobody. One in which only the active list cannot be read
+    still gives out room, but ends nobody.
+  - *Read twice:* after the biggest child is found the container is read in full
+    again, and only if it is still over the mark is that child ended, if it is
+    still ready.
+  - *Who:* the child with the most resident memory at that moment, read from
+    `/proc/<pid>/statm`, and the start time after it shows that it is the same
+    process. A push is not enough: it can be a tick old, and a child can take over
+    a GB in that time. Only where that cannot be read does the last push count.
+    There is no order between keys and no warning. If the biggest cannot be
+    ended now, because it is on its way out for another reason or an earlier
+    supervisor's child not adopted yet, it is waited for; no smaller one is ended
+    in its place for 3 s. An earlier supervisor's child cannot be ended this way
+    before it is adopted, so if that takes longer, another may be ended in its
+    place. One whose `process` file cannot be read is known only once the look at
+    it is over.
+  - *One at a time:* the next is chosen only once the first is reaped and a new
+    reading is still over the mark, or after 3 s if it is still there.
+  - *How:* the thread of its key is woken and kills it with SIGKILL, without a
+    drain or an abort, after the same checks as any other end: the same process,
+    and no newer supervisor. That holds also if it is found stuck or its connection
+    is lost at the same moment. While a child is being connected again after a
+    standstill, the kill can take up to 50 ms longer.
+  - *What follows:* its runs end like those of any lost child. The event has a
+    cause of its own, with the container's use and limit and the child's memory,
+    and `iso4-supervisor` passes it on, so the host can name it.
+    It is a failure, so the next start waits, and it needs room like any other
+    start. That holds also for a child that had already drained.
+  - *What it cannot do.* The use goes on growing for about 10 ms until the look,
+    then until the signal, and while the kernel takes the memory back. If the
+    children fill the last 5% of the limit in less time, the kernel kills first:
+    the smaller the container and the more threads that fill it, the sooner. A
+    child that blocks its key is never chosen, since the pool could not end it.
+    If something other than the children fills the container, ending them frees
+    little, and one after the other is ended.
+  - *Without a container limit it is off:* the use is then only what the children
+    report, not what the machine has left.
+- **Idle children are not ended to make room** for others. Below that mark one
+  ends after its idle time only; until then it gives back idle instances like any
+  other child.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
   (`docs/protocol.md` §5.1 and §5.10). A supervisor can drain a child (it

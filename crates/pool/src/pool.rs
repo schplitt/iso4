@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::layout::{check_key, is_absent, ChildId, Incarnation, Layout};
+use crate::layout::{check_key, is_absent, read_process, ChildId, Incarnation, Layout};
 use crate::log::log;
 use crate::memory::{Memory, Reader};
-use crate::peer::{HostProcess, Place};
+use crate::peer::{HostProcess, Noted, Place};
 use crate::slot::{ChildEvent, Keeper, Old, Watched};
 use crate::ContainerMemory;
 
@@ -215,6 +215,14 @@ impl Pool {
         };
         // All before the first thread: a child found counts from the start.
         for (key, earlier) in keys {
+            for id in &earlier {
+                // One that cannot be read is looked at by its key's thread.
+                let noted = read_process(&shared.layout.child_dir(*id));
+                let judged = noted.map(|(peer, place)| peer.judge(&place, &shared.place));
+                if let Ok(Noted::Lives(process)) = judged {
+                    shared.memory.found(*id, process);
+                }
+            }
             let entry = Entry {
                 phase: Phase::Adopting,
                 old: earlier.into_iter().map(Old::new).collect(),
@@ -363,6 +371,20 @@ impl Drop for Pool {
 impl Pool {
     pub(crate) fn has_room(&self) -> bool {
         self.shared.memory.has_room()
+    }
+
+    /// The children a full container cannot end now.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn away(&self) -> Vec<ChildId> {
+        self.shared.memory.away()
+    }
+
+    /// Used only where a process's memory can be read.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_child(&self, key: &str) -> bool {
+        let state = self.shared.state();
+        let entry = state.keys.get(key);
+        entry.is_some_and(|entry| entry.phase != Phase::Absent)
     }
 }
 

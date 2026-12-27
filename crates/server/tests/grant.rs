@@ -470,8 +470,8 @@ fn a_pool_over_its_line_makes_a_child_give_back_what_is_idle() {
         });
     }
 
-    // Nearly all of the use is over the line.
-    container.uses(100 * TB);
+    // Over the line and not nearly full: some at a time, until none is idle.
+    container.uses(TB / 100 * 94);
     wait_for_push(&mut watching, |p| p.instances == 0);
     container.uses(TB / 2);
     wait_for_oneoff(&mut node, None);

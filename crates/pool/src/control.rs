@@ -54,6 +54,7 @@ impl Message {
         payload.push(matches!(gone.cause, GoneCause::Version(_)).into());
         let no_memory = matches!(gone.cause, GoneCause::NoMemory(_) | GoneCause::NoRoom);
         payload.push(no_memory.into());
+        payload.push(matches!(gone.cause, GoneCause::ContainerFull { .. }).into());
         let (kind, value) = match &gone.cause {
             GoneCause::Exited(status) => exit_of(*status),
             _ => (0, 0),

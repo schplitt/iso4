@@ -126,13 +126,13 @@ iso4/                              ← workspace root
         lib.rs                     ← the export list
         container.rs               ← the container's memory limit and use: its cgroup files (v2, v1), else the machine's total
         decider.rs                 ← the pod memory decider, sans IO: stats in; free room, grants, sheds out
-        memory.rs                  ← the thread that reads the container every tick and what follows from it: each child's ceiling, room for another child, requests for memory
+        memory.rs                  ← the thread that reads the container every tick and what follows from it: each child's ceiling, room for another child, requests for memory; every 10 ms the look that ends the biggest child of a nearly full container
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (key, lock, process, sock, crash)
         pool.rs                    ← `Pool`: one child per key, `wake`, `max_children`, `--cores`, the backoff, blocked keys; the state all threads share
         slot.rs                    ← the thread of one key: adoption or spawn, supervisor handshake, memory grant and requests for memory, idle end, exit; the clean-up of keyless directories
         hang.rs                    ← sans IO: tells a stuck child from a busy one by its stats pushes
         log.rs                     ← the log lines: one writer thread, dropped rather than waited for
-        peer.rs                    ← a process known by its socket or its `process` file: pid, start time, boot and pid namespace, kill
+        peer.rs                    ← a process known by its socket or its `process` file: pid, start time, resident memory, boot and pid namespace, kill
 ```
 
 ### `crates/`

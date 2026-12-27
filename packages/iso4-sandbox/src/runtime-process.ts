@@ -206,6 +206,8 @@ function startsAt(pid: number, start: bigint): boolean {
  * @param gone
  */
 export function endText(gone: Extract<SupervisorEvent, { type: 'gone' }>): string {
+  if (gone.containerFull)
+    return `ended for want of memory: ${gone.text}`
   if (gone.exit === undefined)
     return gone.text
   const { code, signal } = gone.exit

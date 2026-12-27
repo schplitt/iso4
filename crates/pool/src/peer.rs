@@ -123,6 +123,17 @@ impl Peer {
         }
     }
 
+    /// What it holds in memory now; 0 once it is gone, `None` if that cannot be read.
+    pub(crate) fn rss_bytes(&self) -> Option<u64> {
+        let rss_bytes = imp::rss_bytes(self.pid);
+        // After the reading: so it was the process with this start time.
+        match imp::record(self.pid) {
+            Record::Start(start) if start == self.start => rss_bytes,
+            Record::Start(_) | Record::Dead => Some(0),
+            Record::Unreadable => None,
+        }
+    }
+
     /// Sends `signal` if the pid is still the process's own.
     pub(crate) fn signal(&self, signal: i32) {
         if imp::record(self.pid) == Record::Start(self.start) {
@@ -267,6 +278,15 @@ mod imp {
         }
     }
 
+    /// From the file a child reads its own number from.
+    pub(super) fn rss_bytes(pid: i32) -> Option<u64> {
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let pages: u64 = statm.split(' ').nth(1)?.parse().ok()?;
+        // SAFETY: `sysconf` has no preconditions.
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        pages.checked_mul(page)
+    }
+
     /// State (field 3) and start time (field 22), counted from the last `)`
     /// since comm may hold spaces and `)`.
     fn parse_stat(line: &str) -> Option<Record> {
@@ -323,6 +343,11 @@ mod imp {
             _ => Record::Unreadable,
         }
     }
+
+    /// Not read: only a container's limit asks for it, and there is none here.
+    pub(super) fn rss_bytes(_pid: i32) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -341,6 +366,10 @@ mod imp {
 
     pub(super) fn record(_pid: i32) -> Record {
         Record::Unreadable
+    }
+
+    pub(super) fn rss_bytes(_pid: i32) -> Option<u64> {
+        None
     }
 }
 
@@ -393,6 +422,34 @@ mod tests {
         }
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert_eq!(imp::record(pid), Record::Dead);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_memory_of_a_process_is_read_only_if_it_is_the_same_one() {
+        let (mut child, pid, start) = process();
+        let peer = Peer { pid, start };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // It may just be starting its program.
+        while peer.rss_bytes().unwrap() < 100_000 {
+            assert!(Instant::now() < deadline, "a shell holds more");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(peer.rss_bytes().unwrap() < 100_000_000);
+        let earlier = Peer {
+            pid,
+            start: start - 1,
+        };
+        assert_eq!(earlier.rss_bytes(), Some(0));
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !peer.is_gone() {
+            assert!(Instant::now() < deadline, "still there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(peer.rss_bytes(), Some(0), "a zombie holds nothing");
+        child.wait().unwrap();
+        assert_eq!(peer.rss_bytes(), Some(0));
     }
 
     #[test]

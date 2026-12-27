@@ -152,8 +152,8 @@ describe('an install that does not work', () => {
   })
 
   test.each([
-    // id, wasReady, otherVersion, noMemory, exitKind, exitValue, retryMs
-    ['Gone', 2, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
+    // id, wasReady, otherVersion, noMemory, containerFull, exitKind, exitValue, retryMs
+    ['Gone', 2, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
     ['Unavailable', 3, [1]],
   ])('no memory left for the sandbox process: %s with `noMemory`', async (name, type, fields) => {
     const path = join(dir, `no-memory-${name}.mjs`)

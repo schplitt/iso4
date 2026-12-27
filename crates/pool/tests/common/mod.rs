@@ -42,6 +42,7 @@ pub enum Message {
         was_ready: bool,
         other_version: bool,
         no_memory: bool,
+        container_full: bool,
         /// 0 unknown, 1 an exit code, 2 a signal.
         exit: (u8, i32),
         retry_ms: u32,
@@ -105,6 +106,7 @@ pub fn next(stream: &mut UnixStream) -> Option<Message> {
             was_ready: take(1) == [1],
             other_version: take(1) == [1],
             no_memory: take(1) == [1],
+            container_full: take(1) == [1],
             exit: (take(1)[0], i32::from_be_bytes(take(4).try_into().unwrap())),
             retry_ms: u32::from_be_bytes(take(4).try_into().unwrap()),
             text: text(&mut take),
