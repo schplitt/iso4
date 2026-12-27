@@ -507,6 +507,18 @@ impl Connections {
         true
     }
 
+    /// Drop idle instances for the supervisor on connection `id`, until it is
+    /// replaced; false if it is.
+    fn shed(&self, id: u64, engine: &Engine, target_bytes: u64) -> bool {
+        // Not held over the drops: they can be many, and new connections need it.
+        let replaced = || {
+            let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+            table.is_replaced(id)
+        };
+        engine.shed(target_bytes, replaced);
+        !replaced()
+    }
+
     /// Revoke for the supervisor on connection `id`, unless it is replaced.
     fn revoke(&self, id: u64, engine: &Engine, prefix_id: &str, hash: &[u8; 16]) {
         let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
@@ -1071,6 +1083,21 @@ pub fn handle_client(
                 }
                 Err(e) => {
                     iso4_core::log!("[iso4-v8] malformed Grant payload: {e} — closing");
+                    break;
+                }
+            },
+            ipc::TsToRustMessageType::Shed => match ipc::parse_shed_payload(&frame.payload) {
+                Ok(_) if auth.role != ipc::PeerRole::Supervisor => {
+                    iso4_core::log!("[iso4-v8] Shed needs the supervisor role — ignored");
+                }
+                Ok(target_bytes) => {
+                    if !conns.shed(registered.id, &engine, target_bytes) {
+                        iso4_core::log!("[iso4-v8] Shed from a replaced supervisor — closing");
+                        break;
+                    }
+                }
+                Err(e) => {
+                    iso4_core::log!("[iso4-v8] malformed Shed payload: {e} — closing");
                     break;
                 }
             },
@@ -3438,6 +3465,57 @@ mod tests {
             conns.drain(new.id, &engine),
             Some(ipc::DrainStatus::Drained)
         );
+    }
+
+    #[test]
+    fn a_shed_drops_idle_instances_but_not_for_a_replaced_supervisor() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let conns = Arc::new(Connections::default());
+        let (mut node, runtime) = UnixStream::pair().unwrap();
+        let of_session = (Arc::clone(&engine), Arc::clone(&conns));
+        std::thread::spawn(move || {
+            let (engine, conns) = of_session;
+            handle_client(runtime, engine, facts(None), conns, DEFAULT_TICK);
+        });
+        let auth = authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec());
+        ask(&mut node, ipc::TsToRustMessageType::Authenticate, auth);
+        let pre = precompile_payload(1, "p", "export const f = () => 1");
+        let hash = hash_of(&pre);
+        ask(&mut node, ipc::TsToRustMessageType::Precompile, pre);
+        send(
+            &mut node,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        assert_eq!(read_success_result(&mut node).0, 1);
+
+        let admit = |n| {
+            conns
+                .admit(ipc::PeerRole::Supervisor, Some(n), None)
+                .unwrap_or_else(|_| panic!("incarnation {n} is admitted"))
+        };
+        let (old, new) = (admit(1), admit(2));
+        assert!(!conns.shed(old.id, &engine, 0));
+        assert!(!conns.shed(old.id, &engine, u64::MAX));
+        assert_eq!(engine.stats().warm_idle, 1);
+        assert!(conns.shed(new.id, &engine, 0));
+        assert_eq!(engine.stats().warm_idle, 1);
+        assert!(conns.shed(new.id, &engine, 1));
+        assert_eq!(engine.stats().warm_idle, 0);
+    }
+
+    #[test]
+    fn a_malformed_shed_closes_the_connection_of_either_peer() {
+        for role in [ipc::PeerRole::Supervisor, ipc::PeerRole::Node] {
+            for length in [7, 9] {
+                let (mut host, done) = open_session_as(role, None);
+                // Answered, so the close below is the payload's.
+                drain(&mut host, 1);
+                send(&mut host, ipc::TsToRustMessageType::Shed, &vec![0; length]);
+                done.recv_timeout(Duration::from_secs(5))
+                    .expect("a malformed Shed did not close the connection");
+            }
+        }
     }
 
     #[test]

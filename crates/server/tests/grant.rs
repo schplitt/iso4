@@ -1,6 +1,6 @@
-//! The memory grant over the real binary: what a child refuses past its
-//! ceiling or its lease, and what goes on, also under a pool that reads a
-//! container's memory.
+//! The memory grant and the request to give memory back over the real binary:
+//! what a child refuses past its ceiling or its lease, what it drops, and what
+//! goes on, also under a pool that reads a container's memory.
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 use std::fs::File;
@@ -14,7 +14,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use iso4_pool::{
-    ChildEvent, ContainerMemory, Layout, Pool, PoolEvent, PoolLimits, PoolTimes, WakeError,
+    ChildEvent, ChildId, ContainerMemory, Layout, Pool, PoolEvent, PoolLimits, PoolTimes, WakeError,
 };
 use iso4_wire::frame::{self, RustToTsMessageType as FromChild, TsToRustMessageType as ToChild};
 
@@ -272,6 +272,74 @@ fn a_node_peer_cannot_grant() {
     assert_refused(&mut node, "memory ceiling");
 }
 
+fn send_shed(stream: &mut UnixStream, target_bytes: u64) {
+    let shed = frame::encode_shed_payload(target_bytes);
+    frame::write_ts_to_rust_frame(stream, ToChild::Shed, &shed).unwrap();
+}
+
+/// Reads pushes until one is like this.
+fn wait_for_push(supervisor: &mut UnixStream, done: impl Fn(&frame::StatsPush) -> bool) {
+    let since = Instant::now();
+    loop {
+        let (kind, payload) = next(supervisor);
+        if kind == FromChild::StatsPush {
+            let push = frame::parse_stats_push_payload(&payload).unwrap();
+            if done(&push) {
+                return;
+            }
+            assert!(since.elapsed() < TIMEOUT, "{push:?}");
+        }
+    }
+}
+
+/// Calls these prefixes once each, so that every one has an idle instance.
+fn warm_up(node: &mut UnixStream, prefixes: &[(&str, [u8; 16])]) {
+    for (id, hash) in prefixes {
+        send_call(node, 1, id, *hash, "f");
+        assert_served(node);
+    }
+}
+
+#[test]
+fn a_child_gives_back_idle_instances_and_serves_on() {
+    let runtime = runtime();
+    let (mut node, mut supervisor) = (runtime.node(), runtime.supervisor());
+    let ids = ["a", "b", "c"];
+    let prefixes = ids.map(|id| (id, prepare(&mut node, id)));
+    let busy = prepare(&mut node, "busy");
+    warm_up(&mut node, &prefixes);
+    // It waits for a second call to the same instance.
+    send_call(&mut node, 2, "busy", busy, "pair");
+    wait_for_push(&mut supervisor, |p| (p.instances, p.running) == (4, 1));
+
+    // Neither nothing nor a request of a Node connection drops any.
+    send_shed(&mut supervisor, 0);
+    send_shed(&mut node, u64::MAX);
+    warm_up(&mut node, &prefixes[..1]);
+    for _ in 0..3 {
+        wait_for_push(&mut supervisor, |p| {
+            assert_eq!(p.instances, 4);
+            true
+        });
+    }
+    send_shed(&mut supervisor, 1);
+    wait_for_push(&mut supervisor, |p| (p.instances, p.running) == (3, 1));
+    send_shed(&mut supervisor, u64::MAX);
+    wait_for_push(&mut supervisor, |p| {
+        (p.instances, p.running, p.idle_bytes) == (1, 1, 0)
+    });
+
+    // The instance with a run is the same one, and the others start anew. Without
+    // room the second call can only join it.
+    grant(&mut supervisor, 0, LONG);
+    send_call(&mut node, 3, "busy", busy, "pair");
+    assert_served(&mut node);
+    assert_served(&mut node);
+    grant(&mut supervisor, 64 * 1024 * MB, LONG);
+    warm_up(&mut node, &prefixes);
+    wait_for_push(&mut supervisor, |p| (p.instances, p.running) == (4, 0));
+}
+
 /// The cgroup files of a container of 1 TiB, and a pool directory beside them.
 struct Container(PathBuf);
 
@@ -365,7 +433,8 @@ fn without_free_memory_a_child_serves_what_is_warm_and_no_other_child_starts() {
     send_call(&mut node, 1, "warm", warm, "f");
     assert_served(&mut node);
 
-    container.uses(TB);
+    // At the line there is no room, and nobody is asked for what is idle.
+    container.uses(TB / 10 * 9);
     wait_for_oneoff(&mut node, Some("memory ceiling"));
     assert_only_warm_calls(&mut node, warm, cold, "memory ceiling");
     assert_eq!(pool.wake("another key"), Err(WakeError::NoMemory));
@@ -375,6 +444,39 @@ fn without_free_memory_a_child_serves_what_is_warm_and_no_other_child_starts() {
     wait_for_oneoff(&mut node, None);
     pool.wake("another key").unwrap();
     node_of(&container, &events);
+}
+
+#[test]
+fn a_pool_over_its_line_makes_a_child_give_back_what_is_idle() {
+    let container = Container::new();
+    let (pool, events) = container.start("memory.max");
+    pool.wake(KEY).unwrap();
+    let mut node = node_of(&container, &events);
+    // Its first lease is over if a reading came late.
+    wait_for_oneoff(&mut node, None);
+    let ids = ["a", "b", "c"];
+    let prefixes = ids.map(|id| (id, prepare(&mut node, id)));
+    warm_up(&mut node, &prefixes);
+    let first = ChildId {
+        incarnation: 1,
+        n: 1,
+    };
+    let socket = container.layout().socket(first);
+    let mut watching = connect(&socket, frame::PeerRole::Supervisor, Some(1));
+    for _ in 0..4 {
+        wait_for_push(&mut watching, |p| {
+            assert_eq!(p.instances, 3, "nobody asks under the line");
+            true
+        });
+    }
+
+    // Nearly all of the use is over the line.
+    container.uses(100 * TB);
+    wait_for_push(&mut watching, |p| p.instances == 0);
+    container.uses(TB / 2);
+    wait_for_oneoff(&mut node, None);
+    warm_up(&mut node, &prefixes);
+    wait_for_push(&mut watching, |p| p.instances == 3);
 }
 
 #[test]

@@ -81,6 +81,9 @@ pub enum TsToRustMessageType {
     Grant = 0x11,
     /// One piece of a large run message; without data, the message is dropped.
     Piece = 0x12,
+    /// Free this much memory by dropping idle warm instances; supervisor role
+    /// only. No answer.
+    Shed = 0x13,
 }
 
 /// Message types sent from Rust to the TypeScript host.
@@ -1322,6 +1325,19 @@ pub fn encode_grant_payload(grant: Grant) -> Vec<u8> {
     out
 }
 
+/// Parse the payload bytes of a `Shed` frame: `u64 targetBytes`.
+pub fn parse_shed_payload(payload: &[u8]) -> io::Result<u64> {
+    let mut r = PayloadReader::new(payload);
+    let target_bytes = r.read_u64()?;
+    r.assert_done()?;
+    Ok(target_bytes)
+}
+
+/// Encode a `Shed` payload (the supervisor's side).
+pub fn encode_shed_payload(target_bytes: u64) -> Vec<u8> {
+    target_bytes.to_be_bytes().to_vec()
+}
+
 /// A supervisor's `DisposePrefixResult` past the request id: `u8 0` when
 /// nothing of the prefix is left; `u8 1, u32 instances, u32 running` when
 /// instances are still finishing runs.
@@ -1660,6 +1676,7 @@ pub fn parse_ts_to_rust_message_type(byte: u8) -> io::Result<TsToRustMessageType
         0x10 => Ok(TsToRustMessageType::Revoke),
         0x11 => Ok(TsToRustMessageType::Grant),
         0x12 => Ok(TsToRustMessageType::Piece),
+        0x13 => Ok(TsToRustMessageType::Shed),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown TS->Rust message type: {byte:#04x}"),
@@ -3284,6 +3301,15 @@ mod tests {
         assert_eq!(parse_grant_payload(&payload).unwrap(), grant);
         assert!(parse_grant_payload(&payload[..11]).is_err());
         assert!(parse_grant_payload(&[&payload[..], &[0]].concat()).is_err());
+        assert_eq!(
+            parse_ts_to_rust_message_type(0x13).unwrap(),
+            TsToRustMessageType::Shed
+        );
+        let payload = encode_shed_payload(0x0102_0304_0506_0708);
+        assert_eq!(payload, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(parse_shed_payload(&payload).unwrap(), 0x0102_0304_0506_0708);
+        assert!(parse_shed_payload(&payload[..7]).is_err());
+        assert!(parse_shed_payload(&[&payload[..], &[0]].concat()).is_err());
         assert_eq!(
             parse_rust_to_ts_message_type(0x0F).unwrap(),
             RustToTsMessageType::DrainResult
