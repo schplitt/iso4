@@ -1283,6 +1283,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visible_values_match_the_code() {
+        iso4_types::assert_visible_values(
+            include_str!("visible-values.txt"),
+            &[
+                ("id of a prefix", MAX_PREFIX_ID_BYTES as u64, "bytes"),
+                (
+                    "message between host and runtime",
+                    DEFAULT_MAX_FRAME_LENGTH.into(),
+                    "bytes",
+                ),
+            ],
+        );
+    }
+
+    #[test]
     fn frame_roundtrip_preserves_type_and_payload() {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, 0x02, b"hello").unwrap();

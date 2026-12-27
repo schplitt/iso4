@@ -319,7 +319,7 @@ const GC_MIN_STEP: usize = 4 << 20;
 /// The largest buffer, `maxByteLength` or `transfer()` length when uncapped
 /// (capped: the hard line); V8 throws a RangeError above it before reserving.
 /// Remove with our own V8 build (Cloudflare external-memory patch).
-const UNCAPPED_MAX_BUFFER: usize = (32 << 30) - 1;
+pub(super) const UNCAPPED_MAX_BUFFER: usize = (32 << 30) - 1;
 
 /// Work for [`memory_interrupt`]: a collection.
 const WORK_COLLECT: u8 = 1;

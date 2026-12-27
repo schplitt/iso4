@@ -1,0 +1,17 @@
+# Limits users can notice and cannot set. `visible_values_match_the_code` compares the numbers.
+limit | buffer without a memory limit | 34359738367 bytes
+limit | console argument printed as JSON | 65536 bytes
+limit | console argument printed as JSON, nesting | 256 levels
+limit | entries of a Headers object | 1024 entries
+limit | kept of a longer console text | 65536 UTF-16 units
+limit | kept of a longer message or stack of a thrown error | 65408 bytes
+limit | kept of a longer message or stack of any error | 65536 bytes
+limit | new runs waiting for a core | 1024 runs
+limit | parts of a call's export path | 16 parts
+limit | prefix evaluation, CPU time | 1000 ms
+limit | prefix evaluation, wall time | 1000 ms
+limit | returned body stream without a reader | 10000 ms
+limit | share of the container limit after hostReserveMb for new isolates | 90 %
+limit | timer delay | 3153600000000 ms
+limit | timers pending per run | 10000 timers
+limit | wait for a core before new runs are refused | 20 ms

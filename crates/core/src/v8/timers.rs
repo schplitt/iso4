@@ -16,10 +16,10 @@ use crate::v8::RunError;
 
 /// Cap on pending timers per run (workerd's number). The entries live
 /// outside the isolate heap, where `memoryMb` cannot see them.
-const MAX_PENDING_TIMERS: usize = 10_000;
+pub(super) const MAX_PENDING_TIMERS: usize = 10_000;
 
 /// Delay cap (workerd's "100 years") — bounds the `Instant` arithmetic.
-const MAX_TIMER_DELAY_MS: f64 = 3_153_600_000_000.0;
+pub(super) const MAX_TIMER_DELAY_MS: f64 = 3_153_600_000_000.0;
 
 /// One armed `setTimeout` registration.
 struct TimerEntry {

@@ -1,0 +1,49 @@
+# What users can notice and `pnpm visible` cannot find by itself. `=NAME` is a constant
+# in the code next to this file, `=options.NAME` the default of an option, `=function(NAME)`
+# that of a parameter. `tests/visible.test.ts` checks the other rows.
+env | TEMP | directory of the socket without TMPDIR and TMP
+env | TMP | directory of the socket without TMPDIR
+env | TMPDIR | directory of the socket
+limit | MemoryLimit.hard | required, in MB | 0: not allowed
+limit | MemoryLimit.soft | none, in MB | 0: not allowed
+limit | OneOffResourceLimits.memoryMb | that of the sandbox, in MB | 0: no limit
+limit | PrecompileOptions.memoryMb | that of the sandbox, in MB | 0: no limit
+limit | Request or Response body that is no stream | =MAX_BODY_BYTES bytes
+limit | SandboxOptions.hostReserveMb | =DEFAULT_HOST_RESERVE_MB MB | 0: no reserve
+limit | SandboxOptions.maxConcurrentRuns | starts at one per core, then follows the load | 0: not allowed
+limit | SandboxOptions.maxQueuedRuns | =options.maxQueuedRuns runs | 0: no queue
+limit | SandboxOptions.memoryBudgetMb | 80 % of the container limit after hostReserveMb, at least 64 MB | 0: not allowed
+limit | SandboxOptions.memoryBudgetMb, largest that counts | 9007199254740991 bytes
+limit | answer of the runtime to a new connection | =HELLO_TIMEOUT_MS ms
+limit | entries of a Headers object | =MAX_HEADER_ENTRIES entries
+limit | hard abort without an answer of the runtime | =TERMINATE_GRACE_MS ms until the connection is closed
+limit | host module, nesting | =MAX_HOST_MODULE_DEPTH levels
+limit | id of a prefix | =MAX_PREFIX_ID_BYTES bytes
+limit | largest number in ResourceLimits and memoryMb | =U32_MAX, in the unit of the field
+limit | message between host and runtime | =DEFAULT_MAX_FRAME_LENGTH bytes
+limit | start of the runtime | =connectAtStartup(timeoutMs) ms
+module | iso4:runtime | waitUntil
+module | node:async_hooks | AsyncLocalStorage
+option | CallTarget.args | no arguments
+option | GlobalOptions.enumerable | true
+option | PrecompileOptions.filename | <prefix>
+option | PrecompileOptions.globals | none
+option | PrecompileOptions.imports | none
+option | PrecompileOptions.limits | the defaults of ResourceLimits
+option | PrefixCallOptions.globals | those of prepare()
+option | PrefixCallOptions.hardAbortSignal | none
+option | PrefixCallOptions.imports | those of prepare()
+option | PrefixCallOptions.limits | those of prepare()
+option | PrefixCallOptions.signal | none
+option | PrefixDisposeOptions.mode | =options.mode
+option | ReadExportsOptions.filename | <iso4>
+option | ReadExportsOptions.limits | the defaults of ResourceLimits
+option | RunOptions.filename | <iso4>
+option | RunOptions.globals | none
+option | RunOptions.hardAbortSignal | none
+option | RunOptions.imports | none
+option | RunOptions.limits | the defaults of ResourceLimits
+option | RunOptions.signal | none
+option | SandboxOptions.binaryPath | the program of the platform package
+system | linux | glibc 2.34 or newer
+system | linux | kernel 5.13 or newer with Landlock
