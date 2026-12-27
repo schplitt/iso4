@@ -40,7 +40,7 @@ iso4/                              ← workspace root
   eslint.config.js                 ← @schplitt/eslint-config
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
   scripts/repeat-tests.ts          ← CI report: runs the test files a PR adds or changes 20 times
-  scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool) that no test notices
+  scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool; core, server, sqlite, storage) that no test notices
   scripts/mutation-typescript.ts   ← the same for the TypeScript lines (iso4-fetch, iso4-sandbox)
   scripts/mutation-tools/          ← its tools: an install and lockfile of their own, outside the workspace
   .github/workflows/               ← CI + release
