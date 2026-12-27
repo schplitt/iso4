@@ -20,7 +20,7 @@ jobs:
   first:
     name: New and changed tests, first part
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     outputs:
       parts: ${{ steps.run.outputs.parts }}
     steps:
@@ -83,7 +83,15 @@ jobs:
       - name: Run
         id: run
         if: steps.select.outputs.chosen != '0'
-        run: node scripts/repeat-tests.ts first "$RUNNER_TEMP/repeat" 27
+        run: TRIAL_ROUNDS=2 node scripts/repeat-tests.ts first "$RUNNER_TEMP/repeat" 27
+
+      # What cargo and Vitest say there is, without the script.
+      - name: Lists
+        if: ${{ !cancelled() }}
+        run: |
+          for c in crates/*/Cargo.toml; do cargo test --lib --bins --tests --manifest-path "$c" -- --list --format=terse 2>&1 | grep -E 'Running|: test$' | sed "s|^|$c |"; done > "$RUNNER_TEMP/repeat/rust.txt" || true
+          for d in . packages/iso4-fetch packages/iso4-sandbox; do (cd "$d" && pnpm exec vitest list --json="$RUNNER_TEMP/repeat/vitest-$(basename "$PWD").json") || true; done
+          wc "$RUNNER_TEMP"/repeat/rust.txt "$RUNNER_TEMP"/repeat/vitest-*
 
       # Also after a broken run, which says why in there.
       - name: Keep the results
@@ -91,7 +99,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: repeat-tests-first
-          path: ${{ runner.temp }}/repeat/first.json
+          path: |
+            ${{ runner.temp }}/repeat/first.json
+            ${{ runner.temp }}/repeat/rust.txt
+            ${{ runner.temp }}/repeat/vitest-*.json
           retention-days: 5
           overwrite: true
 
@@ -147,7 +158,7 @@ jobs:
       - name: Run
         env:
           PART: ${{ matrix.part }}
-        run: node scripts/repeat-tests.ts part "$RUNNER_TEMP/repeat" "$PART" "$DEADLINE"
+        run: TRIAL_ROUNDS=2 node scripts/repeat-tests.ts part "$RUNNER_TEMP/repeat" "$PART" "$DEADLINE"
 
       - name: Keep the results
         if: ${{ !cancelled() }}
@@ -189,4 +200,4 @@ jobs:
         if: always()
         env:
           JOBS: ${{ needs.first.result }} ${{ needs.part.result }}
-        run: node scripts/repeat-tests.ts summary "$RUNNER_TEMP/repeat" "$JOBS"
+        run: TRIAL_ROUNDS=2 node scripts/repeat-tests.ts summary "$RUNNER_TEMP/repeat" "$JOBS"

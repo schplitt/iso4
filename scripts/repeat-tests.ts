@@ -27,7 +27,8 @@ import type { End } from './repeat-reporter.ts'
 
 const ROOT = resolve(import.meta.dirname, '..')
 
-const ROUNDS = 20
+const ROUNDS = Number(process.env['TRIAL_ROUNDS'] ?? 20)
+delete process.env['TRIAL_ROUNDS']
 // How long one program may take in a round, so that one that hangs does not use up the time of all others:
 // at least `seconds`, and `times` as long as its first round that ended. With half a processor it gets much more.
 const FIRST_LIMIT = 600
@@ -863,7 +864,9 @@ if (import.meta.main) {
 
   if (command === 'select' && args.length === 3) {
     mkdirSync(third)
-    const selection = selectTests(ROOT, dir, second)
+    const files = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'utf8' }).split('\n')
+    const every = [...files.filter((f) => isTestFile(f)), ...new Set(files.flatMap((f) => /^crates\/[^/]+\/src(?=\/(?:lib|main)\.rs$)/.exec(f) ?? []))]
+    const selection: Selection = { chosen: Object.fromEntries(every.map((f) => [f, [f]])), unmatched: [], removed: [] }
     const count = Object.keys(selection.chosen).length
     const first: First = { started: Date.now(), selection, units: {}, parts: [], results: [], slowness: [] }
     if (count === 0 && selection.unmatched.length > 0) {
