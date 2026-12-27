@@ -1,0 +1,15 @@
+[package]
+name = "iso4-storage"
+version = "0.0.0"
+edition = "2021"
+description = "Fixture for the mutation report"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_storage"
+path = "src/lib.rs"
+bench = false
+
+[lints]
+workspace = true

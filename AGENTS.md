@@ -39,7 +39,7 @@ iso4/                              ← workspace root
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
-  scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool) that no test notices
+  scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool; core, server, sqlite, storage) that no test notices
   scripts/mutation-typescript.ts   ← the same for the TypeScript lines (iso4-fetch, iso4-sandbox)
   scripts/mutation-tools/          ← its tools: an install and lockfile of their own, outside the workspace
   .github/workflows/               ← CI + release

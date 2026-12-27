@@ -621,12 +621,24 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "iso4-core",
+ "iso4-sqlite",
  "iso4-types",
  "iso4-wire",
  "landlock",
  "libc",
  "seccompiler",
 ]
+
+[[package]]
+name = "iso4-sqlite"
+version = "0.0.0"
+dependencies = [
+ "iso4-storage",
+]
+
+[[package]]
+name = "iso4-storage"
+version = "0.0.0"
 
 [[package]]
 name = "iso4-types"

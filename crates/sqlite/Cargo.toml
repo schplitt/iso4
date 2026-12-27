@@ -1,0 +1,18 @@
+[package]
+name = "iso4-sqlite"
+version = "0.0.0"
+edition = "2021"
+description = "Fixture for the mutation report"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_sqlite"
+path = "src/lib.rs"
+bench = false
+
+[dependencies]
+iso4-storage = { path = "../storage" }
+
+[lints]
+workspace = true

@@ -10,6 +10,7 @@ mod container;
 mod cpuclock;
 mod engine;
 mod errors;
+pub mod fixture;
 mod link;
 #[doc(hidden)]
 pub mod log;
