@@ -12,16 +12,19 @@
 
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 
 // The crates it checks, with the seconds one change takes on a standard runner. They only decide the number of jobs.
-export const PARTS: Record<string, number> = { wire: 5, pool: 60, core: 60, server: 30, sqlite: 60, storage: 40 }
-const MAX_JOBS = 6
+export const PARTS: Record<string, number> = { wire: 5, pool: 50, core: 60, server: 30, sqlite: 80, storage: 40 }
+const MAX_JOBS = 10
 // What one of them can spend on changes, of the 39 minutes the workflow gives it.
 const SECONDS_PER_JOB = 30 * 60
+// What each test program may take, in MB. A standard runner has 16 GB, which one change without an end can use up.
+const MEMORY_CAP = 8 * 1024
 // Declared as modules that only tests and benches compile, which the files themselves do not show.
 const TEST_FILES = ['crates/core/src/testing.rs', 'crates/core/src/testval.rs', 'crates/core/src/v8/testsupport.rs', 'crates/core/src/v8/visible.rs', 'crates/server/src/database_in_sandbox.rs', 'crates/storage/src/faults.rs']
 const ROOT = resolve(import.meta.dirname, '..')
@@ -433,11 +436,14 @@ const NOT_NOTICED = 'not noticed'
 const NOT_RUN = 'not run'
 const UNVIABLE = 'does not build'
 const TIMEOUT = 'out of time'
+const OUT_OF_MEMORY = 'out of memory'
 const RESULTS: Record<string, string> = {
   CaughtMutant: NOTICED,
   MissedMutant: NOT_NOTICED,
   Unviable: UNVIABLE,
   Timeout: TIMEOUT,
+  // Not a result of cargo-mutants, which takes it for a failed test.
+  OutOfMemory: OUT_OF_MEMORY,
 }
 
 export interface Change {
@@ -466,8 +472,12 @@ export interface Plan {
 
 // What one job leaves behind.
 export interface JobResult {
-  // What cargo-mutants said, by name of the change. One that was not tried to the end is missing.
+  // The keys of `RESULTS`, by name of the change. One that was not tried to the end is missing.
   results: Record<string, string>
+  // For changes out of time or memory: when they were stopped, and what the unchanged code takes.
+  stops?: Record<string, string>
+  // Tests that come near the memory cap without any change.
+  near?: string[]
   // Whether the time was up.
   stopped: boolean
   // Why the job broke.
@@ -511,7 +521,9 @@ const TITLE = 'Rust'
 // Joins what the jobs left behind, `undefined` for one that left nothing.
 export function joinJobs({ text, jobs, others, changes }: Plan, left: (JobResult | undefined)[]): { text: string, broken: boolean } {
   const problems: string[] = []
+  const near: string[] = []
   const results = new Map<string, string>()
+  const stops = new Map<string, string>()
   for (let job = 1; job <= jobs; job++) {
     const own = new Set(changes.filter((c) => c.job === job).map((c) => c.name))
     const result = left[job - 1]
@@ -521,6 +533,8 @@ export function joinJobs({ text, jobs, others, changes }: Plan, left: (JobResult
     }
     const known = Object.entries(result.results).filter(([name, summary]) => own.has(name) && Object.hasOwn(RESULTS, summary))
     known.forEach(([name, summary]) => results.set(name, summary))
+    Object.entries(result.stops ?? {}).forEach(([name, stop]) => stops.set(name, stop))
+    near.push(...(result.near ?? []).map((text) => `Part ${job} of ${jobs}: ${text}`))
     if (result.broken !== undefined)
       problems.push(`Part ${job} of ${jobs} broke: ${result.broken}`)
     else if (known.length !== Object.keys(result.results).length)
@@ -529,10 +543,12 @@ export function joinJobs({ text, jobs, others, changes }: Plan, left: (JobResult
       problems.push(`Part ${job} of ${jobs} broke: it ended by itself but ${own.size - known.length} changes have no result`)
   }
 
-  const emptyGroups = (): Results => new Map([NOTICED, NOT_NOTICED, NOT_RUN, UNVIABLE, TIMEOUT].map((r) => [r, []]))
+  const emptyGroups = (): Results => new Map([NOTICED, NOT_NOTICED, NOT_RUN, UNVIABLE, TIMEOUT, OUT_OF_MEMORY].map((r) => [r, []]))
   const [groups, messages] = [emptyGroups(), emptyGroups()]
-  for (const { name, message } of [...changes].sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true })))
-    (message ? messages : groups).get(RESULTS[results.get(name) ?? ''] ?? NOT_RUN)!.push(`crates/${name}`)
+  for (const { name, message } of [...changes].sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true }))) {
+    const stop = stops.get(name)
+    ;(message ? messages : groups).get(RESULTS[results.get(name) ?? ''] ?? NOT_RUN)!.push(`crates/${name}${stop === undefined ? '' : `: ${stop}`}`)
+  }
 
   const complete = results.size === changes.length
   const suites = [...new Set(changes.map((c) => c.part))].sort().map((part) => `- \`crates/${part}\`: ${others[part]!.map((name) => `\`${name}\``).join(', ') || 'no other crate uses it'}`)
@@ -542,17 +558,19 @@ export function joinJobs({ text, jobs, others, changes }: Plan, left: (JobResult
     complete ? problems.length > 0 ? `### ${TITLE}: broken: ${problems[0]}` : `### ${TITLE}: complete, changes no test notices` : `### ${TITLE}: incomplete: ${results.size} of ${changes.length} tried${problems.length > 0 ? ', broken' : ''}`,
     '',
     ...complete ? [] : [`Incomplete does not count as passed. ${sample}`.trim(), ''],
-    ...problems.length > 0 ? [...problems.map((p) => `- ${p}`), ''] : [],
+    ...problems.length + near.length > 0 ? [...[...problems, ...near].map((p) => `- ${p}`), ''] : [],
     text,
     '',
     // Up here, because it is about both sections.
     '"Not noticed" means the tests ran and passed with the change, though this tool cannot tell whether any of them reaches the line, while "not run" means the change was never tried to the end.',
     '',
+    `"Out of time" and "out of memory" do not count as noticed: the tests were stopped, no test failed. Each test program may take ${MEMORY_CAP} MB.`,
+    '',
     'The tests of the crate itself run first and end at the first one that fails. Only a change they do not notice also runs against the tests of the crates that use it:',
     '',
     ...suites,
     '',
-    ...resultLines(groups, messages, [NOT_NOTICED, NOT_RUN, TIMEOUT]),
+    ...resultLines(groups, messages, [NOT_NOTICED, NOT_RUN, TIMEOUT, OUT_OF_MEMORY]),
   ]
   return { text: lines.join('\n'), broken: problems.length > 0 }
 }
@@ -577,9 +595,10 @@ const unmeasured = (why: string, text: string): string => `### ${TITLE}: complet
 
 function readJobResult(path: string): JobResult {
   try {
-    const { results, stopped, broken } = readJson<JobResult>(path)
-    if (typeof results === 'object' && !Array.isArray(results) && Object.values(results).every((r) => typeof r === 'string') && typeof stopped === 'boolean' && ['undefined', 'string'].includes(typeof broken))
-      return { results, stopped, ...broken === undefined ? {} : { broken } }
+    const { results, stops = {}, near = [], stopped, broken } = readJson<JobResult>(path)
+    const texts = (value: object): boolean => typeof value === 'object' && !Array.isArray(value) && Object.values(value).every((v) => typeof v === 'string')
+    if (texts(results) && texts(stops) && Array.isArray(near) && near.every((n) => typeof n === 'string') && typeof stopped === 'boolean' && ['undefined', 'string'].includes(typeof broken))
+      return { results, stops, near, stopped, ...broken === undefined ? {} : { broken } }
   } catch {}
   return { results: {}, stopped: false, broken: 'its results cannot be read' }
 }
@@ -663,23 +682,36 @@ function plan(dir: string): void {
 // option, and takes every process the tests started with it, so that none disturbs the next change. The tests of the
 // crate named first are left out. Only the test program sees `RUSTC_BOOTSTRAP`, so what is built stays the same.
 // Ubuntu's sh does not know `kill -KILL --`.
+//
+// Each program and all it starts get a group of their own in `MEMORY_GROUP`, a cgroup that belongs to the user. The
+// kernel ends them all when they need more than `MEMORY_CAP` bytes. `MEMORY_LOG` gets the line `start` and, once they
+// ended, one with the most they took in bytes, how many processes the kernel ended, whether it was asked to stop (1) or
+// ended before (0), and the program.
 export const RUNNER = [
   '[ "$CARGO_PKG_NAME" = "$0" ] && exit 0',
-  'RUSTC_BOOTSTRAP=1 setsid "$@" -Zunstable-options --fail-fast & tests=$!',
-  'trap "kill -KILL -$tests; exit 143" TERM',
+  'echo start >> "$MEMORY_LOG"',
+  'failed() { echo failed >> "$MEMORY_LOG"; exit 1; }',
+  '{ group=$(mktemp -d "$MEMORY_GROUP/XXXXXX") && echo "$MEMORY_CAP" > "$group/memory.max" && echo 0 > "$group/memory.swap.max" && echo 1 > "$group/memory.oom.group"; } || failed',
+  // Ignores a stop from here on, which would measure again.
+  'measure() { trap "" TERM; echo "$(cat "$group/memory.peak") $(sed -n "s/^oom_kill //p" "$group/memory.events") $2 $1" >> "$MEMORY_LOG"; rmdir "$group" 2>/dev/null; }',
+  `RUSTC_BOOTSTRAP=1 setsid sh -c 'echo $$ > "$0/cgroup.procs" || { echo failed >> "$MEMORY_LOG"; exit 1; }; exec "$@"' "$group" "$@" -Zunstable-options --fail-fast & tests=$!`,
+  'trap "kill -KILL -$tests; measure \\"\\$1\\" 1; exit 143" TERM',
   'wait $tests; code=$?',
   'kill -KILL -$tests 2>/dev/null',
+  'measure "$1" 0',
   'exit $code',
 ].join('; ')
 
 // What cargo-mutants logs when it fails. Being interrupted is logged as an internal error too.
 const TOOL_FAILURE = /^ERROR (?:Worker thread failed: |scenario execution internal error err=(?!interrupted phase=))/m
 
+const UNCHANGED_FAILS = 'the tests fail without any change'
+
 // Runs cargo-mutants until `deadline` and returns whether it finished. Throws unless it did with a good exit code
 // or the deadline demonstrably ended it: a failure at the same moment stays a failure.
-async function cargoMutants(args: string[], cwd: string, deadline: number): Promise<boolean> {
+async function cargoMutants(args: string[], cwd: string, env: typeof process.env, deadline: number): Promise<boolean> {
   // On Unix cargo replaces itself with cargo-mutants, so signals reach cargo-mutants itself.
-  const child = spawn('cargo', ['mutants', ...args], { cwd, stdio: ['ignore', 'inherit', 'pipe'] })
+  const child = spawn('cargo', ['mutants', ...args], { cwd, env, stdio: ['ignore', 'inherit', 'pipe'] })
   let stderr = ''
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
     stderr += chunk
@@ -713,12 +745,21 @@ async function cargoMutants(args: string[], cwd: string, deadline: number): Prom
   if (sent.has('SIGTERM') && !failed && (signal === 'SIGTERM' || (code === 1 && log.split('\n').at(-1) === 'Error: interrupted')))
     return false
   if (code === 4)
-    throw new Error('the tests fail without any change')
+    throw new Error(UNCHANGED_FAILS)
   throw new Error(`cargo-mutants failed with ${signal ? `signal ${signal}` : `exit code ${code}`}`)
+}
+
+const resultPath = (dir: string, job: number): string => join(dir, `job-${job}.json`)
+// In one step, so that a job that ends right now does not leave half a file.
+function save(dir: string, job: number, result: JobResult): void {
+  writeFileSync(`${resultPath(dir, job)}.new`, JSON.stringify(result))
+  renameSync(`${resultPath(dir, job)}.new`, resultPath(dir, job))
 }
 
 async function run(dir: string, job: number, deadline: number): Promise<JobResult> {
   const { others, changes } = readJson<Plan>(join(dir, 'plan.json'))
+  if (!process.env['MEMORY_GROUP'])
+    return { results: {}, stopped: false, broken: 'there is no MEMORY_GROUP to cap the memory of the tests in' }
   // cargo-mutants would make a copy and build from the start for every change. It works in this one copy instead,
   // which nothing uses after a stop.
   const crates = join(resolve(dir), 'crates')
@@ -726,16 +767,21 @@ async function run(dir: string, job: number, deadline: number): Promise<JobResul
   // Cargo looks for its settings in the directories above, too.
   cpSync(join(ROOT, '.cargo'), join(resolve(dir), '.cargo'), { recursive: true })
 
-  // How long the tests may take, once they ran on the unchanged code.
-  const limits = new Map<string, number>()
+  const result: JobResult = { results: {}, stopped: false }
+  // What the tests take on the unchanged code, once they ran on it.
+  const unchanged = new Map<string, { seconds: number, mb: number }>()
+  let calls = 0
   // Runs the tests of the crate, or only those of `users`. Returns nothing when the time is up.
-  const check = async ({ name, part, shard }: Change, users: string[]): Promise<string | undefined> => {
-    const suite = [part, ...users].join()
-    const limit = limits.get(suite)
+  const check = async ({ name, part, shard }: Change, users: string[]): Promise<{ summary: string, stop?: string } | undefined> => {
+    const suite = (users.length > 0 ? users : [`iso4-${part}`]).join(', ')
+    const known = unchanged.get(`${part} ${suite}`)
     const runner = ['sh', '-c', RUNNER, users.length > 0 ? `iso4-${part}` : 'sh']
     const out = join(resolve(dir), 'out')
     rmSync(out, { recursive: true, force: true })
     mkdirSync(out)
+    // A name of its own, so that a line that comes too late does not count for the next change.
+    const memoryLog = join(out, `memory-${calls++}`)
+    writeFileSync(memoryLog, '')
     const finished = await cargoMutants([
       '--in-place',
       ...['--package', `iso4-${part}`],
@@ -746,46 +792,83 @@ async function run(dir: string, job: number, deadline: number): Promise<JobResul
       // The limit does not apply to the unchanged code. A changed build took 16 seconds at most on a standard runner.
       ...['--build-timeout', '120'],
       // The first time, cargo-mutants runs the tests on the unchanged code before it makes the change.
-      ...limit === undefined ? ['--timeout-multiplier', '2'] : ['--baseline', 'skip', '--timeout', String(limit)],
+      // Later changes get the same limit as that one.
+      ...known === undefined ? ['--timeout-multiplier', '2'] : ['--baseline', 'skip', '--timeout', String(Math.max(20, Math.ceil(known.seconds * 2)))],
       ...['--output', out, '--annotations', 'none'],
-    ], crates, deadline)
+    ], crates, { ...process.env, MEMORY_CAP: String(MEMORY_CAP * 1024 ** 2), MEMORY_LOG: memoryLog }, deadline).catch((error: Error) => {
+      throw error.message === UNCHANGED_FAILS && /^\d+ [1-9]/m.test(readFileSync(memoryLog, 'utf8')) ? new Error(`the tests need more than ${MEMORY_CAP} MB without any change`) : error
+    }).finally(() => {
+      // Otherwise it looks like a failed test.
+      if (/^failed$/m.test(readFileSync(memoryLog, 'utf8')))
+        throw new Error('the memory of the tests could not be capped')
+    })
     if (!finished)
       return undefined
+
+    const logged = (): string[] => readFileSync(memoryLog, 'utf8').split('\n').filter(Boolean)
+    // At a timeout cargo does not wait for the program it started, which may still have to write its line.
+    for (let i = 0; i < 50 && logged().length < 2 * logged().filter((line) => line === 'start').length; i++)
+      await sleep(100)
+    const programs = logged().filter((line) => line !== 'start').map((line) => {
+      const [, peak, killed, stopped, program] = /^(\d+) (\d+) ([01]) (.*)$/.exec(line) ?? []
+      if (program === undefined)
+        throw new Error('the memory of the tests could not be measured')
+      return { mb: Math.round(Number(peak) / 1024 ** 2), killed: killed !== '0', stopped: stopped === '1', program }
+    })
+    // Every program runs once on the unchanged code, so the change begins with the first one that runs again.
+    const again = programs.findIndex(({ program }, i) => programs.findIndex((p) => p.program === program) < i)
+    const changed = known !== undefined ? programs : again < 0 ? [] : programs.slice(again)
     const { outcomes } = readJson<{ outcomes: Outcome[] }>(join(out, 'mutants.out/outcomes.json'))
-    if (limit === undefined) {
+    const phaseSeconds = (o: Outcome | undefined, phase: string): number | undefined => o?.phase_results.find((p) => p.phase === phase)?.duration
+    let usual = known
+    if (usual === undefined) {
       const baseline = outcomes.find((o) => o.scenario === 'Baseline')
-      const seconds = baseline?.phase_results.find((p) => p.phase === 'Test')?.duration
-      if (baseline?.summary !== 'Success' || seconds === undefined)
+      const seconds = phaseSeconds(baseline, 'Test')
+      const own = programs.slice(0, programs.length - changed.length)
+      if (baseline?.summary !== 'Success' || seconds === undefined || own.length === 0)
         throw new Error('the tests did not pass on the unchanged code')
-      // What cargo-mutants itself used for this first change.
-      limits.set(suite, Math.max(20, Math.ceil(seconds * 2)))
+      usual = { seconds, mb: Math.max(...own.map((p) => p.mb)) }
+      unchanged.set(`${part} ${suite}`, usual)
+      if (usual.mb > MEMORY_CAP / 2)
+        (result.near ??= []).push(`the tests of ${suite} take ${usual.mb} MB without any change, more than half of the ${MEMORY_CAP} MB they may take`)
     }
-    const result = outcomes.find((o) => o.scenario !== 'Baseline' && o.scenario.Mutant.name === name)?.summary
-    if (result === undefined || !(result in RESULTS))
+    const outcome = outcomes.find((o) => o.scenario !== 'Baseline' && o.scenario.Mutant.name === name)
+    if (outcome === undefined || !(outcome.summary in RESULTS))
       throw new Error(`cargo-mutants gave no result for ${name}`)
-    return result
+    const summary = changed.some((p) => p.killed) ? 'OutOfMemory' : outcome.summary
+    if (summary !== 'Timeout' && summary !== 'OutOfMemory')
+      return { summary }
+    const seconds = phaseSeconds(outcome, 'Test')
+    if (seconds === undefined)
+      return { summary, stop: `the build was stopped after ${Math.round(phaseSeconds(outcome, 'Build') ?? 0)} s` }
+    const ended = changed.find((p) => summary === 'OutOfMemory' ? p.killed : p.stopped)
+    const memory = ended === undefined ? ', their memory is not known' : ` and ${ended.mb} MB`
+    return { summary, stop: `the tests of ${suite} were stopped after ${Math.round(seconds)} s${memory}, unchanged they take ${Math.round(usual.seconds)} s and ${usual.mb} MB` }
   }
 
-  const results: JobResult['results'] = {}
   try {
     for (const change of changes.filter((c) => c.job === job)) {
+      // Replaced at the end. It stays when the job is ended from outside.
+      save(dir, job, { ...result, broken: 'it was ended from outside' })
       if (deadline <= Date.now())
-        return { results, stopped: true }
+        return { ...result, stopped: true }
       const users = others[change.part]!
-      let result = await check(change, [])
-      if ((result === 'MissedMutant' || result === 'Timeout') && users.length > 0) {
+      let tried = await check(change, [])
+      // Out of memory is final. Out of time in one of the two stays that, unless a test noticed the change. One that
+      // breaks the build of a crate that uses this one does not build.
+      if (tried && ['MissedMutant', 'Timeout'].includes(tried.summary) && users.length > 0) {
         const second = await check(change, users)
-        // Out of time in one of the two stays that, unless a test noticed the change. One that breaks the build of a
-        // crate that uses this one does not build.
-        result = second === 'MissedMutant' ? result : second
+        tried = second?.summary === 'MissedMutant' ? tried : second
       }
-      if (result === undefined)
-        return { results, stopped: true }
-      results[change.name] = result
+      if (tried === undefined)
+        return { ...result, stopped: true }
+      result.results[change.name] = tried.summary
+      if (tried.stop !== undefined)
+        (result.stops ??= {})[change.name] = tried.stop
     }
-    return { results, stopped: false }
+    return result
   } catch (error) {
-    return { results, stopped: false, broken: (error as Error).message }
+    return { ...result, broken: (error as Error).message }
   }
 }
 
@@ -799,14 +882,14 @@ if (import.meta.main) {
       plan(dir)
     } else if (command === 'run' && dir && job! > 0 && deadline! > 0) {
       const result = await run(dir, job!, deadline! * 1000)
-      writeFileSync(join(dir, `job-${job}.json`), JSON.stringify(result))
+      save(dir, job!, result)
       console.log(`${Object.keys(result.results).length} changes tried${result.stopped ? ', then the time was up' : ''}`)
       if (result.broken !== undefined)
         throw new Error(result.broken)
     } else if (command === 'join' && dir) {
       const whole = readJson<Plan>(join(dir, 'plan.json'))
       const { text, broken } = joinJobs(whole, Array.from({ length: whole.jobs }, (_, i) => {
-        const path = join(dir, `job-${i + 1}.json`)
+        const path = resultPath(dir, i + 1)
         return existsSync(path) ? readJobResult(path) : undefined
       }))
       print(text)
