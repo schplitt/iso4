@@ -814,7 +814,7 @@ fn read_arguments<'s>(
 ) -> Result<(v8::Local<'s, v8::String>, Vec<Param<'s>>), Unusable> {
     let sql = v8::Local::<v8::String>::try_from(args.get(0))
         .map_err(|_| Unusable::Wrong("the SQL must be a string".into()))?;
-    if sql.length() > limits.sql {
+    if sql.length() > limits.sql || sql.utf8_length(scope) > limits.sql {
         let message = format!("the SQL can have at most {} bytes", limits.sql);
         return Err(Unusable::TooLarge(message, "SQLITE_TOOBIG"));
     }
@@ -1723,7 +1723,8 @@ mod tests {
              for (const list of [Array(1e6).fill(mb), [new Uint8Array((2 << 20) + 1)], \
                  ['\u{e9}'.repeat((1 << 20) + 1)], Array(65).fill(mb), Array(64).fill(mb)]) \
                out.push(await env.db.query('', list).then(() => 'ok', (e) => e.sqliteCode + ' ' + e.message)); \
-             await env.db.query('x'.repeat(100_001)).catch((e) => out.push(e.sqliteCode + ' ' + e.message)); \
+             for (const sql of ['x'.repeat(100_001), '\u{e9}'.repeat(50_001)]) \
+               await env.db.query(sql).catch((e) => out.push(e.sqliteCode + ' ' + e.message)); \
              return out.join('|')",
             &database,
         );
@@ -1733,6 +1734,7 @@ mod tests {
              |SQLITE_TOOBIG parameter 1: a value can have at most 2 MB\
              |SQLITE_TOOBIG parameter 1: a value can have at most 2 MB\
              |SQLITE_NOMEM the parameters together are larger than 64 MB|ok\
+             |SQLITE_TOOBIG the SQL can have at most 100000 bytes\
              |SQLITE_TOOBIG the SQL can have at most 100000 bytes"
         );
         assert_eq!(database.queries.load(Ordering::SeqCst), 1);
