@@ -89,9 +89,14 @@ jobs:
     if: needs.rust-plan.outputs.jobs && needs.rust-plan.outputs.jobs != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # The account has 20 places for jobs in all, so the parts of all PRs with more than 5 share 10: each waits for the
+    # part with its number. With `max` up to 100 wait in order. By default a third one would cancel the one that waits.
+    concurrency:
+      group: mutation-part-${{ strategy.job-total > 5 && 'big' || github.ref }}-${{ matrix.job }}
+      queue: max
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 10
       matrix:
         job: ${{ fromJSON(needs.rust-plan.outputs.jobs) }}
     steps:
@@ -129,15 +134,23 @@ jobs:
           name: mutation-rust-plan
           path: ${{ runner.temp }}/mutation
 
-      # Tests that start the program get the one cargo builds from the changed code.
+      # Tests that start the program get the one cargo builds from the changed code. The script caps the memory of each
+      # test program in this group. It may only move them there from inside the group, so this shell goes in first.
       - name: Run
         env:
           JOB: ${{ matrix.job }}
-        run: node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" "$JOB" "$DEADLINE"
+          MEMORY_GROUP: /sys/fs/cgroup/mutation
+        run: |
+          sudo mkdir -p "$MEMORY_GROUP/run"
+          echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control "$MEMORY_GROUP/cgroup.subtree_control"
+          sudo chown -R "$(id -u)" "$MEMORY_GROUP"
+          echo $$ | sudo tee "$MEMORY_GROUP/run/cgroup.procs"
+          node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" "$JOB" "$DEADLINE"
 
-      # Also after a broken run, which says why in there.
+      # Also after a broken run, which says why in there, and after a cancel. Nothing is kept when the machine dies: then
+      # "Re-run failed jobs" tries only the missing parts again and the summary joins them with the others.
       - name: Keep the results
-        if: ${{ !cancelled() }}
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-rust-job-${{ matrix.job }}
