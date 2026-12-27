@@ -66,6 +66,7 @@ iso4/                              ← workspace root
     patches/                       ← patches applied to the vendored v8 crate
     types/                         ← iso4-types (lib): plain shared types, no V8, no sockets
       src/lib.rs                   ← limits, prefix shape, calls, bridge records, error payloads
+      src/activity.rs              ← the activity table: what a child runs, written by it and read by its supervisor once it is gone
     core/                          ← iso4-core (lib): the engine
       build.rs                     ← builds the startup snapshot (compiles the core modules in) + the .cc files
       benches/micro.rs             ← criterion micro suite
@@ -95,6 +96,7 @@ iso4/                              ← workspace root
             async_hooks.rs         ← node:async_hooks: AsyncLocalStorage over V8's CPED slot
           testsupport.rs           ← test-only run shorthands + the in-memory host end of a link
         warm.rs                    ← warm-instance registry
+        activity.rs                ← the process's activity table, if its embedder gave one
         link.rs                    ← HostLink/Observer traits, Outbound/Inbound messages (the engine's only way out)
         log.rs                     ← `log!`: one stderr line per write, never panics
         snapshot.rs                ← build-time startup snapshot: create, boot, external refs
@@ -110,6 +112,7 @@ iso4/                              ← workspace root
         main.rs                    ← arg parsing, UDS accept loop
         process.rs                 ← the --node-pid watch
         crash.rs                   ← the crash file, the fatal line, the signal handlers
+        activity.rs                ← maps the activity table before the lock-down (`--activity-fd`)
         grant.rs                   ← the supervisor's memory ceiling and lease, asked before every new isolate
         oom.rs                     ← oom_score_adj at startup (Linux), so the kernel kills the child before Node
         hardening.rs               ← Linux OS sandbox: Landlock, seccomp, no core dumps
@@ -135,6 +138,7 @@ iso4/                              ← workspace root
         layout.rs                  ← the pool directory: incarnation file, the program's lock and token, one `<inc>.<n>/` per child (key, lock, process, sock, crash)
         pool.rs                    ← `Pool`: one child per key, `wake`, `max_children`, `--cores`, the backoff, blocked keys; the state all threads share
         slot.rs                    ← the thread of one key: adoption or spawn, supervisor handshake, memory grant and requests for memory, idle end, exit; the clean-up of keyless directories
+        record.rs                  ← a child's activity table on the supervisor's side, and the crash record of its death
         hang.rs                    ← sans IO: tells a stuck child from a busy one by its stats pushes
         log.rs                     ← the log lines: one writer thread, dropped rather than waited for
         peer.rs                    ← a process known by its socket or its `process` file: pid, start time, resident memory, boot and pid namespace, kill

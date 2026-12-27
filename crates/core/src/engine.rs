@@ -10,6 +10,9 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use sha2::{Digest as _, Sha256};
+
+use crate::activity;
 use crate::container;
 use crate::errors;
 use crate::link::{HostLink, Inbound, Observer, Outbound};
@@ -17,6 +20,7 @@ use crate::prefix::{
     validate_global_rebinds, validate_import_rebinds, PrefixData, PrefixEntry, PrefixStore, Version,
 };
 use crate::types;
+use crate::types::activity::Owner;
 use crate::v8 as sandbox;
 use crate::warm;
 
@@ -241,6 +245,9 @@ pub struct EngineOptions {
     pub max_waiting: Option<NonZeroUsize>,
     /// Asked for every fresh run after the engine's own lines; `None` = none.
     pub admission: Option<Arc<dyn Admission>>,
+    /// Where the engine notes which programs run and have a turn, with plain
+    /// memory writes; `None` = nowhere.
+    pub activity: Option<types::activity::Activity>,
 }
 
 impl Default for EngineOptions {
@@ -255,6 +262,7 @@ impl Default for EngineOptions {
             keep_read_only_heap: true,
             max_waiting: None,
             admission: None,
+            activity: None,
         }
     }
 }
@@ -411,6 +419,9 @@ impl Preloaded {
             }
             container::set_host_reserve_bytes(options.host_reserve_bytes);
             sandbox::set_idle_settle_secs(options.idle_settle_secs);
+            if let Some(table) = options.activity {
+                activity::set(table);
+            }
         });
         if !started {
             return Err(StartError::AlreadyStarted);
@@ -772,6 +783,11 @@ impl Engine {
             heap: req.heap,
         });
 
+        let noted = activity::get().map(|table| {
+            let hash = code_hash(&req.code);
+            (Owner::one_off(token), table.one_off(token, &hash))
+        });
+        let (owner, running) = noted.unzip();
         let engine = Arc::clone(self);
         let link = Arc::clone(&caller.link);
         let on_done: sandbox::OnDone = Box::new(move |result, memory_bytes, torn_down| {
@@ -791,6 +807,7 @@ impl Engine {
             };
             let failed = result.is_err();
             let release = move || {
+                drop(running);
                 engine
                     .warm
                     .release_oneoff(run_cap_bytes, failed, wall_time_ms, cpu_time_ms)
@@ -827,7 +844,8 @@ impl Engine {
                 Some(caller.brand_key.clone()),
                 on_done,
             )
-            .with_starting(starting),
+            .with_starting(starting)
+            .with_owner(owner),
         );
         Ok(())
     }
@@ -999,6 +1017,7 @@ impl Engine {
             let prefix_id = req.prefix_id.clone();
             // The id may have other versions, or a newer attempt: act only on this one.
             let alias = prefix_data.id;
+            let running = activity::get().map(|table| table.run(alias, &prefix_id, &req.hash));
             Box::new(move |outcome: sandbox::CallOutcome| {
                 // A deterministic cold-start failure marks the prefix broken;
                 // a prefix disposed meanwhile stays gone.
@@ -1065,6 +1084,7 @@ impl Engine {
                         );
                     }
                 }
+                drop(running);
                 match &outcome.result {
                     Ok(output) => trace!(
                         "[iso4-v8] PrefixRun {} succeeded in {:.3}ms",
@@ -1113,6 +1133,15 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// The version of one-off code in the activity table: the start of its SHA-256.
+fn code_hash(code: &str) -> [u8; 16] {
+    let digest: [u8; 32] = Sha256::digest(code).into();
+    let (start, _) = digest.split_at(16);
+    let mut hash = [0; 16];
+    hash.copy_from_slice(start);
+    hash
 }
 
 #[cfg(test)]

@@ -1355,6 +1355,22 @@ fn an_idle_child_ends_and_the_next_wake_starts_one() {
 }
 
 #[test]
+fn an_idle_end_leaves_no_crash_record() {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["an_idle_child_ends_and_the_next_wake_starts_one", "--exact"])
+        .arg("--nocapture")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{log}");
+    let ends = log
+        .lines()
+        .filter(|line| line.contains(" is gone: ended after its idle time"));
+    assert!(ends.count() > 0, "{log}");
+    assert!(!log.contains("crash-record"), "{log}");
+}
+
+#[test]
 fn a_child_without_a_key_has_no_idle_end_and_is_adopted_after_a_restart() {
     let dir = temp_dir();
     let layout = Layout::new(&dir.0);

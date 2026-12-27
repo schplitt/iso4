@@ -304,6 +304,8 @@ fn bad_flag_values_are_fatal() {
         ("--max-waiting", "0"),
         ("--max-waiting", "x"),
         ("--node-pid", "x"),
+        ("--activity-fd", "2"),
+        ("--activity-fd", "x"),
         ("--key", ""),
         ("--key", long_key.as_str()),
         ("--id", "x"),

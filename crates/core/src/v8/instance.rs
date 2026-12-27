@@ -812,6 +812,11 @@ impl WarmBody {
         std::mem::take(&mut self.disposed)
     }
 
+    /// The engine's number for its prefix.
+    pub(super) fn alias(&self) -> u64 {
+        self.prefix.id
+    }
+
     /// The isolate was created and kept: dropping the body disposes it.
     pub(super) fn had_isolate(&self) -> bool {
         matches!(self.stage, Stage::Serving(_))

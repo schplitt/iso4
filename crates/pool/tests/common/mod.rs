@@ -62,7 +62,12 @@ pub enum Message {
 
 /// As [`run`]; a start that worked must also name the directory, which is left out.
 pub fn start(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
-    let mut lines = run(program, dir, binary);
+    start_logging(program, dir, binary, Stdio::inherit())
+}
+
+/// As [`start`], with this as the error log of the supervisor and its processes.
+pub fn start_logging(program: &Path, dir: &Path, binary: &Path, log: Stdio) -> Vec<String> {
+    let mut lines = run(program, dir, binary, log);
     if lines.last().is_some_and(|last| last.starts_with("dir ")) {
         assert_eq!(lines.pop(), Some(format!("dir {}", dir.display())));
     }
@@ -71,7 +76,7 @@ pub fn start(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
 
 /// Starts the program for `binary` with this process as the host; returns what
 /// it said, once the first process is over.
-pub fn run(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
+pub fn run(program: &Path, dir: &Path, binary: &Path, log: Stdio) -> Vec<String> {
     let pid = std::process::id().to_string();
     let args = ["--node-pid", &pid, "--warm-budget-bytes", "1000000000"];
     let mut command = Command::new(program);
@@ -79,11 +84,7 @@ pub fn run(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
     command.args(["--binary".as_ref(), binary.as_os_str()]);
     command.args(args).args(["--host-reserve-bytes", "0"]);
     // Its output ends with the start although the supervisor goes on.
-    let output = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap();
+    let output = command.stdin(Stdio::null()).stderr(log).output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
     text.lines().map(str::to_string).collect()
 }

@@ -8,7 +8,7 @@ use iso4_wire::frame::VERSION;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
@@ -619,7 +619,7 @@ fn a_process_of_another_version_is_left_alone() {
     };
     let before = entries();
 
-    let told = run(Path::new(PROGRAM), &dir.0, &sleeps());
+    let told = run(Path::new(PROGRAM), &dir.0, &sleeps(), Stdio::inherit());
     assert_eq!(told, [VERSION, "other", "version 9.9.9"]);
     assert_eq!(entries(), before);
     assert_eq!(std::fs::read(dir.0.join("token")).unwrap(), secret);
@@ -834,7 +834,7 @@ fn a_second_program_says_that_one_runs() {
     started(&dir.0);
     let member = join(&dir.0);
     let named = format!("dir {}", dir.0.display());
-    let lines = run(Path::new(PROGRAM), &dir.0, &sleeps());
+    let lines = run(Path::new(PROGRAM), &dir.0, &sleeps(), Stdio::inherit());
     assert_eq!(lines, [VERSION, "running", &named]);
     // It changed nothing.
     let other = join(&dir.0);
@@ -873,7 +873,7 @@ fn member(dir: &Path, tries: &AtomicUsize) -> (UnixStream, Vec<u8>) {
         // What the app's directory does for itself in shared mode.
         let _ = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(dir);
-        let lines = run(Path::new(PROGRAM), dir, &sleeps());
+        let lines = run(Path::new(PROGRAM), dir, &sleeps(), Stdio::inherit());
         if lines.get(1).is_none_or(|line| line != "ready") {
             std::thread::sleep(Duration::from_millis(2));
         }

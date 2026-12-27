@@ -5,6 +5,7 @@
 //! a frontend (`crates/server`) drives [`Engine`] and answers through
 //! [`HostLink`]. `publish = false`, no API stability guarantees.
 
+mod activity;
 mod blob;
 mod container;
 mod cpuclock;

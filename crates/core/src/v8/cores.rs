@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::activity;
+use crate::types::activity::Owner;
 use crate::types::MemberId;
 use crate::v8::instance::WarmBody;
 use crate::v8::runloop::{end_error, OneoffRun, RoutedEvent, RunEvent, Step, NO_MEMBER};
@@ -303,12 +305,13 @@ impl Loops {
     ) -> RunEventSender {
         let loops = Arc::clone(self);
         let (tx, rx) = crossbeam_channel::unbounded();
-        let events = WarmEvents::new(rx);
+        let body = body(WarmEvents::new(rx));
         let unit = Arc::new(WarmUnit {
             id: crate::v8::alloc_run_token(),
+            owner: Owner::prefix(body.alias()),
             state: AtomicU8::new(IDLE),
             loops,
-            body: Mutex::new(Some(body(events))),
+            body: Mutex::new(Some(body)),
             closed: OnceLock::new(),
             sweep: AtomicBool::new(false),
             starter: member,
@@ -405,7 +408,7 @@ impl Loops {
             let stamp = Arc::clone(stamp);
             if let Err(e) = std::thread::Builder::new()
                 .name(format!("iso4-core-{i}"))
-                .spawn(move || me.serve(stamp))
+                .spawn(move || me.serve(i, stamp))
             {
                 loops.stop();
                 return Err(format!("could not spawn a core loop thread: {e}"));
@@ -713,8 +716,9 @@ impl Loops {
             .collect()
     }
 
-    fn serve(self: Arc<Self>, stamp: Arc<Stamp>) {
+    fn serve(self: Arc<Self>, core: usize, stamp: Arc<Stamp>) {
         STAMP.with(|s| s.set(Arc::clone(&stamp)).ok());
+        let activity = activity::get();
         loop {
             let next = {
                 let mut st = self.lock();
@@ -753,12 +757,23 @@ impl Loops {
             let now = Instant::now();
             *stamp.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some((now, Bound::AtLeast(now + HANG_FLOOR)));
+            let owner = match &ready {
+                Ready::Oneoff(run) => run.owner,
+                Ready::Warm(unit) => Some(unit.owner),
+            };
+            let noted = activity.zip(owner);
+            if let Some((activity, owner)) = noted {
+                activity.turn_begins(core, owner);
+            }
             match ready {
                 Ready::Oneoff(mut run) => match run.turn() {
                     Step::Park(at) => self.park(run, at),
                     Step::Done => drop(run),
                 },
                 Ready::Warm(unit) => self.warm_turn(unit, member),
+            }
+            if let Some((activity, _)) = noted {
+                activity.turn_ends(core);
             }
             *stamp.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.trim_if_due();
@@ -1032,6 +1047,8 @@ const DONE: u8 = 4;
 struct WarmUnit {
     /// Its key on the deadline heap, from the run-token space.
     id: u64,
+    /// Its prefix in the activity table.
+    owner: Owner,
     state: AtomicU8,
     loops: Arc<Loops>,
     /// `None` once disposed.
