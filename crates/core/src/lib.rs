@@ -13,6 +13,8 @@ mod errors;
 mod link;
 #[doc(hidden)]
 pub mod log;
+#[doc(hidden)]
+pub mod mutation_fixture;
 mod native;
 mod policy;
 mod prefix;
