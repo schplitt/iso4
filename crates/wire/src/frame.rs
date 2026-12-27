@@ -1278,9 +1278,18 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
     }
 }
 
+pub fn is_long(used: u64, limit: u64) -> bool {
+    used >= limit
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn is_long_at_the_limit() { // trial
+        assert!(is_long(5, 5)); // trial
+        assert!(!is_long(4, 5)); // trial
+    } // trial
 
     #[test]
     fn frame_roundtrip_preserves_type_and_payload() {
