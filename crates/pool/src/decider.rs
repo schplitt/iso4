@@ -23,7 +23,7 @@ pub struct ChildStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PodReading {
     pub working_set_bytes: u64,
-    /// The admission line (90% of limit − reserve): grants are drawn under
+    /// The admission line (90% of the limit): grants are drawn under
     /// it, and above it children shed (the mark).
     pub line_bytes: u64,
 }
