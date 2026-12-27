@@ -1,0 +1,46 @@
+// The Vitest reporter of repeat-tests.ts. Vitest itself names an error in a suite, a file or outside of the tests only
+// at its end, so one that is stopped before would lose it. This writes each failure at once, as a line of JSON in the
+// file `REPEAT_FAILURES`: the test file, or nothing if Vitest does not know it, and what failed.
+
+import { appendFileSync } from 'node:fs'
+import process from 'node:process'
+import type { Reporter, TestCase, TestModule, TestSuite, Vitest } from 'vitest/node'
+
+function write(file: string, what: string): void {
+  appendFileSync(process.env['REPEAT_FAILURES']!, `${JSON.stringify([file, what])}\n`)
+}
+
+export default class RepeatReporter implements Reporter {
+  onInit(vitest: Vitest): void {
+    // There is no event for these before the end.
+    const timer = setInterval(() => {
+      if (vitest.state.getUnhandledErrors().length > 0) {
+        write('', ': an error outside of its tests')
+        clearInterval(timer)
+      }
+    }, 100)
+    timer.unref()
+  }
+
+  onTestCaseResult(test: TestCase): void {
+    if (test.result().state === 'failed')
+      write(test.module.moduleId, ` > ${test.fullName}`)
+    else if (test.diagnostic()?.flaky)
+      write(test.module.moduleId, ` > ${test.fullName}: failed before it was tried again`)
+  }
+
+  onTestSuiteResult(suite: TestSuite): void {
+    if (suite.errors().length > 0)
+      write(suite.module.moduleId, ` > ${suite.fullName}: an error in the suite, outside of its tests`)
+  }
+
+  onTestModuleEnd(module: TestModule): void {
+    if (module.errors().some((error) => !error.message.startsWith('No test suite found')))
+      write(module.moduleId, ': the file itself')
+  }
+
+  onTestRunEnd(_: unknown, unhandled: readonly unknown[]): void {
+    if (unhandled.length > 0)
+      write('', ': an error outside of its tests')
+  }
+}

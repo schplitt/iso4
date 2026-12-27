@@ -1,8 +1,8 @@
 name: Repeated tests
 
 # Runs the test files a PR adds or changes 20 times, one round with little CPU and
-# small socket buffers. Report only: neither a failed test nor running out of time
-# fails the job, only a broken run does.
+# small socket buffers. The last job is red when a test failed in any round
+# and when not every round of every test ended.
 
 on:
   pull_request:
@@ -15,10 +15,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  repeat:
-    name: New and changed tests, 20 times
+  # Runs what fits into its time and deals the rest to as many more jobs as it needs.
+  first:
+    name: New and changed tests, first part
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      parts: ${{ steps.run.outputs.parts }}
     steps:
       # The merge commit with the history: the PR counts from where it left its base.
       - name: Checkout
@@ -39,7 +42,7 @@ jobs:
 
       - name: Look for changes to the script
         id: script
-        run: git diff --quiet HEAD^1 -- scripts/repeat-tests.ts scripts/tests/repeat-tests.test.ts .github/workflows/repeat-tests.yml || echo "changed=true" >> "$GITHUB_OUTPUT"
+        run: git diff --quiet HEAD^1 -- scripts/repeat-tests.ts scripts/repeat-reporter.ts scripts/tests/repeat-tests.test.ts .github/workflows/repeat-tests.yml || echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Install pnpm
         if: steps.script.outputs.changed || steps.select.outputs.chosen != '0'
@@ -66,7 +69,113 @@ jobs:
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
 
-      # 27 minutes since the selection leave the installs and the report room inside the job's 30.
+      # 27 minutes since the selection leave the installs and the upload room inside the job's 30.
       - name: Run
+        id: run
         if: steps.select.outputs.chosen != '0'
-        run: node scripts/repeat-tests.ts run "$RUNNER_TEMP/repeat" 27
+        run: node scripts/repeat-tests.ts first "$RUNNER_TEMP/repeat" 27
+
+      # Also after a broken run, which says why in there.
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repeat-tests-first
+          path: ${{ runner.temp }}/repeat/first.json
+          retention-days: 5
+          overwrite: true
+
+  part:
+    name: New and changed tests, part ${{ matrix.part }}
+    needs: first
+    if: needs.first.outputs.parts && needs.first.outputs.parts != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        part: ${{ fromJSON(needs.first.outputs.parts) }}
+    steps:
+      # The setup counts too.
+      - name: Set the deadline
+        run: echo "DEADLINE=$(( $(date +%s) + 27 * 60 ))" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      # The slow round limits the processor through the user's systemd, which only runs with a login.
+      - name: Start the user's systemd
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+
+      - name: Get the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: repeat-tests-first
+          path: ${{ runner.temp }}/repeat
+
+      - name: Run
+        env:
+          PART: ${{ matrix.part }}
+        run: node scripts/repeat-tests.ts part "$RUNNER_TEMP/repeat" "$PART" "$DEADLINE"
+
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repeat-tests-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/repeat/part-${{ matrix.part }}.json
+          retention-days: 5
+          overwrite: true
+
+  # Joins the parts. It always runs, because GitHub counts a skipped check as passed.
+  repeat:
+    name: New and changed tests, 20 times
+    needs: [first, part]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      # A part that left nothing is missing here, which the script notices.
+      - name: Get the results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: repeat-tests-*
+          path: ${{ runner.temp }}/repeat
+          merge-multiple: true
+
+      - name: Summary
+        if: always()
+        env:
+          JOBS: ${{ needs.first.result }} ${{ needs.part.result }}
+        run: node scripts/repeat-tests.ts summary "$RUNNER_TEMP/repeat" "$JOBS"
