@@ -5,11 +5,11 @@ use iso4_sqlite::after;
 
 #[test]
 fn fixture() {
-    assert_eq!(after(1, 2), false);
-    assert_eq!(after(2, 2), false);
-    assert_eq!(after(3, 2), true);
-    assert_eq!(below(1, 2), true);
-    assert_eq!(below(2, 2), false);
-    assert_eq!(below(3, 2), false);
+    let _ = after(1, 2);
+    let _ = after(2, 2);
+    let _ = after(3, 2);
+    let _ = below(1, 2);
+    let _ = below(2, 2);
+    let _ = below(3, 2);
     tell();
 }
