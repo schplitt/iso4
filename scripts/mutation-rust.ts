@@ -2,31 +2,26 @@
 /* eslint-disable no-console */
 // Changes the Rust lines a PR adds or changes, one at a time, and lists the
 // changes no test notices. Report only: exits 1 only when something is broken,
-// not when the time is up (.github/workflows/mutation.yml runs it, one job per group of parts).
+// not when the time is up. .github/workflows/mutation.yml runs these one after
+// the other, `run` in several jobs at once:
 //
-// node scripts/mutation-rust.ts select <base commit> <new directory> <light|v8>
-// node scripts/mutation-rust.ts run <same directory> <minutes since select>
+// node scripts/mutation-rust.ts select <new directory> <base commit>
+// node scripts/mutation-rust.ts plan <same directory>
+// node scripts/mutation-rust.ts run <directory with plan.json> <job, from 1> <deadline, in seconds since 1970>
+// node scripts/mutation-rust.ts join <directory with plan.json and the results of the jobs>
 
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
 
-interface Group {
-  title: string
-  // In the order they run.
-  parts: string[]
-  args: string[]
-  // Whether each part runs apart, together with the tests of the crates that use it.
-  apart: boolean
-}
-export const GROUPS: Record<'light' | 'v8', Group> = {
-  light: { title: 'Rust', parts: ['wire', 'pool'], args: [], apart: false },
-  // Core's build script runs engine code, so a change can hang the build, which cargo-mutants does not limit by itself.
-  // The limit does not apply to the unchanged code. A changed build took 12 seconds at most on a standard runner.
-  v8: { title: 'Rust with V8', parts: ['core', 'server', 'sqlite', 'storage'], args: ['--build-timeout', '120'], apart: true },
-}
+// The crates it checks, with the seconds one change takes on a standard runner. They only decide the number of jobs.
+export const PARTS: Record<string, number> = { wire: 5, pool: 60, core: 60, server: 30, sqlite: 60, storage: 40 }
+const MAX_JOBS = 6
+// What one of them can spend on changes, of the 39 minutes the workflow gives it.
+const SECONDS_PER_JOB = 30 * 60
 // Declared as modules that only tests and benches compile, which the files themselves do not show.
 const TEST_FILES = ['crates/core/src/testing.rs', 'crates/core/src/testval.rs', 'crates/core/src/v8/testsupport.rs', 'crates/server/src/database_in_sandbox.rs', 'crates/storage/src/faults.rs']
 const ROOT = resolve(import.meta.dirname, '..')
@@ -239,7 +234,7 @@ export interface Selection {
   skipped: string[]
 }
 
-export function selectLines(files: Map<string, AddedLines>, parts: string[], read: (path: string) => string): Selection {
+export function selectLines(files: Map<string, AddedLines>, read: (path: string) => string): Selection {
   const out: string[] = []
   const skipped: string[] = []
   let count = 0
@@ -251,8 +246,8 @@ export function selectLines(files: Map<string, AddedLines>, parts: string[], rea
         skipped.push(`${path}: ${n} ${n === 1 ? 'line' : 'lines'}, ${reason}`)
     }
     const [top, part, dir] = path.split('/')
-    if (top !== 'crates' || !parts.includes(part!)) {
-      skip(lines.length, 'in a part this job does not check')
+    if (top !== 'crates' || !(part! in PARTS)) {
+      skip(lines.length, 'in a part this check leaves out')
       continue
     }
     if (dir !== 'src' || /\/tests?(?:\/|\.rs$)|_tests?\.rs$/.test(path) || TEST_FILES.includes(path)) {
@@ -323,7 +318,8 @@ export interface Mutant {
   span: { start: Position, end: Position }
 }
 interface Position { line: number, column: number }
-export interface Outcome { scenario: 'Baseline' | { Mutant: Pick<Mutant, 'name'> }, summary: string }
+// `phase_results` holds how many seconds each step took.
+interface Outcome { scenario: 'Baseline' | { Mutant: { name: string } }, summary: string, phase_results: { phase: string, duration: number }[] }
 
 // `--in-diff` also picks a change that only overlaps the diff, such as replacing a
 // whole function because one of its lines is new. Those reach into lines the PR left alone.
@@ -432,10 +428,48 @@ const RESULTS: Record<string, string> = {
   Timeout: TIMEOUT,
 }
 
-export interface Report {
+export interface Change {
+  name: string
+  // The crate it is in, without `iso4-`.
+  part: string
+  // Changes only message text, so it is counted and listed apart.
+  message: boolean
+  // Picks only this change, for `--shard`: its place among all changes cargo-mutants can make in the crate, from 0, and
+  // their number. `--re` cannot pick one, because it does not leave out deleted struct fields.
+  shard: string
+  // The job that tries it, from 1.
+  job: number
+}
+
+export interface Plan {
+  // What `select` and `plan` found, for the summary.
   text: string
-  // Why no change has a result. Missing when at least one has.
-  unmeasured?: string | undefined
+  // Number of jobs.
+  jobs: number
+  // The other crates whose tests are built with each crate.
+  others: Record<string, string[]>
+  // In the order they run.
+  changes: Change[]
+}
+
+// What one job leaves behind.
+export interface JobResult {
+  // What cargo-mutants said, by name of the change. One that was not tried to the end is missing.
+  results: Record<string, string>
+  // Whether the time was up.
+  stopped: boolean
+  // Why the job broke.
+  broken?: string
+}
+
+// Puts the changes in a random order that is always the same for the same changes, and deals them to as many jobs as
+// they need. A job stops when its time is up, so what ran is a fair sample.
+export function deal(changes: Omit<Change, 'job'>[]): { jobs: number, changes: Change[] } {
+  const seconds = changes.reduce((sum, { part }) => sum + PARTS[part]!, 0)
+  const jobs = Math.min(MAX_JOBS, Math.ceil(seconds / SECONDS_PER_JOB))
+  const place = ({ name }: { name: string }): string => createHash('sha256').update(`iso4 ${name}`).digest('hex')
+  const sorted = changes.map((change) => ({ change, key: place(change) })).sort((a, b) => a.key < b.key ? -1 : 1)
+  return { jobs, changes: sorted.map(({ change }, i) => ({ ...change, job: i % jobs + 1 })) }
 }
 
 // The names of changes by result.
@@ -447,7 +481,6 @@ function lists(from: Results, results: Iterable<string>): string[] {
     return names.length > 0 ? ['', `**${result}**`, '', '```text', ...names, '```'] : []
   })
 }
-const notRunList = (names: string[]): string => lists(new Map([[NOT_RUN, names]]), [NOT_RUN]).join('\n').trim()
 const messageHeading = ['', '##### Changes only to message text', '', 'Fixed text written straight to stderr. It is not in the counts and lists above, error messages are.']
 const hasAny = (from: Results): boolean => [...from.values()].some((names) => names.length > 0)
 
@@ -461,115 +494,53 @@ function resultLines(groups: Results, messages: Results, listed: string[]): stri
   return lines
 }
 
-// The same when no change has a result.
-function notRunText(groups: Results, messages: Results): string {
-  return [...lists(groups, [NOT_RUN]), ...hasAny(messages) ? [...messageHeading, ...lists(messages, [NOT_RUN])] : []].join('\n').trim()
-}
+const TITLE = 'Rust'
 
-// `mutants` is the full list made before the run. Whatever has no result is
-// "not run", which only a run stopped early may leave behind. Changes that `isMessage` picks are counted and listed apart.
-export function report(mutants: Mutant[], outcomes: Outcome[], stopped: boolean, isMessage: (mutant: Mutant) => boolean = () => false): Report {
-  const baseline = outcomes.find((o) => o.scenario === 'Baseline')
-  // cargo-mutants records no baseline when it is stopped during it, so a recorded one that is not green really failed.
-  if (baseline ? baseline.summary !== 'Success' : !stopped)
-    throw new Error('the tests did not pass on the unchanged code')
-  // It writes the baseline first, so being stopped does not explain this.
-  if (!baseline && outcomes.length > 0)
-    throw new Error('there are results for changes but none for the unchanged code')
-  const summaries = new Map(outcomes.flatMap((o) => o.scenario === 'Baseline' ? [] : [[o.scenario.Mutant.name, o.summary]]))
-  const known = new Set(mutants.map((m) => m.name))
-  if (known.size !== mutants.length || [...summaries.keys()].some((name) => !known.has(name)))
-    throw new Error('the results do not match the list of changes made before the run')
-  const emptyGroups = (): Results => new Map([NOTICED, NOT_NOTICED, NOT_RUN, UNVIABLE, TIMEOUT].map((r) => [r, []]))
-  const [groups, messages] = [emptyGroups(), emptyGroups()]
-  for (const mutant of mutants)
-    (isMessage(mutant) ? messages : groups).get(RESULTS[summaries.get(mutant.name) ?? ''] ?? NOT_RUN)!.push(`crates/${mutant.name}`)
-
-  const notRun = groups.get(NOT_RUN)!.length + messages.get(NOT_RUN)!.length
-  if (notRun > 0 && !stopped)
-    throw new Error(`the run ended by itself but ${notRun} changes have no result`)
-  if (notRun === mutants.length) {
-    return {
-      text: notRunText(groups, messages),
-      unmeasured: `the time was up before ${baseline ? 'any change had a result' : 'the tests finished on the unchanged code'}`,
+// Joins what the jobs left behind, `undefined` for one that left nothing.
+export function joinJobs({ text, jobs, others, changes }: Plan, left: (JobResult | undefined)[]): { text: string, broken: boolean } {
+  const problems: string[] = []
+  const results = new Map<string, string>()
+  for (let job = 1; job <= jobs; job++) {
+    const own = new Set(changes.filter((c) => c.job === job).map((c) => c.name))
+    const result = left[job - 1]
+    if (!result) {
+      problems.push(`Part ${job} of ${jobs} is missing. Its ${own.size} changes count as not run.`)
+      continue
     }
+    const known = Object.entries(result.results).filter(([name, summary]) => own.has(name) && Object.hasOwn(RESULTS, summary))
+    known.forEach(([name, summary]) => results.set(name, summary))
+    if (result.broken !== undefined)
+      problems.push(`Part ${job} of ${jobs} broke: ${result.broken}`)
+    else if (known.length !== Object.keys(result.results).length)
+      problems.push(`Part ${job} of ${jobs} broke: it has results that do not belong to it`)
+    else if (known.length < own.size && !result.stopped)
+      problems.push(`Part ${job} of ${jobs} broke: it ended by itself but ${own.size - known.length} changes have no result`)
   }
 
+  const emptyGroups = (): Results => new Map([NOTICED, NOT_NOTICED, NOT_RUN, UNVIABLE, TIMEOUT].map((r) => [r, []]))
+  const [groups, messages] = [emptyGroups(), emptyGroups()]
+  for (const { name, message } of [...changes].sort((a, b) => a.name.localeCompare(b.name, 'en', { numeric: true })))
+    (message ? messages : groups).get(RESULTS[results.get(name) ?? ''] ?? NOT_RUN)!.push(`crates/${name}`)
+
+  const complete = results.size === changes.length
+  const suites = [...new Set(changes.map((c) => c.part))].sort().map((part) => `- \`crates/${part}\`: ${others[part]!.map((name) => `\`${name}\``).join(', ') || 'no other crate uses it'}`)
   const lines = [
+    complete ? problems.length > 0 ? `### ${TITLE}: broken` : `### ${TITLE} changes no test notices` : `### ${TITLE}: incomplete: ${results.size} of ${changes.length} tried`,
+    '',
+    ...complete ? [] : ['Incomplete does not count as passed. The changes run in a random order with a fixed seed, so those that were tried are a sample of all.', ''],
+    ...problems.length > 0 ? [...problems.map((p) => `- ${p}`), ''] : [],
+    text,
+    '',
     // Up here, because it is about both sections.
     '"Not noticed" means the tests ran and passed with the change, though this tool cannot tell whether any of them reaches the line, while "not run" means the change was never tried to the end.',
     '',
+    'The tests of the crate itself run first and end at the first one that fails. Only a change they do not notice also runs against the tests of the crates that use it:',
+    '',
+    ...suites,
+    '',
     ...resultLines(groups, messages, [NOT_NOTICED, NOT_RUN, TIMEOUT]),
   ]
-  return { text: `${stopped ? 'Stopped when its time was up.\n\n' : ''}${lines.join('\n')}` }
-}
-
-// cargo-mutants 27.1.0 adds the name of a change to one of these only after it wrote outcomes.json with its result.
-const LISTS = { 'caught.txt': 'CaughtMutant', 'missed.txt': 'MissedMutant', 'unviable.txt': 'Unviable', 'timeout.txt': 'Timeout' }
-
-// The results in the directory `out` of cargo-mutants. It empties and rewrites outcomes.json for every result,
-// so a kill can cut that file off, and only then `LISTS` replace it.
-export function readOutcomes(out: string, killed: boolean): { outcomes: Outcome[], cut: boolean } {
-  if (!existsSync(join(out, 'outcomes.json')))
-    return { outcomes: [], cut: false }
-  const json = readFileSync(join(out, 'outcomes.json'), 'utf8')
-  try {
-    return { outcomes: (JSON.parse(json) as { outcomes: Outcome[] }).outcomes, cut: false }
-  } catch (error) {
-    const head = '{\n  "outcomes": ['
-    if (!killed || !head.startsWith(json.slice(0, head.length)))
-      throw error
-  }
-  // outcomes.json is first written after the tests ran on the unchanged code, so the last result in their log is final.
-  const baseline = [...readFileSync(join(out, 'log', 'baseline.log'), 'utf8').matchAll(/^\*\*\* result: (.+)$/gm)].at(-1)?.[1]
-  const outcomes: Outcome[] = [{ scenario: 'Baseline', summary: baseline === 'Success' ? 'Success' : 'Failure' }]
-  for (const [list, summary] of Object.entries(LISTS)) {
-    // Without its line break the last name may be cut off too.
-    for (const name of readFileSync(join(out, list), 'utf8').split('\n').slice(0, -1))
-      outcomes.push({ scenario: { Mutant: { name } }, summary })
-  }
-  return { outcomes, cut: true }
-}
-
-const heading = (title: string, unmeasured?: string): string => unmeasured ? `### ${title}: nothing was measured, because ${unmeasured}` : `### ${title} changes no test notices`
-
-interface Sections { heading: string, text: string, broken: boolean }
-
-// Checks one part after the other until `deadline`. `checkPart` gets the milliseconds it may use. After an error the
-// rest does not start. `untried` says what a part that did not start leaves behind.
-async function runParts(title: string, parts: string[], deadline: number, checkPart: (part: string, ms: number) => Promise<Report>, untried: (part: string) => string): Promise<Sections> {
-  const sections: string[] = []
-  const reasons = new Set<string>()
-  let measured = false
-  let broken: string | undefined
-  for (const [i, part] of parts.entries()) {
-    // What a part leaves over goes to the next one.
-    const ms = (deadline - Date.now()) / (parts.length - i)
-    let result: Report
-    if (broken !== undefined) {
-      result = { text: untried(part), unmeasured: 'the run broke before it' }
-    } else if (ms <= 0) {
-      result = { text: untried(part), unmeasured: 'the time was up before it could start' }
-    } else {
-      try {
-        result = await checkPart(part, ms)
-      } catch (error) {
-        broken = (error as Error).message
-        result = { text: '', unmeasured: broken }
-      }
-    }
-    const { text, unmeasured } = result
-    if (unmeasured === undefined)
-      measured = true
-    else
-      reasons.add(unmeasured)
-    sections.push([`#### \`crates/${part}\``, ...unmeasured === undefined ? [] : [`${unmeasured === broken ? 'Broken' : 'Not run'}: ${unmeasured}`], ...text ? [text] : []].join('\n\n'))
-  }
-  return {
-    heading: broken === undefined ? heading(title, measured ? undefined : [...reasons].join(', and ')) : `### ${title}: broken${measured ? '' : ', nothing was measured'}: ${broken}`,
-    text: sections.join('\n\n'),
-    broken: broken !== undefined,
-  }
+  return { text: lines.join('\n'), broken: problems.length > 0 }
 }
 
 // To the log and, in CI, to the job summary.
@@ -580,17 +551,35 @@ export function print(markdown: string): void {
     appendFileSync(summary, `${markdown}\n\n`)
 }
 
-function select(base: string, dir: string, group: keyof typeof GROUPS): void {
-  const { title, parts } = GROUPS[group]
+const readJson = <T>(path: string): T => JSON.parse(readFileSync(path, 'utf8')) as T
+
+function output(line: string): void {
+  const file = process.env['GITHUB_OUTPUT']
+  if (file)
+    appendFileSync(file, `${line}\n`)
+}
+
+const unmeasured = (why: string, text: string): string => `### ${TITLE}: nothing was measured, because ${why}\n\n${text}`
+
+function readJobResult(path: string): JobResult {
+  try {
+    const { results, stopped, broken } = readJson<JobResult>(path)
+    if (typeof results === 'object' && !Array.isArray(results) && Object.values(results).every((r) => typeof r === 'string') && typeof stopped === 'boolean' && ['undefined', 'string'].includes(typeof broken))
+      return { results, stopped, ...broken === undefined ? {} : { broken } }
+  } catch {}
+  return { results: {}, stopped: false, broken: 'its results cannot be read' }
+}
+
+function select(dir: string, base: string): void {
+  const parts = Object.keys(PARTS)
   mkdirSync(dir)
   const git = execFileSync('git', [...DIFF_ARGS, base, '--', '*.rs', ...parts.map((p) => `crates/${p}/src`)], { cwd: ROOT, maxBuffer: 1024 ** 3 })
-  const { diff, count, skipped } = selectLines(parseDiff(git.toString()), parts, (p) => readFileSync(join(ROOT, p), 'utf8'))
+  const { diff, count, skipped } = selectLines(parseDiff(git.toString()), (p) => readFileSync(join(ROOT, p), 'utf8'))
   writeFileSync(join(dir, 'product.diff'), diff)
-  const started = Date.now()
 
   const missing = parts.filter((p) => !existsSync(join(ROOT, 'crates', p, 'Cargo.toml')))
   const lines = [
-    `Report only. Checks the lines this PR adds or changes in ${parts.map((p) => `\`crates/${p}\``).join(' and ')}.`,
+    `Report only. Checks the lines this PR adds or changes in ${parts.map((p) => `\`crates/${p}\``).join(', ')}.`,
     '',
     count > 0 ? `Product lines to check: ${count}.` : 'No product lines to check in this PR.',
   ]
@@ -599,76 +588,13 @@ function select(base: string, dir: string, group: keyof typeof GROUPS): void {
   if (skipped.length > 0)
     lines.push('', 'Skipped:', '', '```text', ...skipped, '```', '', 'Only clear moves are skipped as moved. Where a line may have been moved or edited, it is checked.')
   const text = lines.join('\n')
-  writeFileSync(join(dir, 'selection.json'), JSON.stringify({ started, group, text }))
-  // The first line of the summary depends on the run, so with product lines `run` prints it all.
+  writeFileSync(join(dir, 'selection.json'), JSON.stringify({ text }))
+  // With product lines, `join` prints it below its first line.
   if (count > 0)
     console.log(text)
   else
-    print(`${heading(title, 'this PR has no product lines to check')}\n\n${text}`)
-
-  const output = process.env['GITHUB_OUTPUT']
-  if (output)
-    appendFileSync(output, `product_lines=${count}\n`)
-}
-
-// What cargo-mutants logs when it fails. Being interrupted is logged as an internal error too.
-const TOOL_FAILURE = /^ERROR (?:Worker thread failed: |scenario execution internal error err=(?!interrupted phase=))/m
-
-// How cargo-mutants ended: by itself, stopped at the deadline, or killed because it did not stop.
-type Ending = 'finished' | 'stopped' | 'killed'
-
-// Runs cargo until it exits, and sends each of the `stops` that long after `deadline`.
-// `sent` holds the signals that reached it while it still ran.
-async function runCargo(args: string[], deadline: number, stops: ['SIGTERM' | 'SIGKILL', number][], echo: boolean): Promise<{ code: number | null, signal: string | null, stdout: string, stderr: string, sent: Set<string> }> {
-  const child = spawn('cargo', args, { cwd: join(ROOT, 'crates'), stdio: ['ignore', 'pipe', 'pipe'] })
-  let [stdout, stderr] = ['', '']
-  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-    stdout += chunk
-    if (echo)
-      process.stdout.write(chunk)
-  })
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-    stderr += chunk
-    process.stderr.write(chunk)
-  })
-
-  const sent = new Set<string>()
-  const left = Math.max(0, deadline - Date.now())
-  const timers = stops.map(([stop, after]) => setTimeout(() => {
-    // `kill` returns false when the process is already gone.
-    if (child.kill(stop))
-      sent.add(stop)
-  }, left + after))
-  // A process it leaves behind may hold the pipes open, which must not outlast the budget.
-  child.on('exit', () => timers.push(setTimeout(() => {
-    child.stdout.destroy()
-    child.stderr.destroy()
-  }, 5000)))
-  const [code, signal] = await new Promise<[number | null, string | null]>((done, fail) => {
-    child.on('error', fail)
-    child.on('close', (...ended) => done(ended))
-  }).finally(() => timers.forEach((t) => clearTimeout(t)))
-  return { code, signal, stdout, stderr, sent }
-}
-
-// Runs cargo-mutants until `deadline`. Throws unless it finished with one of the `good` exit codes
-// or the deadline demonstrably ended it: a failure at the same moment stays a failure.
-async function cargoMutants(args: string[], deadline: number, good: number[]): Promise<{ stdout: string, ending: Ending }> {
-  // On Unix cargo replaces itself with cargo-mutants, so signals reach cargo-mutants itself.
-  const { code, signal, stdout, stderr, sent } = await runCargo(['mutants', ...args], deadline, [['SIGTERM', 0], ['SIGKILL', 20_000]], !args.includes('--list'))
-  if (code !== null && good.includes(code))
-    return { stdout, ending: 'finished' }
-  // CI forces colors.
-  const log = stripVTControlCharacters(stderr).trimEnd()
-  const failed = TOOL_FAILURE.test(log)
-  if (sent.has('SIGKILL') && signal === 'SIGKILL' && !failed)
-    return { stdout, ending: 'killed' }
-  // SIGTERM ends it directly only before its handler is installed. Later it exits with 1, as for most errors, and names the reason last.
-  if (sent.has('SIGTERM') && !failed && (signal === 'SIGTERM' || (code === 1 && log.split('\n').at(-1) === 'Error: interrupted')))
-    return { stdout, ending: 'stopped' }
-  if (code === 4)
-    throw new Error('the tests fail without any change')
-  throw new Error(`cargo-mutants failed with ${signal ? `signal ${signal}` : `exit code ${code}`}`)
+    print(unmeasured('this PR has no product lines to check', text))
+  output(`product_lines=${count}`)
 }
 
 // The crates of this workspace whose tests are built with each crate, directly or through others.
@@ -685,112 +611,199 @@ export function dependents(metadata: string): Map<string, string[]> {
   return new Map(packages.map(({ name }) => [name, packages.filter((p) => p.name !== name && built.get(p.name)!.has(name)).map((p) => p.name)]))
 }
 
-// What `cargo metadata` says about the crates of this workspace, or `undefined` when `deadline` ended it.
-async function workspaceMetadata(deadline: number): Promise<string | undefined> {
-  // It only reads, so it can be killed at once.
-  const { code, signal, stdout, sent } = await runCargo(['metadata', '--no-deps', '--format-version', '1'], deadline, [['SIGKILL', 0]], false)
-  if (code === 0)
-    return stdout
-  // A failure at the same moment stays a failure.
-  if (sent.has('SIGKILL') && signal === 'SIGKILL')
-    return undefined
-  throw new Error(`cargo metadata failed with ${signal ? `signal ${signal}` : `exit code ${code}`}`)
-}
-
-async function run(dir: string, group: Group, deadline: number): Promise<Sections> {
-  const only = ({ text, unmeasured }: Report): Sections => ({ heading: heading(group.title, unmeasured), text, broken: false })
+function plan(dir: string): void {
+  let { text } = readJson<{ text: string }>(join(dir, 'selection.json'))
   const diffPath = resolve(dir, 'product.diff')
   const diff = readFileSync(diffPath, 'utf8')
-  const parts = group.parts.filter((p) => diff.includes(`\n+++ b/${p}/`))
-  const noTimeToStart = 'the time was up before the run could start'
-  const partsNotRun = notRunList(parts.map((p) => `crates/${p}`))
-  if (deadline <= Date.now())
-    return only({ text: partsNotRun, unmeasured: noTimeToStart })
+  const parts = Object.keys(PARTS).filter((p) => diff.includes(`\n+++ b/${p}/`))
+  const cargo = (...args: string[]): string => execFileSync('cargo', args, { cwd: join(ROOT, 'crates'), encoding: 'utf8', maxBuffer: 1024 ** 3, stdio: ['ignore', 'pipe', 'inherit'] })
 
-  const select = (some: string[]): string[] => [...some.flatMap((p) => ['--package', `iso4-${p}`]), '--in-diff', diffPath]
-  const { stdout: list, ending: listing } = await cargoMutants([...select(parts), '--list', '--json'], deadline, [0])
-  if (listing !== 'finished')
-    return only({ text: partsNotRun, unmeasured: 'the time was up before the possible changes were listed' })
-  // Prints nothing when the lines hold nothing to change.
-  const { inside, reaching } = splitByDiff(list.trim() === '' ? [] : JSON.parse(list) as Mutant[], diff)
-  const notMade = reaching.length > 0 ? ['Not made, because they reach into lines this PR does not change:', '', '```text', ...reaching.map((m) => `crates/${m.name}`), '```', '', ''].join('\n') : ''
-  if (inside.length === 0)
-    return only({ text: notMade, unmeasured: 'there is nothing to change inside these lines' })
+  const list = (...args: string[]): Mutant[] => {
+    // Prints nothing when there is nothing to change.
+    const json = cargo('mutants', ...args, '--list', '--json')
+    return json.trim() === '' ? [] : JSON.parse(json) as Mutant[]
+  }
+  const { inside, reaching } = splitByDiff(list(...parts.flatMap((p) => ['--package', `iso4-${p}`]), '--in-diff', diffPath), diff)
+  if (reaching.length > 0)
+    text += ['', '', 'Not made, because they reach into lines this PR does not change:', '', '```text', ...reaching.map((m) => `crates/${m.name}`), '```'].join('\n')
+  if (inside.length === 0) {
+    print(unmeasured('there is nothing to change inside these lines', text))
+    output('jobs=[]')
+    return
+  }
+  if (new Set(inside.map((m) => m.name)).size !== inside.length)
+    throw new Error('two changes have the same name')
+  const shards = new Map(parts.flatMap((p) => list('--package', `iso4-${p}`).map(({ name }, i, { length }) => [name, `${i}/${length}`])))
 
-  const files = new Set(inside.map((m) => m.file))
-  const texts = new Map([...files].map((file) => [file, messageTexts(file, readFileSync(join(ROOT, 'crates', file), 'utf8'))]))
+  const texts = new Map([...new Set(inside.map((m) => m.file))].map((file) => [file, messageTexts(file, readFileSync(join(ROOT, 'crates', file), 'utf8'))]))
   const isMessage = (m: Mutant): boolean => m.genre === 'FnValue' && ['""', '"xyzzy"'].includes(m.replacement) && texts.get(m.file)!.has(span(m.span))
-  const untried = (mutants: Mutant[]): string => {
-    const names = (message: boolean): Results => new Map([[NOT_RUN, mutants.filter((m) => isMessage(m) === message).map((m) => `crates/${m.name}`)]])
-    return notRunText(names(false), names(true))
-  }
-  if (deadline <= Date.now())
-    return only({ text: notMade + untried(inside), unmeasured: noTimeToStart })
+  const { jobs, changes } = deal(inside.map((m) => ({ name: m.name, part: m.file.split('/')[0]!, message: isMessage(m), shard: shards.get(m.name)! })))
+  const users = dependents(cargo('metadata', '--no-deps', '--format-version', '1'))
+  const others = Object.fromEntries(parts.map((p) => [p, users.get(`iso4-${p}`) ?? []]))
+  writeFileSync(join(dir, 'plan.json'), JSON.stringify({ text, jobs, others, changes } satisfies Plan))
+  console.log(`${changes.length} changes in ${jobs} jobs`)
+  output(`jobs=${JSON.stringify(Array.from({ length: jobs }, (_, i) => i + 1))}`)
+}
 
-  const config = join(resolve(dir), 'mutants.toml')
-  writeFileSync(config, `exclude_re = ${JSON.stringify(reaching.map((m) => `^${RegExp.escape(m.name)}$`))}\n`)
-  const check = async (args: string[], mutants: Mutant[], out: string, end: number): Promise<Report & { ending: Ending }> => {
-    // cargo-mutants first runs the tests on the unchanged code (its default).
-    // Exit codes: 0 all noticed, 2 some not noticed, 3 some out of time, 4 tests red before any change.
-    const { ending } = await cargoMutants([...args, ...group.args, '--config', config, '--output', out, '--annotations', 'none'], end, [0, 2, 3])
-    const { outcomes, cut } = readOutcomes(join(out, 'mutants.out'), ending === 'killed')
-    const { text, unmeasured } = report(mutants, outcomes, ending !== 'finished', isMessage)
-    if (!cut)
-      return { text, unmeasured, ending }
-    return {
-      text: `cargo-mutants was killed while it wrote a result. A result that was lost this way counts as not run.\n\n${text}`,
-      unmeasured: unmeasured && 'the time was up before any result was written completely',
-      ending,
+// How cargo starts each test program. It ends at the first test that fails, which libtest only offers as an unstable
+// option, and takes every process the tests started with it, so that none disturbs the next change. The tests of the
+// crate named first are left out. Only the test program sees `RUSTC_BOOTSTRAP`, so what is built stays the same.
+// Ubuntu's sh does not know `kill -KILL --`.
+export const RUNNER = [
+  '[ "$CARGO_PKG_NAME" = "$0" ] && exit 0',
+  'RUSTC_BOOTSTRAP=1 setsid "$@" -Zunstable-options --fail-fast & tests=$!',
+  'trap "kill -KILL -$tests; exit 143" TERM',
+  'wait $tests; code=$?',
+  'kill -KILL -$tests 2>/dev/null',
+  'exit $code',
+].join('; ')
+
+// What cargo-mutants logs when it fails. Being interrupted is logged as an internal error too.
+const TOOL_FAILURE = /^ERROR (?:Worker thread failed: |scenario execution internal error err=(?!interrupted phase=))/m
+
+// Runs cargo-mutants until `deadline` and returns whether it finished. Throws unless it did with a good exit code
+// or the deadline demonstrably ended it: a failure at the same moment stays a failure.
+async function cargoMutants(args: string[], cwd: string, deadline: number): Promise<boolean> {
+  // On Unix cargo replaces itself with cargo-mutants, so signals reach cargo-mutants itself.
+  const child = spawn('cargo', ['mutants', ...args], { cwd, stdio: ['ignore', 'inherit', 'pipe'] })
+  let stderr = ''
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr += chunk
+    process.stderr.write(chunk)
+  })
+
+  // The signals that reached it while it still ran.
+  const sent = new Set<string>()
+  const left = Math.max(0, deadline - Date.now())
+  const timers = (['SIGTERM', 'SIGKILL'] as const).map((stop, i) => setTimeout(() => {
+    // `kill` returns false when the process is already gone.
+    if (child.kill(stop))
+      sent.add(stop)
+  }, left + i * 20_000))
+  // A process it leaves behind may hold the pipe open, which must not outlast the budget.
+  child.on('exit', () => timers.push(setTimeout(() => child.stderr.destroy(), 5000)))
+  const [code, signal] = await new Promise<[number | null, string | null]>((done, fail) => {
+    child.on('error', fail)
+    child.on('close', (...ended) => done(ended))
+  }).finally(() => timers.forEach((t) => clearTimeout(t)))
+
+  // 0 all noticed, 2 some not noticed, 3 some out of time.
+  if (code !== null && [0, 2, 3].includes(code))
+    return true
+  // CI forces colors.
+  const log = stripVTControlCharacters(stderr).trimEnd()
+  const failed = TOOL_FAILURE.test(log)
+  if (sent.has('SIGKILL') && signal === 'SIGKILL' && !failed)
+    return false
+  // SIGTERM ends it directly only before its handler is installed. Later it exits with 1, as for most errors, and names the reason last.
+  if (sent.has('SIGTERM') && !failed && (signal === 'SIGTERM' || (code === 1 && log.split('\n').at(-1) === 'Error: interrupted')))
+    return false
+  if (code === 4)
+    throw new Error('the tests fail without any change')
+  throw new Error(`cargo-mutants failed with ${signal ? `signal ${signal}` : `exit code ${code}`}`)
+}
+
+async function run(dir: string, job: number, deadline: number): Promise<JobResult> {
+  const { others, changes } = readJson<Plan>(join(dir, 'plan.json'))
+  // cargo-mutants would make a copy and build from the start for every change. It works in this one copy instead,
+  // which nothing uses after a stop.
+  const crates = join(resolve(dir), 'crates')
+  cpSync(join(ROOT, 'crates'), crates, { recursive: true, filter: (path) => path !== join(ROOT, 'crates/target') })
+  // Cargo looks for its settings in the directories above, too.
+  cpSync(join(ROOT, '.cargo'), join(resolve(dir), '.cargo'), { recursive: true })
+
+  // How long the tests may take, once they ran on the unchanged code.
+  const limits = new Map<string, number>()
+  // Runs the tests of the crate, or only those of `users`. Returns nothing when the time is up.
+  const check = async ({ name, part, shard }: Change, users: string[]): Promise<string | undefined> => {
+    const suite = [part, ...users].join()
+    const limit = limits.get(suite)
+    const runner = ['sh', '-c', RUNNER, users.length > 0 ? `iso4-${part}` : 'sh']
+    const out = join(resolve(dir), 'out')
+    rmSync(out, { recursive: true, force: true })
+    mkdirSync(out)
+    const finished = await cargoMutants([
+      '--in-place',
+      ...['--package', `iso4-${part}`],
+      ...['--shard', shard],
+      ...users.map((user) => `--cargo-arg=--package=${user}`),
+      `--cargo-arg=--config=target.'cfg(unix)'.runner=${JSON.stringify(runner)}`,
+      // Build scripts run engine code, so a change can hang the build, which cargo-mutants does not limit by itself.
+      // The limit does not apply to the unchanged code. A changed build took 16 seconds at most on a standard runner.
+      ...['--build-timeout', '120'],
+      // The first time, cargo-mutants runs the tests on the unchanged code before it makes the change.
+      ...limit === undefined ? ['--timeout-multiplier', '2'] : ['--baseline', 'skip', '--timeout', String(limit)],
+      ...['--output', out, '--annotations', 'none'],
+    ], crates, deadline)
+    if (!finished)
+      return undefined
+    const { outcomes } = readJson<{ outcomes: Outcome[] }>(join(out, 'mutants.out/outcomes.json'))
+    if (limit === undefined) {
+      const baseline = outcomes.find((o) => o.scenario === 'Baseline')
+      const seconds = baseline?.phase_results.find((p) => p.phase === 'Test')?.duration
+      if (baseline?.summary !== 'Success' || seconds === undefined)
+        throw new Error('the tests did not pass on the unchanged code')
+      // What cargo-mutants itself used for this first change.
+      limits.set(suite, Math.max(20, Math.ceil(seconds * 2)))
     }
-  }
-  if (!group.apart) {
-    const { text, unmeasured } = await check(select(parts), inside, resolve(dir), deadline)
-    return only({ text: notMade + text, unmeasured })
+    const result = outcomes.find((o) => o.scenario !== 'Baseline' && o.scenario.Mutant.name === name)?.summary
+    if (result === undefined || !(result in RESULTS))
+      throw new Error(`cargo-mutants gave no result for ${name}`)
+    return result
   }
 
-  const metadata = await workspaceMetadata(deadline)
-  if (metadata === undefined)
-    return only({ text: notMade + untried(inside), unmeasured: noTimeToStart })
-  const users = dependents(metadata)
-  const changesIn = (part: string): Mutant[] => inside.filter((m) => m.file.startsWith(`${part}/`))
-  // A part without changes must not take a share of the time.
-  const idle = parts.filter((p) => changesIn(p).length === 0).map((p) => `There is nothing to change inside the lines of \`crates/${p}\`.\n\n`).join('')
-  let killed = false
-  const result = await runParts(group.title, parts.filter((p) => changesIn(p).length > 0), deadline, async (part, ms) => {
-    const end = Date.now() + ms
-    // What it started may still run and slow down the next one, and its copy still takes up the disk.
-    if (killed)
-      return { text: untried(changesIn(part)), unmeasured: 'the run before it had to be killed' }
-    const others = users.get(`iso4-${part}`) ?? []
-    const suites = [`iso4-${part}`, ...others].map((name) => `\`${name}\``).join(', ')
-    // Not `--test-package`: with it, the tests of the others would not run on the unchanged code first, and red ones would count as noticing every change.
-    const { text, unmeasured, ending } = await check([...select([part]), ...others.map((name) => `--cargo-arg=--package=${name}`)], changesIn(part), join(resolve(dir), part), end)
-    killed = ending === 'killed'
-    const facts = unmeasured === undefined
-      ? `Tests used: ${suites}. They end at the first test program that fails, and not all of them ran against a change that is "out of time" or "not run".`
-      : `No change has a result from the tests of ${suites}.`
-    return { text: `${facts}\n\n${text}`, unmeasured }
-  }, (part) => untried(changesIn(part)))
-  return { ...result, text: notMade + idle + result.text }
+  const results: JobResult['results'] = {}
+  try {
+    for (const change of changes.filter((c) => c.job === job)) {
+      if (deadline <= Date.now())
+        return { results, stopped: true }
+      const users = others[change.part]!
+      let result = await check(change, [])
+      if ((result === 'MissedMutant' || result === 'Timeout') && users.length > 0) {
+        const second = await check(change, users)
+        // Out of time in one of the two stays that, unless a test noticed the change. One that breaks the build of a
+        // crate that uses this one does not build.
+        result = second === 'MissedMutant' ? result : second
+      }
+      if (result === undefined)
+        return { results, stopped: true }
+      results[change.name] = result
+    }
+    return { results, stopped: false }
+  } catch (error) {
+    return { results, stopped: false, broken: (error as Error).message }
+  }
 }
 
 if (import.meta.main) {
-  const [command, first, second, third] = process.argv.slice(2)
-  if (command === 'select' && first && second && (third === 'light' || third === 'v8')) {
-    select(first, second, third)
-  } else if (command === 'run' && first && Number(second) > 0) {
-    const { started, group, text: selection } = JSON.parse(readFileSync(join(first, 'selection.json'), 'utf8')) as { started: number, group: keyof typeof GROUPS, text: string }
-    const { title } = GROUPS[group]
-    try {
-      const result = await run(first, GROUPS[group], started + Number(second) * 60_000)
-      print([result.heading, selection, result.text].join('\n\n').trimEnd())
-      process.exitCode = result.broken ? 1 : 0
-    } catch (error) {
-      print(`### ${title}: broken, nothing was measured: ${(error as Error).message}\n\n${selection}`)
+  const [command, dir, ...rest] = process.argv.slice(2)
+  const [job, deadline] = rest.map(Number)
+  try {
+    if (command === 'select' && dir && rest[0]) {
+      select(dir, rest[0])
+    } else if (command === 'plan' && dir) {
+      plan(dir)
+    } else if (command === 'run' && dir && job! > 0 && deadline! > 0) {
+      const result = await run(dir, job!, deadline! * 1000)
+      writeFileSync(join(dir, `job-${job}.json`), JSON.stringify(result))
+      console.log(`${Object.keys(result.results).length} changes tried${result.stopped ? ', then the time was up' : ''}`)
+      if (result.broken !== undefined)
+        throw new Error(result.broken)
+    } else if (command === 'join' && dir) {
+      const whole = readJson<Plan>(join(dir, 'plan.json'))
+      const { text, broken } = joinJobs(whole, Array.from({ length: whole.jobs }, (_, i) => {
+        const path = join(dir, `job-${i + 1}.json`)
+        return existsSync(path) ? readJobResult(path) : undefined
+      }))
+      print(text)
+      process.exitCode = broken ? 1 : 0
+    } else {
+      console.error('usage: mutation-rust.ts select <new directory> <base commit> | plan <directory> | run <directory> <job> <deadline> | join <directory>')
       process.exitCode = 1
     }
-  } else {
-    console.error('usage: mutation-rust.ts select <base commit> <new directory> <light|v8> | run <same directory> <minutes since select>')
-    process.exit(1)
+  } catch (error) {
+    // For a job, `join` says it in the summary.
+    ;(command === 'run' ? console.error : print)(`### ${TITLE}: broken: ${(error as Error).message}`)
+    process.exitCode = 1
   }
 }

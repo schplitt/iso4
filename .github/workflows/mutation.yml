@@ -15,10 +15,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust-light:
-    name: Rust without V8
+  # Lists the changes and deals them to as many jobs as they need.
+  rust-plan:
+    name: Rust, plan
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
     steps:
       # The merge commit and its parents; the first parent is the PR's base.
       - name: Checkout
@@ -35,7 +38,7 @@ jobs:
       - name: Select product lines
         id: select
         run: |
-          node scripts/mutation-rust.ts select HEAD^1 "$RUNNER_TEMP/mutation" light
+          node scripts/mutation-rust.ts select "$RUNNER_TEMP/mutation" HEAD^1
           git diff --quiet HEAD^1 -- scripts/mutation-rust.ts scripts/tests/mutation-rust.test.ts .github/workflows/mutation.yml || echo "script_changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Install pnpm
@@ -65,21 +68,40 @@ jobs:
         if: steps.select.outputs.product_lines != '0'
         run: node scripts/prepare-v8.ts
 
-      # 40 minutes since the selection leave the report room inside the job's 45.
-      - name: Run
+      - name: Plan
+        id: plan
         if: steps.select.outputs.product_lines != '0'
-        run: node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" 40
+        run: node scripts/mutation-rust.ts plan "$RUNNER_TEMP/mutation"
 
-  rust-v8:
-    name: Rust with V8
+      - name: Keep the plan
+        if: steps.plan.outputs.jobs && steps.plan.outputs.jobs != '[]'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-rust-plan
+          path: ${{ runner.temp }}/mutation/plan.json
+          if-no-files-found: error
+          retention-days: 5
+          overwrite: true
+
+  rust:
+    name: Rust, part ${{ matrix.job }}
+    needs: rust-plan
+    if: needs.rust-plan.outputs.jobs && needs.rust-plan.outputs.jobs != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        job: ${{ fromJSON(needs.rust-plan.outputs.jobs) }}
     steps:
-      # The merge commit and its parents; the first parent is the PR's base.
+      # The setup counts too. The last of the 40 minutes is for stopping, the job's other 5 are for the upload.
+      - name: Set the deadline
+        run: echo "DEADLINE=$(( $(date +%s) + 39 * 60 ))" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
           persist-credentials: false
 
       - name: Setup Node
@@ -87,32 +109,77 @@ jobs:
         with:
           node-version: 26
 
-      - name: Select product lines
-        id: select
-        run: node scripts/mutation-rust.ts select HEAD^1 "$RUNNER_TEMP/mutation" v8
-
       - name: Install Rust toolchain
-        if: steps.select.outputs.product_lines != '0'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
         with:
           toolchain: stable
 
       - name: Install cargo-mutants
-        if: steps.select.outputs.product_lines != '0'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-mutants@27.1.0
 
       # The engine links the patched v8.
       - name: Unpack v8
-        if: steps.select.outputs.product_lines != '0'
         run: node scripts/prepare-v8.ts
 
+      - name: Get the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation-rust-plan
+          path: ${{ runner.temp }}/mutation
+
       # Tests that start the program get the one cargo builds from the changed code.
-      # 40 minutes since the selection leave the report room inside the job's 45.
       - name: Run
-        if: steps.select.outputs.product_lines != '0'
-        run: node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" 40
+        env:
+          JOB: ${{ matrix.job }}
+        run: node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" "$JOB" "$DEADLINE"
+
+      # Also after a broken run, which says why in there.
+      - name: Keep the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-rust-job-${{ matrix.job }}
+          path: ${{ runner.temp }}/mutation/job-${{ matrix.job }}.json
+          retention-days: 5
+          overwrite: true
+
+  # Joins the parts, also when one is missing or broken, which turns this job red.
+  rust-summary:
+    name: Rust, summary
+    needs: [rust-plan, rust]
+    if: ${{ !cancelled() && needs.rust-plan.result == 'success' && needs.rust-plan.outputs.jobs && needs.rust-plan.outputs.jobs != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Get the plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutation-rust-plan
+          path: ${{ runner.temp }}/mutation
+
+      # The summary names a part that is not there.
+      - name: Get the results
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutation-rust-job-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/mutation
+
+      - name: Join the parts
+        run: node scripts/mutation-rust.ts join "$RUNNER_TEMP/mutation"
 
   typescript:
     name: TypeScript
