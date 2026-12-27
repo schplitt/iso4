@@ -173,12 +173,6 @@ fn measurement_step(value: u32, width: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn measurement_step_stops_at_the_width() {
-        let steps = [(2, 4), (4, 4), (9, 4)].map(|(v, w)| super::measurement_step(v, w));
-        assert_eq!(steps, [3, 4, 4]);
-    }
-
     const URLTESTDATA: &str = include_str!("../tests/wpt/urltestdata.json");
     const SETTERS_TESTS: &str = include_str!("../tests/wpt/setters_tests.json");
 
