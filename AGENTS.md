@@ -39,6 +39,7 @@ iso4/                              ← workspace root
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
+  scripts/build-v8.sh              ← builds librusty_v8 from source (crates/README.md)
   .github/workflows/               ← CI + release
   packages/
     iso4-sandbox/                  ← @iso4/sandbox (the runtime)

@@ -1,0 +1,206 @@
+name: V8 build
+
+# Builds librusty_v8 from source (scripts/build-v8.sh) and runs iso4's tests
+# against the result. A build takes long, so this runs by hand or when a PR
+# changes the build itself.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/v8-build.yml
+      - scripts/build-v8.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v8-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build V8 (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        # The x64 build compiles against its image's glibc, so a newer image can
+        # raise the oldest Linux the library runs on. arm64 Linux is a cross build.
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            llvm: Linux-X64
+            llvm_sha256: b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            llvm: Linux-X64
+            llvm_sha256: b3b7f2801d15d50736acea3c73982994d025b01c2f035b91ae3b49d1b575732b
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            llvm: macOS-ARM64
+            llvm_sha256: b95bdd32a33a81ee4d40363aaeb26728a26783fcef26a4d80f65457433ea4669
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # bindgen needs libclang 21. Official LLVM release tarball, pinned by sha256.
+      - name: Install libclang
+        env:
+          LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-${{ matrix.llvm }}.tar.xz
+          LLVM_SHA256: ${{ matrix.llvm_sha256 }}
+          # GNU tar needs the flag to match patterns; macOS tar does not know it.
+          TAR_FLAGS: ${{ runner.os == 'Linux' && '--wildcards' || '' }}
+        run: |
+          curl -fsSL --retry 5 "$LLVM_URL" -o "$RUNNER_TEMP/llvm.tar.xz"
+          echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.xz" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/llvm"
+          tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1 \
+            $TAR_FLAGS '*/bin/clang' '*/bin/clang-21' '*/lib/libclang.*' '*/lib/clang/*'
+          rm "$RUNNER_TEMP/llvm.tar.xz"
+          "$RUNNER_TEMP/llvm/bin/clang" --version
+          echo "LIBCLANG_PATH=$RUNNER_TEMP/llvm/lib" >> "$GITHUB_ENV"
+
+      # bindgen reads the target's libc headers.
+      - name: Install arm64 headers
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++-10-aarch64-linux-gnu
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          usage=$RUNNER_TEMP/usage.txt
+          memory() {
+            if [ "$RUNNER_OS" = macOS ]; then
+              vm_stat | awk '/page size of/ { size = $8 } /Pages active|Pages wired|occupied by compressor/ { n += $NF } END { print int(n * size / 1048576) }'
+            else
+              free -m | awk '/^Mem:/ { print $3 }'
+            fi
+          }
+          sample() {
+            echo "$(memory) $(df -Pm "$RUNNER_TEMP" | awk 'NR == 2 { print $3, $4 }')"
+          }
+          sample > "$usage"
+          while sleep 10; do sample; done >> "$usage" &
+          sampler=$!
+          report() {
+            kill "$sampler"
+            {
+              echo "### $TARGET"
+              echo "- time: $((SECONDS / 60)) min"
+              awk '
+                NR == 1 { disk0 = $2 }
+                $1 > mem { mem = $1 }
+                $2 > disk { disk = $2 }
+                NR == 1 || $3 < left { left = $3 }
+                END { printf "- highest memory in use: %d MB\n- highest disk use: %d MB (%d MB left)\n", mem, disk - disk0, left }
+              ' "$usage"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          trap report EXIT
+          bash scripts/build-v8.sh "$TARGET" "$RUNNER_TEMP/v8"
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v8-${{ matrix.target }}
+          path: ${{ runner.temp }}/v8/out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  test:
+    name: Test iso4 (${{ matrix.target }})
+    needs: build
+    # One platform's failed build must not skip the tests of the others.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu,  runner: ubuntu-latest }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin,      runner: macos-latest }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Install strace
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y strace
+
+      # Same pinned LLVM as the release build: V8's libc++ headers need it on arm64.
+      - name: Install LLVM
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        env:
+          LLVM_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/LLVM-21.1.8-Linux-ARM64.tar.xz
+          LLVM_SHA256: 65ce0b329514e5643407db2d02a5bd34bf33d159055dafa82825c8385bd01993
+        run: |
+          curl -fsSL --retry 5 "$LLVM_URL" -o "$RUNNER_TEMP/llvm.tar.xz"
+          echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.xz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/llvm"
+          tar -xJf "$RUNNER_TEMP/llvm.tar.xz" -C "$RUNNER_TEMP/llvm" --strip-components=1
+          rm "$RUNNER_TEMP/llvm.tar.xz"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download the V8 build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: v8-${{ matrix.target }}
+          path: ${{ runner.temp }}/v8
+
+      - name: Point the v8 crate at it
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          echo "RUSTY_V8_ARCHIVE=$RUNNER_TEMP/v8/librusty_v8_release_$TARGET.a.gz" >> "$GITHUB_ENV"
+          echo "RUSTY_V8_SRC_BINDING_PATH=$RUNNER_TEMP/v8/src_binding_release_$TARGET.rs" >> "$GITHUB_ENV"
+
+      - name: Build (debug)
+        run: pnpm build:dev
+
+      - name: Test
+        run: pnpm test:run
+
+      - name: Build (release)
+        run: pnpm build:native
+
+      # The v8 crate writes librusty_v8.sum only next to a library it downloaded.
+      - name: Check which library was linked
+        run: |
+          for profile in debug release; do
+            # Cargo's version decides where below the profile directory it is.
+            lib=$(find "crates/target/$profile" -path '*/gn_out/obj/librusty_v8.a')
+            gunzip -c "$RUSTY_V8_ARCHIVE" | cmp - "$lib"
+            test ! -e "${lib%.a}.sum"
+          done
+
+      - name: Highest glibc symbol
+        if: runner.os == 'Linux'
+        # Naming bash turns on pipefail; the default shell runs without it.
+        shell: bash
+        run: objdump -T crates/target/release/iso4-v8 | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+
+      - name: Test with the OS sandbox on
+        if: runner.os == 'Linux'
+        run: bash scripts/check-child-syscalls.sh
