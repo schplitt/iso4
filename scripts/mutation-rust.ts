@@ -21,7 +21,7 @@ import { stripVTControlCharacters } from 'node:util'
 export const PARTS: Record<string, number> = { wire: 5, pool: 60, core: 60, server: 30, sqlite: 60, storage: 40 }
 const MAX_JOBS = 6
 // What one of them can spend on changes, of the 39 minutes the workflow gives it.
-const SECONDS_PER_JOB = 30 * 60
+const SECONDS_PER_JOB = 4 * 60
 // Declared as modules that only tests and benches compile, which the files themselves do not show.
 const TEST_FILES = ['crates/core/src/testing.rs', 'crates/core/src/testval.rs', 'crates/core/src/v8/testsupport.rs', 'crates/server/src/database_in_sandbox.rs', 'crates/storage/src/faults.rs']
 const ROOT = resolve(import.meta.dirname, '..')
