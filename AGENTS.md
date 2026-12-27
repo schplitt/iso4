@@ -283,6 +283,8 @@ When making changes to the project:
   Names come from the code. Values it cannot read there stand in the
   `visible-values.txt` next to the code, and a test compares them with the code:
   a new option, a new sandbox module or a new fixed limit needs a row there.
+  In CI the job "Changes users can notice" remarks in its summary when a list or
+  the types changed without a changeset; it stays green.
 - **`AGENTS.md`** (this file) — Update with technical details, architecture,
   and best practices for AI agents.
 - **`README.md`** — Update with user-facing documentation for end users:

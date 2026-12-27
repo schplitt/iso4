@@ -9,9 +9,10 @@
 //
 // node scripts/visible.ts          writes the lists
 // node scripts/visible.ts check    fails if a list is not what the code says
+// node scripts/visible.ts remark <base commit>    names the lists that changed since then without a changeset
 
 import { execFileSync } from 'node:child_process'
-import { existsSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, globSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import ts from 'typescript'
@@ -286,16 +287,62 @@ export function missingTypes(root: string): string[] {
   })
 }
 
+// A remark on every public package whose list or types differ from the commit `base` while
+// no changeset added or changed since then names it. The working tree is the new state.
+export function remark(root: string, base: string): string {
+  const git = (...args: string[]): string => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 1024 ** 3 })
+  const old = new Set(git('ls-tree', '-r', '--name-only', '-z', base, '--', 'packages').split('\0'))
+  const before = new Map([...old]
+    .filter((path) => /^packages\/[^/]+\/package\.json$/.test(path))
+    .map((path) => [(JSON.parse(git('show', `${base}:${path}`)) as Manifest).name, dirname(path)]))
+
+  const named = new Set(git('diff', '--name-only', '--find-renames=100%', '--diff-filter=AM', '-z', base, '--', '.changeset/*.md').split('\0').filter(Boolean).flatMap((path) => [...(/^---\n([\s\S]*?)\n---/.exec(read(join(root, path)).replaceAll('\r', ''))?.[1] ?? '').matchAll(/^['"]?([^'":\s]+)['"]?\s*:/gm)]).map(([, name]) => name!))
+  // Packages of a fixed group are released together, so a changeset for one is enough.
+  const { fixed = [] } = JSON.parse(read(join(root, '.changeset/config.json'))) as { fixed?: string[][] }
+  const announced = (name: string): boolean => named.has(name) || fixed.some((group) => group.includes(name) && group.some((other) => named.has(other)))
+
+  const promised = (text: string): string[] => text.replaceAll('\r', '').split(INTERNAL)[0]!.split('\n').filter((line) => line && !line.startsWith('#'))
+  // Text of a PR must not end the code block it is shown in.
+  const plain = (text: string): string => text.replace(/[^\w@./ -]/g, '?')
+
+  const found: string[] = []
+  for (const path of files(root, 'packages/*/package.json')) {
+    const { name, private: hidden } = JSON.parse(read(path)) as Manifest
+    if (hidden || announced(name))
+      continue
+    const [from, to] = [`${before.get(name)}/__snapshots__`, join(dirname(path), '__snapshots__')]
+    const was = (file: string): string => old.has(`${from}/${file}`) ? git('show', `${base}:${from}/${file}`) : ''
+    const is = (file: string): string => existsSync(join(to, file)) ? read(join(to, file)) : ''
+    const types = new Set([...globSync('tsnapi/**/*.snapshot.*', { cwd: to }), ...[...old].filter((file) => file.startsWith(`${from}/tsnapi/`)).map((file) => file.slice(from.length + 1))])
+    const lines = [...types].sort().filter((file) => was(file) !== is(file)).map((file) => `  types: ${plain(file)}`)
+    // A package that had no list yet has nothing to compare.
+    if (!before.has(name) || old.has(`${from}/visible.txt`)) {
+      const [gone, now] = [promised(was('visible.txt')), promised(is('visible.txt'))]
+      lines.push(...gone.filter((line) => !now.includes(line)).map((line) => `- ${line}`), ...now.filter((line) => !gone.includes(line)).map((line) => `+ ${line}`))
+    }
+    if (lines.length > 0)
+      found.push(`\`${plain(name)}\``, '', '```diff', ...lines, '```', '')
+  }
+  if (found.length === 0)
+    return '### Nothing users can notice changed without a changeset\n'
+  return ['### Users can notice a change that has no changeset', '', ...found, 'Only a remark, the job stays green. `pnpm changeset` adds one.', ''].join('\n')
+}
+
 if (import.meta.main) {
-  const [command] = process.argv.slice(2)
+  const [command, base] = process.argv.slice(2)
   if (command === undefined) {
     write(ROOT).forEach((message) => console.error(message))
   } else if (command === 'check') {
     const found = [...problems(ROOT), ...missingTypes(ROOT)]
     found.forEach((message) => console.error(message))
     process.exitCode = found.length > 0 ? 1 : 0
+  } else if (command === 'remark' && base) {
+    const text = remark(ROOT, base)
+    process.stdout.write(text)
+    if (process.env['GITHUB_STEP_SUMMARY'])
+      appendFileSync(process.env['GITHUB_STEP_SUMMARY'], text)
   } else {
-    console.error('usage: visible.ts [check]')
+    console.error('usage: visible.ts [check | remark <base commit>]')
     process.exitCode = 1
   }
 }
