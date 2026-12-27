@@ -23,7 +23,7 @@ import {
   encodeRustToTsFrame,
 } from '../src/ipc'
 import { serializationProbe, serializeValue } from '../src/v8-codec'
-import { DESCRIPTOR_TOKEN_LEN, StreamSourceRegistry } from '../src/web-codec'
+import { DESCRIPTOR_TOKEN_LEN, StreamSourceRegistry, materializeHostTypes } from '../src/web-codec'
 import { Buffer } from 'node:buffer'
 
 let server: Server | undefined
@@ -1224,16 +1224,9 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
     await client.dispose()
   })
 
-  test('a handler settling after its run completed releases its late-registered streams', async () => {
-    // The run's registry is released at its final frame — but an orphaned
-    // handler that settles afterwards serializes its return value into that
-    // same registry. The runtime discards the late response, so nothing
-    // would ever pump or cancel a stream registered there: without the
-    // post-write liveness check the host-side reader stays locked forever.
-    let releaseHandler: () => void = () => {}
-    const gate = new Promise<void>((r) => {
-      releaseHandler = r
-    })
+  test.each(['completed', 'was aborted', 'lost its connection'])('a body a handler returns after its run %s is released', async (how) => {
+    // The run's other bodies were released when it ended; nothing would ever
+    // pump or cancel this one, and the host's stream would stay locked.
     const socketPath = await listen(async (socket) => {
       const reader = new FrameReader()
       socket.on('data', (chunk) => reader.push(chunk))
@@ -1244,14 +1237,18 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       socket.write(
         encodeRustToTsFrame(RustToTsMessageTypes.BridgeCall, bridgeCallPayload(runId, 1, 'tool')),
       )
-      // Complete the run while the handler is still parked on the gate.
-      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, resultPayload(runId, 'payload')))
-      await new Promise((r) => {
-        setTimeout(r, 20)
-      })
-      releaseHandler()
+      if (how === 'was aborted')
+        expect((await reader.readFrame()).messageType).toBe(TsToRustMessageTypes.Terminate)
+      if (how === 'lost its connection')
+        socket.end()
+      else
+        socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, resultPayload(runId, 'payload')))
     })
 
+    let releaseHandler: () => void = () => {}
+    const gate = new Promise<void>((r) => {
+      releaseHandler = r
+    })
     const cancelled: unknown[] = []
     // Two chunks past the inline probe and never closed — serialization must
     // register it as a stream handle, not buffer it inline.
@@ -1261,33 +1258,101 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
         controller.enqueue(new Uint8Array(65536))
       },
       cancel(reason) {
-        cancelled.push(reason ?? null)
+        cancelled.push(reason)
       },
     })
     const streams = new StreamSourceRegistry()
+    const controller = new AbortController()
     const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
-    const raw = await client.runRawCode('export default await tool()', {
+    const [run] = await Promise.allSettled([client.runRawCode('export default await tool()', {
       dispatch: {
         tool: async () => {
+          if (how === 'was aborted')
+            controller.abort()
           await gate
           return new Response(body)
         },
       },
+      signal: controller.signal,
       streams,
-    })
-    expect(raw.epilogue).toBeUndefined() // the run resolved normally
+    })])
+    expect(run.status).toBe(how === 'lost its connection' ? 'rejected' : 'fulfilled')
+    expect(cancelled).toEqual([])
 
-    // The handler settles late; its just-registered source must be released.
-    const deadline = Date.now() + 2_000
-    while (cancelled.length === 0 && Date.now() < deadline) {
-      await new Promise((r) => {
-        setTimeout(r, 5)
-      })
-    }
-    expect(cancelled.length).toBe(1)
+    releaseHandler()
+    // No reason, like the bodies released when the run ended.
+    await vi.waitFor(() => expect(cancelled).toEqual([undefined]))
     expect(streams.sources.size).toBe(0)
-    // No teardown involved — the connection keeps serving.
-    expect(client.usable).toBe(true)
+    expect(client.usable).toBe(how !== 'lost its connection')
+    await client.dispose()
+  })
+
+  test.each([
+    ['before the first byte', 0, false],
+    ['after a few bytes', 1, false],
+    ['before the first byte', 0, true],
+    ['after a few bytes', 1, true],
+  ])('a body that stalls %s (%i) is cancelled when its run is over (over before it came: %s)', async (_when, bytes, over) => {
+    const cancelled: unknown[] = []
+    let stalled!: () => void
+    const stall = new Promise<void>((resolve) => {
+      stalled = resolve
+    })
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (bytes > 0 && controller.desiredSize === 0) {
+          controller.enqueue(new Uint8Array(bytes))
+          bytes = 0
+          return undefined
+        }
+        stalled()
+        return new Promise(() => {})
+      },
+      cancel(reason) {
+        cancelled.push(reason)
+      },
+    }, { highWaterMark: 0 })
+    const streams = new StreamSourceRegistry()
+    if (over)
+      streams.releaseAll()
+    const read = materializeHostTypes(new Response(body), '__iso4_ht_', streams)
+    if (!over) {
+      await stall
+      expect(cancelled).toEqual([])
+      streams.releaseAll()
+    }
+    await read
+    expect(cancelled).toEqual([undefined])
+    expect(streams.sources.size).toBe(0)
+  })
+
+  test('a body a handler returns while background work still runs is sent in full', async () => {
+    let received = 0
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      const runId = payloadOf(await reader.readFrame()).readUInt32BE(0)
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, backgroundResultPayload(runId)))
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.BridgeCall, bridgeCallPayload(runId, 1, 'tool')))
+      for (;;) {
+        const { messageType, payload } = await reader.readFrame()
+        if (messageType === TsToRustMessageTypes.StreamChunk)
+          received += payload.byteLength - 12
+        if (messageType === TsToRustMessageTypes.StreamEnd)
+          break
+      }
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.RunComplete, runCompletePayload(runId)))
+    })
+
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const { epilogue } = await client.runRawCode('export default 1', {
+      dispatch: { tool: async () => new Response(new Uint8Array(3 * 65536)) },
+      streams: new StreamSourceRegistry(),
+    })
+    expect(await epilogue).toBeDefined()
+    expect(received).toBe(3 * 65536)
     await client.dispose()
   })
 

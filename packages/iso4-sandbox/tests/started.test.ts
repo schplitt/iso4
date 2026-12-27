@@ -14,6 +14,7 @@ import type { Socket } from 'node:net'
 import { tmpdir, totalmem } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
+import v8 from 'node:v8'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { resolveRuntimeBinary } from '../src/binary.js'
 import { HandshakeError, RuntimeIpcClient } from '../src/client.js'
@@ -29,7 +30,7 @@ import {
   encodeRustToTsFrame,
 } from '../src/ipc.js'
 import { serializationProbe } from '../src/v8-codec.js'
-import { DESCRIPTOR_TOKEN_LEN } from '../src/web-codec.js'
+import { DESCRIPTOR_TOKEN_LEN, TAG_RESPONSE } from '../src/web-codec.js'
 import { paused } from './paused.js'
 
 type AnyResult = RunResult | CallResult
@@ -157,6 +158,42 @@ async function readRun(reader: FrameReader): Promise<Buffer> {
 
 function sendStarted(socket: Socket, runId: Buffer): void {
   socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Started, runId))
+}
+
+/**
+ * A `Result` whose exports are `{ default: Response }` with a body that streams.
+ * @param runId
+ * @param status
+ */
+function streamedResult(runId: Buffer, status = 200): Buffer {
+  class ResponseSerializer extends v8.Serializer {
+    // Called for the one byte array in the value, which stands for the Response.
+    _writeHostObject(): void {
+      const extras = v8.serialize({ bodyStream: 1 })
+      this.writeUint32(TAG_RESPONSE)
+      this.writeUint32(status)
+      this.writeUint32(0) // statusText
+      this.writeValue([]) // headers
+      this.writeValue(null) // inline body
+      this.writeUint32(extras.byteLength)
+      this.writeRawBytes(extras)
+    }
+  }
+  const serializer = new ResponseSerializer();
+  (serializer as unknown as { _setTreatArrayBufferViewsAsHostObjects: (on: boolean) => void })._setTreatArrayBufferViewsAsHostObjects(true)
+  serializer.writeHeader()
+  serializer.writeValue({ default: new Uint8Array(1) })
+  const value = serializer.releaseBuffer()
+  const length = Buffer.alloc(4)
+  length.writeUInt32BE(value.byteLength)
+  return encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.concat([
+    runId,
+    Buffer.from([0, 0, 0, 0, 1, 1]), // slotAllowance, ok, successPresent
+    length,
+    value,
+    Buffer.alloc(4 * 3 + 8 * 3 + 4 + 1), // no lists, times, bridge calls or memory
+    Buffer.from([2, 0]), // a body still streams, failurePresent
+  ]))
 }
 
 // The admission line lands far below what one more isolate needs.
@@ -684,6 +721,77 @@ describe('a connection lost while the process lives', () => {
         expect(result).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_PROTOCOL_DESYNC' } })
       stand.restore()
       expect((await start()).ok).toBe(true)
+      stand.close()
+    })
+  })
+
+  test.each([
+    ['the connection ends', 'socket ended'],
+    ['a frame cannot be read', 'unreadable frame'],
+    ['the run completes', 'the run completed before its body stream terminated'],
+  ])('a streamed body fails when %s before the caller has its result', async (how, message) => {
+    await withSandbox({}, async (sb) => {
+      const stand = await reroute(sb, async (socket, reader) => {
+        const { messageType, payload } = await reader.readFrame()
+        expect(messageType).toBe(TsToRustMessageTypes.Piece)
+        // The rest of the request stays unread, so the caller still waits when the end comes.
+        socket.pause()
+        const runId = Buffer.from(payload.subarray(0, 4))
+        socket.write(streamedResult(runId))
+        if (how === 'the connection ends')
+          socket.end()
+        else if (how === 'a frame cannot be read')
+          socket.write(Buffer.alloc(4))
+        else
+          socket.write(encodeRustToTsFrame(RustToTsMessageTypes.RunComplete, Buffer.concat([runId, Buffer.alloc(38)])))
+      })
+      const result = await sb.run({ code: `export default 1 //${'x'.repeat(4 * 1024 * 1024)}` })
+      expect(result.status).toBe('completed')
+      const body = (result as unknown as { exports: { default: Response } }).exports.default
+      await expect(body.text()).rejects.toThrow(message)
+      stand.close()
+    })
+  })
+
+  test.each(['run()', 'call()'])('%s: background work goes on after a value this host refuses', async (how) => {
+    await withSandbox({}, async (sb) => {
+      const returned = gate()
+      const received = gate()
+      const globals = {
+        body: async () => {
+          await returned.passed
+          return new Response(new Uint8Array(128 * 1024))
+        },
+      }
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1', globals })
+      const { pool } = internals(sb)
+      const open = (pool.connections as unknown as { connections: { client: RuntimeIpcClient }[] }).connections
+      for (const { client } of open.splice(0))
+        await client.dispose()
+      const stand = await reroute(sb, async (socket, reader) => {
+        const runId = Buffer.from((await reader.readFrame()).payload.subarray(0, 4))
+        // No Response has the status 600.
+        socket.write(streamedResult(runId, 600))
+        const name = Buffer.from('body')
+        const args = v8.serialize([])
+        const lengths = Buffer.alloc(8)
+        lengths.writeUInt32BE(name.byteLength)
+        lengths.writeUInt32BE(args.byteLength, 4)
+        socket.write(encodeRustToTsFrame(RustToTsMessageTypes.BridgeCall, Buffer.concat([
+          runId,
+          Buffer.from([0, 0, 0, 1, 0, 0]), // callId, a global, no specifier
+          lengths.subarray(0, 4),
+          name,
+          lengths.subarray(4),
+          args,
+        ])))
+        while ((await reader.readFrame()).messageType !== TsToRustMessageTypes.StreamEnd);
+        received.open()
+      })
+      const run = how === 'run()' ? sb.run({ code: 'export default 1', globals }) : prefix.call({ export: 'default' })
+      await expect(run).rejects.toThrow(/status/)
+      returned.open()
+      await received.passed
       stand.close()
     })
   })

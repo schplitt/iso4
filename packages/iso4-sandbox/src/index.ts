@@ -972,6 +972,7 @@ class SandboxImpl implements Sandbox {
     const streams = new StreamSourceRegistry()
     const progress: RunProgress = { started: false }
     let connection: RuntimeIpcClient | undefined
+    let answered = false
     try {
       const call = options.call === undefined
         ? undefined
@@ -997,6 +998,7 @@ class SandboxImpl implements Sandbox {
           streams,
           progress,
         })
+        answered = true
         // `call` present ⇒ the value blob is the function's return value;
         // absent ⇒ the exports object. Never both. A result body that
         // streamed hydrates through the run's outbound registry into
@@ -1027,10 +1029,10 @@ class SandboxImpl implements Sandbox {
         return withQueueWait(decoded, queueWaitMs)
       }, options.signal, options.hardAbortSignal)
     } catch (error) {
-      // Failure before or during the exchange: nothing will pump these
-      // sources anymore; release them (idempotent with the client's own
-      // terminal cleanup on the success paths).
-      streams.releaseAll()
+      // No answer: nothing will pump these sources anymore. After one, the
+      // client releases them when the run's background work is over.
+      if (!answered)
+        streams.releaseAll()
       const result = await resultForError(error, progress, this.exit, connection)
       if (result === undefined)
         throw error
@@ -1387,6 +1389,7 @@ implements Prefix<G, M> {
     const streams = new StreamSourceRegistry()
     const progress: RunProgress = { started: false }
     let connection: RuntimeIpcClient | undefined
+    let answered = false
     const open = { controller: new AbortController(), sent: false }
     this.openCalls.add(open)
     // The handle's abort acts as a second hard-abort signal for this call.
@@ -1423,6 +1426,7 @@ implements Prefix<G, M> {
           streams,
           progress,
         })
+        answered = true
         // The value blob is the function's return value. Streamed result
         // bodies hydrate through the run's outbound registry.
         const completion = decodeReply(client, progress, () => withBodyStreamBinder(
@@ -1456,7 +1460,8 @@ implements Prefix<G, M> {
         return withQueueWait(decoded, queueWaitMs)
       }, options.signal, hardAbortSignal)
     } catch (error) {
-      streams.releaseAll()
+      if (!answered)
+        streams.releaseAll()
       // Disposed before the send: the same refusal as a call after dispose.
       if (!open.sent && open.controller.signal.aborted)
         throw open.controller.signal.reason
