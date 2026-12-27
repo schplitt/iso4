@@ -3370,11 +3370,11 @@ Every file starts with a format version (now 1), its kind and the ids of its
 worker and store. A version this build does not know is refused and the files
 stay as they are.
 
-| File    | Holds                                                                                        | Written                                                        |
-| ------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `owner` | owner number, deleted or not, checksum                                                       | only as a whole: new file, flush, rename, flush the directory  |
-| `pages` | a 4096-byte head, then the database's pages of 4096 bytes                                    | after the save is in the log; flushed when the log starts over |
-| `log`   | a head, two slots (up to which save `pages` is flushed), then one checksummed record per save | one flush per save                                             |
+| File    | Holds                                                                                         | Written                                                             |
+| ------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `owner` | owner number, deleted or not, checksum                                                        | only as a whole: new file, flush, rename, flush the directory       |
+| `pages` | a 4096-byte head, then the database's pages of 4096 bytes                                     | after the next save is in the log; flushed when the log starts over |
+| `log`   | a head, two slots (up to which save `pages` is flushed), then one checksummed record per save | one flush per save, two more when it starts over                    |
 
 The pages in `pages` have no checksum of their own.
 
@@ -3388,11 +3388,17 @@ The pages in `pages` have no checksum of their own.
    refuses fails before the save exists. This takes no room on disk yet.
 3. Write the start of the record, with the checksum of all of it, and flush the
    log. From here on the save counts. A small save is written here as a whole.
-4. Write the pages to `pages`. That needs no flush; a large save is flushed
-   after every 4 MB for the reason in step 1.
-5. Once the log has more than 4 MB of records: flush `pages`, write the older
-   slot, flush the log, and start over at its front. A log file longer than that
-   is cut back.
+4. Check the checksum of the save before this one again, as it may have waited
+   for long, and write its pages to `pages`. That needs no flush. If it is damaged
+   by now, this save fails and opening refuses the store.
+   The pages of this save are read from the log until the next one; which ones
+   they are is in memory, for at most 4 MB of pages.
+5. Once the log has more than 4 MB of records: check this save again too, as the
+   first pieces of a large one may have been there for long. If it is damaged, it
+   does not exist. Then write a mark behind it and flush the log, write its pages
+   to `pages` too, flush `pages`, write the older slot, flush the log, and start
+   over at its front. A large save is flushed after every 4 MB for the reason in
+   step 1. A log file longer than 4 MB is cut back.
 6. Answer.
 
 No more than one piece of a save is in memory at any time, however large it is.
@@ -3410,6 +3416,15 @@ date from the log and starts the log over as in step 5.
 A record with a wrong checksum is a save that never happened, but only at the
 end of the log. If a whole record of the same round follows it, the store is
 refused as damaged.
+
+A last record that was damaged later looks the same as one that a crash cut off,
+so opening drops it too. That confirmed save is lost, without an error, and the
+one before it is there whole. This is why the pages of the last save are not in `pages`: with some
+of them there, the store would hold parts of two saves. They go there only once
+something flushed behind the record proves that it was whole. That is the next
+save or, in step 5, the mark: a record without pages that repeats the number of
+the save. It is no save, but behind a damaged record it makes opening refuse the
+store.
 
 **What a flush guarantees.** A confirmed save is on disk as far as the drive
 keeps its word about flushes, so it survives a killed process and a power
