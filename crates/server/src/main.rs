@@ -4,6 +4,7 @@
 
 mod crash;
 mod hardening;
+mod measurement_fixture;
 mod oom;
 mod outbox;
 mod process;
@@ -19,6 +20,10 @@ use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 fn main() {
+    if measurement_fixture::answered() {
+        return;
+    }
+
     // If the container ever OOMs, the kernel must take this process, not
     // the Node host.
     oom::prefer_this_process_as_victim();

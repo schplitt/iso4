@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
 // Changes the Rust lines a PR adds or changes, one at a time, and lists the
-// changes no test notices. Covers the parts without V8. Report only: exits 1
-// only when something is broken, not when the time is up (.github/workflows/mutation.yml runs it).
+// changes no test notices. Report only: exits 1 only when something is broken,
+// not when the time is up (.github/workflows/mutation.yml runs it, one job per group of parts).
 //
-// node scripts/mutation-rust.ts select <base commit> <new directory>
+// node scripts/mutation-rust.ts select <base commit> <new directory> <light|v8>
 // node scripts/mutation-rust.ts run <same directory> <minutes since select>
 
 import { execFileSync, spawn } from 'node:child_process'
@@ -13,7 +13,15 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
 
-const PARTS = ['wire', 'pool']
+interface Group { title: string, parts: string[], args: string[] }
+export const GROUPS: Record<'light' | 'v8', Group> = {
+  light: { title: 'Rust', parts: ['wire', 'pool'], args: [] },
+  // Core's build script runs engine code, so a change can hang the build, which cargo-mutants does not limit by itself.
+  // The limit does not apply to the unchanged code. A changed build took 12 seconds at most on a standard runner.
+  v8: { title: 'Rust with V8', parts: ['core', 'server'], args: ['--build-timeout', '120'] },
+}
+// Declared as modules that only tests and benches compile, which the files themselves do not show.
+const TEST_FILES = ['crates/core/src/testing.rs', 'crates/core/src/testval.rs', 'crates/core/src/v8/testsupport.rs']
 const ROOT = resolve(import.meta.dirname, '..')
 
 export const DIFF_ARGS = [
@@ -141,7 +149,10 @@ function markMoved(hunks: Hunk[]): void {
 const OPAQUE = /\/\/.*|\/\*|\b[bc]?r(#*)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.[^']*|[^\\'\n])'/gu
 const ATTRIBUTES = /(?:#\[(?:[^[\]]|\[[^[\]]*\])*\]\s*)+/g
 const TEST_ATTRIBUTE = /#\[\s*(?:(?:\w+::)*test\s*[\](]|cfg\(\s*test\s*,?\s*\))/
-const ITEM = /^(?:pub\b(?:\([^)]*\))?\s*)?(?:(?:async|const|enum|extern|fn|impl|mod|static|struct|trait|type|union|unsafe|use)\b|[\w:]+!)/
+// Items and `let` can have a comma outside brackets, as in `<A, B>`. Behind anything else, such as a field, a comma ends it.
+const KEEPS_COMMAS = /^(?:pub\b(?:\([^)]*\))?\s*)?(?:(?:async|const|enum|extern|fn|impl|let|mod|static|struct|trait|type|union|unsafe|use)\b|[\w:]+!)/
+// After a `}`, these show that the same statement goes on.
+const GOES_ON = /\s*(?:(?:as|else|in)\b|&&|[=|.?;,])/y
 
 // Blanks what `OPAQUE` finds, because brackets inside do not count. Rust's block comments nest.
 function blankOpaque(code: string): string {
@@ -167,36 +178,43 @@ function blankOpaque(code: string): string {
   return out + code.slice(end)
 }
 
-// `#[test]`, `#[tokio::test]`, `#[cfg(test)]` and `#[cfg(all(test, …))]`, but neither `not(test)` nor `any(test, …)`.
+// `#[test]`, `#[tokio::test]`, `#[cfg(test)]` and `#[cfg(all(test, …))]`, but neither `not(test)` nor `any(test, unix)`.
 function isTestOnly(attributes: string): boolean {
-  // Resolves the predicates from the inside out: an `all` with `test` in it is `test`, any other group is not.
+  // Resolves the predicates from the inside out: an `all` with `test` in it and an `any` of nothing else are `test`, any other group is not.
   let [text, last] = [attributes, '']
   while (text !== last) {
     last = text
-    text = text.replace(/\b(all|any|not)\s*\(([^()]*)\)/g, (_, group, list) => group === 'all' && /(?:^|,)\s*test\s*(?:,|$)/.test(list) ? 'test' : 'other')
+    text = text.replace(/\b(all|any|not)\s*\(([^()]*)\)/g, (_, group, list) => (group === 'all' && /(?:^|,)\s*test\s*(?:,|$)/.test(list)) || (group === 'any' && /^\s*test\s*(?:,\s*test\s*)*,?\s*$/.test(list)) ? 'test' : 'other')
   }
   return TEST_ATTRIBUTE.test(text)
 }
 
-// Line numbers of the items (functions, modules, …) that only exist in tests, at any depth.
+// Line numbers of the code (items, statements, blocks, fields, …) that only exists in tests, at any depth.
 export function testLines(source: string[]): Set<number> {
-  const code = blankOpaque(source.join('\n'))
+  // The feature `test-support` is only on for tests and benches.
+  const code = blankOpaque(source.join('\n').replace(/\bfeature\s*=\s*"test-support"/g, (text) => `test${text.replace(/[^\n]/g, '')}`))
   const lineAt = (index: number): number => code.slice(0, index).split('\n').length
   const inside = new Set<number>()
   let end = 0
   for (const { 0: attributes, index } of code.matchAll(ATTRIBUTES)) {
-    const item = index + attributes.length
-    if (index < end || !isTestOnly(attributes) || !ITEM.test(code.slice(item, item + 200)))
+    if (index < end || !isTestOnly(attributes))
       continue
-    // An item ends at its `;` or at the brace that closes its body.
+    const start = index + attributes.length
+    const commaEnds = !KEEPS_COMMAS.test(code.slice(start, start + 200))
+    // It ends at its `;` or `,`, at the brace that closes its body, or before the bracket that closes the code around it.
     let depth = 0
-    for (end = item; end < code.length; end++) {
+    for (end = start; end < code.length; end++) {
       const c = code[end]!
       if ('([{'.includes(c))
         depth++
       else if (')]}'.includes(c))
         depth--
-      if (depth === 0 && (c === ';' || c === '}'))
+      if (depth < 0) {
+        end = start + code.slice(start, end).trimEnd().length - 1
+        break
+      }
+      GOES_ON.lastIndex = end + 1
+      if (depth === 0 && (c === ';' || (c === ',' && commaEnds) || (c === '}' && !GOES_ON.test(code))))
         break
     }
     for (let n = lineAt(index); n <= lineAt(end); n++)
@@ -214,7 +232,7 @@ export interface Selection {
   skipped: string[]
 }
 
-export function selectLines(files: Map<string, AddedLines>, read: (path: string) => string): Selection {
+export function selectLines(files: Map<string, AddedLines>, parts: string[], read: (path: string) => string): Selection {
   const out: string[] = []
   const skipped: string[] = []
   let count = 0
@@ -226,12 +244,16 @@ export function selectLines(files: Map<string, AddedLines>, read: (path: string)
         skipped.push(`${path}: ${n} ${n === 1 ? 'line' : 'lines'}, ${reason}`)
     }
     const [top, part, dir] = path.split('/')
-    if (top !== 'crates' || !PARTS.includes(part!)) {
+    if (top !== 'crates' || !parts.includes(part!)) {
       skip(lines.length, 'in a part this job does not check')
       continue
     }
-    if (dir !== 'src' || /\/tests?(?:\/|\.rs$)|_tests?\.rs$/.test(path)) {
+    if (dir !== 'src' || /\/tests?(?:\/|\.rs$)|_tests?\.rs$/.test(path) || TEST_FILES.includes(path)) {
       skip(lines.length, 'tests or other code outside the product')
+      continue
+    }
+    if (!path.endsWith('.rs')) {
+      skip(lines.length, 'not Rust')
       continue
     }
     if (path.includes('\\'))
@@ -404,7 +426,7 @@ export function readOutcomes(out: string, killed: boolean): { outcomes: Outcome[
   return { outcomes, cut: true }
 }
 
-const heading = (unmeasured?: string): string => unmeasured ? `### Rust: nothing was measured, because ${unmeasured}` : '### Rust changes no test notices'
+const heading = (title: string, unmeasured?: string): string => unmeasured ? `### ${title}: nothing was measured, because ${unmeasured}` : `### ${title} changes no test notices`
 
 // To the log and, in CI, to the job summary.
 export function print(markdown: string): void {
@@ -414,16 +436,17 @@ export function print(markdown: string): void {
     appendFileSync(summary, `${markdown}\n\n`)
 }
 
-function select(base: string, dir: string): void {
+function select(base: string, dir: string, group: keyof typeof GROUPS): void {
+  const { title, parts } = GROUPS[group]
   mkdirSync(dir)
-  const git = execFileSync('git', [...DIFF_ARGS, base, '--', '*.rs'], { cwd: ROOT, maxBuffer: 1024 ** 3 })
-  const { diff, count, skipped } = selectLines(parseDiff(git.toString()), (p) => readFileSync(join(ROOT, p), 'utf8'))
+  const git = execFileSync('git', [...DIFF_ARGS, base, '--', '*.rs', ...parts.map((p) => `crates/${p}/src`)], { cwd: ROOT, maxBuffer: 1024 ** 3 })
+  const { diff, count, skipped } = selectLines(parseDiff(git.toString()), parts, (p) => readFileSync(join(ROOT, p), 'utf8'))
   writeFileSync(join(dir, 'product.diff'), diff)
   const started = Date.now()
 
-  const missing = PARTS.filter((p) => !existsSync(join(ROOT, 'crates', p, 'Cargo.toml')))
+  const missing = parts.filter((p) => !existsSync(join(ROOT, 'crates', p, 'Cargo.toml')))
   const lines = [
-    `Report only. Checks the lines this PR adds or changes in ${PARTS.map((p) => `\`crates/${p}\``).join(' and ')}.`,
+    `Report only. Checks the lines this PR adds or changes in ${parts.map((p) => `\`crates/${p}\``).join(' and ')}.`,
     '',
     count > 0 ? `Product lines to check: ${count}.` : 'No product lines to check in this PR.',
   ]
@@ -432,12 +455,12 @@ function select(base: string, dir: string): void {
   if (skipped.length > 0)
     lines.push('', 'Skipped:', '', '```text', ...skipped, '```', '', 'Only clear moves are skipped as moved. Where a line may have been moved or edited, it is checked.')
   const text = lines.join('\n')
-  writeFileSync(join(dir, 'selection.json'), JSON.stringify({ started, text }))
+  writeFileSync(join(dir, 'selection.json'), JSON.stringify({ started, group, text }))
   // The first line of the summary depends on the run, so with product lines `run` prints it all.
   if (count > 0)
     console.log(text)
   else
-    print(`${heading('this PR has no product lines to check')}\n\n${text}`)
+    print(`${heading(title, 'this PR has no product lines to check')}\n\n${text}`)
 
   const output = process.env['GITHUB_OUTPUT']
   if (output)
@@ -499,10 +522,10 @@ async function cargoMutants(args: string[], deadline: number, good: number[]): P
   throw new Error(`cargo-mutants failed with ${signal ? `signal ${signal}` : `exit code ${code}`}`)
 }
 
-async function run(dir: string, deadline: number): Promise<Report> {
+async function run(dir: string, group: Group, deadline: number): Promise<Report> {
   const diffPath = resolve(dir, 'product.diff')
   const diff = readFileSync(diffPath, 'utf8')
-  const parts = PARTS.filter((p) => diff.includes(`\n+++ b/${p}/`))
+  const parts = group.parts.filter((p) => diff.includes(`\n+++ b/${p}/`))
   const noTimeToStart = 'the time was up before the run could start'
   const partsNotRun = notRunList(parts.map((p) => `crates/${p}`))
   if (deadline <= Date.now())
@@ -524,7 +547,7 @@ async function run(dir: string, deadline: number): Promise<Report> {
   writeFileSync(config, `exclude_re = ${JSON.stringify(reaching.map((m) => `^${RegExp.escape(m.name)}$`))}\n`)
   // cargo-mutants first runs the tests on the unchanged code (its default).
   // Exit codes: 0 all noticed, 2 some not noticed, 3 some out of time, 4 tests red before any change.
-  const { ending } = await cargoMutants([...args, '--config', config, '--output', resolve(dir), '--annotations', 'none'], deadline, [0, 2, 3])
+  const { ending } = await cargoMutants([...args, ...group.args, '--config', config, '--output', resolve(dir), '--annotations', 'none'], deadline, [0, 2, 3])
 
   const { outcomes, cut } = readOutcomes(join(dir, 'mutants.out'), ending === 'killed')
   const { text, unmeasured } = report(inside, outcomes, ending !== 'finished')
@@ -537,20 +560,21 @@ async function run(dir: string, deadline: number): Promise<Report> {
 }
 
 if (import.meta.main) {
-  const [command, first, second] = process.argv.slice(2)
-  if (command === 'select' && first && second) {
-    select(first, second)
+  const [command, first, second, third] = process.argv.slice(2)
+  if (command === 'select' && first && second && (third === 'light' || third === 'v8')) {
+    select(first, second, third)
   } else if (command === 'run' && first && Number(second) > 0) {
-    const { started, text: selection } = JSON.parse(readFileSync(join(first, 'selection.json'), 'utf8')) as { started: number, text: string }
+    const { started, group, text: selection } = JSON.parse(readFileSync(join(first, 'selection.json'), 'utf8')) as { started: number, group: keyof typeof GROUPS, text: string }
+    const { title } = GROUPS[group]
     try {
-      const { text, unmeasured } = await run(first, started + Number(second) * 60_000)
-      print([heading(unmeasured), selection, text].join('\n\n').trimEnd())
+      const { text, unmeasured } = await run(first, GROUPS[group], started + Number(second) * 60_000)
+      print([heading(title, unmeasured), selection, text].join('\n\n').trimEnd())
     } catch (error) {
-      print(`### Rust: broken, nothing was measured: ${(error as Error).message}\n\n${selection}`)
+      print(`### ${title}: broken, nothing was measured: ${(error as Error).message}\n\n${selection}`)
       process.exitCode = 1
     }
   } else {
-    console.error('usage: mutation-rust.ts select <base commit> <new directory> | run <same directory> <minutes since select>')
+    console.error('usage: mutation-rust.ts select <base commit> <new directory> <light|v8> | run <same directory> <minutes since select>')
     process.exit(1)
   }
 }

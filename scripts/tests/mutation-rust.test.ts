@@ -5,12 +5,14 @@ import { delimiter, join, resolve } from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import type { AddedLines, Mutant, Outcome } from '../mutation-rust.js'
-import { DIFF_ARGS, parseDiff, readOutcomes, report, selectLines, splitByDiff, testLines } from '../mutation-rust.js'
+import { DIFF_ARGS, GROUPS, parseDiff, readOutcomes, report, selectLines, splitByDiff, testLines } from '../mutation-rust.js'
 
 const added = (lines: number[], moved: number[] = []): AddedLines => ({ lines, moved: new Set(moved) })
 
-function select(path: string, source: string[], lines: AddedLines): ReturnType<typeof selectLines> {
-  return selectLines(new Map([[path, lines]]), () => source.join('\n'))
+const { parts } = GROUPS.light
+
+function select(path: string, source: string[], lines: AddedLines, group = GROUPS.light): ReturnType<typeof selectLines> {
+  return selectLines(new Map([[path, lines]]), group.parts, () => source.join('\n'))
 }
 
 describe('parseDiff on real git output', () => {
@@ -142,9 +144,9 @@ describe('parseDiff on real git output', () => {
     expect([...files]).toEqual([[plain, added([2])], [space, added([2, 3])], [escaped, added([1])]])
 
     const read = (path: string): string => readFileSync(join(repo, path), 'utf8')
-    expect(() => selectLines(files, read)).toThrow(`cannot check a file with this name: ${escaped}`)
+    expect(() => selectLines(files, parts, read)).toThrow(`cannot check a file with this name: ${escaped}`)
     files.delete(escaped)
-    const { diff } = selectLines(files, read)
+    const { diff } = selectLines(files, parts, read)
     expect(diff).toContain('+++ b/pool/src/b c.rs\t\n@@ -1,0 +2,2 @@\n+fn b2() {}\n+fn b3() {}\n')
     const inSpace = { name: 'b', file: 'pool/src/b c.rs', span: { start: { line: 3 }, end: { line: 3 } } }
     expect(splitByDiff([inSpace], diff)).toEqual({ inside: [inSpace], reaching: [] })
@@ -176,9 +178,16 @@ describe('selectLines', () => {
     ['brackets in strings, characters and comments', [0, '#[tokio::test]', 'async fn t() {', '    x("}", r#"', '}', '"#, \'}\', b\'\\\'\'); // }', '}', 0, 'fn product() {}']],
     ['a block comment inside another one', [0, '#[test]', 'fn t() {', '    /* a /* b */ } " */', '    x();', '}', 0, 'fn product() {}']],
     ['test among nested conditions', [0, '#[cfg(all(unix, any(feature = "a", feature = "b"), test))]', 'fn t() {}', '#[cfg(all(unix, all(not(windows), test)))]', 'fn u() {}', 0, 'fn product() {}']],
+    ['code for tests and the feature only they turn on', ['struct A;', 0, '#[cfg(any(test, feature = "test-support"))]', 'impl A {', '    fn t() {}', '}', '#[cfg(feature = "test-support")]', 'fn u() {}', 0, '#[cfg(not(any(test, feature = "test-support")))]', 'fn product() {}', '#[cfg(any(test, feature = "test-support", unix))]', 'fn b() {}']],
     ['nested conditions that also hold without test', ['#[cfg(any(all(unix, test), windows))]', 'fn a() {}', '#[cfg(all(unix, any(feature = "a", test)))]', 'fn b() {}', '#[cfg(all(unix, not(all(unix, test))))]', 'fn c() {}']],
     ['product code for some or all builds', ['#[cfg(not(test))]', 'fn a() {}', '#[cfg(any(test, unix))]', 'fn b() {}', '#[cfg(feature = "test")]', 'fn c() {}']],
-    ['a field, so the next one stays product', ['struct A {', '    #[cfg(test)]', '    a: u8,', '    b: u8,', '}']],
+    ['a field, so the next one stays product', ['struct A {', 0, '    #[cfg(test)]', '    a: u8,', 0, '    b: u8,', '}']],
+    ['a condition over several lines, which does not shift the lines after it', [0, '#[cfg(any(', '    test,', '    feature', '        =', '        "test-support",', '))]', 'fn t() {', '    x();', '}', 0, 'fn product() -> bool {', '    1 < 2', '}', 0, '#[test]', 'fn u() {', '    y();', '}', 0, 'fn other() {}']],
+    ['a return', ['fn a() -> bool {', 0, '    #[cfg(any(test, feature = "test-support"))]', '    return cfg!(test) || b::C', '        .load(D);', 0, '    #[cfg(not(any(test, feature = "test-support")))]', '    false', '}']],
+    ['an expression statement', ['fn a(b: &mut [u8]) -> bool {', '    before();', 0, '    #[cfg(test)]', '    CALLS.set(CALLS.get() + 1);', 0, '    b.len() < 2', '}']],
+    ['a block', ['fn a() -> u64 {', 0, '    #[cfg(test)]', '    {', '        let b = c();', '        if b != 0 {', '            return b;', '        }', '    }', 0, '    d() + 1', '}']],
+    ['statements that go on after a brace', ['fn a() {', 0, '    #[cfg(test)]', '    if let B { c } = d {', '        e();', '    } else {', '        f();', '    }', '    #[cfg(test)]', '    let g: H<I, J> = K {', '        l: 1,', '    }', '    .m();', 0, '    product();', '}']],
+    ['a last expression, but not the brace after it', ['fn a() -> u8 {', 0, '    #[cfg(test)]', '    b(1)', 0, '}', 'fn product() {}']],
   ] satisfies [string, (string | 0)[]][])('test lines: %s', (_, marked) => {
     // The lines between two zeros are the test lines.
     const source: string[] = []
@@ -213,6 +222,15 @@ describe('selectLines', () => {
     })
   })
 
+  test('keeps the product lines next to a statement for tests', () => {
+    const source = ['fn a() -> bool {', '    #[cfg(test)]', '    CALLS.set(1);', '    1 < 2', '}']
+    expect(select('crates/core/src/v8/a.rs', source, added([2, 3, 4]), GROUPS.v8)).toEqual({
+      diff: '--- a/core/src/v8/a.rs\n+++ b/core/src/v8/a.rs\n@@ -3,0 +4,1 @@\n+    1 < 2\n',
+      count: 1,
+      skipped: ['crates/core/src/v8/a.rs: 2 lines, tests'],
+    })
+  })
+
   test('later hunks count the lines inserted before them', () => {
     expect(select('crates/wire/src/a.rs', source, added([1, 3, 4, 10])).diff.match(/^@@.*$/gm))
       .toEqual(['@@ -0,0 +1,1 @@', '@@ -1,0 +3,2 @@', '@@ -6,0 +10,1 @@'])
@@ -231,9 +249,80 @@ describe('selectLines', () => {
     expect(select(path, source, added([1]))).toEqual({ diff: '', count: 0, skipped: [`${path}: 1 line, ${reason}`] })
   })
 
+  test.each(['core', 'server'])('the V8 group checks %s and leaves the parts of the other group', (part) => {
+    const lines = added([3, 8])
+    expect(select(`crates/${part}/src/v8/a.rs`, source, lines, GROUPS.v8)).toEqual({
+      diff: `--- a/${part}/src/v8/a.rs\n+++ b/${part}/src/v8/a.rs\n@@ -2,0 +3,1 @@\n+    1 < 2\n`,
+      count: 1,
+      skipped: [`crates/${part}/src/v8/a.rs: 1 line, tests`],
+    })
+    expect(select('crates/wire/src/a.rs', source, lines, GROUPS.v8)).toEqual({ diff: '', count: 0, skipped: ['crates/wire/src/a.rs: 2 lines, in a part this job does not check'] })
+  })
+
+  test.each([
+    ['crates/core/build.rs', 'tests or other code outside the product'],
+    ['crates/core/src/testing.rs', 'tests or other code outside the product'],
+    ['crates/core/src/testval.rs', 'tests or other code outside the product'],
+    ['crates/core/src/v8/testsupport.rs', 'tests or other code outside the product'],
+    ['crates/server/tests/process.rs', 'tests or other code outside the product'],
+    ['crates/core/src/webtypes.js', 'not Rust'],
+    ['crates/core/src/oom_handler.cc', 'not Rust'],
+  ])('the V8 group skips %s', (path, reason) => {
+    expect(select(path, source, added([1]), GROUPS.v8)).toEqual({ diff: '', count: 0, skipped: [`${path}: 1 line, ${reason}`] })
+  })
+
   test('skips generated files', () => {
     expect(select('crates/wire/src/a.rs', ['// @generated', 'fn a() {}'], added([2])).skipped)
       .toEqual(['crates/wire/src/a.rs: 1 line, generated'])
+  })
+})
+
+describe('the select command', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'iso4-mutation-test-'))
+  })
+  afterEach(() => rmSync(dir, { recursive: true }))
+
+  // Runs a copy of the script in a repository where `after` was written over `before`.
+  function selectIn(before: Record<string, string>, after: Record<string, string>, group: string): { status: number | null, output: string, summary: string } {
+    const git = (...args: string[]): string =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' })
+    const write = (files: Record<string, string>): void => {
+      for (const [name, text] of Object.entries(files)) {
+        mkdirSync(join(dir, name, '..'), { recursive: true })
+        writeFileSync(join(dir, name), text)
+      }
+    }
+    git('init', '-q')
+    write({ ...before, 'scripts/mutation-rust.ts': readFileSync(resolve(import.meta.dirname, '../mutation-rust.ts'), 'utf8') })
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    write(after)
+    const [output, summary] = [join(dir, 'output'), join(dir, 'summary.md')]
+    writeFileSync(output, '')
+    writeFileSync(summary, '')
+    const { status } = spawnSync(process.execPath, [join(dir, 'scripts/mutation-rust.ts'), 'select', 'HEAD', join(dir, 'out'), group], { env: { ...process.env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary } })
+    return { status, output: readFileSync(output, 'utf8'), summary: readFileSync(summary, 'utf8') }
+  }
+  const before = { 'crates/core/src/a.rs': 'fn a() {}\n', 'crates/core/src/web.js': 'a()\n', 'crates/server/src/b.rs': 'fn b() {}\n', 'crates/pool/src/c.rs': 'fn c() {}\n' }
+
+  test('the V8 group picks changed lines of core and server for the run', () => {
+    const { status, output, summary } = selectIn(before, { 'crates/core/src/a.rs': 'fn a() {}\nfn a2() {}\n', 'crates/server/src/b.rs': 'fn b2() {}\n', 'crates/pool/src/c.rs': 'fn c2() {}\n' }, 'v8')
+    expect({ status, output, summary }).toEqual({ status: 0, output: 'product_lines=2\n', summary: '' })
+    expect(readFileSync(join(dir, 'out', 'product.diff'), 'utf8').match(/^\+.*$/gm)).toEqual(['+++ b/core/src/a.rs', '+fn a2() {}', '+++ b/server/src/b.rs', '+fn b2() {}'])
+    expect(JSON.parse(readFileSync(join(dir, 'out', 'selection.json'), 'utf8'))).toMatchObject({ group: 'v8' })
+  })
+
+  test('without product lines the V8 group says so first and names what it skipped', () => {
+    const { status, output, summary } = selectIn(before, { 'crates/core/src/web.js': 'b()\n', 'crates/pool/src/c.rs': 'fn c2() {}\n' }, 'v8')
+    expect({ status, output }).toEqual({ status: 0, output: 'product_lines=0\n' })
+    expect(summary).toMatch(/^### Rust with V8: nothing was measured, because this PR has no product lines to check\n/)
+    expect(summary).toContain('crates/core/src/web.js: 1 line, not Rust\ncrates/pool/src/c.rs: 1 line, in a part this job does not check')
+  })
+
+  test('an unknown group is refused', () => {
+    expect(selectIn(before, {}, 'all')).toEqual({ status: 1, output: '', summary: '' })
   })
 })
 
@@ -362,13 +451,15 @@ describe('run', () => {
 
   // A `cargo` that does `list` when asked for the list, by default giving two changes, and else `then`,
   // by default hanging until it is stopped. `outcomes` is the record it leaves behind. The selection was made `age` minutes ago.
-  function runWith({ outcomes, list = `exec cat '${dir}/list.json'`, then = 'exec sleep 20', age = 0, minutes = 0.02 }: { outcomes?: Outcome[], list?: string, then?: string, age?: number, minutes?: number }): { status: number | null, summary: string } {
-    writeFileSync(join(dir, 'product.diff'), select('crates/pool/src/a.rs', ['fn a() {}'], added([1])).diff)
-    writeFileSync(join(dir, 'selection.json'), JSON.stringify({ started: Date.now() - age * 60_000, text: 'the selection' }))
-    writeFileSync(join(dir, 'list.json'), JSON.stringify([mutant('first'), mutant('second')]))
+  function runWith({ outcomes, list = `exec cat '${dir}/list.json'`, then = 'exec sleep 20', age = 0, minutes = 0.02, group = 'light' }: { outcomes?: Outcome[], list?: string, then?: string, age?: number, minutes?: number, group?: keyof typeof GROUPS }): { status: number | null, summary: string } {
+    const part = GROUPS[group].parts[1]!
+    const inPart = (name: string): Mutant => ({ ...mutant(name), file: `${part}/src/a.rs` })
+    writeFileSync(join(dir, 'product.diff'), select(`crates/${part}/src/a.rs`, ['fn a() {}'], added([1]), GROUPS[group]).diff)
+    writeFileSync(join(dir, 'selection.json'), JSON.stringify({ started: Date.now() - age * 60_000, group, text: 'the selection' }))
+    writeFileSync(join(dir, 'list.json'), JSON.stringify([inPart('first'), inPart('second')]))
     if (outcomes)
       writeOut(join(dir, 'mutants.out'), { json: JSON.stringify({ outcomes }) })
-    writeFileSync(join(dir, 'cargo'), `#!/bin/sh\ncase "$*" in *--list*) touch '${dir}/listed'\n${list}\nexit;; esac\ntouch '${dir}/started'\n${then}\n`, { mode: 0o755 })
+    writeFileSync(join(dir, 'cargo'), `#!/bin/sh\ncase "$*" in *--list*) touch '${dir}/listed'\n${list}\nexit;; esac\necho "$*" > '${dir}/started'\n${then}\n`, { mode: 0o755 })
     writeFileSync(join(dir, 'summary.md'), '')
     const { status } = spawnSync(process.execPath, [resolve(import.meta.dirname, '../mutation-rust.ts'), 'run', dir, String(minutes)], {
       env: { ...process.env, PATH: `${dir}${delimiter}${process.env['PATH']}`, GITHUB_STEP_SUMMARY: join(dir, 'summary.md') },
@@ -383,6 +474,32 @@ describe('run', () => {
     expect(summary).toMatch(/^### Rust: nothing was measured, because the time was up before the tests finished on the unchanged code\n\nthe selection\n/)
     expect(summary).toContain('**not run**\n\n```text\ncrates/first\ncrates/second\n```')
     expect(summary).not.toMatch(/noticed|passed/)
+  })
+
+  test.each([
+    ['light', '### Rust changes no test notices', false],
+    ['v8', '### Rust with V8 changes no test notices', true],
+  ] satisfies [keyof typeof GROUPS, string, boolean][])('the group %s has its own title, packages and build limit', (group, title, limited) => {
+    const outcomes = [green, ...['first', 'second'].map((n): Outcome => ({ scenario: { Mutant: mutant(n) }, summary: 'MissedMutant' }))]
+    const { status, summary } = runWith({ group, outcomes, then: 'exit 2', minutes: 1 })
+    expect(status).toBe(0)
+    expect(summary.split('\n')[0]).toBe(title)
+    expect(summary).toContain('| not noticed | 2 |')
+    const args = readFileSync(join(dir, 'started'), 'utf8')
+    expect(args.match(/--package \S+/g)).toEqual([`--package iso4-${GROUPS[group].parts[1]}`])
+    expect(args.includes('--build-timeout 120 ')).toBe(limited)
+  })
+
+  test('time up in the V8 group: green, and the first line says nothing was measured', () => {
+    const { status, summary } = runWith({ group: 'v8', outcomes: [green], then: onStop(interrupted) })
+    expect(status).toBe(0)
+    expect(summary).toMatch(/^### Rust with V8: nothing was measured, because the time was up before any change had a result\n/)
+  })
+
+  test('red tests on the unchanged code in the V8 group: red', () => {
+    const { status, summary } = runWith({ group: 'v8', then: 'exit 4', minutes: 1 })
+    expect(status).toBe(1)
+    expect(summary).toMatch(/^### Rust with V8: broken, nothing was measured: the tests fail without any change\n/)
   })
 
   test('time already spent since the selection: green, and cargo never starts', () => {

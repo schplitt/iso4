@@ -158,8 +158,27 @@ pub fn url_set_callback(
     }
 }
 
+/// Throwaway fixture of a mutation time measurement; the product never calls it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only the fixture's test calls it")
+)]
+fn measurement_step(value: u32, width: u32) -> u32 {
+    if value < width {
+        value + 1
+    } else {
+        width
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn measurement_step_stops_at_the_width() {
+        let steps = [(2, 4), (4, 4), (9, 4)].map(|(v, w)| super::measurement_step(v, w));
+        assert_eq!(steps, [3, 4, 4]);
+    }
+
     const URLTESTDATA: &str = include_str!("../tests/wpt/urltestdata.json");
     const SETTERS_TESTS: &str = include_str!("../tests/wpt/setters_tests.json");
 
