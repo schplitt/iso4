@@ -1,18 +1,20 @@
-//! `env.db`: the global `env` of a prefix prepared with a database, and
-//! `env.db.query()`. A query runs on the customer's thread: inside the call if
-//! nobody else has the database, else in a turn of its own once it is its turn.
+//! `env.db`: the global `env` of a prefix prepared with a database, and its
+//! functions. Each call is a query to the database, a batch too. It runs on the
+//! customer's thread: inside the call if nobody else has the database, else in a
+//! turn of its own once it is its turn.
 //!
 //! No customer code may run while the database is held: it could wait for
 //! itself. So parameters are read before, promises settle after, and the
 //! arrays and objects of a result are only built in ways that call no setter.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::database::{
     Interrupt, Place, Query, QueryCounters, QueryError, QueryLimits, QueryRows, RowsRefused,
-    RunEnd, SqlValue, Statement,
+    RunEnd, SqlValue, Statement, Work,
 };
 use crate::errors::{DbOutcomeUnknown, FailureOutput, RunError};
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
@@ -43,6 +45,15 @@ const NO_MEMORY: &str = "a value does not fit into memory";
 
 /// About what one waiting query takes outside the isolate, in bytes.
 const WAITING_SIZE: usize = 512;
+
+/// The most that the SQL of a batch may have in all, in bytes. Each statement
+/// and each value counts with what it takes besides its text.
+const BATCH_TEXTS: usize = 16 << 20;
+const STATEMENT_SIZE: usize = 256;
+const VALUE_SIZE: usize = 96;
+
+/// About what a result takes besides its rows and names.
+const RESULT_SIZE: u64 = 1024;
 
 /// A result up to this size is not measured against the free memory.
 const SMALL_RESULT: u64 = 64 << 10;
@@ -132,6 +143,7 @@ pub(super) fn install_env_db(
     let db = v8::Object::new(scope);
     let functions = [
         ("query", v8::Function::builder(query_callback)),
+        ("batch", v8::Function::builder(batch_callback)),
         ("transaction", v8::Function::builder(transaction_callback)),
     ];
     for (name, function) in functions {
@@ -176,6 +188,19 @@ impl RunEnd for ReasonCell {
     }
 }
 
+/// Which function was called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Query,
+    Batch,
+}
+
+/// A statement as customer code gave it.
+struct Given<'s> {
+    sql: v8::Local<'s, v8::String>,
+    params: Vec<Param<'s>>,
+}
+
 /// A run's queries that are not done.
 #[derive(Default)]
 pub(super) struct Queries {
@@ -207,9 +232,9 @@ enum Step {
     /// In the line. Everything customer code gave is kept in the isolate, so that
     /// it counts as its memory.
     Waiting {
-        sql: v8::Global<v8::String>,
-        /// From [`keep_params`]; nobody else has it.
-        params: v8::Global<v8::Array>,
+        kind: Kind,
+        /// From [`keep`]; nobody else has it.
+        statements: v8::Global<v8::Array>,
     },
     Running,
     /// The save is on its way. The result is there, but customer code has not
@@ -219,8 +244,9 @@ enum Step {
 
 /// `durationMs` is still missing.
 struct QueryResult {
-    result: v8::Global<v8::Object>,
-    meta: v8::Global<v8::Object>,
+    /// Of a batch, the list of all.
+    result: v8::Global<v8::Value>,
+    metas: Vec<v8::Global<v8::Object>>,
 }
 
 impl Queries {
@@ -439,21 +465,12 @@ fn query_on(scope: &mut v8::PinScope, table: &RunTable, token: u64) {
     query.ready_at = None;
     let step = std::mem::replace(&mut query.step, Step::Running);
     match step {
-        Step::Waiting { sql, params } => {
+        Step::Waiting { kind, statements } => {
             drop(queries);
-            let sql = v8::Local::new(scope, sql);
-            let kept = v8::Local::new(scope, params);
-            let mut params = Vec::new();
-            for i in 0..kept.length().saturating_sub(1) {
-                let param = kept
-                    .get_index(scope, i)
-                    .and_then(|value| check_param(value).ok());
-                let Some(param) = param else {
-                    return;
-                };
-                params.push(param);
+            let kept = v8::Local::new(scope, statements);
+            if let Some(statements) = recall(scope, kept) {
+                run_query(scope, table, state, at, kind, statements, None);
             }
-            run_query(scope, table, state, at, sql, &params);
         }
         Step::Saving(result) => {
             let saved = query.place.take().map(|place| place.saved());
@@ -491,7 +508,25 @@ fn query_on(scope: &mut v8::PinScope, table: &RunTable, token: u64) {
 fn query_callback<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue,
+) {
+    call(scope, &args, rv, Kind::Query);
+}
+
+/// `env.db.batch([[sql, params?], …])`.
+fn batch_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue,
+) {
+    call(scope, &args, rv, Kind::Batch);
+}
+
+fn call<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
     mut rv: v8::ReturnValue,
+    kind: Kind,
 ) {
     let Some(table) = slot_table(scope) else {
         return;
@@ -510,25 +545,34 @@ fn query_callback<'s>(
     };
     rv.set(resolver.get_promise(scope).into());
 
-    let (sql, params) = match read_arguments(scope, &args, database.limits()) {
-        Ok(read) => read,
-        Err(Unusable::TooLarge(message, sqlite_code)) => {
-            let error = db_error(scope, ERR_QUERY, &message, Some(sqlite_code));
-            resolver.reject(scope, error);
-            return;
-        }
-        Err(Unusable::Wrong(message)) => {
-            let error = db_error(scope, ERR_QUERY, &message, None);
-            resolver.reject(scope, error);
-            return;
-        }
-        Err(Unusable::Thrown(error)) => {
-            let error = v8::Local::new(scope, error);
-            resolver.reject(scope, error);
-            return;
-        }
-        Err(Unusable::RunEnds) => return,
+    let bytes = EndOfBatch(&table.batch_bytes, table.batch_bytes.get());
+    let limits = database.limits();
+    let read = match kind {
+        Kind::Query => read_query(scope, args, limits).map_err(|why| (None, why)),
+        Kind::Batch => read_batch(scope, args, limits, &table.batch_bytes),
     };
+    let statements = match read {
+        Ok(statements) => statements,
+        Err((statement, why)) => {
+            let error = match why {
+                Unusable::Wrong(message) => {
+                    statement_error(scope, ERR_QUERY, &message, None, statement)
+                }
+                Unusable::TooLarge(message, code) => {
+                    statement_error(scope, ERR_QUERY, &message, Some(code), statement)
+                }
+                Unusable::Thrown(error) => v8::Local::new(scope, error),
+                Unusable::RunEnds => return,
+            };
+            resolver.reject(scope, error);
+            return;
+        }
+    };
+    if statements.is_empty() {
+        let none = v8::Array::new(scope, 0);
+        resolver.resolve(scope, none.into());
+        return;
+    }
     // Nothing of customer code runs from here on until the query runs or waits,
     // so the line has the order of the calls.
     let ready = Arc::clone(&table.ready_queries);
@@ -538,15 +582,15 @@ fn query_callback<'s>(
     let step = if first {
         Step::Running
     } else {
-        let Some(kept) = keep_params(scope, &params) else {
+        let Some(kept) = keep(scope, &statements) else {
             drop(place);
             let error = db_error(scope, ERR_QUERY, NO_MEMORY, None);
             resolver.reject(scope, error);
             return;
         };
         Step::Waiting {
-            sql: v8::Global::new(scope, sql),
-            params: v8::Global::new(scope, kept),
+            kind,
+            statements: v8::Global::new(scope, kept),
         }
     };
     let at = {
@@ -561,7 +605,16 @@ fn query_callback<'s>(
         queries.open.len() - 1
     };
     if first {
-        run_query(scope, table, state, at, sql, &params);
+        run_query(scope, table, state, at, kind, statements, Some(bytes));
+    }
+}
+
+/// Gives back what the batch counted.
+struct EndOfBatch<'a>(&'a Cell<usize>, usize);
+
+impl Drop for EndOfBatch<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
     }
 }
 
@@ -572,8 +625,9 @@ fn run_query(
     table: &RunTable,
     state: &RunCallState,
     at: usize,
-    sql: v8::Local<v8::String>,
-    params: &[Param<'_>],
+    kind: Kind,
+    given: Vec<Given<'_>>,
+    bytes: Option<EndOfBatch<'_>>,
 ) {
     let (place, resolver, started_ms) = {
         let mut queries = state.queries.borrow_mut();
@@ -590,18 +644,32 @@ fn run_query(
     ) else {
         return;
     };
-    let sql = sql.to_rust_string_lossy(scope);
-    let copied: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
-    let params: Vec<SqlValue<'_>> = copied.iter().map(Copied::borrow).collect();
+    let copied: Vec<(String, Vec<Copied>)> = given
+        .iter()
+        .map(|Given { sql, params }| {
+            let params = params.iter().map(|param| param.copy(scope)).collect();
+            (sql.to_rust_string_lossy(scope), params)
+        })
+        .collect();
+    let params: Vec<Vec<SqlValue<'_>>> = copied
+        .iter()
+        .map(|(_, params)| params.iter().map(Copied::borrow).collect())
+        .collect();
+    let statements: Vec<Statement<'_>> = copied
+        .iter()
+        .zip(&params)
+        .map(|((sql, _), params)| Statement { sql, params })
+        .collect();
+    let work = match (kind, &*statements) {
+        (Kind::Query, [statement]) => Work::One(*statement),
+        _ => Work::Batch(&statements),
+    };
     let deadline = table
         .wait_deadline
         .get()
         .unwrap_or_else(|| Instant::now() + Duration::from_millis(u64::from(DEFAULT_WALL_TIME_MS)));
     let query = Query {
-        statements: &[Statement {
-            sql: &sql,
-            params: &params,
-        }],
+        work,
         now_ms: crate::webtypes::frozen_now_ms(scope).unwrap_or_else(crate::webtypes::wall_now_ms)
             as i64,
         deadline,
@@ -611,8 +679,7 @@ fn run_query(
     };
     let mut rows = Rows {
         scope,
-        names: Vec::new(),
-        rows: Vec::new(),
+        results: Vec::new(),
         refused: None,
         size: Size {
             used: 0,
@@ -622,25 +689,27 @@ fn run_query(
     };
     let done = place.query(&query, &mut rows);
     // Settling the promise can run customer code that calls the next one.
+    drop(statements);
     drop(params);
     drop(copied);
-    drop(sql);
+    drop(given);
+    drop(bytes);
     let saving = done.as_ref().is_ok_and(|ran| ran.saving);
     let place = saving.then_some(place);
     // From here on the database is free, or a save closes it for everybody, and
     // customer code may run.
     let Rows {
         scope,
-        names,
-        rows,
+        results,
         refused,
         size,
     } = rows;
+    // A query has only one, so its errors name none.
+    let of = |statement: Option<usize>| statement.filter(|_| kind == Kind::Batch);
+    let last = results.len().checked_sub(1);
     let error = match done {
         Ok(ran) => {
-            // One statement, so one entry.
-            let counters = ran.counters.first().copied().unwrap_or_default();
-            let result = result_object(scope, &names, &rows, counters);
+            let result = make_result(scope, kind, &results, &ran.counters, &reason);
             let mut queries = state.queries.borrow_mut();
             if ran.saving {
                 if let Some(query) = queries.open.get_mut(at) {
@@ -658,29 +727,36 @@ fn run_query(
         Err(QueryError::Failed {
             message,
             sqlite_code,
-            ..
-        }) => db_error(scope, ERR_QUERY, &message, sqlite_code),
-        Err(QueryError::Blocked(why)) => db_error(scope, ERR_BLOCKED, &why, None),
+            statement,
+        }) => statement_error(scope, ERR_QUERY, &message, sqlite_code, of(statement)),
+        Err(QueryError::Blocked { why, statement }) => {
+            statement_error(scope, ERR_BLOCKED, &why, None, of(statement))
+        }
         Err(QueryError::Refused) => match refused {
             Some(Unfit::Integer(column)) => {
-                let name = names
-                    .get(column)
+                let name = results
+                    .last()
+                    .and_then(|result| result.names.get(column))
                     .map(|name| name.to_rust_string_lossy(scope))
                     .unwrap_or_default();
                 let message = format!(
                     "column '{name}' holds an integer a JavaScript number cannot hold exactly; \
                      read it as text: CAST(… AS TEXT)"
                 );
-                db_error(scope, ERR_INT_PRECISION, &message, None)
+                statement_error(scope, ERR_INT_PRECISION, &message, None, of(last))
             }
-            Some(Unfit::NoMemory) => db_error(scope, ERR_QUERY, NO_MEMORY, None),
+            Some(Unfit::NoMemory) => statement_error(scope, ERR_QUERY, NO_MEMORY, None, of(last)),
             Some(Unfit::TooLarge) => {
+                let what = match kind {
+                    Kind::Query => "the result is",
+                    Kind::Batch => "the results up to here are",
+                };
                 let message = format!(
-                    "the result is larger than {:.1} MB, half of the memory the sandbox has left; \
+                    "{what} larger than {:.1} MB, half of the memory the sandbox has left; \
                      nothing was saved. Read fewer rows or columns, for example with LIMIT",
                     size.limit as f64 / f64::from(1 << 20)
                 );
-                db_error(scope, ERR_TOO_LARGE, &message, None)
+                statement_error(scope, ERR_TOO_LARGE, &message, None, of(last))
             }
             // The termination takes over once this callback returns.
             Some(Unfit::RunEnds) | None => return,
@@ -701,18 +777,23 @@ fn resolve(
     // The milliseconds that `Date.now()` counts, not some from here on: a query
     // is no finer clock than others.
     let duration_ms = (crate::webtypes::wall_now_ms() - started_ms).max(0.0);
-    if let Some(QueryResult { result, meta }) = result {
+    let Some(QueryResult { result, metas }) = result else {
+        return;
+    };
+    for meta in metas {
+        v8::scope!(let scope, scope);
         let meta = v8::Local::new(scope, meta);
-        if put_number(scope, meta, "durationMs", duration_ms).is_some() {
-            let result = v8::Local::new(scope, result);
-            resolver.resolve(scope, result.into());
+        if put_number(scope, meta, "durationMs", duration_ms).is_none() {
+            return;
         }
     }
+    let result = v8::Local::new(scope, result);
+    resolver.resolve(scope, result);
 }
 
 /// Refused like a call to the host: the prefix fails if it does not catch it.
 fn refuse_outside_a_run(scope: &mut v8::PinScope) {
-    let message = "env.db.query() cannot be called while a prefix evaluates: no run exists at \
+    let message = "env.db cannot be used while a prefix evaluates: no run exists at \
                    that stage. Do the call in run() code instead.";
     let message = v8::String::new(scope, message).unwrap_or_else(|| v8::String::empty(scope));
     let error = v8::Exception::error(scope, message);
@@ -773,28 +854,51 @@ impl Copied {
     }
 }
 
-/// The parameters as they are now, for later, and one more value for what the
-/// waiting takes. `None` without memory for it.
-fn keep_params<'s>(
+/// The statements as they are now, for later: an array for each, the SQL first,
+/// and one more value for what the waiting takes. `None` without memory for it.
+fn keep<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    params: &[Param<'s>],
+    statements: &[Given<'s>],
 ) -> Option<v8::Local<'s, v8::Array>> {
-    let mut kept: Vec<v8::Local<v8::Value>> = Vec::with_capacity(params.len());
-    for param in params {
-        kept.push(match param {
-            Param::Null => v8::null(scope).into(),
-            Param::Integer(n) => v8::BigInt::new_from_i64(scope, *n).into(),
-            Param::Real(n) => v8::Number::new(scope, *n).into(),
-            // Nobody can change a string.
-            Param::Text(text) => (*text).into(),
-            Param::Blob(bytes) => {
-                let copy = |to: &mut [u8]| _ = bytes.copy_contents(to);
-                new_bytes(scope, bytes.byte_length(), copy)?.into()
-            }
-        });
+    let mut all: Vec<v8::Local<v8::Value>> = Vec::with_capacity(statements.len() + 1);
+    for Given { sql, params } in statements {
+        let mut kept: Vec<v8::Local<v8::Value>> = Vec::with_capacity(params.len() + 1);
+        kept.push((*sql).into());
+        for param in params {
+            kept.push(match param {
+                Param::Null => v8::null(scope).into(),
+                Param::Integer(n) => v8::BigInt::new_from_i64(scope, *n).into(),
+                Param::Real(n) => v8::Number::new(scope, *n).into(),
+                // Nobody can change a string.
+                Param::Text(text) => (*text).into(),
+                Param::Blob(bytes) => {
+                    let copy = |to: &mut [u8]| _ = bytes.copy_contents(to);
+                    new_bytes(scope, bytes.byte_length(), copy)?.into()
+                }
+            });
+        }
+        all.push(v8::Array::new_with_elements(scope, &kept).into());
     }
-    kept.push(new_bytes(scope, WAITING_SIZE, |_| {})?.into());
-    Some(v8::Array::new_with_elements(scope, &kept))
+    all.push(new_bytes(scope, WAITING_SIZE, |_| {})?.into());
+    Some(v8::Array::new_with_elements(scope, &all))
+}
+
+/// The statements that [`keep`] kept.
+fn recall<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    kept: v8::Local<'s, v8::Array>,
+) -> Option<Vec<Given<'s>>> {
+    let mut statements = Vec::new();
+    for i in 0..kept.length().saturating_sub(1) {
+        let kept = v8::Local::<v8::Array>::try_from(kept.get_index(scope, i)?).ok()?;
+        let sql = v8::Local::<v8::String>::try_from(kept.get_index(scope, 0)?).ok()?;
+        let mut params = Vec::new();
+        for i in 1..kept.length() {
+            params.push(check_param(kept.get_index(scope, i)?).ok()?);
+        }
+        statements.push(Given { sql, params });
+    }
+    Some(statements)
 }
 
 enum Unusable {
@@ -807,20 +911,113 @@ enum Unusable {
 }
 
 /// Checks both arguments and reads the parameters. Elements can be getters.
-fn read_arguments<'s>(
+fn read_query<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     args: &v8::FunctionCallbackArguments<'s>,
     limits: QueryLimits,
-) -> Result<(v8::Local<'s, v8::String>, Vec<Param<'s>>), Unusable> {
-    let sql = v8::Local::<v8::String>::try_from(args.get(0))
+) -> Result<Vec<Given<'s>>, Unusable> {
+    let sql = check_sql(scope, args.get(0), limits)?;
+    let values = read_params(scope, args.get(1), limits)?;
+    // No customer code runs from here on: a getter that queries again would hold
+    // one more set of copies each time.
+    let params = check_params(scope, values, limits, &mut 0)?;
+    Ok(vec![Given { sql, params }])
+}
+
+/// The same for a list of statements. An error can name one of them.
+fn read_batch<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    limits: QueryLimits,
+    texts: &Cell<usize>,
+) -> Result<Vec<Given<'s>>, (Option<usize>, Unusable)> {
+    let wrong = |message: &str| (None, Unusable::Wrong(message.into()));
+    if !args.get(1).is_undefined() {
+        return Err(wrong("env.db.batch() takes only the list of statements"));
+    }
+    let list = v8::Local::<v8::Array>::try_from(args.get(0))
+        .map_err(|_| wrong("the statements must be an array of [sql, params]"))?;
+    // One text can be in it many times, and only its copies are large.
+    let count = |bytes: usize| {
+        texts.set(texts.get().saturating_add(bytes));
+        if texts.get() <= BATCH_TEXTS {
+            return Ok(());
+        }
+        let message = format!(
+            "the batch is too large: the SQL of its statements, with about {STATEMENT_SIZE} bytes \
+             for each and {VALUE_SIZE} for each parameter, can have at most {} MB in all",
+            BATCH_TEXTS >> 20
+        );
+        Err((None, Unusable::TooLarge(message, "SQLITE_TOOBIG")))
+    };
+    count((list.length() as usize).saturating_mul(STATEMENT_SIZE))?;
+    let mut read = Vec::new();
+    for i in 0..list.length() {
+        let at = |why| (Some(i as usize), why);
+        let shape = || at(Unusable::Wrong("must be [sql] or [sql, params]".into()));
+        let statement = get(scope, list, i).map_err(at)?;
+        let statement = v8::Local::<v8::Array>::try_from(statement).map_err(|_| shape())?;
+        if !(1..=2).contains(&statement.length()) {
+            return Err(shape());
+        }
+        let sql = get(scope, statement, 0).map_err(at)?;
+        let params = match statement.length() {
+            1 => Vec::new(),
+            _ => {
+                let params = get(scope, statement, 1).map_err(at)?;
+                read_params(scope, params, limits).map_err(at)?
+            }
+        };
+        count(params.len() * VALUE_SIZE)?;
+        read.push((sql, params));
+    }
+    // No customer code runs from here on, as in a query.
+    let mut statements = Vec::with_capacity(read.len());
+    let mut together = 0;
+    for (i, (sql, params)) in read.into_iter().enumerate() {
+        let at = |why| (Some(i), why);
+        let sql = check_sql(scope, sql, limits).map_err(at)?;
+        count(sql.utf8_length(scope))?;
+        let params = check_params(scope, params, limits, &mut together).map_err(at)?;
+        statements.push(Given { sql, params });
+    }
+    Ok(statements)
+}
+
+fn check_sql<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    sql: v8::Local<'s, v8::Value>,
+    limits: QueryLimits,
+) -> Result<v8::Local<'s, v8::String>, Unusable> {
+    let sql = v8::Local::<v8::String>::try_from(sql)
         .map_err(|_| Unusable::Wrong("the SQL must be a string".into()))?;
     if sql.length() > limits.sql || sql.utf8_length(scope) > limits.sql {
         let message = format!("the SQL can have at most {} bytes", limits.sql);
         return Err(Unusable::TooLarge(message, "SQLITE_TOOBIG"));
     }
-    let list = args.get(1);
+    Ok(sql)
+}
+
+/// An element, which can be a getter.
+fn get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    list: v8::Local<'s, v8::Array>,
+    i: u32,
+) -> Result<v8::Local<'s, v8::Value>, Unusable> {
+    v8::tc_scope!(let tc, scope);
+    list.get_index(tc, i).ok_or_else(|| match tc.exception() {
+        Some(error) if !tc.has_terminated() => Unusable::Thrown(v8::Global::new(tc, error)),
+        _ => Unusable::RunEnds,
+    })
+}
+
+fn read_params<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    list: v8::Local<'s, v8::Value>,
+    limits: QueryLimits,
+) -> Result<Vec<v8::Local<'s, v8::Value>>, Unusable> {
     if list.is_undefined() {
-        return Ok((sql, Vec::new()));
+        return Ok(Vec::new());
     }
     let list = v8::Local::<v8::Array>::try_from(list)
         .map_err(|_| Unusable::Wrong("the parameters must be an array".into()))?;
@@ -832,23 +1029,19 @@ fn read_arguments<'s>(
             list.length()
         )));
     }
-    v8::tc_scope!(let tc, scope);
-    let mut values = Vec::new();
-    for i in 0..list.length() {
-        let Some(value) = list.get_index(tc, i) else {
-            return Err(match tc.exception() {
-                Some(error) if !tc.has_terminated() => Unusable::Thrown(v8::Global::new(tc, error)),
-                _ => Unusable::RunEnds,
-            });
-        };
-        values.push(value);
-    }
-    // No customer code runs from here on: a getter that queries again would hold
-    // one more set of copies each time.
-    let mut params = Vec::new();
-    let mut together = 0;
+    (0..list.length()).map(|i| get(scope, list, i)).collect()
+}
+
+/// `together` is what the parameters of the whole call have so far, in bytes.
+fn check_params<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    values: Vec<v8::Local<'s, v8::Value>>,
+    limits: QueryLimits,
+    together: &mut usize,
+) -> Result<Vec<Param<'s>>, Unusable> {
+    let mut params = Vec::with_capacity(values.len());
     for (i, value) in values.into_iter().enumerate() {
-        let bytes = size_of_param(tc, value, limits.bytes);
+        let bytes = size_of_param(scope, value, limits.bytes);
         if bytes > limits.bytes {
             let message = format!(
                 "parameter {}: a value can have at most {} MB",
@@ -857,8 +1050,8 @@ fn read_arguments<'s>(
             );
             return Err(Unusable::TooLarge(message, "SQLITE_TOOBIG"));
         }
-        together += bytes;
-        if together > limits.bytes_together {
+        *together += bytes;
+        if *together > limits.bytes_together {
             let message = format!(
                 "the parameters together are larger than {} MB",
                 limits.bytes_together >> 20
@@ -870,7 +1063,7 @@ fn read_arguments<'s>(
                 .map_err(|what| Unusable::Wrong(format!("parameter {}: {what}", i + 1)))?,
         );
     }
-    Ok((sql, params))
+    Ok(params)
 }
 
 /// How many bytes [`Param::copy`] copies, or some number above `limit`.
@@ -986,11 +1179,18 @@ fn size_of_value(value: &SqlValue<'_>) -> u64 {
     }
 }
 
+/// What one statement returned.
+#[derive(Default)]
+struct Returned<'s> {
+    names: Vec<v8::Local<'s, v8::String>>,
+    rows: Vec<v8::Local<'s, v8::Value>>,
+}
+
 /// Turns rows into arrays as SQLite steps through them.
 struct Rows<'a, 's, 'i> {
     scope: &'a mut v8::PinScope<'s, 'i>,
-    names: Vec<v8::Local<'s, v8::String>>,
-    rows: Vec<v8::Local<'s, v8::Value>>,
+    /// Of each statement that began.
+    results: Vec<Returned<'s>>,
     refused: Option<Unfit>,
     size: Size,
 }
@@ -1007,13 +1207,22 @@ impl QueryRows for Rows<'_, '_, '_> {
         &mut self,
         names: &mut dyn ExactSizeIterator<Item = &str>,
     ) -> Result<(), RowsRefused> {
+        let mut result = Returned::default();
+        let mut unfit = self.size.grow(self.scope, RESULT_SIZE).err();
         for name in names {
-            let Some(name) = key_string(self.scope, name) else {
-                return self.refuse(Unfit::NoMemory);
-            };
-            self.names.push(name);
+            let size = size_of_value(&SqlValue::Text(name.as_bytes()));
+            unfit = unfit.or_else(|| self.size.grow(self.scope, size).err());
+            if unfit.is_some() {
+                break;
+            }
+            match key_string(self.scope, name) {
+                Some(name) => result.names.push(name),
+                None => unfit = Some(Unfit::NoMemory),
+            }
         }
-        Ok(())
+        // Also if it does not fit, as the error names the statement.
+        self.results.push(result);
+        unfit.map_or(Ok(()), |why| self.refuse(why))
     }
 
     fn row(
@@ -1058,7 +1267,9 @@ impl QueryRows for Rows<'_, '_, '_> {
         };
         match built {
             Ok(row) => {
-                self.rows.push(row);
+                if let Some(result) = self.results.last_mut() {
+                    result.rows.push(row);
+                }
                 Ok(())
             }
             Err(why) => self.refuse(why),
@@ -1126,13 +1337,43 @@ fn safe_integer<'s>(scope: &mut v8::PinScope<'s, '_>, n: i64) -> Option<v8::Loca
         .then(|| v8::Number::new(scope, n as f64).into())
 }
 
-/// `{ columns, raw, rows, meta }` without `durationMs`. `rows` is built when it is first read.
+/// What the call resolves with, `durationMs` missing. `None` if the run ends.
+fn make_result(
+    scope: &mut v8::PinScope,
+    kind: Kind,
+    results: &[Returned<'_>],
+    counters: &[QueryCounters],
+    run: &ReasonCell,
+) -> Option<QueryResult> {
+    let mut objects: Vec<v8::Local<v8::Value>> = Vec::with_capacity(results.len());
+    let mut metas = Vec::with_capacity(results.len());
+    for (Returned { names, rows }, counters) in results.iter().zip(counters) {
+        if run.over() {
+            return None;
+        }
+        v8::escapable_handle_scope!(let inner, scope);
+        let (result, meta) = result_object(inner, names, rows, *counters)?;
+        metas.push(v8::Global::new(inner, meta));
+        let result: v8::Local<v8::Value> = result.into();
+        objects.push(inner.escape(result));
+    }
+    let result = match kind {
+        Kind::Query => *objects.first()?,
+        Kind::Batch => v8::Array::new_with_elements(scope, &objects).into(),
+    };
+    Some(QueryResult {
+        result: v8::Global::new(scope, result),
+        metas,
+    })
+}
+
+/// `{ columns, raw, rows, meta }` without `durationMs`, and its `meta`. `rows` is built when it is first read.
 fn result_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     names: &[v8::Local<'s, v8::String>],
     rows: &[v8::Local<'s, v8::Value>],
     counters: QueryCounters,
-) -> Option<QueryResult> {
+) -> Option<(v8::Local<'s, v8::Object>, v8::Local<'s, v8::Object>)> {
     let names: Vec<v8::Local<v8::Value>> = names.iter().map(|name| (*name).into()).collect();
     let columns: v8::Local<v8::Value> = v8::Array::new_with_elements(scope, &names).into();
     let raw: v8::Local<v8::Value> = v8::Array::new_with_elements(scope, rows).into();
@@ -1166,10 +1407,7 @@ fn result_object<'s>(
         v8::SideEffectType::HasSideEffect,
     )?;
     put(scope, result, "meta", meta.into())?;
-    Some(QueryResult {
-        result: v8::Global::new(scope, result),
-        meta: v8::Global::new(scope, meta),
-    })
+    Some((result, meta))
 }
 
 /// Builds `rows` from `raw`: one object per row, the last of equal names wins.
@@ -1234,6 +1472,25 @@ fn db_error<'s>(
                 put(scope, object, name, value.into());
             }
         }
+    }
+    error
+}
+
+/// The same, and which statement of a batch it was, counted from 0.
+fn statement_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    code: &str,
+    message: &str,
+    sqlite_code: Option<&str>,
+    statement: Option<usize>,
+) -> v8::Local<'s, v8::Value> {
+    let Some(at) = statement else {
+        return db_error(scope, code, message, sqlite_code);
+    };
+    let message = format!("statements[{at}]: {message}");
+    let error = db_error(scope, code, &message, sqlite_code);
+    if let Some(object) = error.to_object(scope) {
+        put_number(scope, object, "statement", at as f64);
     }
     error
 }
@@ -1333,16 +1590,17 @@ mod tests {
                 self.overlapped.store(true, Ordering::SeqCst);
             }
             self.queries.fetch_add(1, Ordering::SeqCst);
-            let [statement] = query.statements else {
-                panic!("one statement at a time")
+            let statements = match &query.work {
+                Work::One(statement) => std::slice::from_ref(statement),
+                Work::Batch(statements) => statements,
             };
-            self.params
-                .lock()
-                .unwrap()
-                .extend(statement.params.iter().map(|param| match param {
+            for statement in statements {
+                let params = statement.params.iter().map(|param| match param {
                     SqlValue::Blob(bytes) if bytes.len() > 1000 => "large".into(),
                     _ => format!("{param:?}"),
-                }));
+                });
+                self.params.lock().unwrap().extend(params);
+            }
             let answer = (self.answer)(query, rows);
             self.held.store(false, Ordering::SeqCst);
             answer
@@ -1740,6 +1998,253 @@ mod tests {
         assert_eq!(database.queries.load(Ordering::SeqCst), 1);
     }
 
+    /// Every statement returns its number and what it was given.
+    fn echo() -> Arc<StandIn> {
+        stand_in(|query, out| {
+            let refused = |_| QueryError::Refused;
+            let Work::Batch(statements) = query.work else {
+                panic!("not a batch")
+            };
+            for (i, statement) in statements.iter().enumerate() {
+                out.columns(&mut ["at", "sql", "params"].into_iter())
+                    .map_err(refused)?;
+                let row = [
+                    SqlValue::Integer(i as i64),
+                    SqlValue::Text(statement.sql.as_bytes()),
+                    SqlValue::Integer(statement.params.len() as i64),
+                ];
+                out.row(&mut row.into_iter()).map_err(refused)?;
+            }
+            let counters = |i| QueryCounters {
+                changes: i as u64,
+                ..QueryCounters::default()
+            };
+            Ok((0..statements.len()).map(counters).collect())
+        })
+    }
+
+    #[test]
+    fn a_batch_gives_a_result_for_each_statement() {
+        let database = echo();
+        let out = text(
+            "const all = await env.db.batch([['a', [1, null]], ['b'], ['c', undefined]], undefined); \
+             const times = all.map((r) => r.meta.durationMs); \
+             for (const r of all) delete r.meta.durationMs; \
+             return JSON.stringify([Array.isArray(all), all.map((r) => [r.raw[0], r.rows[0].at, \
+               r.meta.changes, Object.keys(r).join()]), times.every((t) => t === times[0] && t >= 0), \
+               await env.db.batch([])])",
+            &database,
+        );
+        let keys = "columns,raw,rows,meta";
+        assert_eq!(
+            out,
+            format!(
+                r#"[true,[[[0,"a",2],0,0,"{keys}"],[[1,"b",0],1,1,"{keys}"],[[2,"c",0],2,2,"{keys}"]],true,[]]"#
+            )
+        );
+        // An empty one asks nobody, and one statement is a batch too.
+        assert_eq!(database.queries.load(Ordering::SeqCst), 1);
+        let one = "return JSON.stringify((await env.db.batch([['x']])).map((r) => r.raw))";
+        assert_eq!(text(one, &database), r#"[[[0,"x",0]]]"#);
+    }
+
+    #[test]
+    fn a_wrong_batch_never_reaches_the_database() {
+        let database = nothing();
+        let list = "the statements must be an array of [sql, params]";
+        let shape = "statements[1]: must be [sql] or [sql, params]";
+        let other = "env.db.batch() takes only the list of statements";
+        for (args, message, statement) in [
+            ("", list, None),
+            ("'SELECT 1'", list, None),
+            ("{ length: 1, 0: ['x'] }", list, None),
+            ("new Set([['x']])", list, None),
+            ("[['x']], {}", other, None),
+            ("[['x']], null", other, None),
+            ("[], { mode: 'x' }", other, None),
+            ("[['x'], 'x']", shape, Some(1)),
+            ("[['x'], []]", shape, Some(1)),
+            ("[['x'], , ['x']]", shape, Some(1)),
+            ("[['x'], ['x', [], 1]]", shape, Some(1)),
+            ("[['x'], { sql: 'x' }]", shape, Some(1)),
+            ("[[1]]", "statements[0]: the SQL must be a string", Some(0)),
+            (
+                "[['x'], ['x', 1]]",
+                "statements[1]: the parameters must be an array",
+                Some(1),
+            ),
+            (
+                "[['x'], ['x', [1, undefined]]]",
+                "statements[1]: parameter 2: undefined is no value; use null",
+                Some(1),
+            ),
+            (
+                "[['x', Array(101).fill(1)]]",
+                "statements[0]: a statement takes at most 100 parameters, 101 were given",
+                Some(0),
+            ),
+        ] {
+            let body = format!(
+                "return await env.db.batch({args}).then(() => 'no error', \
+                   (e) => [e.code, 'sqliteCode' in e, e.statement, e.message].join('|'))"
+            );
+            let statement = statement.map_or_else(String::new, |at: usize| at.to_string());
+            assert_eq!(
+                text(&body, &database),
+                format!("ERR_DB_QUERY|false|{statement}|{message}"),
+                "{args}"
+            );
+        }
+        // What customer code throws while it is read is thrown as it is.
+        let thrown = text(
+            "const bad = ['x', []]; \
+             Object.defineProperty(bad, 0, { get() { throw new TypeError('mine') } }); \
+             return await env.db.batch([['x'], bad]).catch((e) => String(e) + ('statement' in e))",
+            &database,
+        );
+        assert_eq!(thrown, "TypeError: minefalse");
+        assert_eq!(database.queries.load(Ordering::SeqCst), 0);
+    }
+
+    /// One text or value can be in the list many times, and only its copies are
+    /// large.
+    #[test]
+    fn a_batch_is_measured_before_it_is_copied() {
+        let database = nothing();
+        let out = text(
+            "const mb = new Uint8Array(1 << 20), sql = 'x'.repeat(100_000); \
+             const values = (n) => Array(n).fill(['x', [mb]]); \
+             const out = []; \
+             for (const list of [values(64), values(65), [['x', [new Uint8Array((2 << 20) + 1)]]], \
+                 Array(167).fill([sql]), Array(168).fill([sql]), Array(2 ** 32 - 1), \
+                 Array(1e5).fill(['x']), Array(5000).fill(['x', Array(100).fill(null)]), \
+                 [['x'], [sql + 'x']]]) \
+               out.push(await env.db.batch(list).then(() => 'ok', \
+                 (e) => [e.sqliteCode, e.statement, e.message.slice(0, 40)].join(' '))); \
+             return out.join('|')",
+            &database,
+        );
+        let texts = "SQLITE_TOOBIG  the batch is too large: the SQL of its s";
+        assert_eq!(
+            out,
+            format!(
+                "ok|SQLITE_NOMEM 64 statements[64]: the parameters together \
+                 |SQLITE_TOOBIG 0 statements[0]: parameter 1: a value can \
+                 |ok|{texts}|{texts}|{texts}|{texts}\
+                 |SQLITE_TOOBIG 1 statements[1]: the SQL can have at most "
+            )
+        );
+        assert_eq!(database.queries.load(Ordering::SeqCst), 2);
+    }
+
+    /// The getter of an element can call the next batch, and so on.
+    #[test]
+    fn batches_inside_each_other_have_one_limit() {
+        let database = nothing();
+        let out = text(
+            "const list = Array(40_000).fill(['x']); let inner; \
+             Object.defineProperty(list, 39_999, { get() { \
+               inner ??= env.db.batch(Array(40_000).fill(['x'])).catch((e) => e.sqliteCode); \
+               return ['x'] } }); \
+             const count = (list) => env.db.batch(list).then((r) => r.length); \
+             return [await count(list), await inner, await count(list)].join()",
+            &database,
+        );
+        assert_eq!(out, "1,SQLITE_TOOBIG,1");
+    }
+
+    /// A getter for `then` runs when a batch is over, so its bytes are free.
+    #[test]
+    fn a_batch_called_by_the_end_of_another_has_its_own_limit() {
+        let database = nothing();
+        let out = text(
+            "const list = Array(100).fill(['x'.repeat(90_000)]); let inner; \
+             Object.defineProperty(Array.prototype, 'then', { configurable: true, get() { \
+               if (!inner) { inner = 1; inner = env.db.batch(list) } } }); \
+             const outer = env.db.batch(list); delete Array.prototype.then; \
+             return [await outer, await inner.catch((e) => [e.message])].map((r) => r.length + String(r[0])).join()",
+            &database,
+        );
+        assert_eq!(out, "1[object Object],1[object Object]");
+    }
+
+    #[test]
+    fn an_error_of_a_batch_names_the_statement() {
+        let failed = |statement| QueryError::Failed {
+            message: "no such table: t".into(),
+            sqlite_code: Some("SQLITE_ERROR"),
+            statement,
+        };
+        let blocked = QueryError::Blocked {
+            why: "not allowed".into(),
+            statement: Some(1),
+        };
+        let caught = "return await env.db.batch([['a'], ['b']]).catch((e) => \
+            e.message + JSON.stringify(e))";
+        let sqlite = r#""code":"ERR_DB_QUERY","sqliteCode":"SQLITE_ERROR""#;
+        for (error, expected) in [
+            (
+                failed(Some(1)),
+                format!(r#"statements[1]: no such table: t{{{sqlite},"statement":1}}"#),
+            ),
+            (failed(None), format!("no such table: t{{{sqlite}}}")),
+            (
+                blocked,
+                r#"statements[1]: not allowed{"code":"ERR_DB_BLOCKED","statement":1}"#.into(),
+            ),
+        ] {
+            let database = stand_in(move |_, _| Err(error.clone()));
+            assert_eq!(text(caught, &database), expected);
+        }
+        // The rows know themselves which one it was.
+        let database = stand_in(|_, out| {
+            for value in [1, MAX_SAFE_INTEGER + 1] {
+                out.columns(&mut ["n"].into_iter()).unwrap();
+                out.row(&mut [SqlValue::Integer(value)].into_iter())
+                    .map_err(|_| QueryError::Refused)?;
+            }
+            unreachable!("the second is refused")
+        });
+        let out = text(caught, &database);
+        assert!(
+            out.starts_with("statements[1]: column 'n' holds")
+                && out.ends_with(r#"{"code":"ERR_DB_INT_PRECISION","statement":1}"#),
+            "{out}"
+        );
+    }
+
+    /// Each of them is small, all together are not.
+    #[test]
+    fn the_results_of_a_batch_have_one_limit() {
+        let database = stand_in(|query, out| {
+            let Work::Batch(statements) = query.work else {
+                panic!("not a batch")
+            };
+            for _ in statements {
+                let row = [SqlValue::Text(&[b'a'; 1_000_000])];
+                out.columns(&mut ["x"].into_iter())
+                    .and_then(|()| out.row(&mut row.into_iter()))
+                    .map_err(|_| QueryError::Refused)?;
+            }
+            Ok(vec![QueryCounters::default(); statements.len()])
+        });
+        let code = "export const f = async () => { \
+            const large = await env.db.batch(Array(20).fill(['x'])).catch((e) => e); \
+            const fits = await env.db.batch(Array(10).fill(['x'])); \
+            return [large.code, large.statement >= 10 && large.statement <= 16, \
+              large.message.includes('the results up to here are larger'), fits.length].join() }";
+        let limits = Limits {
+            cpu_time_ms: 60_000,
+            wall_time_ms: 60_000,
+            ..Limits::default()
+        };
+        let out = attempt(code, &[], Some(database), 32, limits)
+            .and_then(|outcome| outcome.result)
+            .unwrap();
+        let expected = "ERR_DB_RESULT_TOO_LARGE,true,true,10";
+        assert_eq!(value_of(&out), WireValue::String(expected.into()));
+    }
+
     #[test]
     fn a_transaction_is_refused_and_batch_named() {
         let database = nothing();
@@ -1840,6 +2345,9 @@ mod tests {
                  set() { again('setter ' + name) }, get() { again('get ' + name) } }); \
              Object.defineProperty(Object.prototype, 'then', { configurable: true, \
                get() { again('then') } }); \
+             const list = [['', params], ['', params]]; \
+             Object.defineProperty(list, 0, { get() { again('list'); return ['', params] } }); \
+             await env.db.batch(list); \
              const r = await env.db.query('', params); \
              const rows = r.rows; \
              for (const [on, name] of hooks) delete on[name]; \
@@ -1849,7 +2357,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            r#"[["getter","proxy","then"],[[1,"x"],[1,"x"],[1,"x"]],"#.to_string()
+            r#"[["list","getter","proxy","then"],[[1,"x"],[1,"x"],[1,"x"]],"#.to_string()
                 + r#"[{"a":1,"b":"x"},{"a":1,"b":"x"},{"a":1,"b":"x"}],["a","b"]]"#
         );
         assert!(!database.overlapped.load(Ordering::SeqCst));

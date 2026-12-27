@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 use iso4_core::{
     Copies, Database, DatabaseBinding, Place, Query, QueryCounters, QueryError, QueryLimits,
-    QueryRows, Ran, RowsRefused, RunEnd, RunError, SqlValue, Statement, Wake,
+    QueryRows, Ran, RowsRefused, RunEnd, RunError, SqlValue, Statement, Wake, Work,
 };
-use iso4_sqlite::{InterruptHandle, ValueRef};
+use iso4_sqlite::{BatchError, InterruptHandle, ValueRef};
 use iso4_storage::{Error, LinkError, Refusal, StoreId, WorkerId};
 use iso4_storage_link::{Deadline, Endpoint};
 use iso4_types::DatabaseId;
@@ -133,18 +133,12 @@ impl Place for InLine {
     }
 
     fn query(&mut self, query: &Query<'_>, rows: &mut dyn QueryRows) -> Result<Ran, QueryError> {
-        let [statement] = query.statements else {
-            return Err(failed(format!(
-                "internal error: a query has one statement, got {}",
-                query.statements.len()
-            )));
-        };
         // Not for someone who is over, also if the database is free.
         if query.run.over() || query.copies.over() || Instant::now() >= query.deadline {
             return Err(failed("the run ended before its turn".into()));
         }
         let last_rowid = Cell::new(query.last_rowid.load(Ordering::Relaxed));
-        let (connection, counters) = self.stored.run(query, statement, &last_rowid, rows)?;
+        let (connection, counters) = self.stored.run(query, &last_rowid, rows)?;
         let saving = connection.database.is_unsaved();
         if saving {
             let answer = Arc::default();
@@ -161,10 +155,7 @@ impl Place for InLine {
             query.last_rowid.store(last_rowid.get(), Ordering::Relaxed);
             self.stored.line().connection = Some(connection);
         }
-        Ok(Ran {
-            counters: vec![counters],
-            saving,
-        })
+        Ok(Ran { counters, saving })
     }
 
     fn saved(&self) -> Result<(), QueryError> {
@@ -314,10 +305,9 @@ impl Stored {
     fn run(
         &self,
         query: &Query<'_>,
-        statement: &Statement<'_>,
         last_rowid: &Cell<i64>,
         rows: &mut dyn QueryRows,
-    ) -> Result<(Connection, QueryCounters), QueryError> {
+    ) -> Result<(Connection, Vec<QueryCounters>), QueryError> {
         let held = self.line().connection.take();
         let deadline = match &held {
             Some(connection) => connection.deadline.clone(),
@@ -340,44 +330,75 @@ impl Stored {
             failed(format!("the database could not be opened: {why}"))
         })?;
         let database = &connection.database;
-        let params: Vec<ValueRef<'_>> = statement.params.iter().map(to_sqlite).collect();
+        let statements = match &query.work {
+            Work::One(statement) => std::slice::from_ref(statement),
+            Work::Batch(statements) => statements,
+        };
+        let params: Vec<Vec<ValueRef<'_>>> = statements
+            .iter()
+            .map(|statement| statement.params.iter().map(to_sqlite).collect())
+            .collect();
         let done = {
             let _running = EndWithRun::new(query, &deadline, Some(database.interrupter()));
-            database.query_unsaved(
-                &iso4_sqlite::Run {
-                    now_ms: query.now_ms,
-                    stop: &|| query.run.over() || Instant::now() >= query.deadline,
-                    last_rowid,
-                },
-                statement.sql,
-                &params,
-                &mut Output(rows),
-            )
+            let run = iso4_sqlite::Run {
+                now_ms: query.now_ms,
+                stop: &|| query.run.over() || Instant::now() >= query.deadline,
+                last_rowid,
+            };
+            let mut output = Output(rows);
+            match query.work {
+                Work::One(Statement { sql, .. }) => database
+                    .query_unsaved(&run, sql, params.first().map_or(&[], |p| p), &mut output)
+                    .map(|counters| vec![counters])
+                    .map_err(|error| BatchError {
+                        statement: Some(0),
+                        error,
+                    }),
+                Work::Batch(statements) => {
+                    let statements: Vec<_> = statements
+                        .iter()
+                        .zip(&params)
+                        .map(|(Statement { sql, .. }, params)| iso4_sqlite::Statement {
+                            sql,
+                            params,
+                        })
+                        .collect();
+                    database.batch_unsaved(&run, &statements, &mut output)
+                }
+            }
         };
         // Whatever SQLite says, this connection is of no more use. Without it,
         // the next query opens the database again.
         if let Some(e) = database.failure() {
-            return Err(not_saved(why(e)));
+            let mut error = not_saved(why(e));
+            // Also while a statement of a batch reads.
+            if let (QueryError::Failed { statement, .. }, Err(e)) = (&mut error, &done) {
+                *statement = e.statement;
+            }
+            return Err(error);
         }
         let done = done
-            .map(|counters| QueryCounters {
-                changes: counters.changes,
-                last_insert_rowid: counters.last_insert_rowid,
-                rows_read: counters.rows_read,
-                rows_written: counters.rows_written,
+            .map(|counters| {
+                let same = |counters: iso4_sqlite::Counters| QueryCounters {
+                    changes: counters.changes,
+                    last_insert_rowid: counters.last_insert_rowid,
+                    rows_read: counters.rows_read,
+                    rows_written: counters.rows_written,
+                };
+                counters.into_iter().map(same).collect()
             })
-            .map_err(|e| match e {
-                iso4_sqlite::QueryError::Blocked(why) => QueryError::Blocked(why),
+            .map_err(|BatchError { statement, error }| match error {
+                iso4_sqlite::QueryError::Blocked(why) => QueryError::Blocked { why, statement },
                 iso4_sqlite::QueryError::Refused => QueryError::Refused,
                 iso4_sqlite::QueryError::Failed { message, code } => QueryError::Failed {
                     message,
                     sqlite_code: code,
-                    statement: Some(0),
+                    statement,
                 },
             });
         let stuck = database.is_stuck();
         match done {
-            Ok(_) if stuck => Err(not_saved("SQLite did not end the statement")),
+            Ok(_) if stuck => Err(not_saved("SQLite did not end the transaction")),
             Ok(counters) => Ok((connection, counters)),
             Err(e) => {
                 if !stuck {
@@ -465,7 +486,7 @@ fn failed(message: String) -> QueryError {
 fn not_saved(why: &str) -> QueryError {
     iso4_core::log!("[iso4-v8] a database failed during a query: {why}");
     failed(format!(
-        "the database failed during the query: {why}; nothing of the statement is saved"
+        "the database failed during the query: {why}; nothing of it is saved"
     ))
 }
 
@@ -633,10 +654,10 @@ mod tests {
             let start = Instant::now();
             let done = place.query(
                 &Query {
-                    statements: &[Statement {
+                    work: Work::One(Statement {
                         sql: "SELECT 1",
                         params: &[],
-                    }],
+                    }),
                     now_ms: 0,
                     deadline: start + Duration::from_secs(20),
                     run: &Over,

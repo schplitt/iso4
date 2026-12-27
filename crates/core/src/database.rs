@@ -19,6 +19,7 @@ pub enum SqlValue<'a> {
     Blob(&'a [u8]),
 }
 
+#[derive(Clone, Copy)]
 pub struct Statement<'a> {
     pub sql: &'a str,
     pub params: &'a [SqlValue<'a>],
@@ -35,9 +36,17 @@ pub struct QueryLimits {
     pub bytes_together: usize,
 }
 
-/// Statements that are saved together or not at all.
+/// What a query runs.
+#[derive(Clone, Copy)]
+pub enum Work<'a> {
+    One(Statement<'a>),
+    /// Statements that are saved together or not at all.
+    Batch(&'a [Statement<'a>]),
+}
+
+/// One call of customer code.
 pub struct Query<'a> {
-    pub statements: &'a [Statement<'a>],
+    pub work: Work<'a>,
     /// What SQL sees as the current time, in Unix milliseconds.
     pub now_ms: i64,
     /// Waiting for anything ends here, with an error.
@@ -98,11 +107,15 @@ pub enum QueryError {
     Failed {
         message: String,
         sqlite_code: Option<&'static str>,
-        /// Which of the statements it was, counted from 0.
+        /// Which of a batch it was, counted from 0; none if it was no single one.
         statement: Option<usize>,
     },
-    /// SQL that is not allowed, and why. Customer code reads it.
-    Blocked(String),
+    /// SQL that is not allowed. Customer code reads why.
+    Blocked {
+        why: String,
+        /// As above.
+        statement: Option<usize>,
+    },
     /// The [`QueryRows`] refused a value. Nothing of the query is saved.
     Refused,
     /// Only from [`Place::saved`]: what the query was to save may be there or not.
