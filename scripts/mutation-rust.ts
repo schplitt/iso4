@@ -22,7 +22,7 @@ import { stripVTControlCharacters } from 'node:util'
 export const PARTS: Record<string, number> = { wire: 5, pool: 50, core: 60, server: 30, sqlite: 80, storage: 40 }
 const MAX_JOBS = 10
 // What one of them can spend on changes, of the 39 minutes the workflow gives it.
-const SECONDS_PER_JOB = 30 * 60
+const SECONDS_PER_JOB = 5 * 60
 // What each test program may take, in MB. A standard runner has 16 GB, which one change without an end can use up.
 const MEMORY_CAP = 8 * 1024
 // Declared as modules that only tests and benches compile, which the files themselves do not show.
@@ -659,6 +659,9 @@ function plan(dir: string): void {
   const { inside, reaching } = splitByDiff(list(...parts.flatMap((p) => ['--package', `iso4-${p}`]), '--in-diff', diffPath), diff)
   if (reaching.length > 0)
     text += ['', '', 'Not made, because they reach into lines this PR does not change:', '', '```text', ...reaching.map((m) => `crates/${m.name}`), '```'].join('\n')
+  const only = ["sqlite/src/functions.rs:546:9: replace Wildcards::listed -> Option<(usize, usize)> with None", "sqlite/src/functions.rs:152:30: replace & with | in read_long", "sqlite/src/functions.rs:548:14: replace == with != in Wildcards::listed", "sqlite/src/functions.rs:568:59: replace > with >= in Wildcards::listed", "sqlite/src/functions.rs:567:33: replace != with == in Wildcards::listed", "sqlite/src/functions.rs:574:27: replace == with != in Wildcards::listed", "sqlite/src/functions.rs:588:78: replace | with & in first_of", "sqlite/src/functions.rs:588:78: replace | with ^ in first_of", "sqlite/src/functions.rs:500:29: delete ! in Wildcards::search", "sqlite/src/functions.rs:500:26: replace && with || in Wildcards::search", "sqlite/src/functions.rs:571:22: replace |= with &= in Wildcards::listed", "sqlite/src/functions.rs:15:23: replace << with >>", "sqlite/src/functions.rs:569:22: replace && with || in Wildcards::listed"]
+  inside.splice(0, inside.length, ...inside.filter((m) => only.includes(m.name)))
+  console.log(`${inside.length} of ${only.length} found`)
   if (inside.length === 0) {
     print(unmeasured('there is nothing to change inside these lines', text))
     output('jobs=[]')
@@ -894,6 +897,9 @@ async function run(dir: string, job: number, deadline: number): Promise<JobResul
     const outcome = outcomes.find((o) => o.scenario !== 'Baseline' && o.scenario.Mutant.name === name)
     if (outcome === undefined || !(outcome.summary in RESULTS))
       throw new Error(`cargo-mutants gave no result for ${name}`)
+    console.log(`FLIP ${name} | ${suite} | ${outcome.summary}`)
+    for (const log of readdirSync(join(out, 'mutants.out/log')))
+      readFileSync(join(out, 'mutants.out/log', log), 'utf8').split('\n').filter((l) => /panicked at|\.\.\. FAILED|no kill left|behind|Running tests|exit status|signal/.test(l)).slice(-12).forEach((l) => console.log(`FLIP   ${log.slice(0, 40)} ${l}`))
     const seconds = phaseSeconds(outcome, 'Test')
     const programs = memory?.change ?? []
     const summary = judge(outcome.summary, seconds !== undefined, memory?.change)
