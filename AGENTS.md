@@ -73,7 +73,7 @@ iso4/                              ← workspace root
         lib.rs                     ← the export list
         native.rs                  ← SNAPSHOT_BLOB, new_platform, the OOM handler registration
         engine.rs                  ← Engine: prefix store + warm registry; prepare/run/prefix_run, RunHandle
-        prefix.rs                  ← stored prefix shape, rebind validation
+        prefix.rs                  ← the prefix store (versions and who holds them), rebind validation
         v8/                        ← the engine core
           mod.rs                   ← module list and re-exports only; outside code imports `crate::v8::X`, submodules private
           runloop.rs               ← run entry points, run I/O, the turn loop, output assembly

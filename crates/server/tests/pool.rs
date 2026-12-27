@@ -133,6 +133,7 @@ fn connect(socket: &Path, incarnation: u64) -> UnixStream {
         incarnation: Some(incarnation),
         probe: Vec::new(),
         descriptor_token: vec![1; 16],
+        member: None,
     });
     let authenticate = frame::TsToRustMessageType::Authenticate;
     frame::write_ts_to_rust_frame(&mut stream, authenticate, &auth).unwrap();
@@ -370,6 +371,7 @@ fn connect_node(socket: &Path) -> UnixStream {
         // A V8 null, format 15.
         probe: vec![0xFF, 0x0F, 0x30],
         descriptor_token: vec![2; 16],
+        member: Some(iso4_types::MemberId([2; 16])),
     });
     let authenticate = frame::TsToRustMessageType::Authenticate;
     frame::write_ts_to_rust_frame(&mut stream, authenticate, &auth).unwrap();

@@ -1,6 +1,7 @@
 //! A prepared prefix as the engine stores it, and the checks a prefix run's
 //! rebinds must pass against the shape declared at prepare time.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::types;
@@ -124,7 +125,8 @@ fn find_host_node<'a>(
 /// Source plus the declared global and import shape of one prepared prefix.
 /// Behind an `Arc`, so a run takes a refcount, not a deep copy.
 pub struct PrefixData {
-    /// The engine's numeric alias for the prefix, named by the fatal OOM line.
+    /// The engine's numeric alias for this version, unique per attempt: the
+    /// warm registry's key, and named by the fatal OOM line.
     pub id: u64,
     /// The prefix module source, exactly as validated at precompile time.
     pub code: String,
@@ -152,7 +154,7 @@ pub struct PrefixData {
     pub code_cache: OnceLock<Box<[u8]>>,
 }
 
-/// One stored prefix: runnable, or broken by a deterministic cold-start
+/// One version of a prefix: runnable, or broken by a deterministic cold-start
 /// failure. A broken entry keeps only its hash, heap lines and the clamped
 /// failure; the source is dropped and refusals share the failure by refcount.
 pub enum PrefixEntry {
@@ -162,6 +164,126 @@ pub enum PrefixEntry {
         heap: types::HeapLimits,
         cause: Arc<types::RunErrorPayload>,
     },
+}
+
+impl PrefixEntry {
+    pub fn hash(&self) -> &[u8; 16] {
+        match self {
+            PrefixEntry::Ready(data) => &data.hash,
+            PrefixEntry::Broken { hash, .. } => hash,
+        }
+    }
+
+    pub fn heap(&self) -> types::HeapLimits {
+        match self {
+            PrefixEntry::Ready(data) => data.heap,
+            PrefixEntry::Broken { heap, .. } => *heap,
+        }
+    }
+
+    /// The alias while it is runnable; a broken version has no warm state.
+    pub fn alias(&self) -> Option<u64> {
+        match self {
+            PrefixEntry::Ready(data) => Some(data.id),
+            PrefixEntry::Broken { .. } => None,
+        }
+    }
+}
+
+/// A version and who holds it; it goes with its last holder.
+pub(crate) struct Version {
+    pub entry: PrefixEntry,
+    pub holders: Vec<types::MemberId>,
+}
+
+/// The stored prefixes, by id. Under one id the versions differ in hash or heap
+/// lines, and each member holds at most one of them.
+#[derive(Default)]
+pub(crate) struct PrefixStore {
+    ids: HashMap<String, Vec<Version>>,
+}
+
+impl PrefixStore {
+    /// The version `member` holds under `id`.
+    pub fn held(&self, member: types::MemberId, id: &str) -> Option<&Version> {
+        self.ids
+            .get(id)?
+            .iter()
+            .find(|v| v.holders.contains(&member))
+    }
+
+    /// The version of `id` with this hash and these heap lines, whoever holds it.
+    pub fn same(
+        &mut self,
+        id: &str,
+        hash: &[u8; 16],
+        heap: types::HeapLimits,
+    ) -> Option<&mut Version> {
+        self.ids
+            .get_mut(id)?
+            .iter_mut()
+            .find(|v| v.entry.hash() == hash && v.entry.heap() == heap)
+    }
+
+    /// The runnable version of `id` with this alias.
+    pub fn ready(&mut self, id: &str, alias: u64) -> Option<&mut Version> {
+        self.ids
+            .get_mut(id)?
+            .iter_mut()
+            .find(|v| v.entry.alias() == Some(alias))
+    }
+
+    /// Add a version; `same` found none, and its holder holds no other of `id`.
+    pub fn insert(&mut self, id: String, version: Version) {
+        self.ids.entry(id).or_default().push(version);
+    }
+
+    /// Drop the hold of `member` on `id`; returns the version if it was the last.
+    pub fn give_up(&mut self, member: types::MemberId, id: &str) -> Option<PrefixEntry> {
+        let versions = self.ids.get_mut(id)?;
+        let pos = versions.iter().position(|v| v.holders.contains(&member))?;
+        versions[pos].holders.retain(|m| *m != member);
+        if !versions[pos].holders.is_empty() {
+            return None;
+        }
+        let gone = versions.swap_remove(pos).entry;
+        if versions.is_empty() {
+            self.ids.remove(id);
+        }
+        Some(gone)
+    }
+
+    /// Every id `member` holds.
+    pub fn ids_of(&self, member: types::MemberId) -> Vec<String> {
+        self.ids
+            .iter()
+            .filter(|(_, versions)| versions.iter().any(|v| v.holders.contains(&member)))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Drop the versions of `id`, only those with `hash` if given, for all holders.
+    pub fn forget(&mut self, id: &str, hash: Option<&[u8; 16]>) -> Vec<PrefixEntry> {
+        let Some(versions) = self.ids.get_mut(id) else {
+            return Vec::new();
+        };
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(versions)
+            .into_iter()
+            .partition(|v| hash.is_none_or(|h| v.entry.hash() == h));
+        if left.is_empty() {
+            self.ids.remove(id);
+        } else {
+            *versions = left;
+        }
+        gone.into_iter().map(|v| v.entry).collect()
+    }
+
+    /// Every version with its id, in no order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Version)> {
+        self.ids
+            .iter()
+            .flat_map(|(id, versions)| versions.iter().map(move |v| (id, v)))
+    }
 }
 
 #[cfg(test)]

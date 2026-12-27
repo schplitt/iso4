@@ -130,6 +130,7 @@ async function reroute(
   connections.connect = () => RuntimeIpcClient.connect({
     socketPath,
     descriptorToken: new Uint8Array(DESCRIPTOR_TOKEN_LEN),
+    member: new Uint8Array(16),
   })
   return {
     restore: () => {

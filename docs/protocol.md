@@ -72,7 +72,7 @@ the handshake hard-fails otherwise.
 | `0x02` | `Run`            | `RunPayload`            | at most one `Started`, zero or more `BridgeCall`, then exactly one `Result`; with pending background work: more `BridgeCall`s, then one `RunComplete`             |
 | `0x03` | `Precompile`     | `PrecompilePayload`     | exactly one `PrecompileResult`                                                                                                                                    |
 | `0x04` | `PrefixRun`      | `PrefixRunPayload`      | same as `Run`                                                                                                                                                     |
-| `0x05` | `DisposePrefix`  | `DisposePrefixPayload`  | exactly one `DisposePrefixResult`, once the prefix is dropped; idempotent (an id the runtime does not hold is answered too)                                       |
+| `0x05` | `DisposePrefix`  | `DisposePrefixPayload`  | exactly one `DisposePrefixResult`, once the hold is dropped; idempotent (an id the member does not hold is answered too)                                          |
 | `0x06` | `BridgeResponse` | `BridgeResponsePayload` | resumes the waiting sandbox bridge call                                                                                                                           |
 | `0x07` | `Terminate`      | `TerminatePayload`      | `u32 runId, u8 mode` — `0` soft: abandon at the run's next turn boundary; `1` hard: interrupt executing JS now. Rust answers one `Result` with `ERR_ABORTED` (§6) |
 | `0x08` | `Stats`          | empty                   | exactly one `StatsResult`                                                                                                                                         |
@@ -552,6 +552,7 @@ it. Additive fields go in `extras` and need no tag at all.
 | `incarnation`     | `Optional<u64>`          | Read for the supervisor fence; ignored with role `node`. Node always sends absent — see below. |
 | `probe`           | `u32 byteLength` + bytes | A serialized `null` — see below.                                                               |
 | `descriptorToken` | `u32 byteLength` + bytes | Exactly **16 random bytes** — see below (§4.4.6).                                              |
+| `member`          | `Optional<16 bytes>`     | The member number. Present with role `node`, absent with role `supervisor` — see below.        |
 
 **The version is the frozen front.** It never moves; new fields go behind
 it. The runtime reads it alone first, so a peer of another version gets a
@@ -561,8 +562,9 @@ frozen. Both sides carry the npm version of `@iso4/sandbox`:
 `scripts/build-native.ts` hands it to cargo as `ISO4_VERSION`, and a binary
 built without it carries `0.0.0-dev`.
 
-The payload ends with the token; a wrong-size token, a `role` other than 0 or
-1, and trailing bytes are rejected as malformed. There is no auth token —
+The payload ends with the member number; a wrong-size token, a `role` other
+than 0 or 1, a member number missing from a `node` or sent by a `supervisor`,
+and trailing bytes are rejected as malformed. There is no auth token —
 access to the socket is controlled by the owner-only (0700) per-sandbox
 directory the host creates it in, which the kernel checks on every
 `connect(2)`.
@@ -588,6 +590,18 @@ rehydrates only descriptors carrying that key — so inbound structured data
 that merely looks like a descriptor is never reinterpreted as a host type.
 The token never reaches sandbox code: descriptors are replaced wholesale, key
 and all, before a value is handed to guest JS.
+
+**The member number** says which sandbox object a connection belongs to. The
+host draws 16 random bytes once per sandbox and sends the same number on every
+connection, the one for `stats()` included. The runtime holds prefixes per
+member (§5.3): `Precompile`, `PrefixRun` and `DisposePrefix` mean the prefixes
+of the member whose connection they come on. When the last open connection of a
+member ends, however it ends, the runtime drops all its holds, as by
+`DisposePrefix`; as long as one is open they stay. A connection that is
+accepted while the last one ends either keeps the holds or finds them gone, and
+nothing prepared on it is lost. The number is believed as sent, like the role.
+A `supervisor` is no member; prefixes it prepares are held for its connection
+alone.
 
 `HelloPayload` (Rust → TS, the first frame the runtime sends):
 
@@ -681,7 +695,7 @@ time. Never per run, never per value.
 | ---------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `runId`    | `u32`                | Unique on this connection; wraps unsigned at 2³². Echoed back on the `Result` and checked there — see §5.7.                                                                            |
 | `prefixId` | `PrefixId`           | The id the host gave the prefix on its `Precompile`.                                                                                                                                   |
-| `hash`     | 16 bytes             | The code hash sent on that `Precompile`. A prefix id the runtime does not hold with this hash fails the run with `ERR_PREFIX_UNKNOWN`.                                                 |
+| `hash`     | 16 bytes             | The code hash sent on that `Precompile`. A prefix id the run's member does not hold with this hash fails the run with `ERR_PREFIX_UNKNOWN`.                                            |
 | `limits`   | `RunLimits`          | Prefix defaults (`prepare({ limits })`) merged with the run's own, field by field; absent fields take runtime defaults. No heap block: the prefix's cap, set at `Precompile`, applies. |
 | `globals`  | `List<GlobalDef>`    | Bridge stubs to re-install; subset of predeclared. Always `bridge` kind (values are replayed from the stored prefix defs).                                                             |
 | `imports`  | `List<ImportRebind>` | Locations of host-import function leaves whose handler was replaced for this run.                                                                                                      |
@@ -752,11 +766,16 @@ line as `key="..."`. The key is a label that routes work and catches
 misrouting, not a secret: every `Hello` carries it, so any peer that can open
 the socket can read it.
 
-A `Precompile` for an id the runtime holds stores nothing: with the same
-`hash` and the same resolved heap lines it answers `ok` (the same prefix),
-otherwise it fails with `ERR_PREFIX_ID_TAKEN` and the held prefix stays.
-A held broken prefix with the same `hash` and heap lines is the exception:
-the runtime stores the source again as a fresh prefix, so its next run
+The runtime stores **versions** of a prefix: one per `id`, `hash` and resolved
+heap lines (§5.3). A `Precompile` for an id its member holds stores nothing:
+with the same `hash` and the same resolved heap lines it answers `ok` (the same
+prefix), otherwise it fails with `ERR_PREFIX_ID_TAKEN` and the held prefix
+stays. What other members hold under the id does not matter: if one has the
+same version, the member holds that one too, with its warm instances and code
+cache; otherwise the runtime stores another version next to it.
+A broken version is the exception: a `Precompile` with the same `hash` and heap
+lines, from a holder or a new member, stores the source again as a fresh
+prefix for all its holders, so its next run
 cold-starts anew; other code or heap lines are taken as above. The host counts its own handles per id and
 sends `DisposePrefix` when the last one is disposed. Disposing a handle
 also ends that handle's own calls on the host side: one not sent yet never
@@ -764,7 +783,7 @@ sends its `PrefixRun`, and `mode: 'abort'` sends a hard `Terminate` for
 each one running or still in its grace phase; no other frame is involved. The host waits for the
 `DisposePrefixResult` before it sends a `Precompile` for that id; when the
 connection ends before the answer, it sends the dispose once more, only
-while the same process still runs, and then goes on. A `Precompile` that meets a prefix the runtime still holds is
+while the same process still runs, and then goes on. A `Precompile` that meets a prefix its member still holds is
 answered by the held-id rules above.
 
 `HeapLimits`, then `RunLimits`:
@@ -950,16 +969,23 @@ a malformed payload and closes the connection. The runtime never changes an
 id; its log lines print ids escaped and quoted, and the fatal crash line names
 the prefix by a numeric alias instead.
 
+An id can stand for several **versions** in the runtime, which differ in `hash`
+or heap lines. Each member (§5.1) holds at most one version per id, and any
+number of members can hold the same one. Versions share no instances. A
+version goes with its last hold.
+
 `DisposePrefixPayload`:
 
 | Field       | Encoding   | Notes                                                |
 | ----------- | ---------- | ---------------------------------------------------- |
 | `requestId` | `u32`      | Correlation id, echoed on the `DisposePrefixResult`. |
-| `prefixId`  | `PrefixId` | The prefix to drop, with its idle instances (§6).    |
+| `prefixId`  | `PrefixId` | The prefix to give up.                               |
 
-The runtime answers with one `DisposePrefixResult` after the prefix is gone
-from its store, also when it held no such id. Busy instances finish their
-runs and are dropped then.
+From a `node` peer it drops the hold of its member; with the last hold the
+version goes, with its idle instances (§6). From a `supervisor` it drops every
+version of the id, for all holders. The runtime answers with one
+`DisposePrefixResult` after that, also when nothing was held. Busy instances
+finish their runs and are dropped then.
 
 `DisposePrefixResultPayload` is the `u32 requestId` alone for a `node` peer.
 A `supervisor` peer gets what is still finishing after it:
@@ -968,7 +994,7 @@ A `supervisor` peer gets what is still finishing after it:
 | ----------- | -------- | ------------------------------------------------------------------------------------ |
 | `requestId` | `u32`    | Echo of the request's correlation id.                                                |
 | `status`    | `u8`     | `0 = disposed`: no warm instance of it is left; `1 = busy`: some are finishing runs. |
-| `instances` | `u32`    | Present only when `busy`: the prefix's warm instances still serving runs.            |
+| `instances` | `u32`    | Present only when `busy`: the id's warm instances still serving runs.                |
 | `running`   | `u32`    | Present only when `busy`: the runs in flight on them.                                |
 
 A call served on an unpooled instance (the warm budget was shedding) and a
@@ -1308,7 +1334,7 @@ snapshot answers even while every run slot is busy.
 | `rssBytes`        | `u64`               | The runtime process's own resident set size at snapshot time — the signal both capacity lines act on. 0 = unreadable. |
 | `hardLineBytes`   | `u64`               | The isolate admission line: 90% of (container limit − host reserve). 0 = no container limit readable, line disabled.  |
 | `underPressure`   | `u8`                | 1 while the shedding latch is held: RSS reached `warmBudgetBytes`, not yet back at 4/5 of it.                         |
-| `prefixes`        | `List<PrefixStats>` | Per-prefix instance counts, sorted by prefix id.                                                                      |
+| `prefixes`        | `List<PrefixStats>` | Per-prefix instance counts, sorted by prefix id; one entry per id.                                                    |
 
 `PrefixStats`:
 
@@ -1317,6 +1343,8 @@ snapshot answers even while every run slot is busy.
 | `prefixId` | `PrefixId` |                                          |
 | `idle`     | `u32`      | Idle instances of this prefix.           |
 | `busy`     | `u32`      | Instances of this prefix serving a call. |
+
+Both counts are sums over the versions of the id (§5.3).
 
 ### 5.10 ListPrefixes payloads
 
@@ -1333,12 +1361,12 @@ Anything after `requestId` is a malformed payload and closes the connection.
 
 `ListPrefixesResultPayload`:
 
-| Field       | Encoding                    | Notes                                                                                   |
-| ----------- | --------------------------- | --------------------------------------------------------------------------------------- |
-| `requestId` | `u32`                       | Echo of the request's correlation id.                                                   |
-| `ok`        | `bool`                      | Success or failure.                                                                     |
-| `error`     | `Optional<RunErrorPayload>` | Present when `ok = false`: `ERR_INTERNAL` (below).                                      |
-| `prefixes`  | `List<PrefixInfo>`          | Present only when `ok = true`: every prefix in the runtime's store, sorted by id bytes. |
+| Field       | Encoding                    | Notes                                                                                                                 |
+| ----------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `requestId` | `u32`                       | Echo of the request's correlation id.                                                                                 |
+| `ok`        | `bool`                      | Success or failure.                                                                                                   |
+| `error`     | `Optional<RunErrorPayload>` | Present when `ok = false`: `ERR_INTERNAL` (below).                                                                    |
+| `prefixes`  | `List<PrefixInfo>`          | Present only when `ok = true`: every version in the runtime's store, sorted by id bytes, then by hash and heap lines. |
 
 `PrefixInfo`:
 
@@ -1351,8 +1379,9 @@ Anything after `requestId` is a malformed payload and closes the connection.
 | `hardMemoryMb` | `u32`      | The prefix's resolved hard heap line.                                       |
 
 The list is copied under the store lock and encoded after it, so it is one
-consistent snapshot, stale the moment it is sent. A prefix is listed exactly
-while the runtime holds it: a disposed one is gone at once. No code, no key
+consistent snapshot, stale the moment it is sent. A version is listed once,
+however many members hold it, and exactly while one does: a disposed one is
+gone at once. No code, no key
 (every `Hello` reports the key, §5.1) and no instance data are carried.
 
 **The role rule.** The runtime checks the role the peer declared at
@@ -1472,13 +1501,13 @@ its connection closes, and such a `Drain` gets no answer.
 
 `RevokePayload`:
 
-| Field  | Encoding   | Notes                                       |
-| ------ | ---------- | ------------------------------------------- |
-| `id`   | `PrefixId` | The prefix to drop.                         |
-| `hash` | 16 bytes   | Dropped only if the prefix holds this hash. |
+| Field  | Encoding   | Notes                                     |
+| ------ | ---------- | ----------------------------------------- |
+| `id`   | `PrefixId` | The prefix to drop.                       |
+| `hash` | 16 bytes   | Only versions with this hash are dropped. |
 
-A matching prefix is dropped as by `DisposePrefix`: calls already admitted
-finish, later calls get `ERR_PREFIX_UNKNOWN`. Another hash or
+Every version with this id and hash, whatever its heap lines, is dropped for
+all its holders, as by `DisposePrefix`: calls already admitted finish, later calls get `ERR_PREFIX_UNKNOWN`. Another hash or
 an unknown id changes nothing. There is no answer; frames on one connection
 are handled in order, so the answer to any later control frame (a
 `ListPrefixes`, say) shows the revoke done. A `node` peer's `Revoke` is
@@ -1763,7 +1792,7 @@ cannot create startup snapshots safely in a live multi-isolate process; see
 DESIGN.md on the removal).
 
 `PrefixRun` is served by **warm instances**: the runtime keeps a
-registry of resident isolates per prefix, each served turn by turn by the
+registry of resident isolates per prefix version (§5.3), each served turn by turn by the
 shared core loops. The first run cold-starts an instance (prefix evaluated under the
 warm-up budget, never billed to the triggering run); later runs reuse it and
 skip isolate boot and prefix evaluation entirely. This is invisible on the
@@ -1787,7 +1816,9 @@ connection, and up to 5 s while the supervisor is being replaced (§9). If it do
 There is no wait when the host closed a connection that still worked. The next
 process knows nothing of the old one: before the first `PrefixRun` of a prefix
 the host sends its `Precompile` again, with the same bytes but the `requestId`,
-and waits for the answer.
+and waits for the answer. It does the same when the process lives on but every
+connection to it may have ended at some moment, since the process dropped the
+prefix then (§5.1).
 
 **Closing a connection.** A host that is done with a connection (sandbox
 dispose, an idle connection reaped by the pool) sends `Close` and then ends
@@ -1837,9 +1868,9 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_PREFIX_BRIDGE_CALL`              | Prefix code called a bridge callable (bridge global, shim global, or host-import function). The bridge does not exist while a prefix evaluates. Reported on the `PrefixRun` that cold-started the instance.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `ERR_WARMUP_LIMIT`                    | Prefix evaluation (plus the per-instance runtime installs) exceeded its fixed warm-up budget (1 s wall / 1 s CPU, not configurable — Cloudflare's script-startup model). Isolate boot itself precedes the budget. Enforced at instance cold start and reported on the `PrefixRun` that paid for it. Move expensive setup into the handler (lazy init on first call).                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `ERR_PREFIX_DISPOSED`                 | **Host-detected, never sent by the runtime.** The prefix handle was disposed. The runtime answers a prefix it does not hold with `ERR_PREFIX_UNKNOWN`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `ERR_PREFIX_ID_TAKEN`                 | `Precompile` named an id the runtime holds with another `hash` (`prefix id "<id>" is held with other code`) or other heap lines (`... is held with other memory limits (held: memoryMb 64, asked: memoryMb 128)`, naming `hardMemoryMb` too when it differs). Sent on `PrecompileResult`; the held prefix stays. The host throws it from `prepare()`.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `ERR_PREFIX_UNKNOWN`                  | `PrefixRun` named a prefix id the runtime does not hold with this `hash`: never prepared there, disposed, or prepared with other code. Nothing ran, telemetry is zero. A failed result, not a setup error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `ERR_PREFIX_BROKEN`                   | The prefix is broken: an earlier cold start failed with one of the prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), the runtime dropped the source and kept the failure, and this `PrefixRun` was refused without booting an isolate. Carries that failure as `cause`. The run that paid for the cold start got the failure itself, with `stage = 1`. Load-dependent cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`) never break a prefix. Cleared by `DisposePrefix`, or by a `Precompile` of the held id with the same `hash` and heap lines, which rebuilds it as a fresh prefix.                                                                                                              |
+| `ERR_PREFIX_ID_TAKEN`                 | `Precompile` named an id its member holds with another `hash` (`prefix id "<id>" is held with other code`) or other heap lines (`... is held with other memory limits (held: memoryMb 64, asked: memoryMb 128)`, naming `hardMemoryMb` too when it differs). Sent on `PrecompileResult`; the held prefix stays. The host throws it from `prepare()`.                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `ERR_PREFIX_UNKNOWN`                  | `PrefixRun` named a prefix id its member does not hold with this `hash`: never prepared there, disposed, or prepared with other code. Nothing ran, telemetry is zero. A failed result, not a setup error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `ERR_PREFIX_BROKEN`                   | The prefix is broken: an earlier cold start failed with one of the prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), the runtime dropped the source and kept the failure, and this `PrefixRun` was refused without booting an isolate. Carries that failure as `cause`. The run that paid for the cold start got the failure itself, with `stage = 1`. Load-dependent cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`) never break a prefix. Cleared by `DisposePrefix`, or by a `Precompile` of the id with the same `hash` and heap lines, which rebuilds it as a fresh prefix for all its holders.                                                                                               |
 | `ERR_INSTANCE_RESET`                  | The run was an innocent victim: a co-resident run on the same shared instance was interrupted mid-execution (a CPU/memory/wall guard fired, a forced abort landed on running code, or it called dynamic `import()`, cause `unsupported`), so the instance could no longer be trusted and every run in flight on it failed. Carries `ResetInfo` (§5.6): the cause class and the culprit's wire run id (`0` when the instance retired while idle, with no run to blame). Telemetry fields are this run's real partial values. Never retried automatically — the victim may have had side effects.                                                                                                                                                                                                               |
 | `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, a frame with no place in the run protocol, or bytes it cannot decode, so the two sides lost frame alignment. What became of a run already sent is unknown (`started` is `true`), telemetry is zero, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `ERR_CHILD_CRASHED`                   | **Host-detected, never sent by the runtime.** The host saw the runtime process exit before the run's `Result` arrived. A new process takes its place. Telemetry is zero; `started` says whether sandbox code ran (§5.13).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |

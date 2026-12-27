@@ -6,7 +6,6 @@
     reason = "not yet reworked: expect() still stands in for returned errors"
 )]
 
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,7 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::container;
 use crate::errors;
 use crate::link::{HostLink, Inbound, Observer, Outbound};
-use crate::prefix::{validate_global_rebinds, validate_import_rebinds, PrefixData, PrefixEntry};
+use crate::prefix::{
+    validate_global_rebinds, validate_import_rebinds, PrefixData, PrefixEntry, PrefixStore, Version,
+};
 use crate::types;
 use crate::v8 as sandbox;
 use crate::warm;
@@ -52,6 +53,8 @@ pub struct Caller {
     pub call_ids: Arc<AtomicU32>,
     /// The key host-type descriptors from this caller must carry.
     pub brand_key: String,
+    /// Whose prefixes its runs name.
+    pub member: types::MemberId,
 }
 
 /// A run refused before it started: nothing ran, nothing is held.
@@ -296,7 +299,7 @@ pub struct Capacity {
     pub admission_line_bytes: u64,
 }
 
-/// One stored prefix, as [`Engine::list_prefixes`] reports it.
+/// One version of a prefix, as [`Engine::list_prefixes`] reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixInfo {
     pub id: String,
@@ -305,11 +308,12 @@ pub struct PrefixInfo {
     pub broken: bool,
 }
 
-/// One per process. A prefix prepared through any caller is visible to all
-/// of them, so the host pool can route any run to any connection. A caller
-/// starts its runs from one thread.
+/// One per process. A prefix prepared by a member is visible to all callers of
+/// that member, so the host pool can route any run to any connection. Members
+/// that prepare the same version share it. A caller starts its runs from one
+/// thread.
 pub struct Engine {
-    prefixes: Mutex<HashMap<String, PrefixEntry>>,
+    prefixes: Mutex<PrefixStore>,
     /// Numeric prefix aliases for the crash line; ids come from the host.
     next_alias: AtomicU64,
     /// Every prefix run is served by a resident instance from here; one-off
@@ -470,7 +474,7 @@ impl Engine {
     /// For tests that start V8 lazily (`testing::engine`).
     pub(crate) fn new(warm_budget_bytes: u64, hard_line_bytes: u64) -> Self {
         Self {
-            prefixes: Mutex::new(HashMap::new()),
+            prefixes: Mutex::new(PrefixStore::default()),
             next_alias: AtomicU64::new(0),
             warm: warm::WarmRegistry::new(warm_budget_bytes, hard_line_bytes),
             admission_line_bytes: hard_line_bytes,
@@ -527,16 +531,18 @@ impl Engine {
         sandbox::send_completion(&*caller.link, run_id, Outbound::Result { completion });
     }
 
-    /// Store a prefix under the host's `prefix_id`. Nothing is evaluated: a
-    /// broken prefix fails its first run instead. `heap` applies to every
-    /// run; every run must carry `hash`. A held id with the same hash and
-    /// heap is the same prefix; otherwise `PrefixIdTaken`.
+    /// Store a prefix under the host's `prefix_id` and hold it for `member`.
+    /// Nothing is evaluated: a broken prefix fails its first run instead.
+    /// `heap` applies to every run; every run must carry `hash`. An id the
+    /// member holds with the same hash and heap is the same prefix; otherwise
+    /// `PrefixIdTaken`. Another member's version does not stand in the way.
     #[allow(
         clippy::too_many_arguments,
         reason = "the prefix's parts, as the wire carries them"
     )]
     pub fn prepare(
         &self,
+        member: types::MemberId,
         prefix_id: String,
         code: String,
         filename: Option<String>,
@@ -552,12 +558,9 @@ impl Engine {
             .filter_map(|g| g.bridge_stub_name().map(str::to_string))
             .collect();
         let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(held) = store.get(&prefix_id) {
-            let (held_hash, held_heap, broken) = match held {
-                PrefixEntry::Ready(data) => (data.hash, data.heap, false),
-                PrefixEntry::Broken { hash, heap, .. } => (*hash, *heap, true),
-            };
-            let taken = if held_hash != hash {
+        if let Some(held) = store.held(member, &prefix_id) {
+            let held_heap = held.entry.heap();
+            let taken = if *held.entry.hash() != hash {
                 Some(format!("prefix id \"{prefix_id}\" is held with other code"))
             } else if held_heap != heap {
                 let limits = |h: types::HeapLimits| {
@@ -575,21 +578,21 @@ impl Engine {
             } else {
                 None
             };
-            match taken {
-                Some(message) => {
-                    drop(store);
-                    crate::log!(
-                        "[iso4-v8] Precompile — ERR_PREFIX_ID_TAKEN: prefix_id={prefix_id:?}"
-                    );
-                    return Err(sandbox::RunError::PrefixIdTaken(message));
-                }
-                None if !broken => {
-                    drop(store);
-                    crate::log!("[iso4-v8] prefix already held — prefix_id={prefix_id:?}");
-                    return Ok(());
-                }
-                // A broken prefix with the same code gets a fresh attempt under a new alias.
-                None => {}
+            if let Some(message) = taken {
+                drop(store);
+                crate::log!("[iso4-v8] Precompile — ERR_PREFIX_ID_TAKEN: prefix_id={prefix_id:?}");
+                return Err(sandbox::RunError::PrefixIdTaken(message));
+            }
+        }
+        let mut same = store.same(&prefix_id, &hash, heap);
+        if let Some(version) = &mut same {
+            if !version.holders.contains(&member) {
+                version.holders.push(member);
+            }
+            if matches!(version.entry, PrefixEntry::Ready(_)) {
+                drop(store);
+                crate::log!("[iso4-v8] prefix already held — prefix_id={prefix_id:?}");
+                return Ok(());
             }
         }
         let alias = self.next_alias.fetch_add(1, Ordering::Relaxed);
@@ -600,82 +603,110 @@ impl Engine {
             declared_globals.len(),
             imports.len(),
         );
-        store.insert(
-            prefix_id,
-            PrefixEntry::Ready(Arc::new(PrefixData {
-                id: alias,
-                code,
-                filename,
-                hash,
-                heap,
-                globals,
-                declared_globals,
-                declared_imports: imports,
-                code_cache: OnceLock::new(),
-            })),
-        );
+        let entry = PrefixEntry::Ready(Arc::new(PrefixData {
+            id: alias,
+            code,
+            filename,
+            hash,
+            heap,
+            globals,
+            declared_globals,
+            declared_imports: imports,
+            code_cache: OnceLock::new(),
+        }));
+        match same {
+            // A broken version gets a fresh attempt under a new alias, for all its holders.
+            Some(version) => version.entry = entry,
+            None => store.insert(
+                prefix_id,
+                Version {
+                    entry,
+                    holders: vec![member],
+                },
+            ),
+        }
         Ok(())
     }
 
-    /// Forget a prefix and drop its idle instances. Busy instances finish
-    /// their runs and are dropped instead of pooled; returns how many, and
-    /// the runs on them.
-    pub fn dispose_prefix(&self, prefix_id: &str) -> (usize, usize) {
-        // The store lock spans the warm dispose so it is atomic with a
-        // concurrent release's aliveness check (lock order prefixes → warm).
-        let (existed, busy) = {
-            let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
-            let existed = store.remove(prefix_id).is_some();
-            (existed, self.warm.dispose_prefix(prefix_id))
-        };
+    /// Drop the hold of `member` on `prefix_id`. With the last hold the version
+    /// goes, and its idle instances; busy ones finish their runs and are
+    /// dropped instead of pooled.
+    pub fn dispose_prefix(&self, member: types::MemberId, prefix_id: &str) {
+        let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+        let gone = store.give_up(member, prefix_id);
+        self.drop_warm(&store, gone.as_slice());
+        drop(store);
         crate::log!(
-            "[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (existed={existed}, busy={busy:?})"
+            "[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (dropped={})",
+            gone.is_some()
+        );
+    }
+
+    /// Drop every hold of `member`, as `dispose_prefix` does.
+    pub fn drop_member(&self, member: types::MemberId) {
+        let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+        for prefix_id in store.ids_of(member) {
+            let gone = store.give_up(member, &prefix_id);
+            self.drop_warm(&store, gone.as_slice());
+        }
+    }
+
+    /// Forget every version of `prefix_id` for all holders. Returns the
+    /// instances of the id still finishing runs, and those runs.
+    pub fn forget_prefix(&self, prefix_id: &str) -> (usize, usize) {
+        let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+        let gone = store.forget(prefix_id, None);
+        self.drop_warm(&store, &gone);
+        let busy = self.warm.busy(prefix_id);
+        drop(store);
+        crate::log!(
+            "[iso4-v8] DisposePrefix prefix_id={prefix_id:?} for all (dropped={}, busy={busy:?})",
+            gone.len()
         );
         busy
     }
 
-    /// Forget `prefix_id` if it holds `hash`, as `dispose_prefix` does:
-    /// calls already admitted finish, later ones get `ERR_PREFIX_UNKNOWN`.
-    /// Returns whether it did.
+    /// Forget every version of `prefix_id` with `hash` for all holders: calls
+    /// already admitted finish, later ones get `ERR_PREFIX_UNKNOWN`. Returns
+    /// whether there was one.
     pub fn revoke_prefix(&self, prefix_id: &str, hash: &[u8; 16]) -> bool {
         let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
-        let held = match store.get(prefix_id) {
-            Some(PrefixEntry::Ready(data)) => data.hash == *hash,
-            Some(PrefixEntry::Broken { hash: h, .. }) => h == hash,
-            None => false,
-        };
-        if held {
-            store.remove(prefix_id);
-            self.warm.dispose_prefix(prefix_id);
+        let gone = store.forget(prefix_id, Some(hash));
+        self.drop_warm(&store, &gone);
+        !gone.is_empty()
+    }
+
+    /// Drop the instances of versions just taken out of the store. Its lock is
+    /// still held, so this is atomic with a concurrent release's aliveness
+    /// check (lock order prefixes → warm).
+    fn drop_warm(&self, _store: &PrefixStore, gone: &[PrefixEntry]) {
+        for alias in gone.iter().filter_map(PrefixEntry::alias) {
+            self.warm.dispose_prefix(alias);
         }
-        held
     }
 
     pub fn stats(&self) -> warm::RegistryStats {
         self.warm.stats()
     }
 
-    /// Every stored prefix, sorted by id: a copy taken under the store lock.
+    /// Every stored version, sorted by id: a copy taken under the store lock.
     pub fn list_prefixes(&self) -> Vec<PrefixInfo> {
         let mut list: Vec<PrefixInfo> = {
             let store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
             store
                 .iter()
-                .map(|(id, entry)| {
-                    let (hash, heap, broken) = match entry {
-                        PrefixEntry::Ready(data) => (data.hash, data.heap, false),
-                        PrefixEntry::Broken { hash, heap, .. } => (*hash, *heap, true),
-                    };
-                    PrefixInfo {
-                        id: id.clone(),
-                        hash,
-                        heap,
-                        broken,
-                    }
+                .map(|(id, version)| PrefixInfo {
+                    id: id.clone(),
+                    hash: *version.entry.hash(),
+                    heap: version.entry.heap(),
+                    broken: matches!(version.entry, PrefixEntry::Broken { .. }),
                 })
                 .collect()
         };
-        list.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        list.sort_unstable_by(|a, b| {
+            let version = |p: &PrefixInfo| (p.hash, p.heap.soft_memory_mb, p.heap.hard_memory_mb);
+            a.id.cmp(&b.id).then_with(|| version(a).cmp(&version(b)))
+        });
         list
     }
 
@@ -789,37 +820,36 @@ impl Engine {
             .prefixes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&req.prefix_id)
-            .and_then(|entry| match entry {
-                PrefixEntry::Ready(data) => Some(Ok(Arc::clone(data))),
-                PrefixEntry::Broken { hash, cause, .. } if *hash == req.hash => {
-                    Some(Err(Arc::clone(cause)))
-                }
-                PrefixEntry::Broken { .. } => None,
+            .held(caller.member, &req.prefix_id)
+            .filter(|version| *version.entry.hash() == req.hash)
+            .map(|version| match &version.entry {
+                PrefixEntry::Ready(data) => Ok(Arc::clone(data)),
+                PrefixEntry::Broken { cause, .. } => Err(Arc::clone(cause)),
             });
-        let prefix_data =
-            match entry {
-                Some(Ok(data)) if data.hash == req.hash => data,
-                Some(Err(cause)) => {
-                    crate::log!(
+        let prefix_data = match entry {
+            Some(Ok(data)) => data,
+            Some(Err(cause)) => {
+                crate::log!(
                     "[iso4-v8] PrefixRun {run_id} — ERR_PREFIX_BROKEN: prefix_id={:?} cold start \
                      failed with {}: {}",
-                    req.prefix_id, cause.code, cause.message
+                    req.prefix_id,
+                    cause.code,
+                    cause.message
                 );
-                    return Err(Refusal::PrefixBroken {
-                        prefix_id: req.prefix_id,
-                        cause,
-                    });
-                }
-                Some(Ok(_)) | None => {
-                    crate::log!(
-                        "[iso4-v8] PrefixRun {} — prefix_id={:?} not found with this hash",
-                        run_id,
-                        req.prefix_id
-                    );
-                    return Err(Refusal::PrefixUnknown(req.prefix_id));
-                }
-            };
+                return Err(Refusal::PrefixBroken {
+                    prefix_id: req.prefix_id,
+                    cause,
+                });
+            }
+            None => {
+                crate::log!(
+                    "[iso4-v8] PrefixRun {} — prefix_id={:?} not found with this hash",
+                    run_id,
+                    req.prefix_id
+                );
+                return Err(Refusal::PrefixUnknown(req.prefix_id));
+            }
+        };
 
         // Globals first, then import rebinds; the TS client runs the same
         // checks before sending.
@@ -887,14 +917,23 @@ impl Engine {
             Pooled(warm::AttachedInstance),
             Cold(warm::InstanceHandle),
         }
-        let taken = match self.warm.acquire(
-            &req.prefix_id,
+        let acquired = self.warm.acquire(
             prefix_data.id,
+            &req.prefix_id,
             caps,
             loops.core_free(),
             &spawn,
             &join,
-        ) {
+        );
+        // A version disposed since the lookup got a registry entry again; an
+        // attached run's release removes it, for the others it happens here.
+        if !matches!(acquired, warm::Acquired::Attached(_)) {
+            let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+            if store.ready(&req.prefix_id, prefix_data.id).is_none() {
+                self.warm.dispose_prefix(prefix_data.id);
+            }
+        }
+        let taken = match acquired {
             warm::Acquired::Attached(att) => Taken::Pooled(att),
             warm::Acquired::Cold(handle) => Taken::Cold(handle),
             warm::Acquired::Refused(refusal) => return Err(Refusal::Capacity(refusal)),
@@ -926,7 +965,7 @@ impl Engine {
         let release: sandbox::ReleaseHook = {
             let engine = Arc::clone(self);
             let prefix_id = req.prefix_id.clone();
-            // A reused id may hold a newer prefix by now: act only on this one.
+            // The id may have other versions, or a newer attempt: act only on this one.
             let alias = prefix_data.id;
             Box::new(move |outcome: sandbox::CallOutcome| {
                 // A deterministic cold-start failure marks the prefix broken;
@@ -934,10 +973,8 @@ impl Engine {
                 if outcome.prefix_failed {
                     if let Err(failure) = &outcome.result {
                         let mut store = engine.prefixes.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(PrefixEntry::Ready(data)) =
-                            store.get(&prefix_id).filter(|e| is_alias(e, alias))
-                        {
-                            let (hash, heap) = (data.hash, data.heap);
+                        if let Some(version) = store.ready(&prefix_id, alias) {
+                            let (hash, heap) = (*version.entry.hash(), version.entry.heap());
                             // Stored for the prefix's lifetime: clamp like the
                             // wire does and drop the fields blob it never carries.
                             let raw = failure.error.to_payload();
@@ -956,17 +993,14 @@ impl Engine {
                                 cause.code,
                                 cause.message
                             );
-                            store.insert(
-                                prefix_id.clone(),
-                                PrefixEntry::Broken {
-                                    hash,
-                                    heap,
-                                    cause: Arc::new(cause),
-                                },
-                            );
+                            version.entry = PrefixEntry::Broken {
+                                hash,
+                                heap,
+                                cause: Arc::new(cause),
+                            };
                             // Healthy instances of a broken prefix never serve
                             // again; drop them like a dispose does.
-                            engine.warm.dispose_prefix(&prefix_id);
+                            engine.warm.dispose_prefix(alias);
                         }
                     }
                 }
@@ -977,11 +1011,10 @@ impl Engine {
                 let sampled = outcome.started && !outcome.swept;
                 match taken {
                     Taken::Pooled(att) => {
-                        let store = engine.prefixes.lock().unwrap_or_else(|p| p.into_inner());
-                        let prefix_alive =
-                            store.get(&prefix_id).is_some_and(|e| is_alias(e, alias));
+                        let mut store = engine.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+                        let prefix_alive = store.ready(&prefix_id, alias).is_some();
                         engine.warm.release_with(
-                            &prefix_id,
+                            alias,
                             att.id,
                             outcome.tainted,
                             sampled.then_some((outcome.memory_bytes, wall_time_ms, cpu_time_ms)),
@@ -1050,14 +1083,12 @@ impl Engine {
     }
 }
 
-/// The store entry is the live prefix with this alias.
-fn is_alias(entry: &PrefixEntry, alias: u64) -> bool {
-    matches!(entry, PrefixEntry::Ready(data) if data.id == alias)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const A: types::MemberId = types::MemberId([0xa; 16]);
+    const B: types::MemberId = types::MemberId([0xb; 16]);
     use crate::link::{channel_link, Addr, Inbound, NoopObserver};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1104,6 +1135,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: A,
         };
         engine.refuse(&caller, 7, Refusal::PrefixUnknown("p1".to_string()));
         let (to, msg) = host.try_recv().expect("one answer");
@@ -1130,6 +1162,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: A,
         };
         let heap = types::HeapLimits {
             soft_memory_mb: 0,
@@ -1138,6 +1171,7 @@ mod tests {
         // `grow` keeps ~64 MB: fits the default cap, not this one.
         let prefix_id = "grow".to_string();
         engine.prepare(
+            A,
             prefix_id.clone(),
             "export function grow() { const a = []; for (let i = 0; i < 64; i++) a.push(new Array(1 << 17).fill(i)); return a.length }"
                 .to_string(),
@@ -1185,10 +1219,12 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: A,
         };
         let prefix_id = "f".to_string();
         engine
             .prepare(
+                A,
                 prefix_id.clone(),
                 "export const f = () => 1".to_string(),
                 None,
@@ -1227,10 +1263,12 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: A,
         };
         let cause = Refusal::Internal("cold start".to_string()).to_payload();
-        engine.prefixes.lock().unwrap().insert(
-            "p".to_string(),
+        hold(
+            &engine,
+            "p",
             PrefixEntry::Broken {
                 hash: [1; 16],
                 heap: types::HeapLimits::default(),
@@ -1267,7 +1305,19 @@ mod tests {
         heap: types::HeapLimits,
         hash: [u8; 16],
     ) -> Result<(), sandbox::RunError> {
+        store_for(engine, A, id, code, heap, hash)
+    }
+
+    fn store_for(
+        engine: &Engine,
+        member: types::MemberId,
+        id: &str,
+        code: &str,
+        heap: types::HeapLimits,
+        hash: [u8; 16],
+    ) -> Result<(), sandbox::RunError> {
         engine.prepare(
+            member,
             id.to_string(),
             code.to_string(),
             None,
@@ -1279,10 +1329,28 @@ mod tests {
     }
 
     fn alias_of(engine: &Engine, id: &str) -> u64 {
-        match engine.prefixes.lock().unwrap().get(id) {
-            Some(PrefixEntry::Ready(data)) => data.id,
-            _ => panic!("no ready prefix {id}"),
-        }
+        alias_for(engine, A, id)
+    }
+
+    fn alias_for(engine: &Engine, member: types::MemberId, id: &str) -> u64 {
+        let store = engine.prefixes.lock().unwrap();
+        store
+            .held(member, id)
+            .and_then(|v| v.entry.alias())
+            .unwrap_or_else(|| panic!("no ready prefix {id}"))
+    }
+
+    /// Put `entry` in the store as the version `A` holds under `id`.
+    fn hold(engine: &Engine, id: &str, entry: PrefixEntry) {
+        let version = Version {
+            entry,
+            holders: vec![A],
+        };
+        engine
+            .prefixes
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), version);
     }
 
     #[test]
@@ -1336,7 +1404,7 @@ mod tests {
         let engine = Engine::new(0, 0);
         let heap = types::HeapLimits::default();
         store(&engine, "p", "export const a = 1", heap, [1; 16]).unwrap();
-        engine.dispose_prefix("p");
+        engine.dispose_prefix(A, "p");
         store(&engine, "p", "export const a = 2", heap, [2; 16]).unwrap();
         assert_eq!(alias_of(&engine, "p"), 1, "a new prefix under the old id");
     }
@@ -1355,19 +1423,18 @@ mod tests {
             heap,
             cause: Arc::new(cause.clone()),
         };
-        engine
-            .prefixes
-            .lock()
-            .unwrap()
-            .insert("p".to_string(), broken());
+        hold(&engine, "p", broken());
         // Other code or other heap lines stay taken, broken or not.
         let other = store(&engine, "p", "export const a = 2", heap, [2; 16]);
         assert!(matches!(other, Err(sandbox::RunError::PrefixIdTaken(_))));
         let other = store(&engine, "p", "export const a = 1", other_heap, [1; 16]);
         assert!(matches!(other, Err(sandbox::RunError::PrefixIdTaken(_))));
         assert!(matches!(
-            engine.prefixes.lock().unwrap().get("p"),
-            Some(PrefixEntry::Broken { .. })
+            engine.prefixes.lock().unwrap().held(A, "p"),
+            Some(Version {
+                entry: PrefixEntry::Broken { .. },
+                ..
+            })
         ));
         store(&engine, "p", "export const a = 1", heap, [1; 16]).unwrap();
         let alias = alias_of(&engine, "p");
@@ -1391,8 +1458,9 @@ mod tests {
         store(&engine, "b", "export const b = 1", heap(64, 87), [2; 16]).unwrap();
         store(&engine, "a", "export const a = 1", heap(0, 32), [1; 16]).unwrap();
         let cause = Refusal::Internal("cold start".to_string()).to_payload();
-        engine.prefixes.lock().unwrap().insert(
-            "c".to_string(),
+        hold(
+            &engine,
+            "c",
             PrefixEntry::Broken {
                 hash: [3; 16],
                 heap: heap(128, 160),
@@ -1414,7 +1482,7 @@ mod tests {
             ]
         );
 
-        engine.dispose_prefix("b");
+        engine.dispose_prefix(A, "b");
         let ids: Vec<String> = engine.list_prefixes().into_iter().map(|p| p.id).collect();
         assert_eq!(ids, ["a", "c"]);
     }
@@ -1430,6 +1498,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: A,
         };
         (caller, host)
     }
@@ -1537,6 +1606,7 @@ mod tests {
         ));
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1607,6 +1677,7 @@ mod tests {
         ));
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1643,6 +1714,7 @@ mod tests {
         ));
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1676,6 +1748,7 @@ mod tests {
         ));
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1775,6 +1848,7 @@ mod tests {
         let (engine, asks) = checked_engine(rss + 1024 * 1024 * 1024, 1);
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1806,6 +1880,7 @@ mod tests {
         let (engine, asks) = checked_engine(0, 3);
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1860,6 +1935,7 @@ mod tests {
         let (engine, asks) = checked_engine(0, 2);
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }".to_string(),
                 None,
@@ -1932,6 +2008,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: A,
         };
         (link, host, caller)
     }
@@ -1970,6 +2047,7 @@ mod tests {
         };
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "export async function wait() { return await tool() }
                  export async function spin() { await tool(); for (;;) {} }"
@@ -2185,6 +2263,7 @@ mod tests {
         let (engine, _) = checked_engine(0, 2);
         engine
             .prepare(
+                A,
                 "p".to_string(),
                 "throw new Error('x')".to_string(),
                 None,
@@ -2218,7 +2297,7 @@ mod tests {
             if revoke {
                 assert!(run.engine.revoke_prefix("p", &[0; 16]), "{kind:?}");
             } else {
-                assert_eq!(run.engine.dispose_prefix("p"), (1, 1), "{kind:?}");
+                assert_eq!(run.engine.forget_prefix("p"), (1, 1), "{kind:?}");
             }
             assert!(run.host.is_empty());
             run.handle.deliver(Inbound::StartedOut);
@@ -2226,5 +2305,182 @@ mod tests {
             wait_for("dropped", || run.running() == 0);
             assert_eq!(run.engine.stats().warm_idle, 0, "{kind:?}: pooled");
         }
+    }
+
+    // ── Versions: several members, one engine ──────────────────────────────
+
+    /// Call export `f` of `id` for `member` and wait for the value or the code.
+    fn call_f(
+        engine: &Arc<Engine>,
+        member: types::MemberId,
+        id: &str,
+        hash: [u8; 16],
+    ) -> Result<f64, String> {
+        crate::v8::init_platform();
+        let (caller, host) = new_caller();
+        let caller = Caller { member, ..caller };
+        let req = types::PrefixRunRequest {
+            run_id: 1,
+            prefix_id: id.to_string(),
+            hash,
+            limits: types::RunLimits::default(),
+            globals: Vec::new(),
+            import_rebinds: Vec::new(),
+            call: types::CallSpec {
+                export_path: "f".to_string(),
+                args_blob: crate::testval::to_blob(&crate::testval::TestValue::Array(Vec::new())),
+            },
+        };
+        engine
+            .prefix_run(req, &caller, &mut |_| {})
+            .map_err(|refusal| refusal.to_payload().code)?;
+        loop {
+            match recv(&host) {
+                Outbound::Started => {}
+                Outbound::Result {
+                    completion: types::RunCompletion::Success(ok),
+                } => match crate::testval::from_blob(&ok.exports) {
+                    crate::testval::TestValue::Number(n) => return Ok(n),
+                    other => panic!("expected a number, got {other:?}"),
+                },
+                Outbound::Result {
+                    completion: types::RunCompletion::Failure(failure),
+                } => return Err(failure.error.code),
+                other => panic!("expected a Result, got {other:?}"),
+            }
+        }
+    }
+
+    const COUNTER: &str = "let n = 0; export const f = () => ++n";
+    const HEAP: types::HeapLimits = types::HeapLimits {
+        soft_memory_mb: 64,
+        hard_memory_mb: 87,
+    };
+
+    fn unknown() -> Result<f64, String> {
+        Err("ERR_PREFIX_UNKNOWN".to_string())
+    }
+
+    #[test]
+    fn two_members_share_a_version_and_its_warm_instance() {
+        let engine = Arc::new(Engine::new(0, 0));
+        store_for(&engine, A, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), unknown(), "B holds none");
+        store_for(&engine, B, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        store_for(&engine, B, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        assert_eq!(alias_for(&engine, A, "p"), alias_for(&engine, B, "p"));
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), Ok(1.0));
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), Ok(2.0), "one instance");
+
+        engine.dispose_prefix(A, "p");
+        engine.dispose_prefix(A, "p");
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), unknown());
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), Ok(3.0), "still warm");
+        engine.dispose_prefix(B, "p");
+        assert!(engine.list_prefixes().is_empty());
+        assert!(engine.stats().per_prefix.is_empty());
+    }
+
+    #[test]
+    fn other_code_of_another_member_runs_side_by_side() {
+        let engine = Arc::new(Engine::new(0, 0));
+        store_for(&engine, A, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        let other = "let n = 100; export const f = () => ++n";
+        store_for(&engine, B, "p", other, HEAP, [2; 16]).unwrap();
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), Ok(1.0));
+        assert_eq!(call_f(&engine, B, "p", [2; 16]), Ok(101.0));
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), Ok(2.0));
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), unknown(), "A's version");
+        // Inside one member the id stays taken, also by code another one holds.
+        let taken = store_for(&engine, A, "p", other, HEAP, [2; 16]);
+        assert!(matches!(taken, Err(sandbox::RunError::PrefixIdTaken(_))));
+        assert_eq!(
+            engine.stats().per_prefix,
+            [("p".to_string(), 2, 0)],
+            "one entry for both versions"
+        );
+
+        engine.dispose_prefix(A, "p");
+        assert_eq!(engine.stats().per_prefix, [("p".to_string(), 1, 0)]);
+        assert_eq!(call_f(&engine, B, "p", [2; 16]), Ok(102.0));
+    }
+
+    #[test]
+    fn the_same_code_with_other_heap_lines_is_another_version() {
+        let engine = Arc::new(Engine::new(0, 0));
+        let default = types::HeapLimits::default();
+        store_for(&engine, A, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        store_for(&engine, B, "p", COUNTER, default, [1; 16]).unwrap();
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), Ok(1.0));
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), Ok(1.0), "not shared");
+        let heaps: Vec<_> = engine.list_prefixes().iter().map(|p| p.heap).collect();
+        assert_eq!(heaps, [HEAP, default], "listed one by one");
+
+        // A revoke names no heap lines: it takes both.
+        assert!(!engine.revoke_prefix("p", &[2; 16]));
+        assert!(engine.revoke_prefix("p", &[1; 16]));
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), unknown());
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), unknown());
+        assert_eq!(engine.stats().warm_idle, 0);
+    }
+
+    #[test]
+    fn a_revoke_takes_a_version_from_all_holders_and_leaves_the_others() {
+        let engine = Arc::new(Engine::new(0, 0));
+        let c = types::MemberId([0xc; 16]);
+        for member in [A, B] {
+            store_for(&engine, member, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        }
+        store_for(&engine, c, "p", COUNTER, HEAP, [2; 16]).unwrap();
+        assert!(engine.revoke_prefix("p", &[1; 16]));
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), unknown());
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), unknown());
+        assert_eq!(call_f(&engine, c, "p", [2; 16]), Ok(1.0));
+        // The id is free for both again.
+        store_for(&engine, A, "p", COUNTER, HEAP, [3; 16]).unwrap();
+        engine.forget_prefix("p");
+        assert!(engine.list_prefixes().is_empty());
+    }
+
+    #[test]
+    fn a_broken_version_is_broken_and_rebuilt_for_all_its_holders() {
+        let engine = Arc::new(Engine::new(0, 0));
+        for member in [A, B] {
+            store_for(&engine, member, "p", "throw 1", HEAP, [1; 16]).unwrap();
+        }
+        let code = |r: Result<f64, String>| r.expect_err("a failure");
+        assert_eq!(code(call_f(&engine, A, "p", [1; 16])), "ERR_USER_CODE");
+        for member in [A, B] {
+            assert_eq!(
+                code(call_f(&engine, member, "p", [1; 16])),
+                "ERR_PREFIX_BROKEN"
+            );
+        }
+        // The hash says it is the same code; this attempt works.
+        store_for(&engine, B, "p", COUNTER, HEAP, [1; 16]).unwrap();
+        assert_eq!(call_f(&engine, A, "p", [1; 16]), Ok(1.0));
+        assert_eq!(call_f(&engine, B, "p", [1; 16]), Ok(2.0));
+
+        // A member new to a broken version rebuilds it too.
+        store_for(&engine, A, "q", "throw 1", HEAP, [1; 16]).unwrap();
+        assert_eq!(code(call_f(&engine, A, "q", [1; 16])), "ERR_USER_CODE");
+        store_for(&engine, B, "q", COUNTER, HEAP, [1; 16]).unwrap();
+        assert_eq!(call_f(&engine, B, "q", [1; 16]), Ok(1.0));
+        assert_eq!(call_f(&engine, A, "q", [1; 16]), Ok(2.0));
+    }
+
+    #[test]
+    fn dropping_a_member_drops_its_holds_only() {
+        let engine = Arc::new(Engine::new(0, 0));
+        store_for(&engine, A, "own", COUNTER, HEAP, [1; 16]).unwrap();
+        store_for(&engine, A, "both", COUNTER, HEAP, [1; 16]).unwrap();
+        store_for(&engine, B, "both", COUNTER, HEAP, [1; 16]).unwrap();
+        assert_eq!(call_f(&engine, A, "own", [1; 16]), Ok(1.0));
+        assert_eq!(call_f(&engine, A, "both", [1; 16]), Ok(1.0));
+        engine.drop_member(A);
+        assert_eq!(call_f(&engine, A, "both", [1; 16]), unknown());
+        assert_eq!(call_f(&engine, B, "both", [1; 16]), Ok(2.0));
+        assert_eq!(engine.stats().per_prefix, [("both".to_string(), 1, 0)]);
+        assert_eq!(engine.list_prefixes().len(), 1);
     }
 }

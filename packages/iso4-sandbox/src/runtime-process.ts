@@ -46,6 +46,11 @@ export class RuntimeProcess {
    * answers even while every run slot is busy.
    */
   private statsClient: Promise<RuntimeIpcClient> | undefined
+  /**
+   * Every connection to it, `stats()` included, until its end was noticed.
+   */
+  private readonly open = new Set<RuntimeIpcClient>()
+  private remembers: object = {}
   private readonly supervision: Supervision
 
   constructor(
@@ -57,7 +62,13 @@ export class RuntimeProcess {
     this.supervision = supervision
     this.pid = ready.pid
     this.socketPath = ready.socketPath
-    this.connect = () => connect(this)
+    this.connect = async () => {
+      const client = await connect(this)
+      // First: a connection that ended by now may have ended before this one began.
+      this.noticeEnds()
+      this.open.add(client)
+      return client
+    }
     this.connections = new ConnectionRegistry(this.connect)
   }
 
@@ -77,6 +88,28 @@ export class RuntimeProcess {
    */
   get gone(): Promise<void> {
     return this.seenGone.promise
+  }
+
+  /**
+   * Stands for the prefixes the process holds for this sandbox. It drops them
+   * when the last connection ends; once that may have happened, this is
+   * another object.
+   */
+  get memory(): object {
+    this.noticeEnds()
+    return this.remembers
+  }
+
+  private noticeEnds(): void {
+    for (const client of this.open) {
+      if (client.usable)
+        continue
+      this.open.delete(client)
+      // One this side did not close can have ended earlier than seen here,
+      // before the others began.
+      if (!client.closedInOrder || this.open.size === 0)
+        this.remembers = {}
+    }
   }
 
   async openStats(): Promise<RuntimeIpcClient> {

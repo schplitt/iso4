@@ -109,7 +109,8 @@ fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
 }
 
 /// The handshake from `closed_stderr.rs`: the version, role node, no
-/// incarnation, a format-15 null probe, a 16-byte token. Returns the `Hello` frame body.
+/// incarnation, a format-15 null probe, a 16-byte token, a
+/// member number. Returns the `Hello` frame body.
 fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
@@ -120,6 +121,8 @@ fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
     auth.extend_from_slice(&16u32.to_be_bytes());
     auth.extend_from_slice(&[0xAB; 16]);
+    auth.push(1);
+    auth.extend_from_slice(&[0xCD; 16]);
     stream.write_all(&frame(0x01, &auth)).unwrap();
     let hello = read_frame(stream);
     assert_eq!(hello[..2], [0x05, 0], "Hello, status ok");
@@ -137,6 +140,7 @@ fn authenticate_supervisor(stream: &mut UnixStream) {
     auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
     auth.extend_from_slice(&16u32.to_be_bytes());
     auth.extend_from_slice(&[0xAB; 16]);
+    auth.push(0); // no member number
     stream.write_all(&frame(0x01, &auth)).unwrap();
     assert_eq!(read_frame(stream)[..2], [0x05, 0], "Hello, status ok");
     assert_eq!(read_frame(stream)[0], 0x0E, "the first StatsPush");

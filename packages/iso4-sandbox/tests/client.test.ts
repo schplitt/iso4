@@ -6,6 +6,7 @@ import type { Server, Socket } from 'node:net'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { HandshakeError, PeerLostError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from '../src/client'
 import {
+  MEMBER_LEN,
   DEFAULT_MAX_FRAME_LENGTH,
   FrameReader,
   PIECE_DATA_BYTES,
@@ -155,6 +156,7 @@ function runCompletePayload(runId: number): Buffer {
 }
 
 const descriptorToken = new Uint8Array(DESCRIPTOR_TOKEN_LEN).fill(0xAB)
+const member = new Uint8Array(MEMBER_LEN).fill(0xCD)
 
 /**
  * Every frame type the client sends until it ends the socket.
@@ -187,6 +189,7 @@ describe('RuntimeIpcClient', () => {
       // The probe is a serialized `null`; byte 1 is Node's format version.
       expect(Buffer.from(auth.probe)).toEqual(serializationProbe())
       expect(Buffer.from(auth.descriptorToken)).toEqual(Buffer.from(descriptorToken))
+      expect(Buffer.from(auth.member!)).toEqual(Buffer.from(member))
       writeHello(socket)
 
       const runFrame = await reader.readFrame()
@@ -210,7 +213,7 @@ describe('RuntimeIpcClient', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const result = await client.runRawCode('export default 42')
 
     expect(Buffer.from(result.result).subarray(8).toString('utf8')).toBe('payload')
@@ -236,8 +239,8 @@ describe('RuntimeIpcClient', () => {
     })
 
     const runIds = { last: 0 }
-    const a = await RuntimeIpcClient.connect({ socketPath, descriptorToken, runIds })
-    const b = await RuntimeIpcClient.connect({ socketPath, descriptorToken, runIds })
+    const a = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member, runIds })
+    const b = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member, runIds })
     await a.runRawCode('export default 1')
     await b.runRawCode('export default 2')
     await a.runRawCode('export default 3')
@@ -258,7 +261,7 @@ describe('RuntimeIpcClient', () => {
       sent = framesUntilEnd(socket, reader)
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     await client.dispose()
 
     expect(await sent).toEqual([TsToRustMessageTypes.Close])
@@ -281,7 +284,7 @@ describe('RuntimeIpcClient', () => {
       runArrived()
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const controller = new AbortController()
     const run = client.runRawCode('export default 1', { hardAbortSignal: controller.signal })
     run.catch(() => {})
@@ -317,7 +320,7 @@ describe('RuntimeIpcClient', () => {
       socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from('nonsense')))
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const stats = await client.stats()
     expect(stats.warmBudgetBytes).toBe(7)
     expect(stats.prefixes).toEqual([])
@@ -338,7 +341,7 @@ describe('RuntimeIpcClient', () => {
       socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from('nonsense')))
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     await expect(client.precompile({ id: crypto.randomUUID(), code: 'export const x = 1' }))
       .rejects
       .toThrow(/Result frame carries runId/)
@@ -380,7 +383,7 @@ describe('RuntimeIpcClient', () => {
       ))
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const [a, b] = await Promise.all([
       client.precompile({ id: crypto.randomUUID(), code: 'export const a = 1' }),
       client.precompile({ id: crypto.randomUUID(), code: 'export const b = 2' }),
@@ -409,7 +412,7 @@ describe('RuntimeIpcClient', () => {
       }
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     let settled = false
     const disposed = client.disposePrefix('p').then((answered) => {
       settled = true
@@ -437,7 +440,7 @@ describe('RuntimeIpcClient', () => {
       socket.destroy()
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     expect(await client.disposePrefix('p')).toBe(false)
     await client.dispose()
   })
@@ -463,7 +466,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     await expect(
-      RuntimeIpcClient.connect({ socketPath, descriptorToken }),
+      RuntimeIpcClient.connect({ socketPath, descriptorToken, member }),
     ).rejects.toThrow(/V8 serialization format mismatch/)
   })
 
@@ -482,7 +485,7 @@ describe('RuntimeIpcClient', () => {
       socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Hello, front))
     })
 
-    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member }).catch((e: unknown) => e)
     expect(error).toBeInstanceOf(HandshakeError)
     expect((error as HandshakeError).code).toBe('ERR_VERSION_MISMATCH')
     expect((error as Error).message).toContain(`@iso4/sandbox is ${VERSION}`)
@@ -513,7 +516,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     await expect(
-      RuntimeIpcClient.connect({ socketPath, descriptorToken }),
+      RuntimeIpcClient.connect({ socketPath, descriptorToken, member }),
     ).rejects.toThrow(/V8 serialization format mismatch/)
   })
 
@@ -533,7 +536,7 @@ describe('RuntimeIpcClient', () => {
       socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Hello, oldHello))
     })
 
-    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member }).catch((e: unknown) => e)
     expect(error).toBeInstanceOf(HandshakeError)
     expect((error as Error).message).toMatch(/does not match this host's layout \(.+\)/)
     expect((error as Error).message).toMatch(/Update @iso4\/sandbox and @iso4\/v8-\* together/)
@@ -550,7 +553,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     await expect(
-      RuntimeIpcClient.connect({ socketPath, descriptorToken }),
+      RuntimeIpcClient.connect({ socketPath, descriptorToken, member }),
     ).rejects.toThrow(/expected a Hello frame/)
   })
 
@@ -568,7 +571,7 @@ describe('RuntimeIpcClient', () => {
       if (hello)
         writeHello(socket)
     })
-    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member }).catch((e: unknown) => e)
     expect(error).toBeInstanceOf(HandshakeError)
     expect((error as Error).message).toContain('got message type 0x11')
   })
@@ -586,7 +589,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     await expect(
-      RuntimeIpcClient.connect({ socketPath, descriptorToken }),
+      RuntimeIpcClient.connect({ socketPath, descriptorToken, member }),
     ).rejects.toThrow(/expected a Hello frame/)
     expect(await sent).toEqual([])
   })
@@ -647,7 +650,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     const dispatched: unknown[] = []
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const raw = await client.runRawCode('export default 1', {
       globals: [{ kind: 'bridge', name: 'greet' }],
       dispatch: {
@@ -699,7 +702,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     const dispatched: unknown[] = []
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const raw = await client.runRawCode('export default 1', {
       globals: [{ kind: 'bridge', name: 'greet' }],
       dispatch: {
@@ -785,7 +788,7 @@ describe('RuntimeIpcClient', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const raw = await client.runRawCode('export default 1', {
       globals: [{ kind: 'bridge', name: 'big' }],
       dispatch: {
@@ -830,7 +833,7 @@ describe('RuntimeIpcClient', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     ;(client as unknown as { runIds: { last: number } }).runIds.last = 0x7FFFFFFF
 
     await expect(client.runRawCode('export default 42')).resolves.toBeDefined()
@@ -865,7 +868,7 @@ describe('RuntimeIpcClient', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
 
     await expect(client.runRawCode('export default 42')).rejects.toThrow(
       /Result frame carries runId .* but no run with that id is awaiting a Result/,
@@ -940,7 +943,7 @@ describe('RuntimeIpcClient', () => {
     })
 
     const dispatched: unknown[] = []
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const raw = await client.runRawCode('export default 1', {
       globals: [{ kind: 'bridge', name: 'greet' }],
       dispatch: {
@@ -997,7 +1000,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       }
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const runs = [
       client.runRawCode('export default 1'),
       client.runRawCode('export default 2'),
@@ -1069,7 +1072,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
     })
 
     const dispatched: Array<[string, unknown]> = []
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
 
     const greet = (owner: string) => (...args: unknown[]) => {
       dispatched.push([owner, args[0]])
@@ -1135,7 +1138,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const run = client.runRawCode('export default 1')
     expect(client.load).toBe(1)
 
@@ -1166,7 +1169,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const first = client.runRawCode('export default 1')
     const second = client.runRawCode('export default 2')
 
@@ -1211,7 +1214,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       },
     } as unknown as ReadableStreamDefaultReader<Uint8Array>, [])
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const raw = await client.runRawCode('export default 1', { streams })
     expect(raw.epilogue).toBeDefined()
 
@@ -1265,7 +1268,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       },
     })
     const streams = new StreamSourceRegistry()
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     const raw = await client.runRawCode('export default await tool()', {
       dispatch: {
         tool: async () => {
@@ -1311,7 +1314,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       socket.write(encodeRustToTsFrame(RustToTsMessageTypes.StreamPull, pull))
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     await expect(client.runRawCode('export default 1')).rejects.toThrow(
       /stream frame carries runId 0/,
     )
@@ -1332,7 +1335,7 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
       )
     })
 
-    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     await expect(client.runRawCode('export default 1')).rejects.toThrow(
       /RunComplete frame carries runId 77/,
     )
@@ -1402,7 +1405,7 @@ describe('RuntimeIpcClient messages in pieces', () => {
         on(frame, made)
       }
     })
-    made.client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    made.client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, member })
     fake = made
     return made
   }

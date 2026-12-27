@@ -366,15 +366,19 @@ impl ConnTable {
 
 struct OpenConn {
     role: ipc::PeerRole,
+    member: types::MemberId,
     incarnation: Option<u64>,
     /// A clone of the socket, kept only where the fence may shut it down.
     socket: Option<UnixStream>,
 }
 
-/// A connection's entry in [`Connections`], removed when the session ends.
+/// A connection's entry in [`Connections`], removed when the session ends;
+/// with the last one of a member all its holds on prefixes go.
 struct Registered {
     conns: Arc<Connections>,
+    engine: Arc<Engine>,
     id: u64,
+    member: types::MemberId,
 }
 
 impl Drop for Registered {
@@ -382,6 +386,11 @@ impl Drop for Registered {
         let mut table = self.conns.table.lock().unwrap_or_else(|p| p.into_inner());
         table.open.remove(&self.id);
         table.exit_if_idle();
+        // Still under the table's lock: a next connection of the member is
+        // admitted before this, and keeps the holds, or after they are gone.
+        if table.open.values().all(|c| c.member != self.member) {
+            self.engine.drop_member(self.member);
+        }
     }
 }
 
@@ -399,8 +408,10 @@ impl Connections {
     /// (`Err` holds the highest); one above it closes the older ones.
     fn admit(
         self: &Arc<Self>,
+        engine: &Arc<Engine>,
         role: ipc::PeerRole,
         incarnation: Option<u64>,
+        member: Option<types::MemberId>,
         socket: Option<UnixStream>,
     ) -> Result<Registered, Option<u64>> {
         let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
@@ -427,17 +438,26 @@ impl Connections {
         }
         let id = table.next_id;
         table.next_id += 1;
+        // A supervisor is no member: what it prepares is held for its connection.
+        let member = member.unwrap_or_else(|| {
+            let mut own = [0; 16];
+            own[8..].copy_from_slice(&id.to_be_bytes());
+            types::MemberId(own)
+        });
         table.open.insert(
             id,
             OpenConn {
                 role,
+                member,
                 incarnation,
                 socket,
             },
         );
         Ok(Registered {
             conns: Arc::clone(self),
+            engine: Arc::clone(engine),
             id,
+            member,
         })
     }
 
@@ -719,7 +739,7 @@ pub fn handle_client(
         },
         _ => None,
     };
-    let registered = match conns.admit(auth.role, auth.incarnation, socket) {
+    let registered = match conns.admit(&engine, auth.role, auth.incarnation, auth.member, socket) {
         Ok(r) => r,
         Err(None) => {
             iso4_core::log!(
@@ -795,6 +815,7 @@ pub fn handle_client(
         // Only host-type descriptors stamped with this key rehydrate
         // (docs/protocol.md §4.4.6).
         brand_key: iso4_core::wire::brand_key_for_token(&auth.descriptor_token),
+        member: registered.member,
     };
 
     // However the demux ends, a panic included, every run in flight on this
@@ -963,6 +984,7 @@ pub fn handle_client(
                     Err(message) => Some(Refusal::Internal(message).to_payload()),
                     Ok(()) => engine
                         .prepare(
+                            registered.member,
                             payload.id,
                             payload.code,
                             payload.filename,
@@ -1000,12 +1022,13 @@ pub fn handle_client(
             ipc::TsToRustMessageType::DisposePrefix => {
                 match ipc::parse_dispose_prefix_payload(&frame.payload) {
                     Ok((request_id, prefix_id)) => {
-                        let (instances, running) = engine.dispose_prefix(&prefix_id);
                         let payload = if auth.role == ipc::PeerRole::Supervisor {
+                            let (instances, running) = engine.forget_prefix(&prefix_id);
                             let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
                             let busy = (running > 0).then(|| (n(instances), n(running)));
                             ipc::encode_supervisor_dispose_result(request_id, busy)
                         } else {
+                            engine.dispose_prefix(registered.member, &prefix_id);
                             request_id.to_be_bytes().to_vec()
                         };
                         // Answered once dropped, so the host's next Precompile of this id finds it gone.
@@ -1513,11 +1536,24 @@ mod tests {
         authenticate_full(ipc::VERSION, role, None, probe)
     }
 
+    /// The member of every node peer that names no other.
+    const MEMBER: types::MemberId = types::MemberId([1; 16]);
+
     fn authenticate_full(
         version: &str,
         role: ipc::PeerRole,
         incarnation: Option<u64>,
         probe: Vec<u8>,
+    ) -> Vec<u8> {
+        authenticate_member(version, role, incarnation, probe, MEMBER)
+    }
+
+    fn authenticate_member(
+        version: &str,
+        role: ipc::PeerRole,
+        incarnation: Option<u64>,
+        probe: Vec<u8>,
+        member: types::MemberId,
     ) -> Vec<u8> {
         ipc::encode_authenticate_payload(&ipc::AuthenticatePayload {
             version: version.to_string(),
@@ -1525,6 +1561,7 @@ mod tests {
             incarnation,
             probe,
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
+            member: (role == ipc::PeerRole::Node).then_some(member),
         })
     }
 
@@ -3196,6 +3233,7 @@ mod tests {
             incarnation: None,
             probe: iso4_core::wire::probe().to_vec(),
             descriptor_token: vec![0xab; 8],
+            member: Some(types::MemberId([1; 16])),
         });
         assert!(
             handshake(payload).is_none(),
@@ -3386,6 +3424,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: MEMBER,
         };
         let mut started = false;
         start_run(&engine, &conns, &ConnRuns::default(), &caller, 1, |_| {
@@ -3419,11 +3458,11 @@ mod tests {
 
     #[test]
     fn a_replaced_supervisor_neither_drains_revokes_nor_grants() {
-        let engine = iso4_core::testing::engine(0, 0);
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let conns = Arc::new(Connections::default());
         let admit = |n| {
             conns
-                .admit(ipc::PeerRole::Supervisor, Some(n), None)
+                .admit(&engine, ipc::PeerRole::Supervisor, Some(n), None, None)
                 .unwrap_or_else(|_| panic!("incarnation {n} is admitted"))
         };
         let old = admit(1);
@@ -3432,6 +3471,7 @@ mod tests {
         let hash = pre.hash;
         engine
             .prepare(
+                MEMBER,
                 pre.id,
                 pre.code,
                 pre.filename,
@@ -3491,7 +3531,7 @@ mod tests {
 
         let admit = |n| {
             conns
-                .admit(ipc::PeerRole::Supervisor, Some(n), None)
+                .admit(&engine, ipc::PeerRole::Supervisor, Some(n), None, None)
                 .unwrap_or_else(|_| panic!("incarnation {n} is admitted"))
         };
         let (old, new) = (admit(1), admit(2));
@@ -3520,11 +3560,11 @@ mod tests {
 
     #[test]
     fn the_exit_waits_for_every_drained_answer_and_the_last_node_connection() {
-        let engine = iso4_core::testing::engine(0, 0);
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let conns = Arc::new(Connections::default());
         let admit = |role| {
             conns
-                .admit(role, None, None)
+                .admit(&engine, role, None, None, None)
                 .unwrap_or_else(|_| panic!("admitted"))
         };
         let (a, b) = (
@@ -3579,6 +3619,169 @@ mod tests {
         let (run_id, ok, text) = read_result(&mut host);
         assert_eq!((run_id, ok), (2, false));
         assert!(text.contains("ERR_PREFIX_UNKNOWN"), "{text}");
+    }
+
+    /// A connection of `member` (`None`: a supervisor) to the child of `engine`
+    /// and `conns`; the receiver fires when its session has ended.
+    fn join(
+        engine: &Arc<Engine>,
+        conns: &Arc<Connections>,
+        member: Option<types::MemberId>,
+    ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let (done_tx, done) = crossbeam_channel::bounded(1);
+        let (engine, conns) = (Arc::clone(engine), Arc::clone(conns));
+        std::thread::spawn(move || {
+            handle_client(runtime, engine, facts(None), conns, ONE_PUSH);
+            let _ = done_tx.send(());
+        });
+        let probe = iso4_core::wire::probe().to_vec();
+        let auth = match member {
+            Some(member) => {
+                authenticate_member(ipc::VERSION, ipc::PeerRole::Node, None, probe, member)
+            }
+            None => authenticate_as(ipc::PeerRole::Supervisor, probe),
+        };
+        send(&mut host, ipc::TsToRustMessageType::Authenticate, &auth);
+        let hello = next_frame(&mut host).expect("a Hello frame");
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+        if member.is_none() {
+            next_frame(&mut host).expect("the first StatsPush");
+        }
+        (host, done)
+    }
+
+    fn ended(done: &crossbeam_channel::Receiver<()>) {
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the session ends");
+    }
+
+    #[test]
+    fn the_holds_of_a_member_go_with_its_last_connection_however_it_ends() {
+        const OTHER: types::MemberId = types::MemberId([2; 16]);
+        type End = fn(UnixStream);
+        let ends: [(&str, End); 3] = [
+            ("end of the socket", drop),
+            ("a Close frame", |mut host| {
+                send(&mut host, ipc::TsToRustMessageType::Close, &[]);
+                // The session ends while this side is still open.
+                while next_frame(&mut host).is_ok() {}
+            }),
+            ("a corrupt frame", |mut host| {
+                send(&mut host, ipc::TsToRustMessageType::PrefixRun, &[1]);
+                while next_frame(&mut host).is_ok() {}
+            }),
+        ];
+        for (how, end) in ends {
+            let engine = Arc::new(iso4_core::testing::engine(0, 0));
+            let conns = Arc::new(Connections::default());
+            let (mut first, first_done) = join(&engine, &conns, Some(MEMBER));
+            let (mut second, second_done) = join(&engine, &conns, Some(MEMBER));
+            let (mut other, _other_done) = join(&engine, &conns, Some(OTHER));
+            let pre = precompile_payload(1, "p", "export const f = () => 1");
+            let theirs = precompile_payload(1, "p", "export const f = () => 2");
+            let hash = hash_of(&pre);
+            ask(&mut first, ipc::TsToRustMessageType::Precompile, pre);
+            ask(&mut other, ipc::TsToRustMessageType::Precompile, theirs);
+            assert_eq!(engine.list_prefixes().len(), 2);
+
+            end(first);
+            ended(&first_done);
+            let run = prefix_run_payload(1, "p", hash);
+            send(&mut second, ipc::TsToRustMessageType::PrefixRun, &run);
+            assert_eq!(read_success_result(&mut second).0, 1, "{how}: held");
+
+            end(second);
+            ended(&second_done);
+            let left: Vec<_> = engine.list_prefixes().iter().map(|p| p.hash).collect();
+            assert_eq!(left.len(), 1, "{how}: gone");
+            assert_ne!(left[0], hash, "{how}: the other member's stays");
+        }
+    }
+
+    #[test]
+    fn a_connection_admitted_while_the_last_one_ends_loses_nothing_it_prepared() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let conns = Arc::new(Connections::default());
+        let admit = || {
+            conns
+                .admit(&engine, ipc::PeerRole::Node, None, Some(MEMBER), None)
+                .unwrap_or_else(|_| panic!("admitted"))
+        };
+        let prepare = |member, id: &str| {
+            let pre = precompile_payload(1, id, "export const f = () => 1");
+            let pre = ipc::parse_precompile_payload(&pre).unwrap();
+            engine
+                .prepare(
+                    member,
+                    pre.id,
+                    pre.code,
+                    pre.filename,
+                    pre.heap,
+                    pre.globals,
+                    pre.imports,
+                    pre.hash,
+                )
+                .expect("stored");
+        };
+        // Readers of a long list keep the prefix store busy, so the end and the
+        // next connection wait for it at the same time.
+        for n in 0..300 {
+            prepare(types::MemberId([2; 16]), &format!("other{n}"));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers = [(); 2].map(|()| {
+            let (engine, stop) = (Arc::clone(&engine), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    engine.list_prefixes();
+                }
+            })
+        });
+        let held = |id: &str| engine.list_prefixes().iter().any(|p| p.id == id);
+        let mut last = admit();
+        for round in 0..500 {
+            prepare(MEMBER, "old");
+            let start = std::sync::Barrier::new(2);
+            last = std::thread::scope(|scope| {
+                let next = scope.spawn(|| {
+                    start.wait();
+                    let next = admit();
+                    prepare(MEMBER, "new");
+                    next
+                });
+                start.wait();
+                drop(last);
+                next.join().unwrap()
+            });
+            assert!(held("new"), "round {round}");
+        }
+        drop(last);
+        assert!(!held("new") && !held("old"));
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_supervisors_dispose_drops_the_id_for_every_member() {
+        const OTHER: types::MemberId = types::MemberId([2; 16]);
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let conns = Arc::new(Connections::default());
+        let (mut supervisor, _s) = join(&engine, &conns, None);
+        let mut members = [MEMBER, OTHER].map(|m| join(&engine, &conns, Some(m)));
+        for (n, (host, _)) in members.iter_mut().enumerate() {
+            let pre = precompile_payload(1, "p", &format!("export const f = () => {n}"));
+            ask(host, ipc::TsToRustMessageType::Precompile, pre);
+        }
+        assert_eq!(list_prefixes(&mut supervisor, 1).len(), 2);
+        ask(
+            &mut supervisor,
+            ipc::TsToRustMessageType::DisposePrefix,
+            dispose_payload(2, "p"),
+        );
+        assert!(list_prefixes(&mut supervisor, 3).is_empty());
     }
 
     #[test]
@@ -3822,6 +4025,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: MEMBER,
         };
         engine
             .run(
@@ -4155,6 +4359,7 @@ mod tests {
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
             brand_key: String::new(),
+            member: MEMBER,
         };
         let (_, run) = ipc::parse_run_payload(&run_payload(1, TOOL, 500)).unwrap();
         start_run(&engine, &conns, &runs, &caller, 1, |register| {

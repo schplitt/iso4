@@ -1620,6 +1620,7 @@ impl Keeper {
             // Not compared for a supervisor.
             probe: Vec::new(),
             descriptor_token,
+            member: None,
         });
         let authenticate = frame::TsToRustMessageType::Authenticate;
         self.step(running, wait, || {

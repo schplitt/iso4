@@ -195,6 +195,7 @@ impl Node {
             // A null in V8's format 15.
             probe: vec![0xFF, 0x0F, 0x30],
             descriptor_token: vec![1; 16],
+            member: Some(iso4_types::MemberId([1; 16])),
         });
         frame::write_ts_to_rust_frame(&mut stream, ToChild::Authenticate, &auth).unwrap();
         let hello = frame::read_rust_to_ts_frame(&mut stream).unwrap();

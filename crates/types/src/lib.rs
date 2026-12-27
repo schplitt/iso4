@@ -9,6 +9,11 @@
 /// reaches the isolate's code).
 pub const DESCRIPTOR_TOKEN_LEN: usize = 16;
 
+/// Whom a hold on prepared code belongs to: one sandbox object of the host,
+/// on all its connections. Random, drawn by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberId(pub [u8; 16]);
+
 /// Default resource limits. The runtime owns its safety posture: the TS client
 /// sends only the limits the caller explicitly set (each wire field is
 /// `Optional<u32>`), and any absent field is filled from these constants. An

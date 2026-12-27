@@ -1,4 +1,4 @@
-//! Warm instance registry: prefix id → pool of resident isolates.
+//! Warm instance registry: prefix version (its alias) → pool of resident isolates.
 //!
 //! Every prepared prefix is served by warm instances. An instance is one
 //! isolate with the prefix already evaluated, a unit on the core loops
@@ -228,7 +228,7 @@ pub struct RegistryStats {
     /// Summed memory bytes of the idle instances (last-call or settled
     /// readings; busy instances' current memory is unknown mid-call).
     pub idle_memory_bytes: u64,
-    /// Per-prefix `(prefix_id, idle, busy)` instance counts.
+    /// `(prefix_id, idle, busy)` instance counts, summed over an id's versions.
     pub per_prefix: Vec<(String, usize, usize)>,
     /// The warm budget this registry sheds against (0 = disabled);
     /// utilization is `rss_bytes / warm_budget_bytes`.
@@ -447,29 +447,26 @@ struct Instance {
     /// The heap caps this instance's isolate was created with — attach
     /// refuses a mismatching run.
     caps: HeapCaps,
-    /// The engine alias of the prefix it evaluated; a reused id's new prefix never joins it.
-    prefix_alias: u64,
     /// Consecutive finishes above the soft line; `policy::SOFT_LINE_STRIKES`
     /// of them retire the instance.
     soft_strikes: u8,
     dead: bool,
 }
 
-/// Instances + demand stats of one prefix. The entry persists across
+/// Instances + demand stats of one prefix version. The entry persists across
 /// evictions (the stats must outlive the instances) and is removed at
 /// dispose.
-#[derive(Default)]
 struct PrefixEntry {
+    /// The host's id, for the stats; several versions can have it.
+    prefix_id: String,
     instances: Vec<Instance>,
     demand: PrefixDemand,
-    /// The prefix alias `demand` was measured for; a reused id starts afresh.
-    alias: u64,
 }
 
 struct RegistryInner {
-    /// Per-prefix state, removed only at `dispose_prefix` (stats survive
-    /// eviction).
-    prefixes: HashMap<String, PrefixEntry>,
+    /// Per-version state by alias, removed only at `dispose_prefix` (stats
+    /// survive eviction).
+    prefixes: HashMap<u64, PrefixEntry>,
     /// Live isolates: pooled warm + running one-off.
     total: usize,
     /// Running one-off isolates — stats only; they also count in `total`.
@@ -505,16 +502,10 @@ struct RegistryInner {
 impl RegistryInner {
     /// Fold one completed run into the slot allowance, recomputing after
     /// completions 1, 2, 4, 8, 16, then every [`RECOMPUTE_EVERY`].
-    fn note_slot_sample(
-        &mut self,
-        prefix_id: Option<&str>,
-        wall_ms: f64,
-        cpu_ms: f64,
-        now: Instant,
-    ) {
-        match prefix_id {
-            Some(id) => {
-                if let Some(entry) = self.prefixes.get_mut(id) {
+    fn note_slot_sample(&mut self, version: Option<u64>, wall_ms: f64, cpu_ms: f64, now: Instant) {
+        match version {
+            Some(alias) => {
+                if let Some(entry) = self.prefixes.get_mut(&alias) {
                     entry.demand.note_completion(wall_ms, cpu_ms, now);
                 }
             }
@@ -753,7 +744,7 @@ impl WarmRegistry {
         })
     }
 
-    /// Take an instance for a run of `prefix_id` (the prefix with `prefix_alias`)
+    /// Take an instance for a run of the `prefix_id` version with this alias,
     /// asking for `caps` (`hard_bytes: 0` = uncapped). Order: the most recently
     /// used instance not running JS; else, when `core_free`, spawn another (at
     /// most cores per prefix); else join the instance with the fewest runs.
@@ -764,8 +755,8 @@ impl WarmRegistry {
     /// is free; the isolate boots on the instance's first turn.
     pub fn acquire(
         &self,
+        version: u64,
         prefix_id: &str,
-        prefix_alias: u64,
         caps: HeapCaps,
         core_free: bool,
         spawn: &dyn Fn() -> Option<InstanceHandle>,
@@ -778,12 +769,14 @@ impl WarmRegistry {
         let inner = &mut *guard;
         let admit_warm = inner.pressure_pass(usage, self.warm_budget_bytes);
         let id = inner.next_instance_id;
-        let entry = inner.prefixes.entry(prefix_id.to_string()).or_default();
-        // Aliases only grow: a late run of an older alias leaves the entry alone.
-        if prefix_alias > entry.alias {
-            entry.demand = PrefixDemand::default();
-            entry.alias = prefix_alias;
-        }
+        let entry = inner
+            .prefixes
+            .entry(version)
+            .or_insert_with(|| PrefixEntry {
+                prefix_id: prefix_id.to_string(),
+                instances: Vec::new(),
+                demand: PrefixDemand::default(),
+            });
         entry.demand.note_arrival(now);
         // Instances that retired themselves while idle.
         let pooled = entry.instances.len();
@@ -802,18 +795,13 @@ impl WarmRegistry {
             .instances
             .iter()
             .enumerate()
-            .filter(|(_, i)| {
-                !i.dead
-                    && !i.handle.load.is_retired()
-                    && i.caps == caps
-                    && i.prefix_alias == prefix_alias
-            })
+            .filter(|(_, i)| !i.dead && !i.handle.load.is_retired() && i.caps == caps)
             .map(|(pos, _)| pos)
             .collect();
         let live = entry
             .instances
             .iter()
-            .filter(|i| !i.dead && !i.handle.load.is_retired() && i.prefix_alias == prefix_alias)
+            .filter(|i| !i.dead && !i.handle.load.is_retired())
             .count();
 
         if usable.is_empty() {
@@ -844,7 +832,6 @@ impl WarmRegistry {
                 handle,
                 in_flight: 1,
                 caps,
-                prefix_alias,
                 soft_strikes: 0,
                 dead: false,
             });
@@ -890,7 +877,6 @@ impl WarmRegistry {
                 handle,
                 in_flight: 1,
                 caps,
-                prefix_alias,
                 soft_strikes: 0,
                 dead: false,
             });
@@ -998,7 +984,7 @@ impl WarmRegistry {
     #[allow(clippy::too_many_arguments, reason = "the release facts, all scalars")]
     pub fn release(
         &self,
-        prefix_id: &str,
+        version: u64,
         instance_id: u64,
         outcome_tainted: bool,
         memory_bytes: u64,
@@ -1007,7 +993,7 @@ impl WarmRegistry {
         prefix_alive: bool,
     ) {
         self.release_with(
-            prefix_id,
+            version,
             instance_id,
             outcome_tainted,
             Some((Some(memory_bytes), wall_time_ms, cpu_time_ms)),
@@ -1028,7 +1014,7 @@ impl WarmRegistry {
     /// strike and the idle reading.
     pub fn release_with(
         &self,
-        prefix_id: &str,
+        version: u64,
         instance_id: u64,
         outcome_tainted: bool,
         sample: Option<(Option<u64>, f64, f64)>,
@@ -1041,14 +1027,13 @@ impl WarmRegistry {
         let inner = &mut *guard;
         let now = Instant::now();
         inner.last_run_end = now;
-        // A disposed prefix's last runs must not feed a reused id's demand.
         let counts = started && !outcome_tainted && prefix_alive;
         if counts {
-            inner.note_slot_sample(Some(prefix_id), wall_time_ms, cpu_time_ms, now);
+            inner.note_slot_sample(Some(version), wall_time_ms, cpu_time_ms, now);
         } else if started && !outcome_tainted {
             inner.count_release(now);
         }
-        if let Some(entry) = inner.prefixes.get_mut(prefix_id) {
+        if let Some(entry) = inner.prefixes.get_mut(&version) {
             if let Some(memory_bytes) = memory.filter(|m| counts && *m > 0) {
                 entry.demand.memory_bytes.update(memory_bytes as f64);
             }
@@ -1092,7 +1077,7 @@ impl WarmRegistry {
                 }
             }
             if !prefix_alive && entry.instances.is_empty() {
-                inner.prefixes.remove(prefix_id);
+                inner.prefixes.remove(&version);
             }
         }
         // Pressure check AFTER pooling: the just-released instance is a
@@ -1100,15 +1085,14 @@ impl WarmRegistry {
         inner.pressure_pass(usage, self.warm_budget_bytes);
     }
 
-    /// Mark every instance of a disposed prefix dead: idle ones drop now,
+    /// Mark every instance of a disposed version dead: idle ones drop now,
     /// busy ones once their runs release; the entry (stats included) goes
     /// with the last of them.
-    /// Returns the instances left finishing runs, and those runs.
-    pub fn dispose_prefix(&self, prefix_id: &str) -> (usize, usize) {
+    pub fn dispose_prefix(&self, version: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
-        let Some(entry) = inner.prefixes.get_mut(prefix_id) else {
-            return (0, 0);
+        let Some(entry) = inner.prefixes.get_mut(&version) else {
+            return;
         };
         let mut dropped = 0;
         entry.instances.retain_mut(|inst| {
@@ -1122,14 +1106,21 @@ impl WarmRegistry {
         });
         inner.total = inner.total.saturating_sub(dropped);
         inner.idle_total = inner.idle_total.saturating_sub(dropped);
-        let busy = (
-            entry.instances.len(),
-            entry.instances.iter().map(|i| i.in_flight).sum(),
-        );
         if entry.instances.is_empty() {
-            inner.prefixes.remove(prefix_id);
+            inner.prefixes.remove(&version);
         }
-        busy
+    }
+
+    /// The instances of all versions of `prefix_id` serving runs, and those runs.
+    pub fn busy(&self, prefix_id: &str) -> (usize, usize) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .prefixes
+            .values()
+            .filter(|entry| entry.prefix_id == prefix_id)
+            .flat_map(|entry| &entry.instances)
+            .filter(|inst| inst.in_flight > 0)
+            .fold((0, 0), |(n, runs), inst| (n + 1, runs + inst.in_flight))
     }
 
     /// Drops idle instances, in the order of the pressure pass, until what they
@@ -1198,31 +1189,29 @@ impl WarmRegistry {
         let mut warm_runs = 0;
         let mut warm_idle = 0;
         let mut idle_memory_bytes = 0u64;
-        let mut per_prefix: Vec<(String, usize, usize)> = inner
-            .prefixes
-            .iter()
-            .filter(|(_, entry)| !entry.instances.is_empty())
-            .map(|(id, entry)| {
-                let busy = entry.instances.iter().filter(|i| i.in_flight > 0).count();
-                let idle = entry
-                    .instances
-                    .iter()
-                    .filter(|i| i.in_flight == 0 && !i.dead)
-                    .count();
-                warm_busy += busy;
-                warm_idle += idle;
-                warm_runs += entry.instances.iter().map(|i| i.in_flight).sum::<usize>();
-                idle_memory_bytes += entry
-                    .instances
-                    .iter()
-                    .filter(|i| i.in_flight == 0 && !i.dead)
-                    .map(|i| i.handle.idle_memory_bytes())
-                    .sum::<u64>();
-                (id.clone(), idle, busy)
-            })
+        // Ordered, so the output is stable; the versions of one id add up.
+        let mut per_prefix: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for entry in inner.prefixes.values() {
+            if entry.instances.is_empty() {
+                continue;
+            }
+            let (idle_sum, busy_sum) = per_prefix.entry(&entry.prefix_id).or_default();
+            for inst in &entry.instances {
+                if inst.in_flight > 0 {
+                    *busy_sum += 1;
+                    warm_busy += 1;
+                    warm_runs += inst.in_flight;
+                } else if !inst.dead {
+                    *idle_sum += 1;
+                    warm_idle += 1;
+                    idle_memory_bytes += inst.handle.idle_memory_bytes();
+                }
+            }
+        }
+        let per_prefix = per_prefix
+            .into_iter()
+            .map(|(id, (idle, busy))| (id.to_string(), idle, busy))
             .collect();
-        // HashMap iteration order is arbitrary; stable output for tests/logs.
-        per_prefix.sort_by(|a, b| a.0.cmp(&b.0));
         debug_assert_eq!(
             warm_idle, inner.idle_total,
             "maintained idle_total drifted from the recomputed sum"
@@ -1259,8 +1248,8 @@ fn attachment(inst: &Instance) -> AttachedInstance {
 /// through here, so policies can never disagree about what may be taken.
 fn evict_scored(inner: &mut RegistryInner, now: Instant) -> Option<u64> {
     let mut facts: Vec<policy::VictimFact> = Vec::with_capacity(inner.idle_total);
-    let mut locations: Vec<(&String, u64)> = Vec::with_capacity(inner.idle_total);
-    for (prefix_id, entry) in &inner.prefixes {
+    let mut locations: Vec<(u64, u64)> = Vec::with_capacity(inner.idle_total);
+    for (&version, entry) in &inner.prefixes {
         for inst in entry
             .instances
             .iter()
@@ -1270,14 +1259,14 @@ fn evict_scored(inner: &mut RegistryInner, now: Instant) -> Option<u64> {
                 memory_bytes: inst.handle.memory_bytes,
                 last_used: inst.handle.last_used,
             });
-            locations.push((prefix_id, inst.id));
+            locations.push((version, inst.id));
         }
     }
     let pick = policy::pick_victim(&facts, now)?;
-    let (prefix_id, instance_id) = (locations[pick].0.clone(), locations[pick].1);
+    let (version, instance_id) = locations[pick];
     let entry = inner
         .prefixes
-        .get_mut(&prefix_id)
+        .get_mut(&version)
         .expect("victim key came from the map");
     let mut held = 0;
     entry.instances.retain(|i| {
@@ -1473,6 +1462,11 @@ mod tests {
 
     /// Test caps: one number, used as both lines — the soft line only
     /// matters where a test says so, via [`acquire_caps`].
+    /// The version a test prefix stands for.
+    fn v(prefix: &str) -> u64 {
+        prefix.bytes().fold(1, |n, b| n * 256 + u64::from(b))
+    }
+
     fn caps(cap: u64) -> HeapCaps {
         HeapCaps {
             soft_bytes: cap,
@@ -1486,8 +1480,8 @@ mod tests {
 
     fn acquire_caps(reg: &WarmRegistry, prefix: &str, caps: HeapCaps) -> Acquired {
         reg.acquire(
+            v(prefix),
             prefix,
-            0,
             caps,
             true,
             &|| spawn_test(counter_prefix(), 0),
@@ -1531,7 +1525,7 @@ mod tests {
             Err(f) => f.cpu_time_ms,
         };
         reg.release(
-            prefix,
+            v(prefix),
             a.id,
             out.tainted,
             out.memory_bytes.unwrap(),
@@ -1600,7 +1594,7 @@ mod tests {
         let a1 = att(acquire(&registry, "p0", TEST_CAP));
         let outcome = call_via(&a1, bump_job());
         registry.release(
-            "p0",
+            v("p0"),
             a1.id,
             true,
             outcome.memory_bytes.unwrap(),
@@ -1623,7 +1617,7 @@ mod tests {
     fn one_finish_over_the_soft_line_keeps_the_instance() {
         let registry = WarmRegistry::new(0, 0);
         let a = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         assert_eq!(
             registry.stats().warm_idle,
             1,
@@ -1635,10 +1629,10 @@ mod tests {
     fn two_finishes_in_a_row_over_the_soft_line_retire_the_instance() {
         let registry = WarmRegistry::new(0, 0);
         let a1 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a1.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         let a2 = att(acquire(&registry, "p", TEST_CAP));
         assert_eq!(a2.id, a1.id, "still reusable after one strike");
-        registry.release("p", a2.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         let stats = registry.stats();
         assert_eq!(
             (stats.warm_idle, stats.warm_busy),
@@ -1681,7 +1675,7 @@ mod tests {
         let spawn = || spawn_test(Arc::clone(&prefix), 128);
         let mut seen = Vec::new();
         for _ in 0..3 {
-            let a = att(registry.acquire("p", 0, lines, true, &spawn, &|| true));
+            let a = att(registry.acquire(v("p"), "p", lines, true, &spawn, &|| true));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "between the lines nobody fails");
             assert!(
@@ -1726,7 +1720,7 @@ mod tests {
         });
         let spawn = || spawn_test(Arc::clone(&prefix), 48);
         for expected in 1..=12 {
-            let a = att(registry.acquire("p", 0, lines, true, &spawn, &|| true));
+            let a = att(registry.acquire(v("p"), "p", lines, true, &spawn, &|| true));
             let out = call_via(&a, bump_job());
             assert!(!out.tainted, "call {expected} failed");
             assert!(
@@ -1769,7 +1763,7 @@ mod tests {
             });
             let spawn = || spawn_test(Arc::clone(&prefix), hard_mb);
             for expected in 1..=12 {
-                let a = att(registry.acquire("p", 0, lines, true, &spawn, &|| true));
+                let a = att(registry.acquire(v("p"), "p", lines, true, &spawn, &|| true));
                 let out = call_via(&a, bump_job());
                 assert!(!out.tainted, "memoryMb {soft_mb}: call {expected} failed");
                 assert_eq!(bump_value(&out), f64::from(expected), "never retired");
@@ -1782,11 +1776,11 @@ mod tests {
     fn a_finish_under_the_soft_line_clears_the_strike() {
         let registry = WarmRegistry::new(0, 0);
         let a1 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a1.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         let a2 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_MB, 0.0, 0.0, true);
         let a3 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a3.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a3.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         assert_eq!(
             registry.stats().warm_idle,
             1,
@@ -1798,13 +1792,13 @@ mod tests {
     fn a_retiring_instance_keeps_serving_its_co_residents() {
         let registry = WarmRegistry::new(0, 0);
         let a1 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a1.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         // Two runs land on the instance; the first pushes it to two strikes
         // while the second is still in flight.
         let a2 = att(acquire(&registry, "p", TEST_CAP));
         let a3 = att(acquire(&registry, "p", TEST_CAP));
         assert_eq!(a3.id, a2.id, "both runs share the instance");
-        registry.release("p", a2.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         assert_eq!(
             registry.stats().warm_busy,
             1,
@@ -1812,8 +1806,8 @@ mod tests {
         );
         let a4 = att(acquire(&registry, "p", TEST_CAP));
         assert_ne!(a4.id, a3.id, "a retired instance takes no new joins");
-        registry.release("p", a3.id, false, TEST_MB, 0.0, 0.0, true);
-        registry.release("p", a4.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a3.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a4.id, false, TEST_MB, 0.0, 0.0, true);
         assert_eq!(
             registry.stats().warm_idle,
             1,
@@ -1830,7 +1824,7 @@ mod tests {
         };
         for _ in 0..4 {
             let a = att(acquire_caps(&registry, "p", manual));
-            registry.release("p", a.id, false, TEST_CAP * 4, 0.0, 0.0, true);
+            registry.release(v("p"), a.id, false, TEST_CAP * 4, 0.0, 0.0, true);
         }
         assert_eq!(
             registry.stats().warm_idle,
@@ -1845,9 +1839,9 @@ mod tests {
         let a1 = att(acquire(&registry, "p", TEST_CAP));
         // Tainted already retires; the point is that the heap figure taken
         // after a terminate must not seed a strike on the NEXT instance.
-        registry.release("p", a1.id, true, TEST_CAP * 4, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, true, TEST_CAP * 4, 0.0, 0.0, true);
         let a2 = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a2.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_CAP + TEST_MB, 0.0, 0.0, true);
         assert_eq!(registry.stats().warm_idle, 1, "fresh instance, one strike");
     }
 
@@ -1863,7 +1857,7 @@ mod tests {
             hard_bytes: TEST_CAP + 32 * TEST_MB,
         };
         let a1 = att(acquire_caps(&registry, "p", managed));
-        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_MB, 0.0, 0.0, true);
         let a2 = att(acquire_caps(&registry, "p", manual));
         assert_ne!(
             a2.id, a1.id,
@@ -1878,7 +1872,7 @@ mod tests {
 
     fn running(reg: &WarmRegistry, prefix: &str, id: u64, on: bool) {
         let inner = reg.inner.lock().unwrap();
-        let inst = inner.prefixes[prefix]
+        let inst = inner.prefixes[&v(prefix)]
             .instances
             .iter()
             .find(|i| i.id == id)
@@ -1888,8 +1882,8 @@ mod tests {
 
     fn acquire_busy_cores(reg: &WarmRegistry, prefix: &str) -> Acquired {
         reg.acquire(
+            v(prefix),
             prefix,
-            0,
             caps(TEST_CAP),
             false,
             &|| spawn_test(counter_prefix(), 0),
@@ -1907,8 +1901,8 @@ mod tests {
         let stats = registry.stats();
         assert_eq!(stats.warm_busy, 1);
         assert_eq!(stats.warm_runs, 2);
-        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
-        registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_MB, 0.0, 0.0, true);
         assert_eq!(registry.stats().warm_idle, 1);
     }
 
@@ -1921,8 +1915,8 @@ mod tests {
         let a2 = att(acquire(&registry, "p", TEST_CAP));
         assert_ne!(a2.id, a1.id, "all run JS and a core is free: spawn");
         assert_eq!(registry.stats().warm_busy, 2);
-        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
-        registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_MB, 0.0, 0.0, true);
     }
 
     #[test]
@@ -1939,7 +1933,7 @@ mod tests {
         assert_eq!(a2.id, a1.id, "the instance with fewer runs takes it");
         assert_eq!(registry.stats().warm_busy, 2, "no core free: no spawn");
         for id in [a1.id, a2.id, b1.id, b2.id] {
-            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+            registry.release(v("p"), id, false, TEST_MB, 0.0, 0.0, true);
         }
     }
 
@@ -1954,13 +1948,13 @@ mod tests {
         let c = att(acquire(&registry, "p", TEST_CAP));
         assert_ne!(c.id, b.id);
         running(&registry, "p", a.id, false);
-        registry.release("p", c.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), c.id, false, TEST_MB, 0.0, 0.0, true);
         // a (busy, not in JS) and c (idle) are free; c's release stamped it last.
         let next = att(acquire(&registry, "p", TEST_CAP));
         assert_eq!(next.id, c.id, "most recently used, not round robin");
         running(&registry, "p", b.id, false);
         for id in [a.id, b.id, next.id] {
-            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+            registry.release(v("p"), id, false, TEST_MB, 0.0, 0.0, true);
         }
     }
 
@@ -1979,7 +1973,7 @@ mod tests {
         assert_eq!(registry.stats().warm_busy, 3);
         ids.push(over.id);
         for id in ids {
-            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+            registry.release(v("p"), id, false, TEST_MB, 0.0, 0.0, true);
         }
     }
 
@@ -1996,8 +1990,8 @@ mod tests {
         registry.set_usage_for_test(850 * TEST_MB);
         let a2 = att(acquire(&registry, "p", cap));
         assert_eq!(a2.id, a1.id, "below the budget the run joins");
-        registry.release("p", a1.id, false, cap, 0.0, 0.0, true);
-        registry.release("p", a2.id, false, cap, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, cap, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, cap, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2022,8 +2016,8 @@ mod tests {
         }
         assert_eq!(registry.stats().warm_runs, 2, "a refusal takes nothing");
         running(&registry, "p", a1.id, false);
-        registry.release("p", a1.id, false, TEST_MB, 0.0, 0.0, true);
-        registry.release("p", a2.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, TEST_MB, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2040,13 +2034,13 @@ mod tests {
         let (a, idle) = (ids[0], [ids[1], ids[2]]);
         for id in idle {
             running(&registry, "p", id, false);
-            registry.release("p", id, false, TEST_MB, 0.0, 0.0, true);
+            registry.release(v("p"), id, false, TEST_MB, 0.0, 0.0, true);
         }
         // a waits on I/O and is the most recently used.
         running(&registry, "p", a, false);
         {
             let mut inner = registry.inner.lock().unwrap();
-            let inst = inner.prefixes.get_mut("p").unwrap();
+            let inst = inner.prefixes.get_mut(&v("p")).unwrap();
             let inst = inst.instances.iter_mut().find(|i| i.id == a).unwrap();
             inst.handle.last_used = Instant::now();
         }
@@ -2057,8 +2051,8 @@ mod tests {
             idle.contains(&next.id),
             "at the budget only idle reuse is open"
         );
-        registry.release("p", next.id, false, TEST_MB, 0.0, 0.0, true);
-        registry.release("p", a, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), next.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), a, false, TEST_MB, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2070,8 +2064,8 @@ mod tests {
         let a1 = att(acquire(&registry, "p", 64 * TEST_MB));
         let a2 = att(acquire(&registry, "p", 128 * TEST_MB));
         assert_ne!(a1.id, a2.id);
-        registry.release("p", a1.id, false, 0, 0.0, 0.0, true);
-        registry.release("p", a2.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), a1.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), a2.id, false, 0, 0.0, 0.0, true);
     }
 
     // ── Admission line ─────────────────────────────────────────────────────
@@ -2119,7 +2113,7 @@ mod tests {
         );
         assert!(!msg.contains("container limit"), "no derivation: {msg}");
         let small = att(acquire(&registry, "p", 64 * TEST_MB));
-        registry.release("p", small.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), small.id, false, 0, 0.0, 0.0, true);
 
         // Reuse is never admission-gated: the idle 64 MB instance serves
         // its next run even though a new isolate would be refused.
@@ -2131,7 +2125,7 @@ mod tests {
         assert_eq!(stats.oneoff_running, 0);
         assert_eq!(stats.warm_busy, 1);
         assert_eq!(stats.hard_line_bytes, 900 * TEST_MB);
-        registry.release("p", again.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), again.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2187,7 +2181,7 @@ mod tests {
         let registry = WarmRegistry::new(100 * TEST_MB, 900 * TEST_MB);
         registry.set_usage_for_test(50 * TEST_MB);
         let a = att(acquire(&registry, "p", 0));
-        registry.release("p", a.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), a.id, false, 0, 0.0, 0.0, true);
 
         registry.set_usage_for_test(100 * TEST_MB);
         // "p"'s idle instance was shed by the pass above the mark; a fresh
@@ -2212,9 +2206,9 @@ mod tests {
         let registry = WarmRegistry::new(100 * TEST_MB, 0);
         registry.set_usage_for_test(10 * TEST_MB);
         let a = att(acquire(&registry, "a", TEST_CAP));
-        registry.release("a", a.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("a"), a.id, false, 0, 0.0, 0.0, true);
         let b = att(acquire(&registry, "b", TEST_CAP));
-        registry.release("b", b.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("b"), b.id, false, 0, 0.0, 0.0, true);
 
         // Usage reaches the mark: the pass sheds one (2 idle / 10 → min 1),
         // and it must be "a" — released first, idle longest.
@@ -2235,14 +2229,14 @@ mod tests {
         for prefix in ["a", "b", "c", "d"] {
             let a = att(acquire(&registry, prefix, TEST_CAP));
             ids.push((prefix, a.id));
-            registry.release(prefix, a.id, false, 0, 0.0, 0.0, true);
+            registry.release(v(prefix), a.id, false, 0, 0.0, 0.0, true);
         }
         registry.reserve_oneoff(TEST_CAP).unwrap();
         registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         for (prefix, id) in ids {
             let again = att(acquire(&registry, prefix, TEST_CAP));
             assert_eq!(again.id, id, "warmth survives untouched");
-            registry.release(prefix, id, false, 0, 0.0, 0.0, true);
+            registry.release(v(prefix), id, false, 0, 0.0, 0.0, true);
         }
     }
 
@@ -2254,9 +2248,9 @@ mod tests {
         let registry = WarmRegistry::new(100 * TEST_MB, 0);
         registry.set_usage_for_test(10 * TEST_MB);
         let small = att(acquire(&registry, "small", TEST_CAP));
-        registry.release("small", small.id, false, 1_000, 0.0, 0.0, true);
+        registry.release(v("small"), small.id, false, 1_000, 0.0, 0.0, true);
         let big = att(acquire(&registry, "big", TEST_CAP));
-        registry.release("big", big.id, false, 1024 * TEST_MB, 0.0, 0.0, true);
+        registry.release(v("big"), big.id, false, 1024 * TEST_MB, 0.0, 0.0, true);
 
         registry.set_usage_for_test(100 * TEST_MB);
         // Any registry event runs the pressure pass: idle 2 → shed 1.
@@ -2297,14 +2291,14 @@ mod tests {
         let used = Instant::now() - Duration::from_secs(60);
         for (prefix, mb) in [("small", 1), ("big", 4), ("mid", 2)] {
             let a = att(acquire(&registry, prefix, TEST_CAP));
-            registry.release(prefix, a.id, false, mb * TEST_MB, 0.0, 0.0, true);
+            registry.release(v(prefix), a.id, false, mb * TEST_MB, 0.0, 0.0, true);
             let mut inner = registry.inner.lock().unwrap();
-            let entry = inner.prefixes.get_mut(prefix).unwrap();
+            let entry = inner.prefixes.get_mut(&v(prefix)).unwrap();
             entry.instances[0].handle.last_used = used;
         }
         let busy = att(acquire(&registry, "busy", TEST_CAP)).id;
         let mut inner = registry.inner.lock().unwrap();
-        let entry = inner.prefixes.get_mut("busy").unwrap();
+        let entry = inner.prefixes.get_mut(&v("busy")).unwrap();
         entry.instances[0].handle.memory_bytes = 8 * TEST_MB;
         entry.instances[0].handle.last_used = used;
         drop(inner);
@@ -2332,13 +2326,13 @@ mod tests {
             assert_eq!(registry.load().instances, left.len() + 1);
             assert_eq!(registry.load().idle_bytes, stats.idle_memory_bytes);
             // The run's instance goes on, also for the next one.
-            registry.release("busy", busy, false, TEST_MB, 0.0, 0.0, true);
+            registry.release(v("busy"), busy, false, TEST_MB, 0.0, 0.0, true);
             assert_eq!(att(acquire(&registry, "busy", TEST_CAP)).id, busy);
         }
     }
 
     fn retire(registry: &WarmRegistry, prefix: &str) {
-        registry.inner.lock().unwrap().prefixes[prefix].instances[0]
+        registry.inner.lock().unwrap().prefixes[&v(prefix)].instances[0]
             .handle
             .load
             .mark_retired();
@@ -2389,9 +2383,9 @@ mod tests {
         let registry = WarmRegistry::new(100 * TEST_MB, 0);
         registry.set_usage_for_test(10 * TEST_MB);
         let p = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", p.id, false, 1_000, 0.0, 0.0, true);
+        registry.release(v("p"), p.id, false, 1_000, 0.0, 0.0, true);
         let q = att(acquire(&registry, "q", TEST_CAP));
-        registry.release("q", q.id, false, 1024 * TEST_MB, 0.0, 0.0, true);
+        registry.release(v("q"), q.id, false, 1024 * TEST_MB, 0.0, 0.0, true);
 
         // At the mark: the pass takes "q" (highest score); reuse of "p"'s
         // existing warmth stays allowed — it adds no memory…
@@ -2409,7 +2403,7 @@ mod tests {
         assert_eq!(stats.warm_busy, 1);
         drop(handle);
         registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
-        registry.release("p", p.id, false, TEST_MB, 0.0, 0.0, true);
+        registry.release(v("p"), p.id, false, TEST_MB, 0.0, 0.0, true);
 
         // Latch released (at/below 80% of the mark): normal pooling.
         registry.set_usage_for_test(50 * TEST_MB);
@@ -2449,7 +2443,7 @@ mod tests {
         running(&registry, "a", a1.id, true);
         let a2 = att(acquire(&registry, "a", TEST_CAP));
         assert_ne!(a1.id, a2.id);
-        registry.release("a", a2.id, false, 1_000, 0.0, 0.0, true);
+        registry.release(v("a"), a2.id, false, 1_000, 0.0, 0.0, true);
         registry.reserve_oneoff(TEST_CAP).unwrap();
 
         let stats = registry.stats();
@@ -2464,9 +2458,9 @@ mod tests {
         // Drain everything (tainted, so nothing is pooled): counts return
         // to zero and the per-prefix row disappears.
         registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
-        registry.release("a", a1.id, true, 0, 0.0, 0.0, true);
+        registry.release(v("a"), a1.id, true, 0, 0.0, 0.0, true);
         let a3 = att(acquire(&registry, "a", TEST_CAP));
-        registry.release("a", a3.id, true, 0, 0.0, 0.0, true);
+        registry.release(v("a"), a3.id, true, 0, 0.0, 0.0, true);
         let stats = registry.stats();
         assert_eq!(stats.oneoff_running, 0);
         assert_eq!(stats.warm_busy, 0);
@@ -2501,7 +2495,7 @@ mod tests {
         let a1 = att(acquire(&registry, "a", 64 * TEST_MB));
         running(&registry, "a", a1.id, true);
         let a2 = att(acquire(&registry, "a", 64 * TEST_MB));
-        registry.release("a", a2.id, false, 1_000, 0.0, 0.0, true);
+        registry.release(v("a"), a2.id, false, 1_000, 0.0, 0.0, true);
         registry.reserve_oneoff(32 * TEST_MB).unwrap();
         registry.reserve_oneoff(256 * TEST_MB).unwrap();
         registry.reserve_oneoff(256 * TEST_MB).unwrap();
@@ -2536,10 +2530,10 @@ mod tests {
         registry.release_oneoff(32 * TEST_MB, false, 0.0, 0.0);
         registry.release_oneoff(0, false, 0.0, 0.0);
         // An idle instance still counts.
-        registry.release("a", a1.id, true, 0, 0.0, 0.0, true);
+        registry.release(v("a"), a1.id, true, 0, 0.0, 0.0, true);
         assert_eq!(registry.load().instances, 1);
         assert_eq!(registry.load().max_cap_bytes, 64 * TEST_MB);
-        registry.dispose_prefix("a");
+        registry.dispose_prefix(v("a"));
         assert_eq!(without_idle_time(), empty);
     }
 
@@ -2570,10 +2564,10 @@ mod tests {
         registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         tick();
         assert_eq!(registry.load().idle_for, Duration::ZERO);
-        registry.release("p", a.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), a.id, false, 0, 0.0, 0.0, true);
         tick();
         assert_eq!(registry.load().idle_for, Duration::ZERO);
-        registry.release("p", b.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), b.id, false, 0, 0.0, 0.0, true);
         tick();
         assert!(registry.load().idle_for > Duration::ZERO);
     }
@@ -2596,7 +2590,7 @@ mod tests {
         let warm = |tainted: bool, sample, alive: bool| {
             let a = att(acquire(&registry, "p", TEST_CAP));
             let before = before_release();
-            registry.release_with("p", a.id, tainted, sample, alive);
+            registry.release_with(v("p"), a.id, tainted, sample, alive);
             before
         };
         let sample = Some((Some(1_000), 1.0, 1.0));
@@ -2619,10 +2613,10 @@ mod tests {
         restarts("a tainted call", &|| warm(true, sample, true));
         restarts("a call of a disposed prefix", &|| {
             let a = att(acquire(&registry, "p", TEST_CAP));
-            registry.dispose_prefix("p");
+            registry.dispose_prefix(v("p"));
             let before = before_release();
             assert_eq!(registry.load().idle_for, Duration::ZERO);
-            registry.release_with("p", a.id, false, sample, false);
+            registry.release_with(v("p"), a.id, false, sample, false);
             before
         });
         assert_eq!(registry.load().instances, 0);
@@ -2633,7 +2627,7 @@ mod tests {
         let registry = WarmRegistry::new(0, 900 * TEST_MB);
         registry.set_usage_for_test(10 * TEST_MB);
         let a = att(acquire(&registry, "p", TEST_CAP));
-        registry.release("p", a.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), a.id, false, 0, 0.0, 0.0, true);
         let ended = Instant::now();
         let (registry, asks) = checked(registry);
         let goes_on = |what: &str| {
@@ -2659,7 +2653,8 @@ mod tests {
         asks.refuse.lock().unwrap().clear();
 
         for prefix in ["p", "q"] {
-            let no_place = registry.acquire(prefix, 0, caps(TEST_CAP), true, &|| None, &|| false);
+            let no_place =
+                registry.acquire(v(prefix), prefix, caps(TEST_CAP), true, &|| None, &|| false);
             assert!(matches!(no_place, Acquired::RefusedCpu));
             goes_on("a call without a place on the core loops");
         }
@@ -2674,7 +2669,7 @@ mod tests {
         goes_on("a call over the admission line");
 
         assert_eq!(registry.load().instances, 1);
-        registry.dispose_prefix("p");
+        registry.dispose_prefix(v("p"));
         assert_eq!(registry.load().instances, 0);
         goes_on("a disposed idle instance");
     }
@@ -2684,7 +2679,7 @@ mod tests {
         let registry = WarmRegistry::new(100 * TEST_MB, 0);
         registry.set_usage_for_test(10 * TEST_MB);
         let a = att(acquire(&registry, "a", TEST_CAP));
-        registry.release("a", a.id, false, 500, 0.0, 0.0, true);
+        registry.release(v("a"), a.id, false, 500, 0.0, 0.0, true);
 
         // Usage reaches the mark: the one-off's pressure pass evicts a's
         // idle instance — every count reflects that immediately.
@@ -2700,7 +2695,7 @@ mod tests {
         // Pressure gone: pooling resumes and the counts follow.
         registry.set_usage_for_test(10 * TEST_MB);
         let b = att(acquire(&registry, "b", TEST_CAP));
-        registry.release("b", b.id, false, 300, 0.0, 0.0, true);
+        registry.release(v("b"), b.id, false, 300, 0.0, 0.0, true);
         let stats = registry.stats();
         assert_eq!(stats.warm_idle, 1);
         assert_eq!(stats.warm_busy, 0);
@@ -2737,8 +2732,8 @@ mod tests {
         };
         let registry = WarmRegistry::new(0, 0);
         let a = att(registry.acquire(
+            v("p0"),
             "p0",
-            0,
             caps(TEST_CAP),
             true,
             &|| spawn_test(Arc::clone(&garbage), 0),
@@ -2765,8 +2760,8 @@ mod tests {
 
         // The instance is still the same warm one, with its state intact.
         let a2 = att(registry.acquire(
+            v("p0"),
             "p0",
-            0,
             caps(TEST_CAP),
             true,
             &|| panic!("the settled instance must be reused, not respawned"),
@@ -2803,9 +2798,9 @@ mod tests {
         let retired = |read: fn(&WarmRegistry)| {
             let registry = WarmRegistry::new(0, 0);
             let a = att(acquire(&registry, "a", TEST_CAP));
-            registry.release("a", a.id, false, 1_000, 0.0, 0.0, true);
+            registry.release(v("a"), a.id, false, 1_000, 0.0, 0.0, true);
             assert_eq!(registry.load().idle_bytes, 1_000);
-            registry.inner.lock().unwrap().prefixes["a"].instances[0]
+            registry.inner.lock().unwrap().prefixes[&v("a")].instances[0]
                 .handle
                 .load
                 .mark_retired();
@@ -2828,8 +2823,8 @@ mod tests {
     fn an_instance_retired_while_idle_is_not_reused() {
         let registry = WarmRegistry::new(0, 0);
         let a = att(acquire(&registry, "p0", TEST_CAP));
-        registry.release("p0", a.id, false, 0, 0.0, 0.0, true);
-        registry.inner.lock().unwrap().prefixes["p0"].instances[0]
+        registry.release(v("p0"), a.id, false, 0, 0.0, 0.0, true);
+        registry.inner.lock().unwrap().prefixes[&v("p0")].instances[0]
             .handle
             .load
             .mark_retired();
@@ -2843,11 +2838,11 @@ mod tests {
     fn dispose_prefix_drops_idle_instances() {
         let registry = WarmRegistry::new(0, 0);
         let a = att(acquire(&registry, "p0", TEST_CAP));
-        registry.release("p0", a.id, false, 0, 0.0, 0.0, true);
-        registry.dispose_prefix("p0");
+        registry.release(v("p0"), a.id, false, 0, 0.0, 0.0, true);
+        registry.dispose_prefix(v("p0"));
         let fresh = att(acquire(&registry, "p0", TEST_CAP));
         assert_ne!(fresh.id, a.id, "disposed warmth must not serve");
-        registry.release("p0", fresh.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p0"), fresh.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2855,20 +2850,20 @@ mod tests {
         let registry = WarmRegistry::new(0, 0);
         // v1 passed the store lookup; then dispose and a v2 prepare of the same id
         // happened before v1's acquire spawned its instance.
-        registry.dispose_prefix("p");
+        registry.dispose_prefix(1);
         let v1 = att(registry.acquire(
-            "p",
             1,
+            "p",
             caps(TEST_CAP),
             true,
             &|| spawn_test(counter_prefix(), 0),
             &|| true,
         ));
-        // Without the alias filters v2 would join v1's instance, which runs no JS.
+        // Under one key v2 would join v1's instance, which runs no JS.
         let spawned = std::cell::Cell::new(false);
         let v2 = att(registry.acquire(
-            "p",
             2,
+            "p",
             caps(TEST_CAP),
             true,
             &|| {
@@ -2879,18 +2874,18 @@ mod tests {
         ));
         assert!(spawned.get(), "v2 must spawn its own instance");
         assert_ne!(v2.id, v1.id, "v2 joined v1's instance");
-        registry.release("p", v1.id, false, 0, 0.0, 0.0, false);
-        registry.release("p", v2.id, false, 0, 0.0, 0.0, true);
+        registry.release(1, v1.id, false, 0, 0.0, 0.0, false);
+        registry.release(2, v2.id, false, 0, 0.0, 0.0, true);
         let v2_again = att(registry.acquire(
-            "p",
             2,
+            "p",
             caps(TEST_CAP),
             true,
             &|| panic!("v2's idle instance must be reused"),
             &|| true,
         ));
         assert_eq!(v2_again.id, v2.id);
-        registry.release("p", v2_again.id, false, 0, 0.0, 0.0, true);
+        registry.release(2, v2_again.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2898,8 +2893,8 @@ mod tests {
         let registry = WarmRegistry::new(0, 0);
         let lines = caps(TEST_CAP);
         let first = att(registry.acquire(
+            v("p"),
             "p",
-            0,
             lines,
             true,
             &|| spawn_test(counter_prefix(), 0),
@@ -2908,25 +2903,25 @@ mod tests {
         let runs = |r: &WarmRegistry| (r.stats().warm_busy, r.stats().warm_runs);
         // Busy, with no place for a spawn: the call joins and needs a place itself.
         assert!(matches!(
-            registry.acquire("p", 0, lines, true, &|| None, &|| false),
+            registry.acquire(v("p"), "p", lines, true, &|| None, &|| false),
             Acquired::RefusedCpu
         ));
         assert_eq!(runs(&registry), (1, 1));
-        let joined = att(registry.acquire("p", 0, lines, true, &|| None, &|| true));
+        let joined = att(registry.acquire(v("p"), "p", lines, true, &|| None, &|| true));
         assert_eq!(joined.id, first.id);
         assert_eq!(runs(&registry), (1, 2));
-        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
-        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), joined.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), first.id, false, 0, 0.0, 0.0, true);
         // Idle: a reuse needs a place too.
         let no_spawn = || panic!("the idle instance must be reused");
         assert!(matches!(
-            registry.acquire("p", 0, lines, true, &no_spawn, &|| false),
+            registry.acquire(v("p"), "p", lines, true, &no_spawn, &|| false),
             Acquired::RefusedCpu
         ));
         assert_eq!(registry.stats().warm_idle, 1);
-        let reused = att(registry.acquire("p", 0, lines, true, &no_spawn, &|| true));
+        let reused = att(registry.acquire(v("p"), "p", lines, true, &no_spawn, &|| true));
         assert_eq!(reused.id, first.id);
-        registry.release("p", reused.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), reused.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2934,8 +2929,8 @@ mod tests {
         let registry = WarmRegistry::new(0, 0);
         let acquire_v = |alias| {
             att(registry.acquire(
-                "p",
                 alias,
+                "p",
                 caps(TEST_CAP),
                 true,
                 &|| spawn_test(counter_prefix(), 0),
@@ -2943,36 +2938,39 @@ mod tests {
             ))
         };
         let first = acquire_v(1);
-        registry.release("p", first.id, false, 5_000_000, 1.0, 40.0, true);
+        registry.release(1, first.id, false, 5_000_000, 1.0, 40.0, true);
         // A busy v1 instance keeps the entry alive across dispose + re-prepare.
         let busy = acquire_v(1);
-        registry.dispose_prefix("p");
-        let demand = |registry: &WarmRegistry| {
+        registry.dispose_prefix(1);
+        let demand = |registry: &WarmRegistry, alias: u64| {
             let inner = registry.inner.lock().unwrap();
-            let d = &inner.prefixes["p"].demand;
+            let d = &inner.prefixes[&alias].demand;
             (d.cpu_min.get(), d.memory_bytes.get())
         };
-        let (cpu, heap) = demand(&registry);
+        let (cpu, heap) = demand(&registry, 1);
         assert_eq!(cpu, Some(40.0));
         assert_ne!(heap, Some(TEST_CAP as f64), "v1 measured its heap");
         let fresh = acquire_v(2);
         assert_eq!(
-            demand(&registry),
+            demand(&registry, 2),
             (None, Some(TEST_CAP as f64)),
             "v2 starts from the heap seed, not v1's numbers"
         );
-        // A late acquire of v1 neither resets v2's demand nor takes the entry back.
+        // A late acquire of v1 leaves v2's demand alone.
         let late = acquire_v(1);
-        assert_eq!(registry.inner.lock().unwrap().prefixes["p"].alias, 2);
-        assert_eq!(demand(&registry), (None, Some(TEST_CAP as f64)));
-        registry.release("p", late.id, false, 0, 0.0, 0.0, false);
-        registry.release("p", busy.id, false, 9_000_000, 1.0, 99.0, false);
+        assert_eq!(demand(&registry, 2), (None, Some(TEST_CAP as f64)));
+        registry.release(1, late.id, false, 0, 0.0, 0.0, false);
+        registry.release(1, busy.id, false, 9_000_000, 1.0, 99.0, false);
         assert_eq!(
-            demand(&registry),
+            demand(&registry, 2),
             (None, Some(TEST_CAP as f64)),
             "v1's last run feeds nothing"
         );
-        registry.release("p", fresh.id, false, 0, 0.0, 0.0, true);
+        assert!(
+            !registry.inner.lock().unwrap().prefixes.contains_key(&1),
+            "v1's entry goes with its last run"
+        );
+        registry.release(2, fresh.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
@@ -2981,10 +2979,10 @@ mod tests {
         let a = att(acquire(&registry, "p0", TEST_CAP));
         // Dispose lands while the instance is busy: nothing idle to drop
         // yet, no new joins (dead), the release drains it.
-        registry.dispose_prefix("p0");
+        registry.dispose_prefix(v("p0"));
         let stats = registry.stats();
         assert_eq!(stats.warm_busy, 1);
-        registry.release("p0", a.id, false, 0, 0.0, 0.0, false);
+        registry.release(v("p0"), a.id, false, 0, 0.0, 0.0, false);
         let stats = registry.stats();
         assert_eq!(stats.warm_busy, 0);
         assert!(stats.per_prefix.is_empty());
@@ -4474,8 +4472,8 @@ mod tests {
 
     fn acquire_busy(reg: &WarmRegistry, prefix: &str) -> Acquired {
         reg.acquire(
+            v(prefix),
             prefix,
-            0,
             caps(TEST_CAP),
             false,
             &|| panic!("no free core: the call must not spawn"),
@@ -4500,8 +4498,8 @@ mod tests {
         // The instance's first job creates its isolate.
         assert_eq!(bump_value(&call_via(&first, bump_job())), 1.0);
         assert_eq!(starting(&registry), TEST_CAP);
-        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
-        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), joined.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), first.id, false, 0, 0.0, 0.0, true);
         let reused = att(acquire_busy(&registry, "p"));
         assert_eq!(starting(&registry), TEST_CAP, "a reuse starts none");
         assert_eq!(
@@ -4529,7 +4527,7 @@ mod tests {
             .all(|a| a.cap_bytes == TEST_CAP));
         drop(oneoff);
         assert_eq!(starting(&registry), 0);
-        registry.release("p", reused.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), reused.id, false, 0, 0.0, 0.0, true);
         registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
     }
 
@@ -4563,7 +4561,7 @@ mod tests {
             (1, 1)
         );
         assert_eq!(bump_value(&call_via(&first, bump_job())), 1.0);
-        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), first.id, false, 0, 0.0, 0.0, true);
 
         asks.refuse.lock().unwrap().push(AskKind::Reuse);
         assert!(matches!(
@@ -4596,7 +4594,7 @@ mod tests {
         registry.set_usage_for_test(200 * TEST_MB);
         assert!(matches!(acquire_busy(&registry, "p"), Acquired::Refused(_)));
         assert_eq!(asks.kinds(), [AskKind::Spawn]);
-        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), first.id, false, 0, 0.0, 0.0, true);
     }
 
     #[test]
@@ -4609,8 +4607,8 @@ mod tests {
         let spin =
             prefix_of("export function bump() { for (let i = 0; i < 1e9; i++) {} return 1 }");
         let first = att(registry.acquire(
+            v("p"),
             "p",
-            0,
             caps(TEST_CAP),
             true,
             &|| spawn_test(Arc::clone(&spin), 0),
@@ -4633,8 +4631,8 @@ mod tests {
         asks.refuse.lock().unwrap().push(AskKind::Spawn);
         asks.seen.lock().unwrap().clear();
         let joined = att(registry.acquire(
+            v("p"),
             "p",
-            0,
             caps(TEST_CAP),
             true,
             &|| panic!("the refused spawn must not start"),
@@ -4643,7 +4641,7 @@ mod tests {
         assert_eq!(joined.id, first.id);
         assert_eq!(asks.kinds(), [AskKind::Spawn, AskKind::Join]);
         assert!(rx.recv().expect("instance answers").result.is_ok());
-        registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
-        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), joined.id, false, 0, 0.0, 0.0, true);
+        registry.release(v("p"), first.id, false, 0, 0.0, 0.0, true);
     }
 }

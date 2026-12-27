@@ -89,7 +89,8 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
     let mut stream = UnixStream::connect(&socket).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     // Wire constants from `src/ipc.rs`: the version, role node, no incarnation,
-    // a format-15 serialized null as the probe, a 16-byte token.
+    // a format-15 serialized null as the probe, a 16-byte token,
+    // a member number.
     let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
     auth.extend_from_slice(VERSION.as_bytes());
     auth.push(0);
@@ -98,6 +99,8 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
     auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
     auth.extend_from_slice(&16u32.to_be_bytes());
     auth.extend_from_slice(&[0xAB; 16]);
+    auth.push(1);
+    auth.extend_from_slice(&[0xCD; 16]);
     stream.write_all(&frame(0x01, &auth)).unwrap();
     assert_eq!(
         read_frame_head(&mut stream).ok(),
