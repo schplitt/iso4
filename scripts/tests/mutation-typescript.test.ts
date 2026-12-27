@@ -1,3 +1,4 @@
+/* eslint no-template-curly-in-string: off -- many strings here are source code */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -6,7 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vit
 import type { AddedLines, Report } from '../mutation-rust.js'
 import { parseDiff } from '../mutation-rust.js'
 import type { Event, Mutant } from '../mutation-typescript.js'
-import { buildProgram, check, checkProgram, checkTools, lineKinds, report, runFor, runParts, selectLines, strykerPlugins } from '../mutation-typescript.js'
+import { buildProgram, check, checkProgram, checkTools, lineKinds, messageTexts, report, runFor, runParts, selectLines, strykerPlugins } from '../mutation-typescript.js'
 
 const ROOT = resolve(import.meta.dirname, '../..')
 const added = (lines: number[], moved: number[] = []): AddedLines => ({ lines, moved: new Set(moved) })
@@ -198,8 +199,102 @@ describe('selectLines', () => {
   })
 })
 
+describe('message text', () => {
+  // The source text at each place found, in the order of the source.
+  const found = (code: string): string[] => [...messageTexts(code)].map((place) => {
+    const [line, column, , end] = place.split(/[:-]/).map(Number)
+    return code.split('\n')[line!]!.slice(column, end)
+  })
+  const node = 'import process from \'node:process\'\n'
+
+  test.each([
+    ['process.stderr.write(\'it failed\\n\')', ['\'it failed\\n\'']],
+    ['process.stderr.write(`failed`)', ['`failed`']],
+    ['process.stderr.write(\'\\u2028 one\' + (\' two\' + a))', ['\'\\u2028 one\'', '\' two\'']],
+    ['process.stderr.write(kind === \'a b\' ? \'one\' : \'two\')', ['\'one\'', '\'two\'']],
+    ['process.stderr.write(`got ${a} ` + `and stopped`)', ['`and stopped`']],
+    // Next to a code or to an unknown value, but no part of one.
+    ['process.stderr.write(\'V8 failed: \' + code + \', stopped\')', ['\'V8 failed: \'', '\', stopped\'']],
+    ['process.stderr.write(\'got \' + \'ERR_\' + \'ABORTED\' + \' here\')', ['\'got \'', '\' here\'']],
+    ['process.stderr.write(`got ${a}: ` + \'V8 failed\')', ['\'V8 failed\'']],
+    // Other uses of the process leave its stderr alone.
+    ['process.once(\'exit\', stop)\nif (process.env[\'A\'])\n  process.stderr.write(\'one\')\nprocess.stderr.write(`${a}`)', ['\'one\'']],
+  ])('is found in %j', (code, texts) => {
+    expect(found(node + code)).toEqual(texts)
+  })
+
+  test.each([
+    ['an error code', 'process.stderr.write(\'ERR_ABORTED by host\')'],
+    ['a code of the system', 'process.stderr.write(\'got ENOENT here\')'],
+    ['a code with a digit', 'process.stderr.write(\'got E2BIG here\')'],
+    ['a code in two parts', 'process.stderr.write(\'ERR_\' + \'ABORTED\')'],
+    ['a code of the system in two parts', 'process.stderr.write(\'E\' + \'NOENT\')'],
+    ['a code with a digit in two parts', 'process.stderr.write(\'E2\' + \'BIG\')'],
+    ['a code in nested parts', 'process.stderr.write(\'got E\' + (\'NO\' + (\'\' + `ENT here`)))'],
+    ['a code that depends on a condition', 'process.stderr.write(\'ERR_\' + (a ? \'ABORTED\' : \'TIMEOUT\'))'],
+    ['a code with an unknown part', 'process.stderr.write(\'got ERR_\' + name + \'_FAILED\')'],
+    ['a code that goes on in a template', 'process.stderr.write(\'got ERR_\' + `ABORTED by ${name}`)'],
+    ['a template that reads a property', 'process.stderr.write(`it failed: ${options.reason}`)'],
+    ['a template that converts a value', 'process.stderr.write(`it failed: ${String(reason)}`)'],
+    ['a template with the code of an error', 'process.stderr.write(`it failed: ${error[\'code\']}`)'],
+    ['a string inside a template with values', 'process.stderr.write(`got ${a ? \'one\' : b}`)'],
+    ['a fallback', 'process.stderr.write(reason || \'no reason given\')'],
+    ['an argument of a call', 'process.stderr.write(format(\'some text\'))'],
+    ['a variable', 'const text = \'some text\'\nprocess.stderr.write(text)'],
+    ['one of several arguments', 'process.stderr.write(\'some text\', \'utf8\')'],
+    ['a write whose result is used', 'const done = process.stderr.write(\'some text\')'],
+    ['written to stdout', 'process.stdout.write(\'some text\')'],
+    ['any other call', 'report(\'some text\')'],
+    ['a second process', 'function f(process: P) { process.stderr.write(\'some text\') }'],
+  ])('is not %s', (_, code) => {
+    expect(found(node + code)).toEqual([])
+  })
+
+  test.each([
+    ['no import', ''],
+    ['another module', 'import process from \'./process.js\'\n'],
+    ['a named import', 'import { process } from \'node:process\'\n'],
+  ])('is not written by a process from %s', (_, start) => {
+    expect(found(`${start}process.stderr.write('some text')`)).toEqual([])
+  })
+
+  test.each([
+    'process.stderr.write = send',
+    'process.stderr.write ||= send',
+    'process.stderr[\'write\'] = send',
+    'process[\'stderr\'].write = send',
+    '(process as any).stderr.write = send',
+    'process.stderr = other',
+    'globalThis.process.stderr.write = send',
+    'globalThis[\'process\'].stderr.write = send',
+    '({ write: process.stderr.write } = other)',
+    'Object.assign(process.stderr, { write: send })',
+    'Object.defineProperty(process, \'stderr\', { value: other })',
+    'const { stderr } = process\nstderr.write = send',
+    'const err = process.stderr\nerr.write = send',
+    'import { stderr } from \'node:process\'\nstderr.write = send',
+    'import * as all from \'process\'\nall.stderr.write = send',
+  ])('is not found in a file that can replace the write: %j', (change) => {
+    const write = 'process.stderr.write(\'some text\')'
+    expect(found(`${node}${change}\n${write}`)).toEqual([])
+    expect(found(`${node}${write}\n${change}`)).toEqual([])
+  })
+
+  // Each reads the text in a way that decides something.
+  test.each([
+    'const text = e.message; if (text === \'some text\') stop()',
+    'const { message: text } = e; if (text[0] === \'s\') stop()',
+    'if (e.message) stop()',
+    'if (e.message.length > 0) stop()',
+    'if (String(e) === \'Error: some text\') stop()',
+    'if (e.toString().includes(\'some\')) stop()',
+  ])('is not an error message, which code can read: %s', (reader) => {
+    expect(found(`${node}try { throw new Error('some text') } catch (e) { ${reader} }`)).toEqual([])
+  })
+})
+
 describe('report', () => {
-  const mutant = (id: string): Mutant => ({ id, fileName: id, replacement: '', location: { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } } })
+  const mutant = (id: string): Mutant => ({ id, fileName: id, mutatorName: '', replacement: '', location: { start: { line: 0, column: 0 }, end: { line: 0, column: 0 } } })
   const statuses = ['Killed', 'Survived', 'NoCoverage', 'CompileError', 'Timeout', 'RuntimeError', 'Ignored']
   const plan: Event[] = [{ tests: 3 }, { mutants: [...statuses, 'never'].map(mutant) }]
   const all = [...plan, ...statuses.map((status) => ({ id: status, status }))]
@@ -219,6 +314,50 @@ describe('report', () => {
     expect(out).toContain('**not tested at all**\n\n```text\nNoCoverage\n```')
     expect(out).toContain('**not run**\n\n```text\nRuntimeError (broke the test run outside a test)\nIgnored (switched off by a comment in the code)\nnever\n```')
     expect(out).not.toContain('Killed')
+  })
+
+  test('changes only to message text have counts and lists of their own, for every result', () => {
+    const { text } = report([
+      { tests: 3 },
+      { mutants: [...statuses, 'never'].flatMap((s) => [mutant(s), mutant(`text ${s}`)]) },
+      ...statuses.flatMap((status) => [{ id: status, status }, { id: `text ${status}`, status }]),
+    ], true, (m) => m.id, (m) => m.id.startsWith('text'))
+    const [main, messages] = text.split('##### Changes only to message text')
+    // It explains the results of both, so it comes before either.
+    expect(text.indexOf('"Not noticed" means')).toBeLessThan(text.indexOf('| result |'))
+    expect(main).toContain('"Not noticed" means')
+    const counts = [
+      '| noticed by a test | 1 |',
+      '| not noticed | 1 |',
+      '| not tested at all | 1 |',
+      '| not run | 3 |',
+      '| does not build | 1 |',
+      '| out of time | 1 |',
+    ].join('\n')
+    expect(main).toContain(counts)
+    expect(main).toContain('**not noticed**\n\n```text\nSurvived\n```')
+    expect(main).not.toContain('text Survived')
+    expect(messages).toContain(counts)
+    for (const [result, names] of [
+      ['noticed by a test', 'text Killed'],
+      ['not noticed', 'text Survived'],
+      ['not tested at all', 'text NoCoverage'],
+      ['not run', 'text RuntimeError (broke the test run outside a test)\ntext Ignored (switched off by a comment in the code)\ntext never'],
+      ['does not build', 'text CompileError'],
+      ['out of time', 'text Timeout'],
+    ])
+      expect(messages).toContain(`**${result}**\n\n\`\`\`text\n${names}\n\`\`\``)
+  })
+
+  test('without any result, message text is still listed apart', () => {
+    expect(report([{ tests: 1 }, { mutants: [mutant('a'), mutant('b')] }], true, (m) => m.id, (m) => m.id === 'b')).toEqual({
+      text: '**not run**\n\n```text\na\n```\n\n##### Changes only to message text\n\nFixed text written straight to stderr. It is not in the counts and lists above, error messages are.\n\n**not run**\n\n```text\nb\n```',
+      unmeasured: 'the time was up before any change had a result',
+    })
+  })
+
+  test('without message text there is no section for it', () => {
+    expect(text(all, true)).not.toContain('message text')
   })
 
   test('an unknown result is not run', () => {
@@ -458,6 +597,45 @@ describe.skipIf(!existsSync(join(ROOT, 'scripts/mutation-tools/node_modules')))(
     expect(withoutAssertion).toContain('| noticed by a test | 1 |\n| not noticed | 5 |')
     expect(withoutAssertion).toContain('src/index.ts:2:10: value <= max → value < max\n')
   }, 200_000)
+
+  test('sets apart the changes to message text, noticed only by a test of the text', async () => {
+    // The tsconfig copied here comes without the types of Node.
+    writeFileSync(join(dir, 'package/src/node.d.ts'), 'declare module \'node:process\' {\n  const process: { stderr: { write: (text: string) => boolean } }\n  export default process\n}\n')
+    writeFileSync(join(dir, 'package/src/index.ts'), [
+      'import process from \'node:process\'',
+      'export function check(kind: string): void {',
+      '  if (kind !== \'bad\')',
+      '    return',
+      '  process.stderr.write(\'cannot use this\')',
+      '  throw new Error(\'not usable\')',
+      '}',
+    ].join('\n'))
+    const only = async (test: string): Promise<string[]> => {
+      writeFileSync(join(dir, 'package/tests/index.test.ts'), `
+        import process from 'node:process'
+        import { expect, test, vi } from 'vitest'
+        import { check } from '../src/index.js'
+        test('check', () => {
+          const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+          check('good')
+          expect(write).not.toHaveBeenCalled()
+          expect(() => check('bad')).toThrow()
+          ${test}
+        })
+      `)
+      return (await check(join(dir, 'package'), ['src/index.ts:3-6'], join(dir, 'out'), 100_000)).text.split('##### Changes only to message text')
+    }
+    const change = 'src/index.ts:5:24: \'cannot use this\' → ""'
+
+    const [main, messages] = await only('expect(write).toHaveBeenCalledWith(\'cannot use this\')')
+    expect(messages).toContain(`**noticed by a test**\n\n\`\`\`text\n${change}\n\`\`\``)
+    // The message of the error stays with the other changes.
+    expect(main).toContain('**not noticed**\n\n```text\nsrc/index.ts:6:19: \'not usable\' → ""\n```')
+
+    const [mainWithout, messagesWithout] = await only('')
+    expect(messagesWithout).toContain(`**not noticed**\n\n\`\`\`text\n${change}\n\`\`\``)
+    expect(mainWithout).toBe(main)
+  }, 300_000)
 
   test('is broken when a test fails without any change', async () => {
     await expect(run(tests('expect(atMost(3, 2)).toBe(true)'))).rejects.toThrow('Stryker failed with exit code 1')

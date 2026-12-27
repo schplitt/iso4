@@ -28,13 +28,15 @@ const PARTS = ['iso4-fetch', 'iso4-sandbox']
 const ROOT = resolve(import.meta.dirname, '..')
 const TOOLS = join(import.meta.dirname, 'mutation-tools/node_modules/@stryker-mutator')
 
+// Only on use, because a PR without product files selects before anything is installed.
+const compiler = (): typeof TS => createRequire(import.meta.url)('typescript') as typeof TS
+
 type Kind = 'product' | 'tests' | 'types' | 'comments'
 
 // The lines with a token, split into the product and the blocks Vitest runs as tests inside a source file.
 // Lines end only at \n, as in the diff. The compiler also ends them at characters a string may hold.
 function tokenLines(code: string): { product: Set<number>, tests: Set<number> } {
-  // Only here, because a PR without product files selects before anything is installed.
-  const ts = createRequire(import.meta.url)('typescript') as typeof TS
+  const ts = compiler()
   const file = ts.createSourceFile('source.ts', code, ts.ScriptTarget.Latest, true)
   const product = new Set<number>()
   const tests = new Set<number>()
@@ -153,10 +155,103 @@ export function selectLines(files: Map<string, AddedLines>, read: (path: string)
 export interface Mutant {
   id: string
   fileName: string
+  mutatorName: string
   replacement: string
   location: { start: Position, end: Position }
 }
 interface Position { line: number, column: number }
+
+// `ERR_ABORTED`, `ENOENT`, `E2BIG`
+const CODE_TEXT = /\b(?:E[A-Z\d]{2,}|[A-Z][A-Z\d]*_[A-Z\d_]+)\b/
+const CODE_CHARACTER = /[A-Z\d_]/
+
+const span = ({ start, end }: Mutant['location']): string => `${start.line}:${start.column}-${end.line}:${end.column}`
+
+// Where a source file holds text that only people can read: fixed strings in a statement `process.stderr.write(...)`.
+// Error messages are not among them, because code that catches the error can read them. Neither is a template
+// with values in it: emptying it also drops their conversion to text, which can run code or throw.
+export function messageTexts(code: string): Set<string> {
+  const ts = compiler()
+  const file = ts.createSourceFile('source.ts', code, ts.ScriptTarget.Latest, true)
+  const found = new Set<string>()
+
+  // Any use of `process` that could replace its stderr rules out the whole file. So only Node's own may be there,
+  // imported once and by default, and its stderr may only be written to. A change from another file stays unseen.
+  let imports = 0
+  let safe = true
+  const checkUses = (node: TS.Node): void => {
+    const { parent } = node
+    if (ts.isStringLiteralLike(node) && /^(?:node:)?process$/.test(node.text)) {
+      imports++
+      const clause = ts.isImportDeclaration(parent) ? parent.importClause : undefined
+      safe &&= node.text === 'node:process' && clause?.name?.text === 'process' && !clause.namedBindings
+    } else if (ts.isIdentifier(node) && node.text === 'process' && !ts.isImportClause(parent)) {
+      const member = ts.isPropertyAccessExpression(parent) && parent.expression === node ? parent : undefined
+      const call = member?.parent.parent
+      safe &&= member !== undefined && (member.name.text !== 'stderr'
+        || (ts.isCallExpression(call!) && call.expression === member.parent && call.expression.getText(file) === 'process.stderr.write'))
+    }
+    ts.forEachChild(node, checkUses)
+  }
+  checkUses(file)
+  if (!safe || imports !== 1)
+    return found
+
+  // Lines and columns as Stryker counts them.
+  const position = (offset: number): Position => {
+    const { line, character } = file.getLineAndCharacterOfPosition(offset)
+    return { line, column: character }
+  }
+  // Whether the text may have a character of a code at its `side`. `beyond` says so for what an empty text would leave there.
+  const touchesCode = (node: TS.Expression, side: 'start' | 'end', beyond: boolean): boolean => {
+    if (ts.isParenthesizedExpression(node))
+      return touchesCode(node.expression, side, beyond)
+    if (ts.isConditionalExpression(node))
+      return touchesCode(node.whenTrue, side, beyond) || touchesCode(node.whenFalse, side, beyond)
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const [outer, inner] = side === 'start' ? [node.left, node.right] : [node.right, node.left]
+      return touchesCode(outer, side, touchesCode(inner, side, beyond))
+    }
+    const text = ts.isStringLiteralLike(node)
+      ? node.text
+      : ts.isTemplateExpression(node) ? (side === 'start' ? node.head : node.templateSpans.at(-1)!.literal).text : undefined
+    if (ts.isStringLiteralLike(node) && text === '')
+      return beyond
+    // Without a text here the value is unknown.
+    return !text || CODE_CHARACTER.test(side === 'start' ? text[0]! : text.at(-1)!)
+  }
+  // `before` and `after` say whether a character of a code may stand next to the text, so that both may be parts of one code.
+  const collectTexts = (node: TS.Expression, before: boolean, after: boolean): void => {
+    if (ts.isParenthesizedExpression(node)) {
+      collectTexts(node.expression, before, after)
+    } else if (ts.isConditionalExpression(node)) {
+      collectTexts(node.whenTrue, before, after)
+      collectTexts(node.whenFalse, before, after)
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      collectTexts(node.left, before, touchesCode(node.right, 'start', after))
+      collectTexts(node.right, touchesCode(node.left, 'end', before), after)
+    } else if (ts.isStringLiteralLike(node) && !CODE_TEXT.test(node.text)
+      && !(before && touchesCode(node, 'start', after)) && !(after && touchesCode(node, 'end', before))) {
+      found.add(span({ start: position(node.getStart(file)), end: position(node.end) }))
+    }
+  }
+  const visit = (node: TS.Node): void => {
+    if (ts.isExpressionStatement(node) && ts.isCallExpression(node.expression)) {
+      const { expression: callee, arguments: args } = node.expression
+      if (callee.getText(file) === 'process.stderr.write' && args.length === 1)
+        collectTexts(args[0]!, false, false)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return found
+}
+
+// Tells the changes that only touch message text from all others. `sources` are the files before Stryker rewrote them.
+function messagesIn(cwd: string, sources: Map<string, string>): (mutant: Mutant) => boolean {
+  const texts = new Map([...sources].map(([name, code]) => [name, messageTexts(code)]))
+  return ({ fileName, mutatorName, location }) => mutatorName === 'StringLiteral' && texts.get(relative(cwd, fileName))!.has(span(location))
+}
 
 // What one run of Stryker left behind, in this order. A run that was stopped lacks the end.
 export type Event = { tests: number } | { mutants: Mutant[] } | { id: string, status: string, reason?: string | undefined }
@@ -173,7 +268,7 @@ export const strykerPlugins = [{
       // Skipped tests are in the list too, only status 0 is a passed one.
       onDryRunCompleted: ({ result }: { result: { tests: { status: number }[] } }) => write({ tests: result.tests.filter((t) => t.status === 0).length }),
       onMutationTestingPlanReady: ({ mutantPlans }: { mutantPlans: { mutant: Mutant }[] }) =>
-        write({ mutants: mutantPlans.map(({ mutant: { id, fileName, replacement, location } }) => ({ id, fileName, replacement, location })) }),
+        write({ mutants: mutantPlans.map(({ mutant: { id, fileName, mutatorName, replacement, location } }) => ({ id, fileName, mutatorName, replacement, location })) }),
       onMutantTested: ({ id, status, statusReason: reason }: { id: string, status: string, statusReason?: string }) => write({ id, status, reason }),
     }
   },
@@ -202,8 +297,8 @@ const NOT_RUN_BECAUSE: Record<string, string> = {
 }
 
 // `describe` names a change. Whatever has no result is "not run", which only a
-// run stopped early may leave behind.
-export function report(events: Event[], stopped: boolean, describe: (mutant: Mutant) => string): Report {
+// run stopped early may leave behind. Changes that `isMessage` picks are counted and listed apart.
+export function report(events: Event[], stopped: boolean, describe: (mutant: Mutant) => string, isMessage: (mutant: Mutant) => boolean = () => false): Report {
   const tests = events.find((e) => 'tests' in e)?.tests
   if (tests === undefined && stopped)
     return { text: '', unmeasured: 'the time was up before the tests finished on the unchanged code' }
@@ -224,26 +319,41 @@ export function report(events: Event[], stopped: boolean, describe: (mutant: Mut
   if (mutants.length === 0)
     return { text: '', unmeasured: 'there is nothing to change inside these lines' }
 
-  const groups = new Map<string, string[]>([NOTICED, NOT_NOTICED, NOT_TESTED, NOT_RUN, UNVIABLE, TIMEOUT].map((r) => [r, []]))
+  const emptyGroups = (): Map<string, string[]> => new Map([NOTICED, NOT_NOTICED, NOT_TESTED, NOT_RUN, UNVIABLE, TIMEOUT].map((r) => [r, []]))
+  const [groups, messages] = [emptyGroups(), emptyGroups()]
   for (const mutant of mutants) {
     const { status, reason = '' } = results.get(mutant.id) ?? { status: '' }
+    const into = isMessage(mutant) ? messages : groups
     if ((status === 'Killed' || status === 'RuntimeError') && DEADLINE.test(reason))
-      groups.get(TIMEOUT)!.push(describe(mutant))
+      into.get(TIMEOUT)!.push(describe(mutant))
     else
-      groups.get(RESULTS[status] ?? NOT_RUN)!.push(`${describe(mutant)}${NOT_RUN_BECAUSE[status] ?? ''}`)
+      into.get(RESULTS[status] ?? NOT_RUN)!.push(`${describe(mutant)}${NOT_RUN_BECAUSE[status] ?? ''}`)
   }
-  const list = (result: string): string[] => [`**${result}**`, '', '```text', ...groups.get(result)!, '```']
-  if (groups.get(NOT_RUN)!.length === mutants.length)
-    return { text: list(NOT_RUN).join('\n'), unmeasured: missing > 0 ? 'the time was up before any change had a result' : 'no change could be tried' }
+  const table = (from: Map<string, string[]>): string[] => ['| result | changes |', '| --- | ---: |', ...[...from].map(([result, names]) => `| ${result} | ${names.length} |`)]
+  const lists = (from: Map<string, string[]>, results: Iterable<string>): string[] => [...results].flatMap((result) => {
+    const names = from.get(result)!
+    return names.length > 0 ? ['', `**${result}**`, '', '```text', ...names, '```'] : []
+  })
+  const hasMessages = [...messages.values()].some((names) => names.length > 0)
+  const messageHeading = ['', '##### Changes only to message text', '', 'Fixed text written straight to stderr. It is not in the counts and lists above, error messages are.']
 
-  const lines = [`${tests} tests passed on the unchanged code.`, '', '| result | changes |', '| --- | ---: |']
-  for (const [result, names] of groups)
-    lines.push(`| ${result} | ${names.length} |`)
-  for (const result of [NOT_NOTICED, NOT_TESTED, NOT_RUN, TIMEOUT]) {
-    if (groups.get(result)!.length > 0)
-      lines.push('', ...list(result))
+  if (groups.get(NOT_RUN)!.length + messages.get(NOT_RUN)!.length === mutants.length) {
+    const lines = [...lists(groups, [NOT_RUN]), ...hasMessages ? [...messageHeading, ...lists(messages, [NOT_RUN])] : []]
+    return { text: lines.join('\n').trim(), unmeasured: missing > 0 ? 'the time was up before any change had a result' : 'no change could be tried' }
   }
-  lines.push('', '"Not noticed" means the tests that reach the change passed with it, "not tested at all" means no test reaches it, and "not run" means there is no result.')
+
+  const lines = [
+    `${tests} tests passed on the unchanged code.`,
+    '',
+    // Up here, because it is about both sections.
+    '"Not noticed" means the tests that reach the change passed with it, "not tested at all" means no test reaches it, and "not run" means there is no result.',
+    '',
+    ...table(groups),
+    ...lists(groups, [NOT_NOTICED, NOT_TESTED, NOT_RUN, TIMEOUT]),
+  ]
+  // Here every result is listed, so that a change set apart by mistake can be found.
+  if (hasMessages)
+    lines.push(...messageHeading, '', ...table(messages), ...lists(messages, messages.keys()))
   return { text: `${stopped ? 'Stopped when its time was up.\n\n' : ''}${lines.join('\n')}` }
 }
 
@@ -302,6 +412,7 @@ export async function runFor(command: string, args: string[], options: SpawnOpti
 export async function check(cwd: string, mutate: string[], dir: string, ms: number, grace?: number): Promise<Report> {
   mkdirSync(dir, { recursive: true })
   const sources = new Map(mutate.map((m) => m.replace(/:\d+-\d+$/, '')).map((name) => [name, readFileSync(join(cwd, name), 'utf8')]))
+  const isMessage = messagesIn(cwd, sources)
   const config = resolve(dir, 'stryker.json')
   const events = resolve(dir, 'events.jsonl')
   writeFileSync(events, '')
@@ -331,7 +442,7 @@ export async function check(cwd: string, mutate: string[], dir: string, ms: numb
   if (code !== 0 && !interrupted)
     throw new Error(`Stryker failed with exit code ${code}. Its log says why, most often a test that fails without any change.`)
 
-  return report(readFileSync(events, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Event), stopped, describeIn(cwd, sources))
+  return report(readFileSync(events, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Event), stopped, describeIn(cwd, sources), isMessage)
 }
 
 // The tools have their own install, but must use the Vitest and TypeScript the package itself uses.
