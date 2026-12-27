@@ -18,9 +18,12 @@
 //! # When a save counts
 //!
 //! A save is one record in `log`, flushed before [`Session::save`] returns.
-//! After that the pages go to `pages` without a flush; opening a store brings
-//! `pages` up to date from `log`. Every few megabytes `pages` is flushed and
-//! `log` starts over.
+//! Its pages go to `pages`, without a flush, only after the next save is in
+//! `log`; opening a store brings `pages` up to date from `log`. Every few
+//! megabytes `pages` is flushed and `log` starts over.
+//!
+//! If the last save in `log` is damaged on disk, opening cannot tell it from
+//! one that a crash cut off and goes back to the save before it.
 //!
 //! A large save reaches the log in pieces while it arrives, see [`Incoming`].
 //! The start of its record is written last, and without it the pieces mean

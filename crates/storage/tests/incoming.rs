@@ -3,6 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 use std::fs;
+use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -288,6 +289,40 @@ fn pieces_left_by_a_crash_are_no_save() {
     assert_eq!(save(&mut session, PAGES, 9, |_| ()).unwrap(), 2);
     drop(session);
     holds(&storage.open_store(s.worker, s.store, 1).unwrap(), PAGES, 9);
+}
+
+/// So large that its pages are copied at once, and slow enough for the disk to
+/// damage what is there already.
+#[test]
+fn a_large_save_damaged_while_it_arrives_never_happened() {
+    let start = 3 * PAGE_SIZE as u64;
+    // A page number in the second block, and a byte of a page.
+    for at in [start + 4096 + 4, start + 100 * 4096 + 5] {
+        let s = setup("damaged");
+        let mut session = s.open(1);
+        let path = format!("data/{}/{}/log", s.worker, s.store);
+        let log = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(s.root.join(path))
+            .unwrap();
+        let mut done = false;
+        let saved = save(&mut session, 1100, 8, |there| {
+            if there > 500 * PAGE_SIZE && !done {
+                done = true;
+                let mut byte = [0];
+                log.read_exact_at(&mut byte, at).unwrap();
+                log.write_all_at(&[byte[0] ^ 1], at).unwrap();
+            }
+        });
+        assert!(matches!(saved, Err(Error::Io(_))), "{saved:?}");
+        drop(session);
+        let mut session = s.open(1);
+        assert_eq!(session.last(), 1);
+        holds(&session, 1, 7);
+        assert_eq!(save(&mut session, 1100, 9, |_| ()).unwrap(), 2);
+        holds(&session, 1100, 9);
+    }
 }
 
 /// Every full piece has to be written before the save can end.

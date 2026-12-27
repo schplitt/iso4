@@ -1,5 +1,6 @@
 //! The files of one store and the order they are written in.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,23 @@ pub struct Store {
     end: u64,
     pub last: u64,
     pub size: u32,
+    /// The last save, while `pages` does not have it.
+    waiting: Option<Waiting>,
+}
+
+/// The last save in the log. If its record were damaged now, nothing would tell
+/// that from a save cut off by a crash, and it would be dropped. So none of its
+/// pages may be in `pages` before something flushed behind it proves that it was
+/// whole: the next save or a mark.
+#[derive(Debug)]
+struct Waiting {
+    /// Where its record starts.
+    at: u64,
+    record: Record,
+    /// Whether `pages` may be longer than the database is after this save.
+    cuts: bool,
+    /// Where in the log each of its pages lies.
+    places: HashMap<u32, u64>,
 }
 
 /// Where page `no` lies in `pages`; its head takes the place of page 0.
@@ -183,6 +201,7 @@ impl Store {
             end: FRONT,
             last,
             size,
+            waiting: None,
         };
         // After a failed flush the slot and the last record may be readable but
         // not on disk (DESIGN.md §18.3).
@@ -200,8 +219,20 @@ impl Store {
             }
         }
         store.log.flush()?;
-        for (at, record) in &found.records {
+        let mut records = found.records;
+        let newest = records.pop();
+        for (at, record) in &records {
             store.replay(*at, record)?;
+            store.pages.set_len(pages_len(record.size))?;
+        }
+        if let Some((at, record)) = newest {
+            store.end = at + record.len();
+            store.waiting = Some(Waiting {
+                at,
+                record,
+                cuts: true,
+                places: HashMap::new(),
+            });
         }
         store.start_log_over()?;
         Ok(store)
@@ -235,12 +266,63 @@ impl Store {
                 self.pages.flush()?;
             }
         }
-        self.pages.set_len(pages_len(record.size))
+        Ok(())
     }
 
-    /// Flushes `pages`, then notes in the other slot that the log is not needed
-    /// up to here. Records are overwritten only after that slot is on disk.
+    /// Before a record is copied to `pages`, where nothing would show that it was
+    /// damaged since it was written.
+    fn check_again(&self, at: u64) -> io::Result<()> {
+        let len = self.log.len()?;
+        if whole_record(&self.log, at, len, self.ids, &self.slot)?.is_some() {
+            return Ok(());
+        }
+        let what = "a save was damaged in the log";
+        Err(io::Error::new(io::ErrorKind::InvalidData, what))
+    }
+
+    /// Copies the last save to `pages`. Only once something behind it in the log
+    /// is on disk.
+    fn apply_waiting(&mut self) -> io::Result<()> {
+        if let Some(save) = self.waiting.take() {
+            self.replay(save.at, &save.record)?;
+            if save.cuts {
+                self.pages.set_len(pages_len(save.record.size))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Proves that the last save was whole, for when no other save follows it: a
+    /// record without pages that repeats its number. It is no save itself, but
+    /// opening refuses the store if the save before it is damaged.
+    fn write_mark(&self, save: &Record) -> io::Result<()> {
+        let mark = Record { count: 0, ..*save };
+        let mut block: Block = [0; BLOCK];
+        block[..RECORD_HEAD].copy_from_slice(&mark.encode());
+        RecordSum::new(&block).put_into(&mut block);
+        self.log.write(&block, self.end)?;
+        self.log.flush()
+    }
+
+    /// Where the pages of a record in the log lie. If it has a page twice, the
+    /// later one counts, as in [`Store::replay`].
+    fn places(&self, at: u64, record: &Record) -> io::Result<HashMap<u32, u64>> {
+        let mut numbers = vec![0; record.count as usize * 4];
+        self.log.read(&mut numbers, at + RECORD_HEAD as u64)?;
+        let first = at + record.head_len();
+        Ok((0..record.count as usize)
+            .map(|i| (u32_at(&numbers, 4 * i), first + (i * BLOCK) as u64))
+            .collect())
+    }
+
+    /// Brings `pages` up to the last save and flushes it, then notes in the other
+    /// slot that the log is not needed up to here. Records are overwritten only
+    /// after that slot is on disk.
     fn start_log_over(&mut self) -> io::Result<()> {
+        if let Some(save) = &self.waiting {
+            self.write_mark(&save.record)?;
+        }
+        self.apply_waiting()?;
         self.pages.flush()?;
         let slot = Slot {
             seq: self.slot.seq + 1,
@@ -269,7 +351,12 @@ impl Store {
             }
             .into());
         }
-        Ok(self.pages.read(out, page_at(no))?)
+        let place = self.waiting.as_ref().and_then(|save| save.places.get(&no));
+        match place {
+            Some(at) => self.log.read(out, *at)?,
+            None => self.pages.read(out, page_at(no))?,
+        }
+        Ok(())
     }
 
     /// The record of the next save.
@@ -311,29 +398,45 @@ impl Store {
     /// checksum; the rest was written as pieces.
     pub fn commit(&mut self, record: &Record, start: &[u8]) -> io::Result<()> {
         // A length the file system refuses fails here, before the save exists.
-        // It takes no room yet: a full disk shows at the log write.
-        if record.size > self.size {
-            self.pages.set_len(pages_len(record.size))?;
+        // It takes no room yet: a full disk shows at the log write. Never
+        // shorter: pages cut off by the last save count until this one exists.
+        let len = pages_len(record.size);
+        let grows = record.size > self.size;
+        if grows && self.pages.len()? < len {
+            self.pages.set_len(len)?;
         }
         self.log.write(start, self.end)?;
         self.log.flush()?;
-        if start.len() as u64 == record.len() {
-            let (head, pages) = start.split_at(record.head_len() as usize);
-            for (i, page) in pages.as_chunks::<BLOCK>().0.iter().enumerate() {
-                let no = u32_at(head, RECORD_HEAD + 4 * i);
-                self.pages.write(page, page_at(no))?;
-            }
-            if record.size < self.size {
-                self.pages.set_len(pages_len(record.size))?;
-            }
-        } else {
-            self.replay(self.end, record)?;
+        let cut = self.waiting.as_ref().is_some_and(|save| save.cuts);
+        if let Some(save) = &self.waiting {
+            // It may have waited for long. If it was damaged meanwhile, this save
+            // behind it makes opening refuse the store.
+            self.check_again(save.at)?;
         }
+        self.apply_waiting()?;
+        if grows && cut {
+            self.pages.set_len(len)?;
+        }
+        let at = self.end;
+        self.waiting = Some(Waiting {
+            at,
+            record: *record,
+            cuts: record.size < self.size,
+            places: HashMap::new(),
+        });
         self.end += record.len();
         self.last = record.number;
         self.size = record.size;
         if self.end - FRONT > log_limit() {
+            // The first pieces of a large save may have been there for long. If
+            // they were damaged, this save does not exist: no mark is behind it.
+            self.check_again(at)?;
             self.start_log_over()?;
+        } else {
+            let places = self.places(at, record)?;
+            if let Some(save) = &mut self.waiting {
+                save.places = places;
+            }
         }
         Ok(())
     }
@@ -417,13 +520,51 @@ fn whole_record(
         return Ok(None);
     }
     let mut sum = RecordSum::new(&block);
-    let start = block;
     let end = at + record.len();
     let mut from = at + BLOCK as u64;
+    let mut piece = vec![0; piece_len().min((end - from) as usize)];
     while from < end {
-        log.read(&mut block, from)?;
-        sum.add(&block);
-        from += BLOCK as u64;
+        let len = piece.len().min((end - from) as usize);
+        log.read(&mut piece[..len], from)?;
+        sum.add(&piece[..len]);
+        from += len as u64;
     }
-    Ok(sum.matches(&start).then_some(record))
+    Ok(sum.matches(&block).then_some(record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Save, Storage};
+
+    /// What is in memory about the last save is bounded, however large it is.
+    #[test]
+    fn few_places_are_in_memory() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../target/tmp/places-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let storage = Storage::open(&root).unwrap();
+        let worker = storage.create_worker().unwrap();
+        let store = storage.create_store(worker).unwrap();
+        let owner = storage.claim(worker, store).unwrap();
+        let mut session = storage.open_store(worker, store, owner).unwrap();
+        // 1022 pages and two blocks for their numbers just fit into the log. More
+        // than fits is in `pages` at once.
+        for (count, places) in [(1, 1), (1000, 1000), (1022, 0), (5000, 0), (1022, 1022)] {
+            session
+                .save(&Save {
+                    store,
+                    owner,
+                    last: session.last(),
+                    size: count,
+                    pages: (1..=count).map(|no| (no, &[7; BLOCK])).collect(),
+                })
+                .unwrap();
+            let state = session.shared.lock();
+            let waiting = state.store.as_ref().unwrap().waiting.as_ref();
+            assert_eq!(waiting.map_or(0, |save| save.places.len()), places);
+        }
+        drop(session);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

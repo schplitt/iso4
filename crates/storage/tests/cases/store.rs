@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -402,6 +403,149 @@ fn a_torn_save_at_the_end_never_happened() {
     let session = s.open(1).unwrap();
     assert_eq!(session.last(), 2);
     assert_eq!(page(&session, 1).unwrap(), 2);
+}
+
+/// Saves `pages` filled with `fill` in a database of `size` pages.
+fn save_pages(session: &mut Session, size: u32, pages: &[u32], fill: u8) {
+    let page = [fill; PAGE_SIZE];
+    let save = Save {
+        store: session.store(),
+        owner: session.owner(),
+        last: session.last(),
+        size,
+        pages: pages.iter().map(|no| (*no, &page)).collect(),
+    };
+    session.save(&save).unwrap();
+}
+
+fn all_pages(session: &Session) -> Vec<u8> {
+    (1..=session.size())
+        .map(|no| page(session, no).unwrap())
+        .collect()
+}
+
+#[test]
+fn every_reader_sees_the_last_save_before_the_next_one() {
+    let s = setup();
+    let mut writer = s.open(1).unwrap();
+    save_pages(&mut writer, 3, &[1, 2, 3], 1);
+    // Overwrites, shrinks, grows over a page that was cut off.
+    let steps: [(u32, &[u32], &[u8]); 4] = [
+        (3, &[2], &[1, 2, 1]),
+        (1, &[1], &[3]),
+        (3, &[3], &[3, 0, 4]),
+        (3, &[2, 3], &[3, 5, 5]),
+    ];
+    for (i, (size, pages, expected)) in steps.into_iter().enumerate() {
+        let before = s.open(1).unwrap();
+        save_pages(&mut writer, size, pages, i as u8 + 2);
+        assert_eq!(all_pages(&writer), expected);
+        assert_eq!(all_pages(&s.open(1).unwrap()), expected);
+        // Who does not know of the save gets nothing, not the old page.
+        assert!(matches!(
+            refusal(page(&before, 1)),
+            Refusal::WrongLast { .. }
+        ));
+    }
+    drop(writer);
+    assert_eq!(all_pages(&s.open(1).unwrap()), [3, 5, 5]);
+}
+
+/// A log as full as it gets, with the pages of all its saves in `pages` and no
+/// mark: an earlier build left files like this.
+#[test]
+fn a_full_log_whose_last_save_is_in_pages_already_is_fine() {
+    let save_some = |s: &Setup, mut go_on: Box<dyn FnMut(u64) -> bool + '_>| {
+        let mut session = s.open(1).unwrap();
+        while go_on(session.last()) {
+            let i = session.last() as u32;
+            save_pages(&mut session, 3, &[i % 3 + 1], (i % 251) as u8);
+        }
+        (session.last(), all_pages(&session))
+    };
+    // How many fit depends on the sizes the test runs with: the save after them
+    // makes the log start over, which writes a slot.
+    let s = setup();
+    drop(s.open(1).unwrap());
+    let slots = || {
+        let mut slots = [0; 2 * BLOCK];
+        let log = fs::File::open(s.file("log")).unwrap();
+        log.read_exact_at(&mut slots, BLOCK as u64).unwrap();
+        slots
+    };
+    let mut before = None;
+    let too_many = save_some(
+        &s,
+        Box::new(|_| *before.get_or_insert_with(slots) == slots()),
+    );
+    let full = too_many.0 - 1;
+    let s = setup();
+    let (last, expected) = save_some(&s, Box::new(|last| last < full));
+    let log = fs::read(s.file("log")).unwrap();
+    // Two blocks for each save.
+    assert_eq!(log.len(), FRONT + 2 * full as usize * BLOCK);
+    assert!(full >= 8);
+    let mut pages = fs::read(s.file("pages")).unwrap();
+    for (no, fill) in expected.iter().enumerate() {
+        pages[(no + 1) * BLOCK..(no + 2) * BLOCK].fill(*fill);
+    }
+    fs::write(s.file("pages"), pages).unwrap();
+    let mut session = s.open(1).unwrap();
+    assert_eq!((session.last(), all_pages(&session)), (last, expected));
+    save_pages(&mut session, 3, &[1, 2, 3], 9);
+    drop(session);
+    assert_eq!(all_pages(&s.open(1).unwrap()), [9; 3]);
+}
+
+/// The damage comes while the store is open, before the pages of the save are
+/// copied from the log.
+#[test]
+fn a_last_save_damaged_while_the_store_is_open_is_noticed() {
+    // The second page number, 3 becomes 2, and a byte of a page.
+    for at in [104, BLOCK + 5] {
+        // The next save goes behind it, or is so large that the log starts over.
+        for next in [1, 1100] {
+            let s = setup();
+            save_pages(&mut s.open(1).unwrap(), 3, &[1, 2, 3], 1);
+            let mut session = s.open(1).unwrap();
+            save_pages(&mut session, 3, &[2, 3], 2);
+            s.flip("log", FRONT + at);
+            let page = [3; PAGE_SIZE];
+            let saved = session.save(&Save {
+                store: s.store,
+                owner: 1,
+                last: 2,
+                size: 1103,
+                pages: (4..4 + next).map(|no| (no, &page)).collect(),
+            });
+            assert!(matches!(saved, Err(Error::Io(_))), "{saved:?}");
+            assert!(matches!(save(&mut session, 4), Err(Error::Broken)));
+            drop(session);
+            refuses_the_files(&s, damaged_file("log"));
+        }
+    }
+}
+
+/// Page 1 is in the save before too, page 2 is not.
+#[test]
+fn a_damaged_last_save_of_two_pages_leaves_neither() {
+    let s = setup();
+    let save = |pages: &[u32], fill| {
+        let mut session = s.open(1).unwrap();
+        save_pages(&mut session, 2, pages, fill);
+        session
+    };
+    // Opening the store again starts the log over; the last two share a log.
+    drop(save(&[1, 2], 1));
+    let first = save(&[1], 2);
+    drop((save(&[1, 2], 3), first));
+    let log = fs::read(s.file("log")).unwrap();
+    let last = log.len() - 3 * BLOCK;
+    s.flip("log", last + BLOCK + 5);
+    let session = s.open(1).unwrap();
+    assert_eq!(session.last(), 2);
+    assert_eq!(page(&session, 1).unwrap(), 2);
+    assert_eq!(page(&session, 2).unwrap(), 1);
 }
 
 #[test]
