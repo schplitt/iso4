@@ -13,7 +13,8 @@ use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::errors::{failure, reason_error, termination_or};
+use crate::database::Member;
+use crate::errors::{failure, reason_error, termination_or, DbOutcomeUnknown};
 use crate::link::{Addr, HostLink, Inbound, LinkError, Outbound};
 use crate::prefix::PrefixData;
 use crate::types;
@@ -74,8 +75,19 @@ fn conclude_run(
     run_table: &RunTable,
     mut live: LiveRun,
     mut result: Result<Output, FailureOutput>,
-    tainted: bool,
+    mut tainted: bool,
 ) {
+    // The copies can have ended since the last look, on another thread.
+    let lost = run_table.database_lost();
+    let is_out = |output: &Output| {
+        let background = output.background.as_ref();
+        background.is_some_and(|background| background.early_result_sent)
+    };
+    if lost && result.as_ref().is_ok_and(|output| !is_out(output)) {
+        let error = RunError::DbOutcomeUnknown(DbOutcomeUnknown::OfAnotherRun);
+        result = Err(live.rs.fail(error));
+    }
+    tainted |= lost;
     let cpu_time_ms = live.rs.cpu_budget.elapsed_ms_precise();
     let wall_time_ms = counted_wall_ms(&live.rs);
     let records = live
@@ -505,7 +517,12 @@ pub struct WarmBody {
     stage: Stage,
     /// An isolate was disposed in a turn that kept the body.
     disposed: bool,
+    /// Gives the instance a turn.
+    wake: Option<Wake>,
 }
+
+/// From any thread; does nothing once the instance is gone.
+pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 
 enum Stage {
     /// Waiting for the first job, which creates the isolate.
@@ -528,6 +545,8 @@ struct Serving {
     /// Where the idle settle counts from: the last message, or the last
     /// turn that had runs in flight.
     idle_from: std::time::Instant,
+    /// Leaves the copies when the instance goes.
+    _copy: Option<Member>,
     core: SharedCore,
 }
 
@@ -547,6 +566,40 @@ impl WarmBody {
             load,
             stage: Stage::Unstarted,
             disposed: false,
+            wake: None,
+        }
+    }
+
+    pub(super) fn set_wake(&mut self, wake: Wake) {
+        self.wake = Some(wake);
+    }
+
+    /// Joins the running copies of the code that uses the same database, if it
+    /// uses one. When they end, this instance ends in its next turn at the
+    /// latest and gets no more calls.
+    fn join_copies(&self, core: &SharedCore) -> Option<Member> {
+        let database = core.run_table.database.clone()?;
+        let load = Arc::clone(&self.load);
+        let reason = Arc::clone(&core.reason);
+        let handle = core.guard.handle().clone();
+        let wake = self.wake.clone();
+        let end: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            load.mark_retired();
+            let why = DbOutcomeUnknown::OfAnotherRun;
+            reason.set(TerminationReason::Database(why));
+            handle.terminate_execution();
+            if let Some(wake) = &wake {
+                wake();
+            }
+        });
+        // It has read nothing yet, so it can belong to the next ones.
+        loop {
+            let copies = database.copies();
+            let member = copies.join(&end);
+            *core.run_table.copies.borrow_mut() = Some(copies);
+            if member.is_some() {
+                return member;
+            }
         }
     }
 
@@ -738,6 +791,7 @@ impl WarmBody {
             retired: false,
             settled: false,
             idle_from: std::time::Instant::now(),
+            _copy: self.join_copies(&core),
             core,
         });
         let routed = RoutedEvent {
@@ -867,6 +921,18 @@ fn serve_message(
     settled: &mut bool,
     idle_from: std::time::Instant,
 ) -> bool {
+    if t.run_table.database_lost() {
+        if let Ok(RoutedEvent {
+            event: RunEvent::Job(mut job),
+            ..
+        }) = received
+        {
+            let error = RunError::DbOutcomeUnknown(DbOutcomeUnknown::OfAnotherRun);
+            refuse_job(&mut job, queued_failure(error), false);
+        }
+        taint_sweep(t, live, events);
+        return true;
+    }
     match received {
         Err(crossbeam_channel::TryRecvError::Empty) if live.is_empty() => {
             let due = !*settled
@@ -1066,6 +1132,11 @@ fn dispatch_job(
     // ends the instance).
     if live.is_empty() {
         t.reason.reset();
+        // It may have been the reason that was taken away.
+        if t.run_table.database_lost() {
+            let why = DbOutcomeUnknown::OfAnotherRun;
+            t.reason.set(TerminationReason::Database(why));
+        }
     }
     let token = if job.token != 0 {
         job.token
@@ -1234,7 +1305,8 @@ fn dispatch_job(
 
 /// The taint path: every other in-flight run on the instance fails with
 /// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id, and queued jobs that never started are failed loudly.
+/// id, and queued jobs that never started are failed loudly. With a lost
+/// database all of them fail with `ERR_DB_OUTCOME_UNKNOWN` instead.
 /// The caller returns afterwards; the instance dies with it.
 fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
     let cause = match t.reason.get() {
@@ -1242,16 +1314,21 @@ fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
         Some(TerminationReason::Memory) => ResetCause::Memory,
         Some(TerminationReason::Wall) => ResetCause::Wall,
         Some(TerminationReason::Import(_)) => ResetCause::Unsupported,
-        Some(TerminationReason::Abort) | None => ResetCause::Abort,
+        Some(TerminationReason::Abort | TerminationReason::Database(_)) | None => ResetCause::Abort,
     };
     // The culprit was concluded by the caller before the sweep, so it is
     // the one run NOT in `live`; its wire id is in `last_culprit_run_id`.
     let culprit_run_id = *t.last_culprit_run_id;
-    for mut l in live.drain(..) {
-        let result = l.rs.end_with(RunError::InstanceReset {
+    let error = if t.run_table.database_lost() {
+        RunError::DbOutcomeUnknown(DbOutcomeUnknown::OfAnotherRun)
+    } else {
+        RunError::InstanceReset {
             cause,
             culprit_run_id,
-        });
+        }
+    };
+    for mut l in live.drain(..) {
+        let result = l.rs.end_with(error.clone());
         conclude_run(t.isolate, t.run_table, l, result, true);
     }
     // Jobs already queued but never started: answer them instead of letting
@@ -1261,12 +1338,7 @@ fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
         let RunEvent::Job(mut job) = routed.event else {
             continue;
         };
-        let error = RunError::InstanceReset {
-            cause,
-            culprit_run_id,
-        };
-        let f = failure(error, &LogBuffers::default(), std::time::Instant::now());
-        refuse_job(&mut job, f, false);
+        refuse_job(&mut job, queued_failure(error.clone()), false);
     }
 }
 
@@ -1330,6 +1402,7 @@ mod tests {
             retired: false,
             settled: false,
             idle_from: now,
+            _copy: None,
             core,
         };
         let (_sender, receiver) = crossbeam_channel::unbounded();

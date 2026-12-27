@@ -21,6 +21,7 @@ error | ERR_CAPACITY_MEMORY | RunErrorCode
 error | ERR_CPU_TIMEOUT | RunErrorCode
 error | ERR_DB_BLOCKED | not in the types
 error | ERR_DB_INT_PRECISION | not in the types
+error | ERR_DB_OUTCOME_UNKNOWN | RunErrorCode
 error | ERR_DB_QUERY | not in the types
 error | ERR_DB_RESULT_TOO_LARGE | not in the types
 error | ERR_DB_TRANSACTION_UNSUPPORTED | not in the types

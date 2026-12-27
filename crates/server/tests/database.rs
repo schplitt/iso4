@@ -9,7 +9,7 @@ mod database;
 
 use std::time::{Duration, Instant};
 
-use database::{code, json_in, Sandbox, Storage, Times};
+use database::{code, json_in, Fault, Sandbox, Storage, Times};
 
 #[test]
 #[ignore = "started by the tests"]
@@ -478,6 +478,216 @@ fn a_new_storage_program_costs_one_failed_call() {
     assert_eq!(host.json("p", insert), "1");
 }
 
+/// Copies wait, one after its result is out. Then a save has an unknown outcome:
+/// none of them gives a result or writes any more, whatever became of the save.
+#[test]
+fn an_unknown_save_ends_every_copy_of_the_program_and_no_other() {
+    const WAIT: Duration = Duration::from_millis(5000);
+    let wait = WAIT.as_millis();
+    let count = "(await env.db.query('SELECT count(*) FROM t')).raw[0][0]";
+    let ghost = format!("new Promise((r) => setTimeout(r, {wait})).then(() => env.db.query(\"INSERT INTO t VALUES ('ghost')\"))");
+    // What a call does depends on how many its copy had before.
+    let roles = format!(
+        "const role = globalThis.calls = (globalThis.calls ?? 0) + 1; const seen = {count}; \
+         if (role === 1) {{ waitUntil({ghost}); return 'early' }} \
+         if (role === 2) {{ await {ghost}; return 'answered' }} \
+         return await env.db.query(\"INSERT INTO t VALUES ('saved')\")\
+           .then(() => 'saved', (e) => 'caught ' + e.code)"
+    );
+    let waiter = format!("const seen = {count}; await {ghost}; return 'answered'");
+    let slow = format!("await new Promise((r) => setTimeout(r, {wait})); return {count}");
+    let check = |fault: Fault, saved: u32| {
+        let storage = Storage::start();
+        let ids = [storage.create(), storage.create()];
+        let sandbox = Sandbox::start(None);
+        sandbox.attach(&storage, &ids);
+        let mut host = sandbox.connect();
+        host.program("p", Some(ids[0]));
+        host.program("other", Some(ids[1]));
+        for program in ["p", "other"] {
+            host.json(program, "await env.db.query('CREATE TABLE t (x)')");
+        }
+        let default = Times::default();
+        let early = host.start("p", &roles, default);
+        assert_eq!(json_in(&host.finish(early)), r#""early""#);
+        // A copy still in its turn gets no further call.
+        std::thread::sleep(Duration::from_millis(300));
+        let same_copy = host.start("p", &roles, default);
+        let other_copy = host.start("p", &waiter, default);
+        let other_program = host.start("other", &slow, default);
+        std::thread::sleep(Duration::from_millis(500));
+
+        storage.set_fault(fault, ids[0]);
+        let started = Instant::now();
+        let limit = Times {
+            wall: (fault == Fault::Hang).then_some(1000),
+            ..default
+        };
+        let saver = host.start("p", &roles, limit);
+        let answer = host.finish(saver);
+        println!("{fault:?}: the run ended after {:?}", started.elapsed());
+        assert!(
+            answer.contains("ERR_DB_OUTCOME_UNKNOWN"),
+            "{fault:?}: {answer}"
+        );
+        let own = if fault == Fault::Hang {
+            "the run reached a limit or was aborted while a save"
+        } else {
+            "a save to the database has an unknown outcome"
+        };
+        assert!(answer.contains(own), "{fault:?}: {answer}");
+        for run in [same_copy, other_copy] {
+            let answer = host.finish(run);
+            let text = "the run was stopped because a save of this program has an unknown outcome";
+            assert!(answer.contains("ERR_DB_OUTCOME_UNKNOWN"), "{answer}");
+            assert!(answer.contains(text), "{answer}");
+        }
+        let report = host.report(early);
+        assert!(report.contains("ERR_DB_OUTCOME_UNKNOWN"), "{report}");
+        let took = started.elapsed();
+        assert!(
+            took < WAIT - Duration::from_millis(1500),
+            "{fault:?}: {took:?}"
+        );
+
+        if matches!(fault, Fault::KillBefore | Fault::KillAfter) {
+            storage.clear_fault();
+            storage.restart();
+            sandbox.attach(&storage, &ids);
+            let answer = host.finish(other_program);
+            // Its connection was to the killed program, but nothing was lost.
+            assert!(!answer.contains("OUTCOME"), "{answer}");
+        } else {
+            // It goes on while the save of the first one still hangs.
+            assert_eq!(json_in(&host.finish(other_program)), "0");
+            storage.clear_fault();
+        }
+        // Whoever would still write would have done it by now.
+        std::thread::sleep((WAIT + Duration::from_millis(300)).saturating_sub(started.elapsed()));
+        assert_eq!(
+            host.json("p", &format!("return {count}")),
+            saved.to_string(),
+            "{fault:?}"
+        );
+        // A call to the same code gets a fresh copy.
+        let fresh = host.start("p", &roles, default);
+        assert_eq!(json_in(&host.finish(fresh)), r#""early""#, "{fault:?}");
+    };
+    std::thread::scope(|scope| {
+        for (fault, saved) in [
+            (Fault::KillBefore, 0),
+            (Fault::KillAfter, 1),
+            (Fault::Fail, 1),
+            (Fault::Hang, 1),
+        ] {
+            scope.spawn(move || check(fault, saved));
+        }
+    });
+}
+
+/// Neither a save that storage refused nor one that never got there does
+/// anything to other copies, or to this one.
+#[test]
+fn a_save_that_is_surely_not_there_ends_no_copy() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let body = "const calls = globalThis.calls = (globalThis.calls ?? 0) + 1; \
+        return await env.db.query('INSERT INTO t VALUES (1)').then(() => [calls], (e) => [calls, e.code, e.message])";
+    let waiting = host.start(
+        "p",
+        "await new Promise((r) => setTimeout(r, 1000)); return 'answered'",
+        Times::default(),
+    );
+    assert_eq!(host.json("p", body), "[1]");
+    storage.restart();
+    sandbox.attach(&storage, &[id]);
+    let sent = host.json("p", body);
+    storage.claim(id);
+    let refused = host.json("p", body);
+    for (calls, answer) in [(2, sent), (3, refused)] {
+        assert!(
+            answer.starts_with(&format!("[{calls},\"ERR_DB_QUERY\"")),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("nothing of the statement is saved")
+                || answer.contains("could not be opened"),
+            "{answer}"
+        );
+    }
+    assert_eq!(json_in(&host.finish(waiting)), r#""answered""#);
+}
+
+/// An abort does not wait for the wall limit when storage hangs. Without a save
+/// on its way nothing is unknown, so other copies stay.
+#[test]
+fn an_abort_ends_the_waiting_for_storage() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    host.json("p", "await env.db.query('CREATE TABLE t (x)')");
+    let read = "await env.db.query('SELECT * FROM t')";
+    let write = "await env.db.query('INSERT INTO t VALUES (1)')";
+    let line = "/* in the line */ await env.db.query('SELECT 1')";
+    host.json("p", line);
+    let waiting = host.start(
+        "p",
+        "await new Promise((r) => setTimeout(r, 4000)); return 'answered'",
+        Times::default(),
+    );
+    let abort = |host: &mut database::Connection, bodies: &[&str], codes: &[&str]| {
+        let runs: Vec<u32> = bodies
+            .iter()
+            .map(|body| {
+                let run = host.start("p", body, Times::default());
+                std::thread::sleep(Duration::from_millis(400));
+                run
+            })
+            .collect();
+        // Whoever waits in the line goes first.
+        for (run, code) in runs.into_iter().zip(codes).rev() {
+            let aborted = Instant::now();
+            host.abort(run);
+            let answer = host.finish(run);
+            let took = aborted.elapsed();
+            println!("{code} {took:?} after the abort");
+            assert!(answer.contains(code), "{answer}");
+            assert!(took < Duration::from_secs(5), "{code}: {took:?}");
+        }
+    };
+    // The next query has to open the database, so it hangs there.
+    storage.restart();
+    sandbox.attach(&storage, &[id]);
+    host.json("p", &format!("{write}.catch(() => 0)"));
+    storage.signal(libc::SIGSTOP);
+    abort(&mut host, &[read, line], &["ERR_ABORTED", "ERR_ABORTED"]);
+    storage.signal(libc::SIGCONT);
+    assert_eq!(json_in(&host.finish(waiting)), r#""answered""#);
+
+    // Opening flushes too.
+    host.json("p", read);
+    storage.set_fault(Fault::Hang, id);
+    abort(
+        &mut host,
+        &[write, line],
+        &["ERR_DB_OUTCOME_UNKNOWN", "ERR_ABORTED"],
+    );
+    storage.clear_fault();
+    let count = host.json(
+        "p",
+        "return (await env.db.query('SELECT count(*) FROM t')).raw",
+    );
+    assert_eq!(count, "[[1]]");
+}
+
 /// The value is read on the thread of the connection, under the closed lock.
 #[test]
 fn an_env_that_cannot_take_db_is_refused_at_prepare() {
@@ -509,6 +719,55 @@ fn an_env_that_cannot_take_db_is_refused_at_prepare() {
     if cfg!(target_os = "linux") {
         assert!(sandbox.log().contains("seccomp=on"), "{}", sandbox.log());
     }
+}
+
+#[test]
+fn hanging_storage_costs_another_process_nothing() {
+    let storage = Storage::start();
+    let ids = [storage.create(), storage.create()];
+    // Each has four threads for code.
+    let sandboxes = [Sandbox::start(None), Sandbox::start(None)];
+    let mut hosts = sandboxes.each_ref().map(Sandbox::connect);
+    for ((sandbox, host), id) in sandboxes.iter().zip(&mut hosts).zip(ids) {
+        sandbox.attach(&storage, &[id]);
+        host.program("p", Some(id));
+        host.json("p", "await env.db.query('CREATE TABLE t (x)'); return 0");
+    }
+    let [hanging, other] = &mut hosts;
+    other.program("free", None);
+    other.json("free", "return 'free'");
+    let copies = ["c0", "c1", "c2", "c3"];
+    let insert = "await env.db.query('INSERT INTO t VALUES (1)'); return 1";
+    let read = "return (await env.db.query('SELECT count(*) AS n FROM t')).rows[0].n";
+    for copy in copies {
+        hanging.program(copy, Some(ids[0]));
+        hanging.json(copy, read);
+    }
+    let wall = Times {
+        wall: Some(6000),
+        ..Times::default()
+    };
+    storage.set_fault(Fault::Hang, ids[0]);
+    let mut runs = vec![hanging.start("c0", insert, wall)];
+    std::thread::sleep(Duration::from_millis(500));
+    runs.extend(
+        copies[1..]
+            .iter()
+            .map(|copy| hanging.start(copy, read, wall)),
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let since = Instant::now();
+    other.json("free", "return 'free'");
+    let free = since.elapsed();
+    other.json("p", insert);
+    let took = since.elapsed();
+    println!("another process: {free:?} without a database, {took:?} with a save after it");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    for run in runs {
+        let answer = hanging.finish(run);
+        assert!(answer.contains("ERR_DB_OUTCOME_UNKNOWN"), "{answer}");
+    }
+    storage.clear_fault();
 }
 
 #[test]

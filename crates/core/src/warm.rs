@@ -4225,4 +4225,72 @@ mod tests {
         registry.release("p", joined.id, false, 0, 0.0, 0.0, true);
         registry.release("p", first.id, false, 0, 0.0, 0.0, true);
     }
+
+    /// Every query ends the copies, which this one does not notice in its code.
+    #[derive(Default)]
+    struct LostDatabase(Arc<crate::database::Copies>);
+
+    impl crate::database::Database for LostDatabase {
+        fn query(
+            &self,
+            _: &crate::database::Query<'_>,
+            _: &mut dyn crate::database::QueryRows,
+        ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
+            self.0.end_untold();
+            Ok(vec![crate::database::QueryCounters::default()])
+        }
+
+        fn limits(&self) -> crate::database::QueryLimits {
+            crate::database::QueryLimits {
+                sql: 0,
+                params: 0,
+                bytes: 0,
+                bytes_together: 0,
+            }
+        }
+
+        fn copies(&self) -> Arc<crate::database::Copies> {
+            Arc::clone(&self.0)
+        }
+    }
+
+    #[test]
+    fn a_result_that_is_ready_when_the_copies_end_does_not_go_out() {
+        sandbox::init_platform();
+        for work in ["", "waitUntil(new Promise(() => {}));"] {
+            let database = crate::database::DatabaseBinding {
+                id: crate::types::DatabaseId {
+                    worker: [1; 16],
+                    store: [2; 16],
+                    owner: 1,
+                },
+                database: Arc::new(LostDatabase::default()),
+            };
+            let code = format!("export function f() {{ {work} env.db.query(''); return 41 }}");
+            let prefix = Arc::try_unwrap(prefix_of(&code)).ok().unwrap();
+            let prefix = Arc::new(PrefixData {
+                database: Some(database),
+                ..prefix
+            });
+            let handle = spawn_test(prefix, 0).expect("spawn instance");
+            let (link, server) = crate::link::channel_link();
+            let limits = sandbox::Limits {
+                grace_ms: 30_000,
+                ..Default::default()
+            };
+            let counter = Arc::new(AtomicU32::new(0));
+            let run = submit_session_job(&handle, 1, "f", vec![], link, &counter, limits);
+            let outcome = run.outcome.recv().expect("the run ends");
+            let error = outcome.result.expect_err("no result").error;
+            assert_eq!(error.code(), "ERR_DB_OUTCOME_UNKNOWN", "{work}");
+            assert!(outcome.tainted, "{work}: no further call may join");
+            match read_frame(&server) {
+                (_, Outbound::Result { completion }) => assert!(
+                    matches!(completion, crate::types::RunCompletion::Failure(_)),
+                    "{work}"
+                ),
+                other => panic!("{work}: {other:?}"),
+            }
+        }
+    }
 }

@@ -24,7 +24,7 @@ use crate::v8::exceptions::{
     runtime_error_from_value, RESERVED_ERROR_KEYS,
 };
 use crate::v8::globals::{check_not_reserved, define_global, eval_script, throw_v8_error};
-use crate::v8::isolate::{elapsed_ms, ReasonCell, TerminationReason};
+use crate::v8::isolate::{elapsed_ms, ReasonCell};
 use crate::v8::runloop::{
     build_output_and_maybe_grace, RunFacts, RunPhase, RunState, ScanOutcome, TablePtr,
 };
@@ -289,12 +289,7 @@ pub(super) fn invoke_requested_call(
                 return Err(rs.fail(termination_or(facts.reason, owned_bridge_error(err))));
             }
             let error = match facts.reason.get() {
-                Some(TerminationReason::Wall) => RunError::WallTimeout,
-                Some(TerminationReason::Cpu) => RunError::CpuTimeout,
-                Some(TerminationReason::Memory) => RunError::MemoryLimit,
-                // A hard abort's mid-turn kill.
-                Some(TerminationReason::Abort) => RunError::Aborted,
-                Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+                Some(reason) => reason.error(),
                 None if facts.cancel_handle.is_execution_terminating() => RunError::Aborted,
                 None => match scope.exception() {
                     Some(exception) => runtime_error_from_value(scope, exception),

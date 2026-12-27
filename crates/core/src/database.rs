@@ -2,7 +2,9 @@
 //! hands an implementation to [`crate::Engine::prepare`].
 
 use std::cell::Cell;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use crate::types::DatabaseId;
@@ -42,6 +44,9 @@ pub struct Query<'a> {
     /// Waiting for anything ends here, with an error.
     pub deadline: Instant,
     pub run: &'a dyn RunEnd,
+    /// The copy that asks is one of these. Once they are over it gets no turn
+    /// with the database any more.
+    pub copies: &'a Copies,
     /// What SQL's `last_insert_rowid()` gives: the last row this run inserted, 0
     /// without one. The database writes back what it is after the query.
     pub last_rowid: &'a Cell<i64>,
@@ -101,6 +106,12 @@ pub enum QueryError {
     Blocked(String),
     /// The [`QueryRows`] refused a value. Nothing of the query is saved.
     Refused,
+    /// What the query was to save may be there or not. The database has ended
+    /// the [`Copies`].
+    OutcomeUnknown {
+        /// The run was over while it waited for the answer.
+        run_over: bool,
+    },
 }
 
 /// One database, shared by every copy of the code that uses it.
@@ -114,6 +125,76 @@ pub trait Database: Send + Sync {
     ) -> Result<Vec<QueryCounters>, QueryError>;
     /// What the caller checks before it copies parameters.
     fn limits(&self) -> QueryLimits;
+    /// What a copy that starts now belongs to.
+    fn copies(&self) -> Arc<Copies>;
+}
+
+type End = Arc<dyn Fn() + Send + Sync>;
+
+/// The running copies of the code that uses a database. They may remember what
+/// they were about to save, so a save with an unknown outcome ends them all.
+#[derive(Default)]
+pub struct Copies {
+    over: AtomicBool,
+    next: AtomicU64,
+    ends: Mutex<HashMap<u64, End>>,
+}
+
+impl Copies {
+    /// Ends them all, on any thread. The database calls it before anyone else
+    /// gets a turn, and gives new copies other [`Copies`] from then on.
+    pub fn end(&self) {
+        let ends = {
+            let mut ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
+            self.over.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *ends)
+        };
+        for end in ends.values() {
+            end();
+        }
+    }
+
+    pub fn over(&self) -> bool {
+        self.over.load(Ordering::SeqCst)
+    }
+
+    /// Ends them as another thread does it, seen before any copy is told.
+    #[cfg(test)]
+    pub(crate) fn end_untold(&self) {
+        self.over.store(true, Ordering::SeqCst);
+    }
+
+    /// `end` is called once if they end before the [`Member`] is dropped, which
+    /// may be at the same time. `None` if they are over already.
+    pub(crate) fn join(self: &Arc<Self>, end: &End) -> Option<Member> {
+        let mut ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.over() {
+            return None;
+        }
+        let key = self.next.fetch_add(1, Ordering::Relaxed);
+        ends.insert(key, Arc::clone(end));
+        Some(Member {
+            copies: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+/// One copy among its [`Copies`], until dropped.
+pub(crate) struct Member {
+    copies: Arc<Copies>,
+    key: u64,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        let mut ends = self
+            .copies
+            .ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ends.remove(&self.key);
+    }
 }
 
 /// What [`crate::Engine::prepare`] needs for a prefix with a database.

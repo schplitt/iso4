@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 
-use crate::database::Database;
-use crate::database::Interrupt;
-use crate::errors::failure;
+use crate::database::{Database, Interrupt};
+use crate::errors::{failure, DbOutcomeUnknown};
 use crate::types;
 use crate::types::{HostGlobalDef, ImportBinding};
 use crate::v8::bridge::StubSlots;
@@ -213,6 +212,22 @@ pub(crate) enum TerminationReason {
     Abort,
     /// Sandbox code called dynamic `import()`; carries the run's message.
     Import(Arc<str>),
+    /// A save to the database has an unknown outcome, see [`Copies`].
+    Database(DbOutcomeUnknown),
+}
+
+impl TerminationReason {
+    /// How the run that was stopped fails.
+    pub(crate) fn error(self) -> RunError {
+        match self {
+            Self::Wall => RunError::WallTimeout,
+            Self::Cpu => RunError::CpuTimeout,
+            Self::Memory => RunError::MemoryLimit,
+            Self::Abort => RunError::Aborted,
+            Self::Import(message) => RunError::Import(message.to_string()),
+            Self::Database(why) => RunError::DbOutcomeUnknown(why),
+        }
+    }
 }
 
 /// First-writer-wins slot for the run's termination reason, shared between
@@ -255,6 +270,11 @@ impl ReasonCell {
         if let Some(interrupt) = &*self.on_end.lock().unwrap_or_else(|p| p.into_inner()) {
             interrupt();
         }
+    }
+
+    /// Puts `reason` over what is there.
+    pub(super) fn replace(&self, reason: TerminationReason) {
+        *self.reason.lock().unwrap_or_else(|p| p.into_inner()) = Some(reason);
     }
 
     pub(crate) fn get(&self) -> Option<TerminationReason> {
@@ -1160,6 +1180,7 @@ pub fn create_instance_core(
 
     let mut run_table = RunTable::boxed();
     run_table.database = prefix.database.cloned();
+    *run_table.copies.get_mut() = prefix.database.map(|database| database.copies());
     let reason = Arc::new(ReasonCell::new());
     let oom = OomRecord::new(oom);
     let near_heap = NearHeapData::new(&reason, hard_memory_mb);

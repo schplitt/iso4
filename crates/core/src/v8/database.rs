@@ -12,9 +12,10 @@ use crate::database::{
     Interrupt, Query, QueryCounters, QueryError, QueryLimits, QueryRows, RowsRefused, RunEnd,
     SqlValue, Statement,
 };
-use crate::errors::RunError;
+use crate::errors::{DbOutcomeUnknown, RunError};
 use crate::types::{HostGlobalDef, DEFAULT_WALL_TIME_MS};
 use crate::v8::globals::{data_global_value, define_global};
+use crate::v8::isolate::TerminationReason;
 use crate::v8::isolate::{free_memory, with_short_isolate};
 use crate::v8::runtable::{attributed_state, slot_table};
 use crate::v8::ReasonCell;
@@ -172,7 +173,8 @@ fn query_callback(
     let Some(table) = slot_table(scope) else {
         return;
     };
-    let Some(database) = table.database.as_deref() else {
+    let (Some(database), Some(copies)) = (table.database.as_deref(), table.copies.borrow().clone())
+    else {
         return;
     };
     let state = attributed_state(scope, table);
@@ -225,6 +227,7 @@ fn query_callback(
             as i64,
         deadline,
         run: &*reason,
+        copies: &copies,
         last_rowid: &state.last_rowid,
     };
     let mut rows = Rows {
@@ -268,6 +271,17 @@ fn query_callback(
             ..
         }) => db_error(scope, ERR_QUERY, &message, sqlite_code),
         Err(QueryError::Blocked(why)) => db_error(scope, ERR_BLOCKED, &why, None),
+        Err(QueryError::OutcomeUnknown { run_over }) => {
+            let why = if run_over {
+                DbOutcomeUnknown::OwnAtItsEnd
+            } else {
+                DbOutcomeUnknown::Own
+            };
+            // Ending all copies told this one it was another run's.
+            reason.replace(TerminationReason::Database(why));
+            scope.terminate_execution();
+            return;
+        }
         Err(QueryError::Refused) => match refused {
             Some(Unfit::Integer(column)) => {
                 let name = names
@@ -794,7 +808,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::database::Database;
+    use crate::database::{Copies, Database};
     use crate::testval::{to_blob, TestValue as WireValue};
     use crate::v8::testsupport::{call_spec, grace_limits, value_of};
     use crate::v8::{
@@ -808,6 +822,7 @@ mod tests {
 
     /// Stands in for a database: notes the parameters and gives `answer`.
     struct StandIn {
+        copies: Mutex<Arc<Copies>>,
         held: AtomicBool,
         /// A query came in while another one held the database.
         overlapped: AtomicBool,
@@ -837,6 +852,9 @@ mod tests {
                     _ => format!("{param:?}"),
                 }));
             let answer = (self.answer)(query, rows);
+            if matches!(answer, Err(QueryError::OutcomeUnknown { .. })) {
+                std::mem::take(&mut *self.copies.lock().unwrap()).end();
+            }
             self.held.store(false, Ordering::SeqCst);
             answer
         }
@@ -849,6 +867,10 @@ mod tests {
                 bytes_together: 64 << 20,
             }
         }
+
+        fn copies(&self) -> Arc<Copies> {
+            Arc::clone(&self.copies.lock().unwrap())
+        }
     }
 
     fn stand_in(
@@ -858,6 +880,7 @@ mod tests {
             + 'static,
     ) -> Arc<StandIn> {
         Arc::new(StandIn {
+            copies: Mutex::default(),
             held: AtomicBool::new(false),
             overlapped: AtomicBool::new(false),
             queries: AtomicUsize::new(0),

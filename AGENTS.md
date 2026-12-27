@@ -70,7 +70,7 @@ iso4/                              ← workspace root
       src/
         lib.rs                     ← the export list
         native.rs                  ← SNAPSHOT_BLOB, new_platform, the OOM handler registration
-        database.rs                ← the Database trait a frontend implements for `env.db`; no SQLite here
+        database.rs                ← the Database trait a frontend implements for `env.db`, and `Copies`, which end together; no SQLite here
         engine.rs                  ← Engine: prefix store + warm registry; prepare/run/prefix_run, RunHandle
         prefix.rs                  ← stored prefix shape, rebind validation
         v8/                        ← the engine core
