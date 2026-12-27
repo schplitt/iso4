@@ -8,6 +8,7 @@
 
 import { Buffer } from 'node:buffer'
 import type { ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
 import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import type { Socket } from 'node:net'
@@ -15,7 +16,7 @@ import { tmpdir, totalmem } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import v8 from 'node:v8'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { resolveRuntimeBinary } from '../src/binary.js'
 import { HandshakeError, RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
@@ -571,6 +572,27 @@ describe('a sandbox process that dies', () => {
   })
 })
 
+describe('a sandbox process that exits with a code', () => {
+  test('is ERR_CHILD_CRASHED and names the code', async () => {
+    // The runtime itself only ends by a signal here, so a shell around it takes the signal,
+    // ends the runtime and exits with 3.
+    const binaryPath = join(dir, 'exits-with-3.sh')
+    await writeFile(binaryPath, `#!/bin/sh\ntrap 'kill -KILL $!; exit 3' TERM\n'${resolveRuntimeBinary()}' "$@" &\nwait\n`)
+    await chmod(binaryPath, 0o755)
+    await withSandbox({ binaryPath }, async (sb) => {
+      const { proc } = internals(sb)
+      const exit = once(proc, 'exit')
+      proc.kill('SIGTERM')
+      await exit
+      expect(await sb.run({ code: 'export default 1' })).toMatchObject({
+        status: 'failed',
+        started: false,
+        error: { code: 'ERR_CHILD_CRASHED', message: expect.stringContaining('exit code 3') },
+      })
+    })
+  })
+})
+
 describe('a host that stops reading', () => {
   /**
    * Fills the only connection with output nobody reads, then lets `start` add runs behind it.
@@ -664,6 +686,29 @@ describe('a connection lost while the process lives', () => {
 
       proc.kill('SIGCONT')
       expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
+    })
+  })
+
+  test('a connection given up after a hard abort does not wait for the process to exit', async () => {
+    await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
+      // Whoever waits for the exit sees the process gone.
+      const { exit } = sb as unknown as { exit: { exitedAfterLoss: () => Promise<boolean> } }
+      const waited = vi.spyOn(exit, 'exitedAfterLoss').mockResolvedValue(true)
+      const sent = gate()
+      const stand = await reroute(sb, async (socket, reader) => {
+        await readRun(reader)
+        await readRun(reader)
+        sent.open()
+      })
+      const hard = new AbortController()
+      const aborted = sb.run({ code: 'export default 1', hardAbortSignal: hard.signal })
+      const other = sb.run({ code: 'export default 1' })
+      await sent.passed
+      hard.abort()
+      expect(await aborted).toMatchObject({ status: 'aborted' })
+      expect(await other).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_UNREACHABLE' } })
+      expect(waited).not.toHaveBeenCalled()
+      stand.close()
     })
   })
 

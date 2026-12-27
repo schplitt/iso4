@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { HandshakeError, PeerLostError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from '../src/client'
+import { ConnectionLostError, HandshakeError, PeerLostError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from '../src/client'
 import {
   DEFAULT_MAX_FRAME_LENGTH,
   FrameReader,
@@ -262,6 +262,18 @@ describe('RuntimeIpcClient', () => {
     await client.dispose()
 
     expect(await sent).toEqual([TsToRustMessageTypes.Close])
+  })
+
+  test('a first frame that cannot be read is a lost connection', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      socket.write(Buffer.alloc(4)) // no frame is 0 bytes long
+    })
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect((error as Error).message).toMatch(/frame length/)
   })
 
   test('a connection torn down after an unanswered hard abort ends without Close', async () => {
@@ -2020,6 +2032,48 @@ describe('RuntimeIpcClient messages in pieces', () => {
       expect(run).toMatchObject({ status: 'rejected', reason: expect.any(PeerLostError) })
     expect(progress).toEqual([{ started: false }, { started: false }])
     expect(client.usable).toBe(false)
+  })
+
+  test.each([
+    ['read', false],
+    // A failed write can leave a Started unread.
+    ['write', true],
+  ])('a connection reset seen by a %s: the run may have started: %s', async (syscall, started) => {
+    const { client, seen } = await connect()
+    const progress = { started: false }
+    const run = client.runRawCode('1', { progress })
+    await vi.waitFor(() => expect(seen).toHaveLength(1))
+    const { socket } = client as unknown as { socket: Socket }
+    socket.destroy(Object.assign(new Error(`${syscall} ECONNRESET`), { code: 'ECONNRESET', syscall }))
+    await expect(run).rejects.toThrow(PeerLostError)
+    expect(progress.started).toBe(started)
+  })
+
+  /**
+   * From now on each write of the client's socket ends only when the test says so.
+   * @param client
+   */
+  function holdWrites(client: RuntimeIpcClient): { socket: Socket, end: (error?: Error) => void } {
+    const { socket } = client as unknown as { socket: Socket }
+    const held: ((error?: Error | null) => void)[] = []
+    socket._write = (_chunk, _encoding, done) => {
+      held.push(done)
+    }
+    // Buffered frames go out one by one.
+    Object.defineProperty(socket, '_writev', { value: null })
+    return { socket, end: (error) => held.shift()!(error) }
+  }
+
+  test('a request still buffered when the socket is destroyed has not started', async () => {
+    const { client } = await connect()
+    const { socket, end } = holdWrites(client)
+    const progress = [{ started: false }, { started: false }]
+    const runs = Promise.allSettled(progress.map((p) => client.runRawCode('1', { progress: p })))
+    socket.destroy()
+    // The write before it still gets out.
+    end()
+    expect((await runs).map((run) => run.status)).toEqual(['rejected', 'rejected'])
+    expect(progress).toEqual([{ started: true }, { started: false }])
   })
 
   test.each([false, true])('a connection lost in the middle of a result fails the run (code had started: %s)', async (started) => {
