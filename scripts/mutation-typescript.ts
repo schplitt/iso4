@@ -20,7 +20,7 @@ import { createRequire, stripTypeScriptTypes } from 'node:module'
 import { join, relative, resolve } from 'node:path'
 import process from 'node:process'
 import type TS from 'typescript'
-import type { AddedLines, Report } from './mutation-rust.ts'
+import type { AddedLines } from './mutation-rust.ts'
 import { DIFF_ARGS, parseDiff, print } from './mutation-rust.ts'
 
 // Only the tests of `iso4-sandbox` start the native program.
@@ -294,6 +294,14 @@ const DEADLINE = /(?:Test|Hook) timed out in \d[\d.e+-]*ms\.\nIf this is a long-
 const NOT_RUN_BECAUSE: Record<string, string> = {
   RuntimeError: ' (broke the test run outside a test)',
   Ignored: ' (switched off by a comment in the code)',
+}
+
+export interface Report {
+  text: string
+  // Why no change has a result. Missing when at least one has.
+  unmeasured?: string | undefined
+  // Whether the time was up before every change had a result.
+  incomplete: boolean
 }
 
 // `describe` names a change. Whatever has no result is "not run", which only a
