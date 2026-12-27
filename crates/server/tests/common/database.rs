@@ -508,11 +508,12 @@ impl Connection {
 /// `PrefixRun`.
 const PREFIX_RUN: u8 = 0x04;
 
-/// What code of [`code`] returned.
+/// What code of [`code`] returned. Raw bytes follow it, and they can be `>>` too, so
+/// the value itself must not contain that.
 pub fn json_in(answer: &str) -> String {
     let json = answer
         .split_once("<<")
-        .and_then(|(_, rest)| rest.rsplit_once(">>"));
+        .and_then(|(_, rest)| rest.split_once(">>"));
     json.unwrap_or_else(|| panic!("the run failed: {answer}"))
         .0
         .to_string()

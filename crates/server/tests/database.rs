@@ -455,6 +455,15 @@ fn a_waiting_copy_leaves_at_its_own_limit() {
     assert_eq!(count, "[[1]]");
 }
 
+/// The times and the memory of a run come after its value, as raw bytes.
+#[test]
+fn a_value_ends_before_the_bytes_that_follow() {
+    assert_eq!(
+        json_in("\u{1}<<[1,\"a > b\"]>>\0\u{1}>>\0"),
+        "[1,\"a > b\"]"
+    );
+}
+
 #[test]
 fn a_new_storage_program_costs_one_failed_call() {
     let storage = Storage::start();
