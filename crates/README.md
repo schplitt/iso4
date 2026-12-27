@@ -56,6 +56,104 @@ The first build downloads a prebuilt `librusty_v8.a` (about 100 MB). On
 Linux, `core/build.rs` needs `clang++` to compile `clock_platform.cc` and
 `oom_handler.cc` against the vendored V8 headers.
 
+## Building V8 from source
+
+The `v8` crate can also link a library you built yourself.
+`scripts/build-v8.sh` clones [rusty_v8](https://github.com/denoland/rusty_v8)
+at the version `scripts/prepare-v8.ts` pins and builds it with the settings of
+its own releases. Plan for about 20 GB of free disk and an hour or more.
+
+**1. Install the tools.** On Ubuntu 22.04:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y build-essential curl git libglib2.0-dev pkg-config python3 xz-utils
+```
+
+Use 22.04 even if you have something newer: the x64 build compiles against the
+machine's own glibc headers, and newer ones can raise the oldest Linux the
+library runs on. For arm64 Linux, also build on an x64 machine, and install the
+cross compiler there too:
+
+```sh
+sudo apt-get install -y g++-10-aarch64-linux-gnu
+```
+
+On macOS you need Xcode and `python3` instead.
+
+On all of them, install Rust with [rustup](https://rustup.rs).
+
+**2. Get clang 21.** The bindings generator needs its libclang. Pick
+the line for the machine you are on, not for the target:
+
+- Linux x64: `llvm=LLVM-21.1.8-Linux-X64`
+- Linux arm64 (only for step 4): `llvm=LLVM-21.1.8-Linux-ARM64`
+- macOS: `llvm=LLVM-21.1.8-macOS-ARM64`
+
+Then, in the same shell:
+
+```sh
+curl -fLO https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.8/$llvm.tar.xz
+tar -xJf $llvm.tar.xz
+export LIBCLANG_PATH=$PWD/$llvm/lib
+```
+
+**3. Build.** From the root of this repository, with a work directory that is
+outside it and not in use yet. First the line for your target:
+
+- Linux x64: `target=x86_64-unknown-linux-gnu`
+- Linux arm64: `target=aarch64-unknown-linux-gnu`
+- macOS: `target=aarch64-apple-darwin`
+
+```sh
+bash scripts/build-v8.sh $target ~/v8-build
+```
+
+The library, the bindings and the list of V8 build settings are then in
+`~/v8-build/out`.
+
+**4. Build iso4 with it**, on a machine of the target platform. This needs
+Node and pnpm in the versions the root `package.json` names.
+
+For Linux x64 and macOS, stay in the same shell. For Linux arm64, first copy
+the output to the arm64 machine (put in its host name):
+
+```sh
+ssh arm64-machine mkdir -p v8-build
+scp -r ~/v8-build/out arm64-machine:v8-build/
+```
+
+There, check out the same commit of this repository and do steps 1 and 2
+without the cross compiler. Stay in that shell and set the target:
+
+```sh
+target=aarch64-unknown-linux-gnu
+```
+
+On Linux, x64 and arm64, iso4 also needs a recent `clang++` on `PATH`. The
+clang from step 2 has one. Skip this on macOS, where the build uses Apple's
+clang:
+
+```sh
+export PATH=$LIBCLANG_PATH/../bin:$PATH
+export CXX=clang++
+```
+
+Ubuntu 22.04 also needs newer C++ headers than its default ones:
+
+```sh
+sudo apt-get install -y libstdc++-12-dev
+```
+
+Then, on every platform, from the root of this repository:
+
+```sh
+export RUSTY_V8_ARCHIVE=~/v8-build/out/librusty_v8_release_$target.a.gz
+export RUSTY_V8_SRC_BINDING_PATH=~/v8-build/out/src_binding_release_$target.rs
+pnpm install
+pnpm build
+```
+
 ## Diagnostics
 
 The binary logs to stderr, which `@iso4/sandbox` forwards. Handshake

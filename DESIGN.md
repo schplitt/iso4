@@ -1900,6 +1900,7 @@ iso4/
   scripts/
     prepare-v8.ts                   ← unpacks + patches the v8 crate into crates/vendor
     build-native.ts                 ← cargo build + copy the binary into the platform package
+    build-v8.sh                     ← builds librusty_v8 from source (by hand or in v8-build.yml)
 ```
 
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
