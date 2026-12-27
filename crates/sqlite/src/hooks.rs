@@ -8,8 +8,9 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::ValueRef;
-use rusqlite::{ffi, Connection, Statement};
+use rusqlite::{ffi, Batch, Connection, Statement};
 
 use crate::rules::{self, Source};
 
@@ -96,7 +97,15 @@ impl Hooks {
                 ..State::default()
             };
         }
-        let statement = connection.prepare(sql);
+        // `Connection::prepare` takes more of the stack for each further statement.
+        let mut statements = Batch::new(connection, sql);
+        let statement = (|| {
+            let first = statements.next()?.ok_or(rusqlite::Error::Empty)?;
+            match statements.next()? {
+                None => Ok(first),
+                Some(_) => Err(rusqlite::Error::MultipleStatement),
+            }
+        })();
         self.state().compiling = false;
         statement
     }
