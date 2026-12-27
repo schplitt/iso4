@@ -287,6 +287,7 @@ impl Sandbox {
             hashes: HashMap::new(),
             answers: HashMap::new(),
             reports: HashMap::new(),
+            took: HashMap::new(),
         };
         let mut auth = Vec::new();
         push_text(&mut auth, crate::common::VERSION);
@@ -334,6 +335,7 @@ pub struct Connection {
     answers: HashMap<u32, String>,
     /// How work after a result ended.
     reports: HashMap<u32, String>,
+    took: HashMap<u32, [f64; 2]>,
 }
 
 impl Connection {
@@ -494,8 +496,17 @@ impl Connection {
             _ => return,
         };
         let of = u32::from_be_bytes(body[1..5].try_into().unwrap());
+        if body[0] == 0x02 && body[9] == 1 {
+            self.took.insert(of, times_of(body));
+        }
         let text = String::from_utf8_lossy(&body[from..]).into_owned();
         assert!(to.insert(of, text).is_none(), "run {of} ended twice");
+    }
+
+    /// The total time and the CPU time of a run that gave a result, in
+    /// milliseconds. After [`Self::finish`].
+    pub fn took(&self, run: u32) -> [f64; 2] {
+        self.took[&run]
     }
 
     /// The JSON of what `body` returns.
@@ -503,6 +514,23 @@ impl Connection {
         let run = self.start(program, body, Times::default());
         json_in(&self.finish(run))
     }
+}
+
+/// `wallTimeMs` and `cpuTimeMs` of a successful result.
+fn times_of(body: &[u8]) -> [f64; 2] {
+    let number = |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap()) as usize;
+    // The run, the allowance and two flags come before the value.
+    let mut at = 11;
+    at += 4 + number(at);
+    for _list in ["skipped exports", "stdout", "stderr"] {
+        let len = number(at);
+        at += 4;
+        for _ in 0..len {
+            at += 4 + number(at);
+        }
+    }
+    // The duration comes first.
+    [at + 8, at + 16].map(|at| f64::from_be_bytes(body[at..at + 8].try_into().unwrap()))
 }
 
 /// `PrefixRun`.

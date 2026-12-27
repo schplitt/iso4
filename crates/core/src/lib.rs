@@ -30,8 +30,8 @@ mod webtypes;
 pub mod wire;
 
 pub use database::{
-    Copies, Database, DatabaseBinding, Interrupt, PrepareDatabase, Query, QueryCounters,
-    QueryError, QueryLimits, QueryRows, RowsRefused, RunEnd, SqlValue, Statement,
+    Copies, Database, DatabaseBinding, Interrupt, Place, PrepareDatabase, Query, QueryCounters,
+    QueryError, QueryLimits, QueryRows, RowsRefused, RunEnd, SqlValue, Statement, Wake,
 };
 pub use engine::{
     Admission, AdmissionLine, Ask, AskKind, Caller, Capacity, Engine, EngineOptions, PrefixInfo,

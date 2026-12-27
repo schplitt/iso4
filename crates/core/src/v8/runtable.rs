@@ -10,12 +10,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use crate::database::{Copies, Database};
 use crate::link::{Addr, Observer};
 use crate::v8::bridge::GlobalCallbackData;
+use crate::v8::database::Queries;
+use crate::v8::instance::Wake;
 use crate::v8::isolate::LogBuffers;
 use crate::v8::streams::{OutStreamTable, StreamTable};
 use crate::v8::timers::TimerTable;
@@ -147,6 +149,8 @@ pub(super) struct RunCallState {
     pub(super) addr: Addr,
     /// The last row the run inserted into its database.
     pub(super) last_rowid: Cell<i64>,
+    /// Its queries that are not done.
+    pub(super) queries: RefCell<Queries>,
 }
 
 impl RunCallState {
@@ -170,7 +174,34 @@ impl RunCallState {
             observer,
             addr,
             last_rowid: Cell::new(0),
+            queries: RefCell::default(),
         })
+    }
+}
+
+/// Runs with a query that can go on, told from any thread.
+#[derive(Default)]
+pub(super) struct ReadyQueries {
+    runs: Mutex<Vec<(u64, Instant)>>,
+    /// Gives the instance a turn.
+    pub(super) wake: OnceLock<Wake>,
+}
+
+impl ReadyQueries {
+    pub(super) fn tell(&self, token: u64) {
+        let told = (token, Instant::now());
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(told);
+        if let Some(wake) = self.wake.get() {
+            wake();
+        }
+    }
+
+    /// Each with the time it was told.
+    pub(super) fn take(&self) -> Vec<(u64, Instant)> {
+        std::mem::take(&mut *self.runs.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -195,6 +226,7 @@ pub struct RunTable {
     pub(super) database: Option<Arc<dyn Database>>,
     /// The copies of the code this one belongs to; there with `database`.
     pub(super) copies: RefCell<Option<Arc<Copies>>>,
+    pub(super) ready_queries: Arc<ReadyQueries>,
     /// Until when the current turn may wait in a native call. `None` without
     /// a limit.
     pub(super) wait_deadline: Cell<Option<Instant>>,
@@ -210,6 +242,7 @@ impl RunTable {
             call_concluded: Cell::new(false),
             database: None,
             copies: RefCell::new(None),
+            ready_queries: Arc::default(),
             wait_deadline: Cell::new(None),
         })
     }
