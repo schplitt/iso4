@@ -13,6 +13,17 @@ use rusqlite::{ffi, Connection};
 
 use crate::rules::{self, Source};
 
+/// What reading tables and changing rows consists of.
+const PLAIN: [c_int; 7] = [
+    ffi::SQLITE_SELECT,
+    ffi::SQLITE_READ,
+    ffi::SQLITE_FUNCTION,
+    ffi::SQLITE_RECURSIVE,
+    ffi::SQLITE_INSERT,
+    ffi::SQLITE_UPDATE,
+    ffi::SQLITE_DELETE,
+];
+
 /// Must outlive the connection it is installed on.
 #[derive(Debug, Default)]
 pub struct Hooks(Mutex<State>);
@@ -23,6 +34,12 @@ struct State {
     rules: bool,
     /// SQLite runs a VACUUM.
     vacuum: bool,
+    /// The authorizer was asked about the statement.
+    heard: bool,
+    /// The statement does more than read tables and change rows.
+    special: bool,
+    /// Since [`Hooks::rules`] there was one that can change the schema.
+    schema: bool,
     /// The statement has an ALTER TABLE. The new name of a table is not told.
     alters: bool,
     /// Why the statement was refused.
@@ -38,8 +55,8 @@ struct State {
     same_again: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Table {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Table {
     database: CString,
     name: CString,
 }
@@ -92,6 +109,7 @@ impl Hooks {
             let mut state = self.state();
             *state = State {
                 rules: state.rules,
+                schema: state.schema,
                 compiling: true,
                 before,
                 ..State::default()
@@ -100,6 +118,26 @@ impl Hooks {
         let statement = prepare();
         self.state().compiling = false;
         statement
+    }
+
+    /// Whether the statement compiled last only reads tables and changes rows.
+    pub fn is_plain(&self) -> bool {
+        let state = self.state();
+        state.heard && !state.special
+    }
+
+    /// Whether a statement since [`Hooks::rules`] can have changed the schema.
+    pub fn changes_schema(&self) -> bool {
+        self.state().schema
+    }
+
+    pub fn target(&self) -> Option<Table> {
+        self.state().target.clone()
+    }
+
+    /// For a statement that was not compiled this time.
+    pub fn set_target(&self, target: Option<Table>) {
+        self.state().target = target;
     }
 
     /// The last rowid the statement itself inserted, 0 if it inserted none.
@@ -166,9 +204,19 @@ unsafe extern "C" fn authorize(
     let (a, b, database) = (text(a), text(b), text(database));
     if state.rules {
         let [a, b, database] = [a, b, database].map(|s| s.unwrap_or_default().to_string_lossy());
-        // Only VACUUM attaches a database while a statement runs.
-        state.vacuum |= action == ffi::SQLITE_ATTACH && !state.compiling;
+        // Only VACUUM attaches a database while a statement runs. It writes the
+        // schema anew.
+        let vacuum = action == ffi::SQLITE_ATTACH && !state.compiling;
+        state.vacuum |= vacuum;
+        state.schema |= vacuum;
         state.alters |= action == ffi::SQLITE_ALTER_TABLE;
+        if state.compiling {
+            let plain = PLAIN.contains(&action);
+            state.heard = true;
+            state.special |= !plain;
+            // The pragmas that are allowed only read.
+            state.schema |= !plain && action != ffi::SQLITE_PRAGMA;
+        }
         let source = match (state.compiling, state.vacuum) {
             (true, _) => Source::Statement,
             (false, false) => Source::Inside,

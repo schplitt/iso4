@@ -163,9 +163,7 @@ impl Database {
         params: &[ValueRef<'_>],
         output: &mut impl Output,
     ) -> Result<Counters, QueryError> {
-        self.unsaved(of, || {
-            run(&self.connection, &self.hooks, sql, params, output)
-        })
+        self.unsaved(of, || self.run_one(sql, params, output))
     }
 
     /// Runs the statements one after another in one transaction: one save, or
@@ -187,7 +185,7 @@ impl Database {
                     return Err(failed(interrupted().into()));
                 }
                 let Statement { sql, params } = statement;
-                let done = run(&self.connection, &self.hooks, sql, params, output);
+                let done = self.run_one(sql, params, output);
                 counters.push(done.map_err(failed)?);
             }
             Ok(counters)
@@ -254,6 +252,10 @@ impl Database {
             ffi::sqlite3_set_last_insert_rowid(self.connection.handle(), of.last_rowid.get());
         }
         let done = work();
+        // Also if it was taken back.
+        if self.hooks.changes_schema() {
+            self.kept.clear(&self.connection);
+        }
         self.share_memory();
         // An error has to mean that nothing is saved.
         if done.is_err() && self.is_unsaved() {
@@ -278,12 +280,47 @@ impl Database {
         Ok(done)
     }
 
+    fn run_one(
+        &self,
+        sql: &str,
+        params: &[ValueRef<'_>],
+        output: &mut impl Output,
+    ) -> Result<Counters, QueryError> {
+        no_nul(sql)?;
+        let (connection, hooks) = (&self.connection, &*self.hooks);
+        let trimmed = sql.trim_matches(BLANKS);
+        // For the cache rusqlite cuts off what Rust calls a blank, and each
+        // further statement takes more of the stack. SQLite needs a character
+        // after the start of a comment, and counts blanks for the limit.
+        let simple = trimmed.trim() == trimmed
+            && trimmed.matches(';').count() < 10
+            && !trimmed.ends_with("/*")
+            && sql.len() <= rules::MAX_SQL;
+        if !simple || hooks.changes_schema() {
+            let mut statement = hooks.compile(connection, || {
+                let mut statements = Batch::new(connection, sql);
+                let first = statements.next()?.ok_or(rusqlite::Error::Empty)?;
+                match statements.next()? {
+                    None => Ok(first),
+                    Some(_) => Err(rusqlite::Error::MultipleStatement),
+                }
+            })?;
+            return run_compiled(connection, hooks, &mut statement, sql, params, output);
+        }
+        let sql = trimmed;
+        let mut taken = self.kept.take(connection, hooks, sql)?;
+        let done = run_compiled(connection, hooks, &mut taken.statement, sql, params, output);
+        self.kept.put_back(sql, taken);
+        done
+    }
+
     /// Idle databases keep no cache once all together use half of what they may,
     /// so that the other half is there for whoever runs something.
     fn share_memory(&self) {
         // SAFETY: the first reads a counter; the connection is open.
         unsafe {
             if ffi::sqlite3_memory_used() > MAX_MEMORY / 2 {
+                self.kept.clear(&self.connection);
                 ffi::sqlite3_db_release_memory(self.connection.handle());
             }
         }
@@ -307,6 +344,9 @@ impl Fails for BatchError {
     }
 }
 
+/// What SQLite skips between words. Others, such as U+00A0, are letters of a name.
+const BLANKS: [char; 5] = [' ', '\t', '\n', '\x0c', '\r'];
+
 /// Takes no notice of what comes back.
 struct Dropped;
 
@@ -326,26 +366,6 @@ fn no_nul(sql: &str) -> Result<(), QueryError> {
         return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
     }
     Ok(())
-}
-
-fn run(
-    connection: &Connection,
-    hooks: &Hooks,
-    sql: &str,
-    params: &[ValueRef<'_>],
-    output: &mut impl Output,
-) -> Result<Counters, QueryError> {
-    no_nul(sql)?;
-    // `Connection::prepare` takes more of the stack for each further statement.
-    let mut statement = hooks.compile(connection, || {
-        let mut statements = Batch::new(connection, sql);
-        let first = statements.next()?.ok_or(rusqlite::Error::Empty)?;
-        match statements.next()? {
-            None => Ok(first),
-            Some(_) => Err(rusqlite::Error::MultipleStatement),
-        }
-    })?;
-    run_compiled(connection, hooks, &mut statement, sql, params, output)
 }
 
 /// `sql` is the text of `statement`.

@@ -5,7 +5,7 @@ use std::cell::Cell;
 use crate::common::{claim_and_open, count, exec, TempDir};
 use crate::side::Storage;
 use iso4_sqlite::{
-    BatchError, Counters, Database, Output, QueryError, Refused, Run, Statement, ValueRef,
+    BatchError, Counters, Database, Output, QueryError, Refused, Run, Statement, ValueRef, MAX_SQL,
 };
 use rusqlite::types::Value;
 
@@ -681,6 +681,35 @@ fn exec_runs_all_statements_or_none() {
     });
 }
 
+/// For SQLite it is a letter, for Rust a blank.
+#[test]
+fn a_blank_that_belongs_to_a_name_stays() {
+    with_database("blank", |db| {
+        script(
+            db,
+            "CREATE TABLE t (x); INSERT INTO t VALUES (1);
+             CREATE TABLE t\u{a0} (x); INSERT INTO t\u{a0} VALUES (2)",
+        )
+        .unwrap();
+        let sql = "SELECT x FROM t\u{a0}";
+        assert_eq!(count(db, sql), 2);
+        query(db, "DELETE FROM t\u{a0}", &[]).unwrap();
+        assert_eq!(count(db, "SELECT count(*) FROM t"), 1);
+        assert_eq!(count(db, "SELECT count(*) FROM t\u{a0}"), 0);
+    });
+}
+
+/// They are cut off only where that changes nothing.
+#[test]
+fn blanks_at_the_end_count() {
+    with_database("blanks", |db| {
+        let (table, _) = query(db, "SELECT 1 /* ", &[]).unwrap();
+        assert_eq!(table.rows, [[Value::Integer(1)]]);
+        let long = format!("SELECT 1{}", " ".repeat(MAX_SQL));
+        assert_eq!(code(db, &long), Some("SQLITE_TOOBIG"));
+    });
+}
+
 #[test]
 fn a_text_of_many_statements_is_refused_and_no_crash() {
     with_database("many", |db| {
@@ -689,6 +718,165 @@ fn a_text_of_many_statements_is_refused_and_no_crash() {
             assert!(matches!(done, Err(QueryError::Failed { .. })), "{done:?}");
         }
         query(db, &format!("SELECT 1{}", ";".repeat(99_000)), &[]).unwrap();
+    });
+}
+
+/// How many compiled statements the connection has. Asking ends them.
+fn kept(db: &Database) -> usize {
+    db.run(|c| {
+        let mut statement = std::ptr::null_mut();
+        let mut found = 0;
+        loop {
+            // SAFETY: the connection is open, and the statement is one of its own.
+            statement = unsafe { rusqlite::ffi::sqlite3_next_stmt(c.handle(), statement) };
+            if statement.is_null() {
+                return Ok(found);
+            }
+            found += 1;
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn plain_statements_are_kept() {
+    with_database("kept", |db| {
+        script(db, "CREATE TABLE t (n INTEGER PRIMARY KEY, x)").unwrap();
+        // The other helpers ask the connection first, which ends what is kept.
+        let last = Cell::new(0);
+        let ask = |sql: &str| query_of(db, &last, sql, &[]).map(|_| ());
+        let all = |statements: &[_]| batch_of(db, &last, statements, None).map(|_| ());
+        assert_eq!(kept(db), 0);
+        for _ in 0..3 {
+            ask("SELECT * FROM t").unwrap();
+            ask(" SELECT * FROM t\n").unwrap();
+            all(&[("DELETE FROM t", &[]), ("SELECT * FROM t", &[])]).unwrap();
+        }
+        assert_eq!(kept(db), 2);
+        // What a failed statement or batch compiled is as good.
+        ask("SELECT ?").unwrap_err();
+        all(&[("SELECT 1", &[]), ("SELEC", &[])]).unwrap_err();
+        assert_eq!(kept(db), 2);
+        // They are not kept, and those that write a schema end the others.
+        for (sql, others) in [
+            ("PRAGMA table_info(t)", 1),
+            ("VACUUM", 0),
+            ("CREATE TABLE IF NOT EXISTS t (x)", 0),
+            (&format!("SELECT '{}'", "x".repeat(90_000)), 1),
+            (&format!("SELECT 1{}", ";".repeat(50)), 1),
+        ] {
+            ask("SELECT 1").unwrap();
+            ask(sql).unwrap();
+            assert_eq!(kept(db), others, "{sql:.40}");
+        }
+        for i in 0..100 {
+            ask(&format!("SELECT {i}")).unwrap();
+        }
+        assert_eq!(kept(db), 32);
+        // A change of the schema ends them, also one that is taken back.
+        for change in [
+            ("CREATE INDEX i ON t (x)", true),
+            ("DROP INDEX i", true),
+            ("ALTER TABLE t RENAME TO u", false),
+        ] {
+            ask("SELECT 1").unwrap();
+            let end = if change.1 { "SELECT 2" } else { "SELEC" };
+            let done = all(&[(change.0, &[]), ("SELECT 3", &[]), (end, &[])]);
+            assert_eq!(done.is_ok(), change.1);
+            assert_eq!(kept(db), 0, "{}", change.0);
+        }
+        script(db, "SELECT 1; SELECT 2").unwrap();
+        assert_eq!(kept(db), 0);
+    });
+}
+
+/// SQLite compiles a kept statement again by itself, and is checked less then.
+#[test]
+fn a_kept_statement_follows_the_rules_of_a_new_schema() {
+    with_database("kept-rules", |db| {
+        let (good, bad) = (
+            "CREATE VIEW v AS SELECT 1 AS n",
+            "CREATE VIEW v AS SELECT data_version AS n FROM pragma_data_version",
+        );
+        let read = ("SELECT n FROM v", [].as_slice());
+        let drop = ("DROP VIEW v", [].as_slice());
+        let refused = |done: Result<(), QueryError>| {
+            assert!(matches!(done, Err(QueryError::Blocked(_))), "{done:?}");
+        };
+        let last = Cell::new(0);
+        let ask = || query_of(db, &last, read.0, &[]).map(|_| ());
+        let all = |statements: &[_]| {
+            let done = batch_of(db, &last, statements, None);
+            done.map(|_| ()).map_err(|e| e.error)
+        };
+
+        query(db, good, &[]).unwrap();
+        ask().unwrap();
+        // In the batch that changes it, and after that was taken back.
+        refused(all(&[drop, (bad, &[]), read]));
+        ask().unwrap();
+        // The other way round.
+        all(&[drop, (bad, &[])]).unwrap();
+        refused(ask());
+        let failing = [drop, (good, &[]), read, read, ("SELEC", &[])];
+        assert!(matches!(all(&failing), Err(QueryError::Failed { .. })));
+        refused(ask());
+        // Not `script`, which ends what is kept before.
+        let exec = |view: &str| {
+            let sql = format!("DROP VIEW v; {view}");
+            db.exec_unsaved(&run(NOW, &last), &sql).unwrap();
+            db.save().unwrap();
+        };
+        exec(good);
+        ask().unwrap();
+        exec(bad);
+        refused(ask());
+    });
+}
+
+/// What a statement tells does not depend on whether it was compiled just now.
+#[test]
+fn a_kept_statement_tells_the_same() {
+    with_database("kept-same", |db| {
+        script(
+            db,
+            "CREATE TABLE t (n INTEGER PRIMARY KEY, x);
+             CREATE TABLE log (x);
+             CREATE TRIGGER g AFTER INSERT ON t BEGIN INSERT INTO log VALUES (1), (2); END;
+             CREATE VIRTUAL TABLE words USING fts5(x)",
+        )
+        .unwrap();
+        let last = Cell::new(0);
+        for _ in 0..3 {
+            let all = [
+                ("DELETE FROM t", None, 0),
+                ("INSERT INTO t VALUES (?, 'a')", Some(7), 7),
+                ("UPDATE t SET x = ?", Some(8), 0),
+                ("SELECT x FROM t WHERE n <> ?", Some(1), 0),
+                ("REPLACE INTO t VALUES (?, 'b')", Some(7), 7),
+                ("REPLACE INTO words (rowid, x) VALUES (?, 'b')", Some(7), 7),
+                ("INSERT INTO t (x) VALUES (?) RETURNING n", Some(1), 8),
+            ];
+            for (sql, param, rowid) in all {
+                let params: Vec<_> = param.into_iter().map(ValueRef::Integer).collect();
+                let (table, counters) = query_of(db, &last, sql, &params).unwrap();
+                assert_eq!(counters.last_insert_rowid, rowid, "{sql}");
+                match sql {
+                    "SELECT x FROM t WHERE n <> ?" => {
+                        assert_eq!(table.columns, ["x"]);
+                        assert_eq!(table.rows, [[Value::Integer(8)]]);
+                        assert_eq!((counters.changes, counters.rows_read), (0, 1));
+                    }
+                    "INSERT INTO t VALUES (?, 'a')" => {
+                        assert_eq!((counters.changes, counters.rows_written), (1, 3));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // 0 if nothing was given, not the value of the last time.
+        let error = query_of(db, &last, "SELECT x FROM t WHERE n <> ?", &[]).map(|_| ());
+        assert!(matches!(error, Err(QueryError::Failed { code: None, .. })));
     });
 }
 
