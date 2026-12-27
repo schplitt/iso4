@@ -153,6 +153,11 @@ export const RustToTsMessageTypes = {
    * data. {@link FrameReader} joins them, so the frame router never sees one.
    */
   Piece: 0x11,
+  /**
+   * How many runs this sandbox may have in flight, sent unasked. Payload:
+   * `u32 limit, u8 shared`.
+   */
+  SlotLimit: 0x12,
 } as const
 
 export type RustToTsMessageType
@@ -208,6 +213,12 @@ export interface AuthenticatePayload {
    * Node always sends one, a supervisor never.
    */
   member: Uint8Array | undefined
+  /**
+   * `maxConcurrentRuns` was set by hand: the sandbox takes no part in the
+   * split of the running places. Sent with a member number only.
+   * @default false
+   */
+  pinned?: boolean
 }
 
 /**
@@ -772,7 +783,7 @@ export function decodeRustToTsFrame(bytes: Uint8Array): RustToTsFrame {
  * Encode an `Authenticate` payload per `docs/protocol.md` §5.1:
  * `String version`, `u8 role`, `Optional<u64> incarnation` (always absent), then
  * `u32 probeLength + probe bytes`, then `u32 tokenLength + descriptor token
- * bytes` (exactly 16), then `Optional<16 bytes> member`.
+ * bytes` (exactly 16), then `Optional<16 bytes member, u8 pinned>`.
  * @param auth
  */
 export function encodeAuthenticatePayload(
@@ -794,7 +805,7 @@ export function encodeAuthenticatePayload(
   if (auth.member === undefined)
     writer.writeU8(0)
   else
-    writer.writeU8(1).writeBytes(auth.member)
+    writer.writeU8(1).writeBytes(auth.member).writeU8(auth.pinned ? 1 : 0)
   return writer.toBuffer()
 }
 
@@ -845,10 +856,14 @@ export function decodeAuthenticatePayload(
   if ((member !== undefined) !== (role === PeerRole.Node)) {
     throw new Error('Authenticate must carry a member number from a node peer only')
   }
+  const pinned = member === undefined ? 0 : truncated('pinned', () => reader.readU8())
+  if (pinned !== 0 && pinned !== 1) {
+    throw new Error(`invalid pinned byte ${pinned}`)
+  }
   if (reader.remaining > 0) {
     throw new Error('Authenticate payload has trailing bytes')
   }
-  return { version, role, probe, descriptorToken, member }
+  return { version, role, probe, descriptorToken, member, pinned: pinned === 1 }
 }
 
 /**
@@ -1925,7 +1940,8 @@ export interface DecodedRunCompletion {
   runId: number
   /**
    * Runs the runtime is currently granting this host, from the shape of the
-   * work it is serving. `0` = no opinion yet. See `SlotPool`.
+   * work it is serving. `0` = no opinion yet, or several sandboxes share the
+   * process and `SlotLimit` carries the number. See `SlotPool`.
    */
   slotAllowance: number
   result: RunResult
@@ -2199,6 +2215,18 @@ export function peekRunCompletionSlotAllowance(buf: Uint8Array): number {
   return (
     (buf[4]! << 24) | (buf[5]! << 16) | (buf[6]! << 8) | buf[7]!
   ) >>> 0
+}
+
+/**
+ * Decode a `SlotLimit` payload per `docs/protocol.md` §5.17.
+ * @param buf
+ */
+export function decodeSlotLimitPayload(buf: Uint8Array): { limit: number, shared: boolean } {
+  const reader = new PayloadReader(buf)
+  const limit = reader.readU32()
+  const shared = reader.readBool()
+  reader.assertDone()
+  return { limit, shared }
 }
 
 /**
@@ -2551,17 +2579,14 @@ export function decodePrecompileResultPayload(buf: Uint8Array): PrecompileResult
  */
 export interface RuntimeStatsPayload {
   /**
-   * Running one-off isolates (`sandbox.run()`).
+   * Runs of the asking sandbox, on all its connections, those with
+   * `waitUntil` work left included. Everything below is the whole process's.
    */
-  oneoffRunning: number
+  activeRuns: number
   /**
    * Warm instances currently serving at least one run.
    */
   warmBusy: number
-  /**
-   * Runs in flight on warm instances — several may share one instance.
-   */
-  warmRuns: number
   /**
    * Idle warm instances ready for reuse.
    */
@@ -2600,12 +2625,13 @@ export interface RuntimeStatsPayload {
  *
  * Wire layout per `docs/protocol.md` §5.7:
  * ```
- * u32   oneoffRunning
+ * u32   activeRuns
  * u32   warmBusy
  * u32   warmIdle
  * u64   idleMemoryBytes
  * u64   warmBudgetBytes
  * u64   rssBytes
+ * u64   hardLineBytes
  * u8    underPressure
  * u32   prefixCount, then per prefix:
  *   String  prefixId
@@ -2616,9 +2642,8 @@ export interface RuntimeStatsPayload {
  */
 export function decodeStatsPayload(buf: Uint8Array): RuntimeStatsPayload {
   const reader = new PayloadReader(buf)
-  const oneoffRunning = reader.readU32()
+  const activeRuns = reader.readU32()
   const warmBusy = reader.readU32()
-  const warmRuns = reader.readU32()
   const warmIdle = reader.readU32()
   const idleMemoryBytes = reader.readU64()
   const warmBudgetBytes = reader.readU64()
@@ -2636,7 +2661,7 @@ export function decodeStatsPayload(buf: Uint8Array): RuntimeStatsPayload {
     prefixes.push({ prefixId, idle, busy })
   }
   reader.assertDone()
-  return { oneoffRunning, warmBusy, warmRuns, warmIdle, idleMemoryBytes, warmBudgetBytes, rssBytes, hardLineBytes, underPressure, prefixes }
+  return { activeRuns, warmBusy, warmIdle, idleMemoryBytes, warmBudgetBytes, rssBytes, hardLineBytes, underPressure, prefixes }
 }
 
 export function parseTsToRustMessageType(
@@ -2681,6 +2706,7 @@ export function parseRustToTsMessageType(
     case RustToTsMessageTypes.ListPrefixesResult:
     case RustToTsMessageTypes.Started:
     case RustToTsMessageTypes.Piece:
+    case RustToTsMessageTypes.SlotLimit:
       return byte
     default:
       throw new Error(`unknown Rust->TS message type: ${formatByte(byte)}`)

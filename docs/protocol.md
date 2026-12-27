@@ -109,6 +109,7 @@ the handshake hard-fails otherwise.
 | `0x0F` | `DrainResult`         | `DrainResultPayload`         | Answer to `Drain`: drained, busy, or refused (§5.12).                                                            |
 | `0x10` | `Started`             | `u32 runId`                  | The next thing the runtime does for the run is execute sandbox code (§5.13).                                     |
 | `0x11` | `Piece`               | `PiecePayload`               | One piece of a large run message (§5.14).                                                                        |
+| `0x12` | `SlotLimit`           | `SlotLimitPayload`           | Unrequested, `node` peers only: how many runs this member may have in flight (§5.17).                            |
 
 ---
 
@@ -553,6 +554,7 @@ it. Additive fields go in `extras` and need no tag at all.
 | `probe`           | `u32 byteLength` + bytes | A serialized `null` — see below.                                                               |
 | `descriptorToken` | `u32 byteLength` + bytes | Exactly **16 random bytes** — see below (§4.4.6).                                              |
 | `member`          | `Optional<16 bytes>`     | The member number. Present with role `node`, absent with role `supervisor` — see below.        |
+| `pinned`          | `u8`                     | Only behind a member number: 1 when `maxConcurrentRuns` is set, else 0 — see below.            |
 
 **The version is the frozen front.** It never moves; new fields go behind
 it. The runtime reads it alone first, so a peer of another version gets a
@@ -562,10 +564,10 @@ frozen. Both sides carry the npm version of `@iso4/sandbox`:
 `scripts/build-native.ts` hands it to cargo as `ISO4_VERSION`, and a binary
 built without it carries `0.0.0-dev`.
 
-The payload ends with the member number; a wrong-size token, a `role` other
-than 0 or 1, a member number missing from a `node` or sent by a `supervisor`,
-and trailing bytes are rejected as malformed. There is no auth token —
-access to the socket is controlled by the owner-only (0700) per-sandbox
+The payload ends with `pinned`, or with the absent member number; a wrong-size
+token, a `role` other than 0 or 1, a member number missing from a `node` or
+sent by a `supervisor`, a `pinned` other than 0 or 1, and trailing bytes are
+rejected as malformed. There is no auth token — access to the socket is controlled by the owner-only (0700) per-sandbox
 directory the host creates it in, which the kernel checks on every
 `connect(2)`.
 
@@ -604,6 +606,10 @@ while a member has an open connection, some of the places for them are kept for
 it (`ERR_CAPACITY_CPU`, §7). The number is believed as sent, like the role.
 A `supervisor` is no member; prefixes it prepares are held for its connection
 alone.
+
+**`pinned`** says that the member goes by a number of its own. The runtime then
+sends it no `SlotLimit`, and takes only what its runs take up from the others
+(§5.17). It is the same on every connection of a member.
 
 `HelloPayload` (Rust → TS, the first frame the runtime sends):
 
@@ -1197,13 +1203,13 @@ without the output.
 
 `RunCompletionPayload`:
 
-| Field           | Encoding                      | Notes                                                                                                                                                                                                                                                                                        |
-| --------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `runId`         | `u32`                         | Run being completed — the `runId` of the `Run`/`PrefixRun` this answers, echoed on every completion path. **Load-bearing, not advisory:** the host rejects a `Result` whose `runId` is not the one it sent, with `ERR_PROTOCOL_DESYNC`, and destroys the connection.                         |
-| `slotAllowance` | `u32`                         | Runs the runtime is currently granting the host, derived from the shape of the work it is serving. `0` = no opinion yet. The host admits while its in-flight count is below this and queues the rest; an explicit `maxConcurrentRuns` ignores it. Advisory: the runtime does not enforce it. |
-| `ok`            | `bool`                        | Success or failure.                                                                                                                                                                                                                                                                          |
-| `success`       | `Optional<RunSuccessPayload>` | Present when `ok = true`.                                                                                                                                                                                                                                                                    |
-| `failure`       | `Optional<RunFailurePayload>` | Present when `ok = false`.                                                                                                                                                                                                                                                                   |
+| Field           | Encoding                      | Notes                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `runId`         | `u32`                         | Run being completed — the `runId` of the `Run`/`PrefixRun` this answers, echoed on every completion path. **Load-bearing, not advisory:** the host rejects a `Result` whose `runId` is not the one it sent, with `ERR_PROTOCOL_DESYNC`, and destroys the connection.                                                                                                                |
+| `slotAllowance` | `u32`                         | Runs the runtime is currently granting the host, derived from the shape of the work it is serving. `0` = no opinion: none yet, or several members share the runtime and `SlotLimit` carries the number (§5.17). The host admits while its in-flight count is below this and queues the rest; an explicit `maxConcurrentRuns` ignores it. Advisory: the runtime does not enforce it. |
+| `ok`            | `bool`                        | Success or failure.                                                                                                                                                                                                                                                                                                                                                                 |
+| `success`       | `Optional<RunSuccessPayload>` | Present when `ok = true`.                                                                                                                                                                                                                                                                                                                                                           |
+| `failure`       | `Optional<RunFailurePayload>` | Present when `ok = false`.                                                                                                                                                                                                                                                                                                                                                          |
 
 `RunSuccessPayload`:
 
@@ -1320,8 +1326,9 @@ are additionally capped at the runtime (256-byte name, 2048-byte message).
 
 A `Stats` request has an **empty payload** and is answered with exactly one
 `StatsResult` frame — a point-in-time snapshot of the warm registry.
-Counts are mutually consistent (taken under one registry lock) but stale the
-moment they are sent: diagnostics, not synchronization. The host sends
+`activeRuns` is that of the member that asks; everything else is the whole
+runtime's. Those counts are mutually consistent (taken under one registry lock)
+but stale the moment they are sent: diagnostics, not synchronization. The host sends
 `Stats` on a dedicated control connection outside its run pool, so a
 snapshot answers even while every run slot is busy.
 
@@ -1329,9 +1336,8 @@ snapshot answers even while every run slot is busy.
 
 | Field             | Encoding            | Notes                                                                                                                 |
 | ----------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `oneoffRunning`   | `u32`               | Running one-off isolates (`Run` frames in flight).                                                                    |
+| `activeRuns`      | `u32`               | The member's runs, on all its connections, until their `Result` or `RunComplete`; a supervisor's on this connection.  |
 | `warmBusy`        | `u32`               | Warm instances currently serving at least one run.                                                                    |
-| `warmRuns`        | `u32`               | Runs in flight on warm instances — several may share one instance (#77).                                              |
 | `warmIdle`        | `u32`               | Idle warm instances ready for reuse.                                                                                  |
 | `idleMemoryBytes` | `u64`               | Summed `memoryBytes` of the idle instances, each measured after its last call (or after the idle settle).             |
 | `warmBudgetBytes` | `u64`               | The mark the registry sheds against (`--warm-budget-bytes`, or derived when absent). Never 0.                         |
@@ -1706,6 +1712,31 @@ connection of either peer, and so does one that arrives from a supervisor that a
 higher incarnation has already replaced; neither changes anything. If the
 supervisor is replaced while the runtime drops instances for it, at most the drop
 already under way finishes; then the runtime stops and closes its connection.
+
+### 5.17 SlotLimit payload
+
+While several members (§5.1) are connected, the runtime splits the number of
+runs it grants between them (DESIGN.md §6.4.2) and tells each `node` member
+that is not `pinned` its part. `SlotLimitPayload`:
+
+| Field    | Encoding | Notes                                                                                                      |
+| -------- | -------- | ---------------------------------------------------------------------------------------------------------- |
+| `limit`  | `u32`    | Runs the member may have in flight, over all its connections. At least 1.                                  |
+| `shared` | `u8`     | 1: this is a part, and only `SlotLimit` counts from now on. 0: the member is alone, `Result`s count again. |
+
+It comes unasked on any one connection of the member, at any time after the
+`Hello`: when a second member connects, when the part changed by an eighth of
+the last number, rounded down, or more, and once with `shared = 0` when the others are gone. If the connection
+that carried the last one ends, the runtime sends it again on another. A host
+ignores one that arrives on a connection it has begun to close: a newer one may have
+come on another.
+
+After `shared = 1` the host ignores `slotAllowance` of every `Result`: one from
+before, on another connection, can arrive later. That ends with `shared = 0`,
+with another runtime process, and when all connections of the member may have
+ended at some moment, since the runtime has forgotten the member then. A member
+that was always alone gets no `SlotLimit`. Like `slotAllowance` it is advisory:
+the runtime refuses no run because of it. There is no answer.
 
 ---
 

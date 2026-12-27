@@ -14,6 +14,7 @@ import {
   decodeBridgeCallPayload,
   decodeHelloFront,
   decodeHelloPayload,
+  decodeSlotLimitPayload,
   decodeStatsPayload,
   bridgeErrorPayloadFromUnknown,
   encodeBridgeResponsePayload,
@@ -66,11 +67,22 @@ export interface RuntimeIpcClientOptions {
    */
   member: Uint8Array
   /**
+   * `maxConcurrentRuns` was set by hand; the runtime then leaves this sandbox
+   * out of the split between several.
+   * @default false
+   */
+  pinned?: boolean
+  /**
    * Called with the concurrency allowance carried by every `Result`.
    * `createSandbox` points it at the run pool; `0` means the runtime has no
    * opinion yet.
    */
   onSlotAllowance?: (allowance: number) => void
+  /**
+   * Called with every `SlotLimit`. While `shared` was `true` last, it alone
+   * counts: a `Result` on another connection can be older.
+   */
+  onSlotLimit?: (limit: number, shared: boolean) => void
   /**
    * Run id counter shared by every connection of one sandbox, so a run id
    * names one run in the child. Without it the connection counts on its own.
@@ -395,6 +407,10 @@ export class RuntimeIpcClient {
    */
   private onSlotAllowance: ((allowance: number) => void) | undefined
   /**
+   * Set by {@link connect} — see `RuntimeIpcClientOptions.onSlotLimit`.
+   */
+  private onSlotLimit: ((limit: number, shared: boolean) => void) | undefined
+  /**
    * Set by {@link connect} — see `RuntimeIpcClientOptions.runIds`.
    */
   private runIds: RunIdCounter = { last: 0 }
@@ -471,6 +487,7 @@ export class RuntimeIpcClient {
     const socket = await connectSocket(options.socketPath)
     const client = new RuntimeIpcClient(socket, brandKeyForToken(options.descriptorToken))
     client.onSlotAllowance = options.onSlotAllowance
+    client.onSlotLimit = options.onSlotLimit
     if (options.runIds)
       client.runIds = options.runIds
 
@@ -484,6 +501,7 @@ export class RuntimeIpcClient {
             probe: serializationProbe(),
             descriptorToken: options.descriptorToken,
             member: options.member,
+            pinned: options.pinned,
           }),
         ),
       )
@@ -1169,6 +1187,14 @@ export class RuntimeIpcClient {
       case RustToTsMessageTypes.Log:
         return
 
+      case RustToTsMessageTypes.SlotLimit: {
+        const { limit, shared } = decodeSlotLimitPayload(frame.payload)
+        // The runtime may have sent a newer one on another connection by now.
+        if (this.usable)
+          this.onSlotLimit?.(limit, shared)
+        return
+      }
+
       case RustToTsMessageTypes.Started: {
         if (frame.payload.byteLength !== 4)
           throw new ProtocolDesyncError(`Started payload is ${frame.payload.byteLength} bytes, expected 4`)
@@ -1294,8 +1320,9 @@ export class RuntimeIpcClient {
    * @param payload
    */
   private routeResult(payload: Uint8Array): void {
-    // Every completion carries the runtime's current allowance; applying it
-    // here keeps the host at most one run behind, with no poll.
+    // A completion carries the runtime's current allowance, unless several
+    // sandboxes share it; applying it here keeps the host at most one run
+    // behind, with no poll.
     this.onSlotAllowance?.(peekRunCompletionSlotAllowance(payload))
     const runId = peekRunCompletionRunId(payload)
     const entry = runId === undefined ? undefined : this.runs.get(runId)

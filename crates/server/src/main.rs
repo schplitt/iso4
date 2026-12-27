@@ -9,6 +9,7 @@ mod oom;
 mod outbox;
 mod process;
 mod session;
+mod shares;
 mod wire;
 
 use iso4_core::{Engine, EngineOptions};

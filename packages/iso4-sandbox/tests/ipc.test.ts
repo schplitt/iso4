@@ -529,11 +529,16 @@ describe('Authenticate payload', () => {
   test('a member number comes from a node peer only, and has 16 bytes', () => {
     const auth = { version: VERSION, probe: serializationProbe(), descriptorToken }
     const node = encodeAuthenticatePayload({ ...auth, role: PeerRole.Node, member })
-    expect([...node.subarray(-17)]).toEqual([1, ...member])
+    expect([...node.subarray(-18)]).toEqual([1, ...member, 0])
+    expect(decodeAuthenticatePayload(node).pinned).toBe(false)
+    const pinned = encodeAuthenticatePayload({ ...auth, role: PeerRole.Node, member, pinned: true })
+    expect(decodeAuthenticatePayload(pinned).pinned).toBe(true)
     expect(encodeAuthenticatePayload({ ...auth, role: PeerRole.Supervisor, member: undefined }).at(-1)).toBe(0)
     for (const wrong of [{ role: PeerRole.Node, member: undefined }, { role: PeerRole.Supervisor, member }])
       expect(() => decodeAuthenticatePayload(encodeAuthenticatePayload({ ...auth, ...wrong }))).toThrow(/from a node peer only/)
-    expect(() => decodeAuthenticatePayload(node.subarray(0, -1))).toThrow('Authenticate payload truncated (member)')
+    expect(() => decodeAuthenticatePayload(node.subarray(0, -1))).toThrow('Authenticate payload truncated (pinned)')
+    expect(() => decodeAuthenticatePayload(node.subarray(0, -2))).toThrow('Authenticate payload truncated (member)')
+    expect(() => decodeAuthenticatePayload(Buffer.concat([node.subarray(0, -1), Buffer.from([2])]))).toThrow('invalid pinned byte 2')
     expect(() => encodeAuthenticatePayload({ ...auth, role: PeerRole.Node, member: new Uint8Array(8) })).toThrow(/member number must be exactly 16 bytes/)
   })
 

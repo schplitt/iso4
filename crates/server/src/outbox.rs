@@ -546,6 +546,26 @@ impl Outbox {
         }
     }
 
+    /// Leave one small frame to the writer thread, whatever the queue's size:
+    /// never waits for the host, and fails only on a dead connection.
+    pub(crate) fn post(&self, message_type: RustToTsMessageType, head: Vec<u8>) -> io::Result<()> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(reason) = &state.dead {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
+        }
+        let frame = OutFrame::Frame {
+            message_type,
+            head,
+            tail: Vec::new(),
+        };
+        state.bytes += frame.len();
+        state.accepted += 1;
+        let seq = state.accepted;
+        state.queue.push_back(Queued { seq, frame });
+        self.inner.not_empty.notify_one();
+        Ok(())
+    }
+
     /// Enqueue one frame. Fails synchronously with `InvalidInput` when the
     /// frame exceeds the protocol ceiling (the caller's cue to substitute a
     /// smaller one), with `BrokenPipe` when the connection is dead, and

@@ -145,7 +145,8 @@ fn reset_cause_byte(cause: iso4_core::ResetCause) -> u8 {
 /// Wire layout:
 /// ```text
 /// u32   runId
-/// u32   slotAllowance  (runs the host may keep in flight; 0 = no opinion)
+/// u32   slotAllowance  (runs the host may keep in flight; 0 = no opinion,
+///                       or several members: `SlotLimit` carries it)
 /// u8    ok  (1 = success, 0 = failure)
 /// u8    successPresent  (1 when ok = 1)
 ///   ValueBlob  exports
@@ -453,19 +454,20 @@ pub fn encode_list_prefixes_result_payload(
 ///
 /// Wire layout:
 /// ```text
-/// u32   oneoffRunning
+/// u32   activeRuns      (of the asking member; the rest is the whole process's)
 /// u32   warmBusy
 /// u32   warmIdle
 /// u64   idleMemoryBytes
 /// u64   warmBudgetBytes (the RSS mark; never 0)
 /// u64   rssBytes        (0 = unreadable)
+/// u64   hardLineBytes   (0 = no line)
 /// u8    underPressure   (1 = shedding latch is held)
 /// u32   prefixCount, then per prefix:
 ///   String  prefixId
 ///   u32     idle
 ///   u32     busy
 /// ```
-pub fn encode_stats_payload(stats: &iso4_core::RegistryStats) -> Vec<u8> {
+pub fn encode_stats_payload(stats: &iso4_core::RegistryStats, active_runs: u32) -> Vec<u8> {
     // Counts saturate at u32::MAX instead of wrapping: a live cap that is a
     // multiple of 2^32 (seen with cgroup v1's "unlimited" memory sentinel
     // before the host clamped its budget) would otherwise truncate to 0.
@@ -473,9 +475,8 @@ pub fn encode_stats_payload(stats: &iso4_core::RegistryStats) -> Vec<u8> {
         encode_u32(u32::try_from(n).unwrap_or(u32::MAX), out);
     }
     let mut out = Vec::new();
-    encode_count(stats.oneoff_running, &mut out);
+    encode_u32(active_runs, &mut out);
     encode_count(stats.warm_busy, &mut out);
-    encode_count(stats.warm_runs, &mut out);
     encode_count(stats.warm_idle, &mut out);
     encode_u64(stats.idle_memory_bytes, &mut out);
     encode_u64(stats.warm_budget_bytes, &mut out);

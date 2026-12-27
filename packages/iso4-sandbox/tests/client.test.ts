@@ -297,11 +297,63 @@ describe('RuntimeIpcClient', () => {
     expect(await sent).toEqual([TsToRustMessageTypes.Terminate])
   })
 
+  test('a SlotLimit is taken at any time, right behind the Hello too', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      const auth = decodeAuthenticatePayload((await reader.readFrame()).payload)
+      expect(auth.pinned).toBe(false)
+      writeHello(socket)
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.SlotLimit, Buffer.from([0, 0, 1, 2, 1])))
+      const run = await reader.readFrame()
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.SlotLimit, Buffer.from([0, 0, 0, 3, 0])))
+      const runId = Buffer.from(run.payload).readUInt32BE(0)
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, resultPayload(runId, 'x')))
+    })
+    const told: unknown[] = []
+    const client = await RuntimeIpcClient.connect({
+      socketPath,
+      descriptorToken,
+      member,
+      onSlotLimit: (limit, shared) => told.push([limit, shared]),
+    })
+    await client.runRawCode('export default 1')
+    expect(told).toEqual([[258, true], [3, false]])
+    await client.dispose()
+  })
+
+  test('a SlotLimit that arrives on a connection this side has begun to close is ignored', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+    })
+    const told: unknown[] = []
+    const connect = (): Promise<RuntimeIpcClient> => RuntimeIpcClient.connect({
+      socketPath,
+      descriptorToken,
+      member,
+      onSlotLimit: (limit, shared) => told.push([limit, shared]),
+    })
+    const arrives = (client: RuntimeIpcClient): void => {
+      const { socket } = client as unknown as { socket: Socket }
+      socket.emit('data', encodeRustToTsFrame(RustToTsMessageTypes.SlotLimit, Buffer.from([0, 0, 0, 3, 1])))
+    }
+    const [closing, open] = [await connect(), await connect()]
+    arrives(closing)
+    const closed = closing.dispose()
+    arrives(open)
+    await closed
+    expect(told).toEqual([[3, true]])
+    await open.dispose()
+  })
+
   test('stats() decodes a StatsResult and rejects unexpected frame types', async () => {
     // StatsPayload: all-zero counters, a 7-byte budget mark, zero
     // RSS/hard-line, latch off, no prefixes (§5.9 layout).
-    const statsPayload = Buffer.alloc(4 * 4 + 8 * 4 + 1 + 4)
-    statsPayload.writeBigUInt64BE(7n, 4 * 4 + 8)
+    const statsPayload = Buffer.alloc(3 * 4 + 8 * 4 + 1 + 4)
+    statsPayload.writeBigUInt64BE(7n, 3 * 4 + 8)
     const socketPath = await listen(async (socket) => {
       const reader = new FrameReader()
       socket.on('data', (chunk) => reader.push(chunk))

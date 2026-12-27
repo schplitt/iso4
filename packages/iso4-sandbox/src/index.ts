@@ -181,6 +181,9 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   let pool: RunPool | undefined
   // One counter for every connection, so `run=N` names one run.
   const runIds: RunIdCounter = { last: 0 }
+  // The `memory` of the process that splits its places between this sandbox and
+  // others: only its `SlotLimit` counts then, a `Result` can be older.
+  let sharedBy: object | undefined
   const processes = new ProcessKeeper({
     path: supervisorPath,
     binaryPath,
@@ -197,14 +200,23 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     socketPath: process.socketPath,
     descriptorToken,
     member,
+    pinned: pinnedConcurrency !== undefined,
     runIds,
-    // Every Result carries the runtime's current allowance; an explicit
-    // maxConcurrentRuns pins the number and ignores it. So does one of a
-    // process that is gone.
+    // A Result carries the runtime's current allowance; an explicit
+    // maxConcurrentRuns pins the number and ignores it. One of a process that
+    // is gone is ignored too.
     onSlotAllowance: pinnedConcurrency === undefined
       ? (allowance) => {
-          if (process === processes.process)
+          if (process === processes.process && allowance > 0 && (sharedBy === undefined || sharedBy !== process.memory))
             pool?.setSlotLimit(allowance)
+        }
+      : undefined,
+    onSlotLimit: pinnedConcurrency === undefined
+      ? (limit, shared) => {
+          if (process !== processes.process)
+            return
+          sharedBy = shared ? process.memory : undefined
+          pool?.setSlotLimit(limit)
         }
       : undefined,
   }), () => {
@@ -996,7 +1008,7 @@ class SandboxImpl implements Sandbox {
   async stats(): Promise<SandboxStats> {
     const raw = await this.processes.stats()
     return {
-      activeRuns: raw.oneoffRunning + raw.warmRuns,
+      activeRuns: raw.activeRuns,
       slotLimit: this.pool.slotLimit,
       queueDepth: this.pool.queueDepth,
       openConnections: this.pool.openConnections,

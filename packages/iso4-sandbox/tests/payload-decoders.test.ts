@@ -943,9 +943,8 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
 
   // Mirror of the Rust `encode_stats_payload` in wire.rs.
   function encodeStatsPayload(stats: {
-    oneoffRunning: number
+    activeRuns: number
     warmBusy: number
-    warmRuns: number
     warmIdle: number
     idleMemoryBytes: number
     warmBudgetBytes: number
@@ -955,9 +954,8 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
     prefixes: { prefixId: string, idle: number, busy: number }[]
   }): Buffer {
     return Buffer.concat([
-      u32(stats.oneoffRunning),
+      u32(stats.activeRuns),
       u32(stats.warmBusy),
-      u32(stats.warmRuns),
       u32(stats.warmIdle),
       u64(stats.idleMemoryBytes),
       u64(stats.warmBudgetBytes),
@@ -971,9 +969,8 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
 
   test('round-trips a snapshot with multiple prefixes', () => {
     const snapshot = {
-      oneoffRunning: 1,
+      activeRuns: 1,
       warmBusy: 2,
-      warmRuns: 2,
       warmIdle: 3,
       idleMemoryBytes: 5_000_000_000, // above u32 — exercises the u64 read
       warmBudgetBytes: 7_000_000_000, // also above u32
@@ -990,9 +987,8 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
 
   test('round-trips an empty registry', () => {
     const snapshot = {
-      oneoffRunning: 0,
+      activeRuns: 0,
       warmBusy: 0,
-      warmRuns: 0,
       warmIdle: 0,
       idleMemoryBytes: 0,
       warmBudgetBytes: 0,
@@ -1006,9 +1002,8 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
 
   test('rejects truncated and trailing-byte payloads', () => {
     const good = encodeStatsPayload({
-      oneoffRunning: 0,
+      activeRuns: 0,
       warmBusy: 0,
-      warmRuns: 0,
       warmIdle: 1,
       idleMemoryBytes: 42,
       warmBudgetBytes: 42,
@@ -1025,9 +1020,8 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
 
   test('rejects an invalid latch byte and an unsafe u64', () => {
     const good = encodeStatsPayload({
-      oneoffRunning: 0,
+      activeRuns: 0,
       warmBusy: 0,
-      warmRuns: 0,
       warmIdle: 0,
       idleMemoryBytes: 0,
       warmBudgetBytes: 0,
@@ -1036,17 +1030,17 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
       underPressure: false,
       prefixes: [],
     })
-    // underPressure sits after 4×u32 + 4×u64 = offset 48. Any byte other
+    // underPressure sits after 3×u32 + 4×u64 = offset 44. Any byte other
     // than 0/1 there means the frame is misaligned — must fail loudly, not
     // decode as `false`.
     const badLatch = Buffer.from(good)
-    badLatch[4 * 4 + 4 * 8] = 2
+    badLatch[3 * 4 + 4 * 8] = 2
     expect(() => decodeStatsPayload(badLatch)).toThrow(PayloadDecodeError)
 
     // A u64 above 2^53-1 is no real byte count; Number() would silently
-    // round it. rssBytes sits after 4×u32 + 2×u64.
+    // round it. rssBytes sits after 3×u32 + 2×u64.
     const badU64 = Buffer.from(good)
-    badU64.writeBigUInt64BE(2n ** 60n, 4 * 4 + 2 * 8)
+    badU64.writeBigUInt64BE(2n ** 60n, 3 * 4 + 2 * 8)
     expect(() => decodeStatsPayload(badU64)).toThrow(PayloadDecodeError)
   })
 })

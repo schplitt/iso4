@@ -141,6 +141,8 @@ pub enum RustToTsMessageType {
     Started = 0x10,
     /// One piece of a large run message.
     Piece = 0x11,
+    /// How many runs this member may keep in flight, sent unasked.
+    SlotLimit = 0x12,
 }
 
 /// Handshake status reported on a `Hello` frame.
@@ -216,7 +218,8 @@ pub type RustToTsFrame = TypedFrame<RustToTsMessageType>;
 /// - `Optional<u64>` incarnation (supervisor only)
 /// - `u32` probe length + probe bytes
 /// - `u32` token length + token bytes (exactly 16)
-/// - `Optional<[u8;16]>` member (node always, supervisor never)
+/// - `Optional<([u8;16], u8)>` member and whether it is pinned (node always,
+///   supervisor never)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatePayload {
     pub version: String,
@@ -236,6 +239,9 @@ pub struct AuthenticatePayload {
     /// Which sandbox object a node peer belongs to: its prefixes are held for
     /// this number, on all its connections. A supervisor has none.
     pub member: Option<MemberId>,
+    /// The member's `maxConcurrentRuns` was set by hand: it takes no part in
+    /// the split of the running places. Always false without a member.
+    pub pinned: bool,
 }
 
 /// Read a single raw frame from `reader` using the default frame-length cap.
@@ -480,6 +486,19 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
             "Authenticate must carry a member number from a node peer only",
         ));
     }
+    let pinned = match member {
+        Some(_) => match r.read_u8().map_err(truncated("pinned"))? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid pinned byte {other}"),
+                ))
+            }
+        },
+        None => false,
+    };
     if r.remaining() != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -493,6 +512,7 @@ pub fn parse_authenticate_payload(payload: &[u8]) -> io::Result<AuthenticatePayl
         probe,
         descriptor_token,
         member,
+        pinned,
     })
 }
 
@@ -518,9 +538,18 @@ pub fn encode_authenticate_payload(auth: &AuthenticatePayload) -> Vec<u8> {
         Some(MemberId(member)) => {
             payload.push(1);
             payload.extend_from_slice(&member);
+            payload.push(u8::from(auth.pinned));
         }
         None => payload.push(0),
     }
+    payload
+}
+
+/// Encode a `SlotLimit` payload: `u32 limit`, `u8 shared`. See
+/// `docs/protocol.md` §5.17.
+pub fn encode_slot_limit_payload(limit: u32, shared: bool) -> Vec<u8> {
+    let mut payload = limit.to_be_bytes().to_vec();
+    payload.push(u8::from(shared));
     payload
 }
 
@@ -1740,6 +1769,7 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
         0x0F => Ok(RustToTsMessageType::DrainResult),
         0x10 => Ok(RustToTsMessageType::Started),
         0x11 => Ok(RustToTsMessageType::Piece),
+        0x12 => Ok(RustToTsMessageType::SlotLimit),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown Rust->TS message type: {byte:#04x}"),
@@ -1776,6 +1806,7 @@ mod tests {
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
             member: Some(MemberId([0xcd; 16])),
+            pinned: false,
         };
 
         let payload = encode_authenticate_payload(&auth);
@@ -1793,6 +1824,7 @@ mod tests {
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
             member: Some(MemberId([0xcd; 16])),
+            pinned: false,
         };
         let mut v = encode_authenticate_payload(&auth);
         v.extend_from_slice(b"extra");
@@ -1885,6 +1917,7 @@ mod tests {
                 probe: vec![0xff, 0x0f, 0x30],
                 descriptor_token: vec![0xab; wrong_len],
                 member: Some(MemberId([0xcd; 16])),
+                pinned: false,
             };
             let err = parse_authenticate_payload(&encode_authenticate_payload(&auth)).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "len {wrong_len}");
@@ -1920,12 +1953,19 @@ mod tests {
                 probe: vec![0xff, 0x0f, 0x30],
                 descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
                 member,
+                pinned: false,
             })
         };
         let member = Some(MemberId([0xcd; 16]));
         let node = auth(PeerRole::Node, member);
-        assert_eq!(node[node.len() - 17], 1, "present");
-        assert_eq!(&node[node.len() - 16..], &[0xcd; 16]);
+        assert_eq!(node[node.len() - 18], 1, "present");
+        assert_eq!(&node[node.len() - 17..node.len() - 1], &[0xcd; 16]);
+        assert_eq!(node[node.len() - 1], 0, "not pinned");
+        let mut pinned = node.clone();
+        *pinned.last_mut().unwrap() = 1;
+        assert!(parse_authenticate_payload(&pinned).unwrap().pinned);
+        let mut odd = node.clone();
+        *odd.last_mut().unwrap() = 2;
         for (payload, message) in [
             (
                 auth(PeerRole::Node, None),
@@ -1937,10 +1977,15 @@ mod tests {
             ),
             (
                 node[..node.len() - 1].to_vec(),
+                "Authenticate payload truncated (pinned)",
+            ),
+            (odd, "invalid pinned byte 2"),
+            (
+                node[..node.len() - 2].to_vec(),
                 "Authenticate payload truncated (member)",
             ),
             (
-                node[..node.len() - 17].to_vec(),
+                node[..node.len() - 18].to_vec(),
                 "Authenticate payload truncated (member)",
             ),
         ] {
@@ -1959,6 +2004,7 @@ mod tests {
             probe: vec![0x01],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
             member: None,
+            pinned: false,
         };
         let payload = encode_authenticate_payload(&auth);
         let role_at = 4 + VERSION.len();
@@ -1976,6 +2022,7 @@ mod tests {
             probe: vec![0x01],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
             member: None,
+            pinned: false,
         };
         let payload = encode_authenticate_payload(&auth);
         assert_eq!(&payload[0..4], &12u32.to_be_bytes());
@@ -2019,6 +2066,7 @@ mod tests {
             probe: vec![0xff, 0x0f, 0x30],
             descriptor_token: vec![0xab; DESCRIPTOR_TOKEN_LEN],
             member: Some(MemberId([0xcd; 16])),
+            pinned: false,
         });
         v[4 + VERSION.len()] = 2;
         let err = parse_authenticate_payload(&v).unwrap_err();

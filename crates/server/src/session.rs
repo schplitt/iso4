@@ -22,6 +22,7 @@ use iso4_types as types;
 
 use crate::grant::Grants;
 use crate::outbox::Outbox;
+use crate::shares::{RunSlot, Share, Shares};
 use crate::wire;
 use iso4_wire::frame as ipc;
 use iso4_wire::pieces::{Arrival, Assembler, TS_TO_RUST_SPLIT};
@@ -98,6 +99,7 @@ struct ConnLink {
     pieces: Weak<Mutex<Assembler>>,
     /// Read per completion for the slot allowance it carries.
     engine: Arc<Engine>,
+    shares: Arc<Shares>,
 }
 
 impl HostLink for ConnLink {
@@ -157,15 +159,22 @@ impl HostLink for ConnLink {
                 ipc::encode_stream_end_payload(run_id, stream_id, error.as_deref()),
                 Vec::new(),
             ),
-            Outbound::Result { completion } => (
-                ipc::RustToTsMessageType::Result,
-                wire::encode_run_completion_payload(
-                    run_id,
-                    completion,
-                    self.engine.slot_allowance(),
-                ),
-                Vec::new(),
-            ),
+            Outbound::Result { completion } => {
+                // Only a run that goes on still has its route here.
+                if matches!(&completion, types::RunCompletion::Success(s) if s.background_flags != 0)
+                {
+                    let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(route) = runs.get_mut(&run_id) {
+                        route.slot.result_out();
+                    }
+                }
+                let allowance = self.shares.stamp(&self.engine);
+                (
+                    ipc::RustToTsMessageType::Result,
+                    wire::encode_run_completion_payload(run_id, completion, allowance),
+                    Vec::new(),
+                )
+            }
             Outbound::RunComplete { report } => (
                 ipc::RustToTsMessageType::RunComplete,
                 wire::encode_run_complete_payload(run_id, &report),
@@ -266,6 +275,8 @@ struct RunRoute {
     handle: RunHandle,
     /// Per-run inbound frame cap (the run's memory budget).
     frame_cap: u32,
+    /// Counts the run for its member as long as it is routed.
+    slot: RunSlot,
 }
 
 /// This connection's in-flight runs by wire run id, shared between the demux
@@ -317,6 +328,7 @@ pub struct Connections {
     /// Runs whose `Run` or `PrefixRun` is arriving in pieces.
     arriving: AtomicUsize,
     grants: Arc<Grants>,
+    shares: Arc<Shares>,
 }
 
 /// One run counted in [`Connections::arriving`].
@@ -804,6 +816,9 @@ pub fn handle_client(
         }
     }
     let _flush = FlushOnDrop(outbox.clone());
+    let share = conns
+        .shares
+        .open(&engine, registered.id, auth.member, auth.pinned, &outbox);
     let conn_runs: ConnRuns = Arc::new(Mutex::new(HashMap::new()));
     // Declared after `_flush`, so half values go before a flush that can wait long.
     let pieces = Arc::new(Mutex::new(Assembler::new(TS_TO_RUST_SPLIT)));
@@ -814,6 +829,7 @@ pub fn handle_client(
             runs: Arc::clone(&conn_runs),
             pieces: Arc::downgrade(&pieces),
             engine: Arc::clone(&engine),
+            shares: Arc::clone(&conns.shares),
         }),
         observer: Arc::new(NoopObserver),
         // Bridge call ids never repeat on this connection, across runs.
@@ -971,9 +987,15 @@ pub fn handle_client(
                     engine.refuse(&caller, run_id, Refusal::Internal(message));
                     continue;
                 }
-                start_run(&engine, &conns, &conn_runs, &caller, run_id, |register| {
-                    engine.run(req, &caller, register)
-                });
+                start_run(
+                    &engine,
+                    &conns,
+                    &conn_runs,
+                    &caller,
+                    &share,
+                    run_id,
+                    |register| engine.run(req, &caller, register),
+                );
             }
             ipc::TsToRustMessageType::Precompile => {
                 let payload = match ipc::parse_precompile_payload(&frame.payload) {
@@ -1019,9 +1041,15 @@ pub fn handle_client(
                     }
                 };
                 let run_id = req.run_id;
-                start_run(&engine, &conns, &conn_runs, &caller, run_id, |register| {
-                    engine.prefix_run(req, &caller, register)
-                });
+                start_run(
+                    &engine,
+                    &conns,
+                    &conn_runs,
+                    &caller,
+                    &share,
+                    run_id,
+                    |register| engine.prefix_run(req, &caller, register),
+                );
             }
             ipc::TsToRustMessageType::DisposePrefix => {
                 match ipc::parse_dispose_prefix_payload(&frame.payload) {
@@ -1135,7 +1163,7 @@ pub fn handle_client(
                 let stats = engine.stats();
                 if let Err(e) = outbox.send_frame(
                     ipc::RustToTsMessageType::StatsResult,
-                    wire::encode_stats_payload(&stats),
+                    wire::encode_stats_payload(&stats, share.active_runs()),
                     Vec::new(),
                 ) {
                     iso4_core::log!("[iso4-v8] failed to write StatsResult frame: {e}");
@@ -1337,6 +1365,7 @@ fn start_run(
     conns: &Connections,
     conn_runs: &ConnRuns,
     caller: &Caller,
+    share: &Share,
     run_id: u32,
     start: impl FnOnce(&mut dyn FnMut(RunHandle)) -> Result<(), Refusal>,
 ) {
@@ -1364,10 +1393,14 @@ fn start_run(
     }
     let mut register = |handle: RunHandle| {
         let frame_cap = frame_cap_for(handle.heap);
-        let replaced = conn_runs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(run_id, RunRoute { handle, frame_cap });
+        let replaced = conn_runs.lock().unwrap_or_else(|p| p.into_inner()).insert(
+            run_id,
+            RunRoute {
+                handle,
+                frame_cap,
+                slot: share.run_started(),
+            },
+        );
         debug_assert!(replaced.is_none(), "run id checked before the start");
     };
     if let Err(refusal) = start(&mut register) {
@@ -1566,6 +1599,7 @@ mod tests {
             probe,
             descriptor_token: vec![0xab; iso4_core::wire::DESCRIPTOR_TOKEN_LEN],
             member: (role == ipc::PeerRole::Node).then_some(member),
+            pinned: false,
         })
     }
 
@@ -1992,11 +2026,12 @@ mod tests {
         p
     }
 
-    /// The next frame but `Started`, which has its own tests.
+    /// The next frame but `Started` and `SlotLimit`, which have their own tests.
     fn next_frame(host: &mut UnixStream) -> std::io::Result<ipc::RustToTsFrame> {
+        use ipc::RustToTsMessageType::{SlotLimit, Started};
         loop {
             let frame = ipc::read_rust_to_ts_frame(host)?;
-            if frame.message_type != ipc::RustToTsMessageType::Started {
+            if !matches!(frame.message_type, SlotLimit | Started) {
                 return Ok(frame);
             }
         }
@@ -3238,6 +3273,7 @@ mod tests {
             probe: iso4_core::wire::probe().to_vec(),
             descriptor_token: vec![0xab; 8],
             member: Some(types::MemberId([1; 16])),
+            pinned: false,
         });
         assert!(
             handshake(payload).is_none(),
@@ -3420,8 +3456,11 @@ mod tests {
 
     #[test]
     fn no_drain_is_decided_while_a_run_starts() {
-        let engine = iso4_core::testing::engine(0, 0);
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let conns = Connections::default();
+        let (_host, runtime) = UnixStream::pair().unwrap();
+        let outbox = Outbox::spawn(&runtime).unwrap();
+        let share = conns.shares.open(&engine, 0, None, false, &outbox);
         let (link, _results) = iso4_core::testing::channel_link();
         let caller = Caller {
             link,
@@ -3431,11 +3470,19 @@ mod tests {
             member: MEMBER,
         };
         let mut started = false;
-        start_run(&engine, &conns, &ConnRuns::default(), &caller, 1, |_| {
-            assert!(conns.drained.try_write().is_err(), "a drain has to wait");
-            started = true;
-            Ok(())
-        });
+        start_run(
+            &engine,
+            &conns,
+            &ConnRuns::default(),
+            &caller,
+            &share,
+            1,
+            |_| {
+                assert!(conns.drained.try_write().is_err(), "a drain has to wait");
+                started = true;
+                Ok(())
+            },
+        );
         assert!(started);
         assert!(conns.drained.try_write().is_ok());
     }
@@ -4353,12 +4400,15 @@ mod tests {
         let (mut host, runtime) = UnixStream::pair().unwrap();
         let runs = ConnRuns::default();
         let pieces = Arc::new(Mutex::new(Assembler::new(TS_TO_RUST_SPLIT)));
+        let outbox = Outbox::spawn(&runtime).unwrap();
+        let share = conns.shares.open(&engine, 0, None, false, &outbox);
         let caller = Caller {
             link: Arc::new(ConnLink {
-                outbox: Outbox::spawn(&runtime).unwrap(),
+                outbox,
                 runs: Arc::clone(&runs),
                 pieces: Arc::downgrade(&pieces),
                 engine: Arc::clone(&engine),
+                shares: Arc::clone(&conns.shares),
             }),
             observer: Arc::new(NoopObserver),
             call_ids: Arc::new(AtomicU32::new(0)),
@@ -4366,7 +4416,7 @@ mod tests {
             member: MEMBER,
         };
         let (_, run) = ipc::parse_run_payload(&run_payload(1, TOOL, 500)).unwrap();
-        start_run(&engine, &conns, &runs, &caller, 1, |register| {
+        start_run(&engine, &conns, &runs, &caller, &share, 1, |register| {
             engine.run(run, &caller, register)
         });
         let (_, call_id) = read_bridge_call(&mut host);
