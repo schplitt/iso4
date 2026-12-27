@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { afterAll, afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import type { AddedLines, Report } from '../mutation-rust.js'
+import type { AddedLines } from '../mutation-rust.js'
 import { parseDiff } from '../mutation-rust.js'
-import type { Event, Mutant } from '../mutation-typescript.js'
+import type { Event, Mutant, Report } from '../mutation-typescript.js'
 import { buildProgram, check, checkProgram, checkTools, lineKinds, messageTexts, report, runFor, runParts, selectLines, strykerPlugins } from '../mutation-typescript.js'
 
 const ROOT = resolve(import.meta.dirname, '../..')
