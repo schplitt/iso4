@@ -22,6 +22,7 @@ import { Buffer } from 'node:buffer'
 
 let server: Server | undefined
 let dir: string | undefined
+const handled: Promise<void>[] = []
 
 async function cleanup(): Promise<void> {
   await new Promise<void>((resolve) => {
@@ -37,6 +38,8 @@ async function cleanup(): Promise<void> {
     await rm(dir, { force: true, recursive: true })
     dir = undefined
   }
+
+  await Promise.all(handled.splice(0))
 }
 
 afterEach(async () => {
@@ -49,7 +52,7 @@ async function listen(
   dir = await mkdtemp(join(tmpdir(), 'iso4-client-test-'))
   const socketPath = join(dir, 'runtime.sock')
   server = createServer((socket) => {
-    handler(socket)
+    handled.push((async () => handler(socket))())
   })
 
   await new Promise<void>((resolve, reject) => {
