@@ -1,0 +1,128 @@
+name: Mutation
+
+# Makes small wrong changes in the product lines a PR adds or changes and lists
+# those no test notices. Report only: neither a finding nor running out of time
+# fails the job, only a broken run does.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-light:
+    name: Rust without V8
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # The merge commit and its parents; the first parent is the PR's base.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Select product lines
+        id: select
+        run: |
+          node scripts/mutation-rust.ts select HEAD^1 "$RUNNER_TEMP/mutation"
+          git diff --quiet HEAD^1 -- scripts/mutation-rust.ts scripts/tests/mutation-rust.test.ts .github/workflows/mutation.yml || echo "script_changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install pnpm
+        if: steps.select.outputs.script_changed
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Test the script
+        if: steps.select.outputs.script_changed
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec vitest run scripts/tests
+
+      - name: Install Rust toolchain
+        if: steps.select.outputs.product_lines != '0'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      - name: Install cargo-mutants
+        if: steps.select.outputs.product_lines != '0'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+
+      # Unpacks the patched v8, never builds it: cargo metadata needs the path dependency.
+      - name: Unpack v8
+        if: steps.select.outputs.product_lines != '0'
+        run: node scripts/prepare-v8.ts
+
+      # 40 minutes since the selection leave the report room inside the job's 45.
+      - name: Run
+        if: steps.select.outputs.product_lines != '0'
+        run: node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" 40
+
+  typescript:
+    name: TypeScript
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # The merge commit and its parents; the first parent is the PR's base.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      # Sorting lines needs the compiler. Without files to sort, nothing is installed.
+      - name: Look for product files
+        id: files
+        run: |
+          git diff --quiet HEAD^1 -- 'packages/iso4-fetch/src/*.ts' 'packages/iso4-sandbox/src/*.ts' || echo "product_files=true" >> "$GITHUB_OUTPUT"
+          git diff --quiet HEAD^1 -- scripts/mutation-typescript.ts scripts/mutation-rust.ts scripts/mutation-tools scripts/tests/mutation-typescript.test.ts .github/workflows/mutation.yml || echo "script_changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install pnpm
+        if: steps.files.outputs.script_changed || steps.files.outputs.product_files
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Install dependencies
+        if: steps.files.outputs.script_changed || steps.files.outputs.product_files
+        run: pnpm install --frozen-lockfile
+
+      - name: Select product lines
+        id: select
+        run: node scripts/mutation-typescript.ts select HEAD^1 "$RUNNER_TEMP/mutation"
+
+      # These link to the Vitest and TypeScript of the first install.
+      - name: Install the mutation tools
+        if: steps.files.outputs.script_changed || steps.select.outputs.product_lines != '0'
+        run: pnpm --dir scripts/mutation-tools install --frozen-lockfile --ignore-scripts
+
+      - name: Test the script
+        if: steps.files.outputs.script_changed
+        run: pnpm exec vitest run scripts/tests/mutation-typescript.test.ts
+
+      # The tests of iso4-sandbox start the native program, which the run step builds from this checkout.
+      - name: Install Rust toolchain
+        if: steps.select.outputs.native == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      # 39 minutes since the selection, with the native build, leave the first install and the report room inside the job's 45.
+      - name: Run
+        if: steps.select.outputs.product_lines != '0'
+        run: node scripts/mutation-typescript.ts run "$RUNNER_TEMP/mutation" 39
