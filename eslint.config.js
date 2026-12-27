@@ -23,4 +23,16 @@ export default schplitt({
     'no-unused-expressions': 'off',
     'style/max-statements-per-line': 'off',
   },
+}, {
+  // A test that forgets to wait for a promise can fail without anyone noticing.
+  files: ['**/tests/**/*.ts', '**/*.test.ts'],
+  languageOptions: {
+    parserOptions: {
+      project: './tsconfig.tests.json',
+      tsconfigRootDir: import.meta.dirname,
+    },
+  },
+  rules: {
+    '@typescript-eslint/no-floating-promises': ['error', { ignoreVoid: false }],
+  },
 })

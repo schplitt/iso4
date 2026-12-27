@@ -38,6 +38,7 @@ iso4/                              ← workspace root
   package.json                     ← workspace root (private)
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
+  tsconfig.tests.json              ← types for the lint rule that finds forgotten promises in tests; only eslint reads it
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
   scripts/repeat-tests.ts          ← CI report: runs the test files a PR adds or changes 20 times
   scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool, core, server, sqlite, storage) that no test notices; several jobs, joined into one summary
