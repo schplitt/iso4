@@ -15,12 +15,15 @@ trustPolicyExclude:
   - undici-types@6.21.0
 packages:
   - 'packages/*'
+  - 'tests/*'
 catalog:
   '@changesets/cli': ^3.1.0
   '@codspeed/vitest-plugin': ^6.1.1
   '@schplitt/eslint-config': ^1.6.0
   '@types/node': ^24.12.4
+  drizzle-orm: ^0.45.4
   eslint: ^10.16.0
+  kysely: ^0.29.10
   rou3: ^1.0.0
   tsdown: ^0.23.7
   tsnapi: ^1.6.1
