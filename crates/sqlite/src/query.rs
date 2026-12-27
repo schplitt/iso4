@@ -122,6 +122,22 @@ impl Database {
         params: &[ValueRef<'_>],
         output: &mut impl Output,
     ) -> Result<Counters, QueryError> {
+        let before = of.last_rowid.get();
+        let counters = self.query_unsaved(of, sql, params, output)?;
+        self.save().inspect_err(|_| of.last_rowid.set(before))?;
+        Ok(counters)
+    }
+
+    /// [`Database::query`] without the save. If [`Database::is_unsaved`] after
+    /// it, SQLite has committed what storage does not know yet: nothing else may
+    /// run before [`Database::save`], which can happen on another thread.
+    pub fn query_unsaved(
+        &self,
+        of: &Run<'_>,
+        sql: &str,
+        params: &[ValueRef<'_>],
+        output: &mut impl Output,
+    ) -> Result<Counters, QueryError> {
         // SQLite would stop reading there and run what came before.
         if sql.contains('\0') {
             return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
@@ -129,12 +145,17 @@ impl Database {
         let _clock = vfs::Clock::set(of.now_ms);
         let _rules = self.hooks.rules();
         let _stop = Stop::set(of.stop);
+        let _later = vfs::Later::set();
         // SAFETY: the connection is open.
         unsafe {
             ffi::sqlite3_set_last_insert_rowid(self.connection.handle(), of.last_rowid.get());
         }
         let done = run(&self.connection, &self.hooks, sql, params, output);
         self.share_memory();
+        // An error has to mean that nothing is saved.
+        if done.is_err() && self.is_unsaved() {
+            self.control(vfs::DISCARD);
+        }
         let counters = done.map_err(|e| {
             match self.hooks.refused() {
                 Some(why) => QueryError::Blocked(why),

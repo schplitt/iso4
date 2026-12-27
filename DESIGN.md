@@ -3438,6 +3438,10 @@ writes too and may fail until there is room.
   goes out at `SQLITE_FCNTL_COMMIT_PHASETWO`: once per commit, after the file
   got its final size, and never for a rollback. If it fails, the statement that
   commits reports the error.
+- `Database::query_unsaved` stops before the save, and `Database::save` does it, on
+  any thread. SQLite has committed by then, so nothing may run in between: its cache is
+  ahead of storage. A commit ends the check that can stop a statement (below), so an
+  error always means that nothing was committed.
 - The journal and temporary data are in memory and locking is exclusive. SQL
   cannot turn the journal off (`SQLITE_DBCONFIG_DEFENSIVE`): a rollback could
   then not take back pages written early. The layer offers no mapped files, no

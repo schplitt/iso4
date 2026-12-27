@@ -11,6 +11,7 @@ mod rules;
 mod stop;
 mod vfs;
 
+use std::ffi::c_int;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -92,6 +93,34 @@ impl Database {
             return Err(storage_failed());
         }
         Ok(done)
+    }
+
+    /// Whether a commit of [`Database::query_unsaved`] waits for its save.
+    pub fn is_unsaved(&self) -> bool {
+        self.control(vfs::UNSAVED) == ffi::SQLITE_ROW
+    }
+
+    /// Sends the save that waits, if one does, and waits for the answer. After
+    /// an error see [`Database::failure`] and [`Database::outcome_unknown`].
+    pub fn save(&self) -> rusqlite::Result<()> {
+        match self.control(vfs::SAVE) {
+            ffi::SQLITE_OK => Ok(()),
+            _ => Err(storage_failed()),
+        }
+    }
+
+    /// Asks the file layer directly.
+    fn control(&self, request: c_int) -> c_int {
+        // SAFETY: the connection is open, the name ends with a NUL, and our file
+        // layer uses no argument.
+        unsafe {
+            ffi::sqlite3_file_control(
+                self.connection.handle(),
+                c"main".as_ptr(),
+                request,
+                std::ptr::null_mut(),
+            )
+        }
     }
 
     /// Ends, from any thread, the statement that runs now, before its next row.
