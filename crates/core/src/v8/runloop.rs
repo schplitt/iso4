@@ -31,7 +31,7 @@ use crate::v8::bridge::{
 use crate::v8::cores::OneoffReceiver;
 use crate::v8::database::{
     code_ended, count_again, count_for_the_end, drop_unsent, end_waits, keep_bytes, kept_bytes,
-    ready_query, take_count_for_the_end,
+    ready_query, take_count_for_the_end, unknown_save,
 };
 use crate::v8::exceptions::{
     error_message_from_value, error_name_from_value, exception_fields, exception_message,
@@ -1879,6 +1879,7 @@ pub(super) fn conclude_grace_wall(rs: &mut RunState) -> Option<Output> {
     }
     if out_streams_open(rs) {
         drop_unsent(rs);
+        note_unknown_save(rs);
         return None;
     }
     Some(finish_post_phase(rs))
@@ -3022,6 +3023,7 @@ fn end_grace(rs: &mut RunState) -> ScanOutcome {
     if waits {
         return ScanOutcome::Continue;
     }
+    // Not a look at the saves: one called later than that is not waited for.
     finished(Ok(finish_grace(rs, status)))
 }
 
@@ -3049,7 +3051,16 @@ pub(super) fn finish_post_phase(rs: &mut RunState) -> Output {
             .unwrap_or(GraceStatus::Truncated),
         _ => GraceStatus::Truncated,
     };
+    note_unknown_save(rs);
     finish_grace(rs, status)
+}
+
+/// For a report of work that something ended before its save was known.
+fn note_unknown_save(rs: &mut RunState) {
+    let unknown = unknown_save(rs);
+    if let (Some(why), RunPhase::Grace(g)) = (unknown, &mut rs.phase) {
+        g.killed_by(&RunError::DbOutcomeUnknown(why));
+    }
 }
 
 /// Close out the grace phase: stamp the report (telemetry diff since the

@@ -20,7 +20,7 @@ use crate::prefix::PrefixData;
 use crate::types;
 use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog, StubSlots};
 use crate::v8::cores::WarmEvents;
-use crate::v8::database::{leave_line, note_ready_queries};
+use crate::v8::database::{leave_line, name_unknown_save, note_ready_queries};
 use crate::v8::guard::{GuardTarget, InstanceGuard};
 use crate::v8::isolate::{
     elapsed_ms, finish_reading, idle_settle_after, memory_reading, set_soft_line, settle_heap,
@@ -87,6 +87,9 @@ fn conclude_run(
     if lost && result.as_ref().is_ok_and(|output| !is_out(output)) {
         let error = RunError::DbOutcomeUnknown(DbOutcomeUnknown::OfAnotherRun);
         result = Err(live.rs.fail(error));
+    }
+    if let Err(failure) = &mut result {
+        name_unknown_save(&live.rs, failure);
     }
     tainted |= lost;
     let cpu_time_ms = live.rs.cpu_budget.elapsed_ms_precise();
@@ -653,8 +656,10 @@ impl WarmBody {
                 .find(|l| l.rs.token == token)
                 .expect("answerable checked it");
             l.answered = true;
+            let mut failure = l.rs.fail_parked(error, Some(at), first);
+            name_unknown_save(&l.rs, &mut failure);
             let outcome = CallOutcome {
-                result: Err(l.rs.fail_parked(error, Some(at), first)),
+                result: Err(failure),
                 tainted: false,
                 memory_bytes: None,
                 prefix_failed: false,

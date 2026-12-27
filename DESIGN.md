@@ -3662,11 +3662,24 @@ before the first is copied, because reading one can run customer code that queri
 else has the database, that is inside the call. Otherwise the run stands in the line and
 gives its thread back; it goes on in a turn of its own. Waiting counts as wall time only, and
 the run counts as a running one. Reading a page or opening the database holds the thread
-until storage answers, and a save until it is on disk. When the run reaches a limit, also the
+until storage answers. When the run reaches a limit, also the
 grace limit, or is aborted, the statement is stopped (§18.4) and the call stays open,
 so the run always ends with that limit and never with an error of the query.
 
 What a waiting query was given stays in the memory of its sandbox, as it was at the call.
+
+**A save holds no thread of customer code.** SQLite has committed when the save begins, so its
+cache is ahead of storage: the database is closed for everybody until the answer. Only then
+the promise settles and the next one gets the database. One thread waits for each save on its
+way, so at most one per open database, of which there are 64 (§18.5). A thread stays 2 s for
+the next save. If none can be started, the call fails with `ERR_DB_QUERY` before anything was
+sent. The wait has no limit of its own: while storage hangs, the database stays closed, and
+whoever waits for it ends at its own limit.
+
+A run that is stopped, aborted or at a limit while its save is on its way does not wait for
+it. It ends with `ERR_DB_OUTCOME_UNKNOWN`, since the save may be there or not; work after a
+result has that in its report, also if a body goes on streaming after the grace limit. This
+ends no copy: that depends on the answer, when it comes.
 
 **A run ends after its queries.** When its code has returned or thrown, the result or the error
 waits until every query called by then is done, awaited or not. The result is serialized before
@@ -3685,7 +3698,8 @@ for at most one wall limit together. An abort or a CPU or memory limit during a 
 follows an error or the end of a body leaves the status of the work as it was; the time limit
 of that wait makes it truncated. A bridge violation ends the instance, so nothing waits after
 it. If `waitUntil` work is still open at the grace limit, or its queries are waited for with no
-body open, queries still in the line are dropped; those a body calls after it run.
+body open, queries that have sent nothing are dropped; those a body calls after it run. A save
+on its way then is in the report, and the end of the body does not wait for it again.
 
 **One connection per database and process**, for all copies of all prefixes with
 that database. Who comes first is served first. A copy waits at most until its own
@@ -3701,16 +3715,15 @@ opens the database again. What happens to the run depends on what is known:
 
 - *The save is surely not there*, or none was sent: the call fails with `ERR_DB_QUERY`
   and says that nothing is saved. The run goes on.
-- *Nobody knows*: a save was sent whole, and until the run's limit or its abort storage
-  did not answer, went away, or reported a disk error. Then every run on every copy that
+- *Nobody knows*: a save was sent whole, and storage went away before its answer or
+  reported a disk error. Then every run on every copy that
   uses the database ends at once with `ERR_DB_OUTCOME_UNKNOWN`, the one that saved, runs
   that never touched the database and work after a result included. Customer code cannot
   catch it: a copy may remember what it was about to save, and would write that again.
   Programs with other databases go on. The next call gets a fresh copy.
 
 The copies are ended before anyone else gets a turn with the database (`Copies` in
-`core/src/database.rs`), so none of them can still read or write. After an abort storage
-has 0.1 s for its answer, so that aborting a run seldom makes a save unknown.
+`core/src/database.rs`), so none of them can still read or write.
 
 **No customer code while the database is held**, since it could wait for itself.
 Parameters are read before, getters included. Rows become arrays through calls that
