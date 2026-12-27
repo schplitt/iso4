@@ -2980,6 +2980,10 @@ mod tests {
         assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
     }
 
+    /// The late-turn tests' upper bound, in ms: a late watchdog can end a slow
+    /// turn past its 100 ms limit; a counted core wait would add the hog's 300.
+    const LATE_TURN_WALL_MAX: f64 = 250.0;
+
     /// Calls tool `b` when its turn begins, then computes for tens of ms.
     const BUSY_AFTER_A: &str = "await a; const b = TOOL('b'); let x = 0; \
                                 for (let i = 0; i < 3e7; i++) x = (x + i) | 0;";
@@ -3009,7 +3013,7 @@ mod tests {
             failure.error
         );
         assert!(
-            (failure.wall_time_ms - 100.0).abs() < 20.0,
+            failure.wall_time_ms > 80.0 && failure.wall_time_ms < LATE_TURN_WALL_MAX,
             "wall {} ms",
             failure.wall_time_ms
         );
@@ -3051,6 +3055,6 @@ mod tests {
             warm_error(&ended)
         );
         let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
-        assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+        assert!(wall > 80.0 && wall < LATE_TURN_WALL_MAX, "wall {wall} ms");
     }
 }
