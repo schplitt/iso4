@@ -88,7 +88,7 @@ export function parseDiff(diff: string): Map<string, AddedLines> {
 }
 
 // Lines such as `}`, `} else {` or `Ok(())` appear everywhere, so alone they do not show a move.
-const isTelling = (text: string): boolean => /\w/.test(text.replace(/\b(?:else|return|break|continue|true|false|None|Ok)\b/g, ''))
+const isTelling = (text: string): boolean => /\w/.test(text.replace(/\b(?:else|return|break|continue|true|false|None|Ok|try|finally|null|undefined)\b/g, ''))
 
 // Pairs added lines with equal removed ones apart from indentation, longest runs first, each removed line once.
 // `git diff --color-moved` cannot do this: it leaves out short runs or marks every copy.
@@ -423,7 +423,7 @@ function heading({ incomplete, unmeasured }: Omit<Report, 'text'>): string {
 }
 
 // To the log and, in CI, to the job summary.
-function print(markdown: string): void {
+export function print(markdown: string): void {
   console.log(markdown)
   const summary = process.env['GITHUB_STEP_SUMMARY']
   if (summary)
