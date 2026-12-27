@@ -2,9 +2,9 @@
 //! the files of the storage program.
 //!
 //! `cargo bench -p iso4-server --bench env_db`, on a quiet machine. An argument
-//! picks one part: `queries`, `neighbours` or `process`; `quick` only checks
-//! that everything runs. `ISO4_BENCH_OTHER=<path>` names a second `iso4-v8`
-//! that `process` measures as well, such as one of an earlier commit.
+//! picks one part: `queries`, `neighbours`, `waits` or `process`; `quick` only
+//! checks that everything runs. `ISO4_BENCH_OTHER=<path>` names a second
+//! `iso4-v8`, such as one of an earlier commit; all parts measure both in turns.
 
 #![expect(
     clippy::unwrap_used,
@@ -17,7 +17,7 @@ mod common;
 #[path = "../tests/common/database.rs"]
 mod database;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,20 +27,42 @@ fn main() {
     database::storage_program();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let quick = args.iter().any(|arg| arg == "quick");
-    let parts = ["queries", "neighbours", "process"];
+    let parts = ["queries", "neighbours", "waits", "process"];
     let picked = |part: &str| {
         let any = parts.iter().any(|part| args.iter().any(|arg| arg == part));
         !any || args.iter().any(|arg| arg == part)
     };
     if picked("queries") {
-        queries(if quick { 2 } else { 200 });
+        for _round in 0..if quick { 1 } else { 3 } {
+            for binary in binaries() {
+                queries(&binary, if quick { 2 } else { 200 });
+            }
+        }
     }
     if picked("neighbours") {
-        neighbours(Duration::from_millis(if quick { 100 } else { 5000 }));
+        let time = Duration::from_millis(if quick { 100 } else { 3000 });
+        for (writers, databases) in [(0, 1), (1, 1), (4, 1), (16, 1), (16, 16)] {
+            for binary in binaries() {
+                neighbours(&binary, writers, databases, time);
+            }
+        }
+    }
+    if picked("waits") {
+        for binary in binaries() {
+            waits(&binary, if quick { 2 } else { 10 });
+        }
     }
     if picked("process") {
         process(if quick { 2 } else { 50 });
     }
+}
+
+/// This one, and the other one to compare with.
+fn binaries() -> Vec<PathBuf> {
+    let other = std::env::var_os("ISO4_BENCH_OTHER").map(PathBuf::from);
+    std::iter::once(PathBuf::from(env!("CARGO_BIN_EXE_iso4-v8")))
+        .chain(other)
+        .collect()
 }
 
 /// Prints the middle, the 99th percentile and the longest.
@@ -75,10 +97,11 @@ fn time_runs(host: &mut Connection, program: &str, body: &str, runs: usize) -> V
         .collect()
 }
 
-fn queries(runs: usize) {
+fn queries(binary: &Path, runs: usize) {
+    println!("{}", binary.display());
     let storage = Storage::start();
     let id = storage.create();
-    let sandbox = Sandbox::start(None);
+    let sandbox = Sandbox::start_binary(binary, None);
     sandbox.attach(&storage, &[id]);
     let mut host = sandbox.connect();
     host.program("p", Some(id));
@@ -120,71 +143,160 @@ fn queries(runs: usize) {
     report("the same, once 5 MB were saved", many, 20);
 }
 
-/// What a program without a database notices while copies of another one write.
-fn neighbours(time: Duration) {
+/// What a program without a database notices while copies of others write, all
+/// to one database or each to its own.
+fn neighbours(binary: &Path, writers: usize, databases: usize, time: Duration) {
+    println!("{}", binary.display());
+    let storage = Storage::start();
+    let ids: Vec<_> = (0..databases).map(|_| storage.create()).collect();
+    // It runs code on 4 threads.
+    let sandbox = &Sandbox::start_binary(binary, None);
+    sandbox.attach(&storage, &ids);
+    let mut host = sandbox.connect();
+    for (i, id) in ids.iter().enumerate() {
+        let program = format!("w{i}");
+        host.program(&program, Some(*id));
+        host.json(
+            &program,
+            "await env.db.query('CREATE TABLE t (n)'); \
+             await env.db.query('INSERT INTO t VALUES (0)'); return 1",
+        );
+    }
+    let stop = &AtomicBool::new(false);
+    // Starting their copies is not what is measured.
+    let started = &std::sync::Barrier::new(writers + 1);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..writers)
+            .map(|writer| {
+                let id = ids[writer % ids.len()];
+                scope.spawn(move || {
+                    let mut host = sandbox.connect();
+                    // Another program each, so another running copy.
+                    let program = format!("writer{writer}");
+                    host.program(&program, Some(id));
+                    host.json(&program, "return 1");
+                    started.wait();
+                    let mut saves = 0;
+                    while !stop.load(Ordering::Relaxed) {
+                        let body = "for (let i = 0; i < 5; i++) \
+                            await env.db.query('UPDATE t SET n = n + 1'); return 1";
+                        if run_or_refused(&mut host, &program, body) {
+                            saves += 5;
+                        }
+                    }
+                    saves
+                })
+            })
+            .collect();
+        host.program("other", None);
+        host.json("other", "return 1");
+        started.wait();
+        let (mut times, mut refused) = (Vec::new(), 0);
+        let start = Instant::now();
+        while start.elapsed() < time {
+            let sent = Instant::now();
+            if run_or_refused(&mut host, "other", "return 1") {
+                times.push(sent.elapsed());
+            } else {
+                refused += 1;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let saves: u32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+        let what = format!("another program's call, {writers} write to {databases}");
+        report(&what, times, 1);
+        println!(
+            "    its calls refused: {refused}, saves of the others: {:.0}/s",
+            f64::from(saves) / time.as_secs_f64()
+        );
+    });
+}
+
+/// What still makes somebody wait: a page from storage, and a copy whose turn it
+/// is while it is busy.
+fn waits(binary: &Path, rounds: usize) {
+    println!("{}", binary.display());
     let storage = Storage::start();
     let id = storage.create();
-    let sandbox = Sandbox::start(None);
+    let (mut opens, mut pages, mut behind, mut spins) = (vec![], vec![], vec![], vec![]);
+    for round in 0..rounds {
+        let sandbox = Sandbox::start_binary(binary, None);
+        sandbox.attach(&storage, &[id]);
+        let mut host = sandbox.connect();
+        host.program("p", Some(id));
+        let mut timed = |body: &str| {
+            let start = Instant::now();
+            host.json("p", body);
+            start.elapsed()
+        };
+        timed("return 1");
+        opens.push(timed("return (await env.db.query('SELECT 1')).raw"));
+        if round == 0 {
+            timed(
+                "await env.db.query('CREATE TABLE big (x)'); \
+                 await env.db.query(`WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL \
+                   SELECT n + 1 FROM c WHERE n < 1000) INSERT INTO big SELECT zeroblob(3000) FROM c`); \
+                 return 1",
+            );
+            continue;
+        }
+        // One page a row; this process has none of them yet.
+        pages.push(timed(
+            "return (await env.db.query('SELECT sum(length(x)) FROM big')).raw",
+        ));
+
+        // The turn of `busy` comes while its code computes. The one behind it
+        // waits for that.
+        let holder = "await env.db.query(`WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL \
+            SELECT n + 1 FROM c WHERE n < 1000000) SELECT count(*) FROM c`); return 1";
+        let busy = "const mine = env.db.query('SELECT 1'); \
+            for (let i = 0, x = 1; i < 3e8; i++) x = (x * 7) | 0; await mine; return 1";
+        let next = "return (await env.db.query('SELECT 2')).raw";
+        host.json("p", next);
+        let holder = host.start("p", holder, Times::default());
+        std::thread::sleep(Duration::from_millis(30));
+        let busy = host.start("p", busy, Times::default());
+        std::thread::sleep(Duration::from_millis(30));
+        let sent = Instant::now();
+        let next = host.start("p", next, Times::default());
+        json_in(&host.finish(next));
+        behind.push(sent.elapsed());
+        json_in(&host.finish(busy));
+        spins.push(Duration::from_secs_f64(host.took(busy)[1] / 1000.0));
+        json_in(&host.finish(holder));
+    }
+    report("a call that opens the database", opens, 1);
+    report("a page from storage, of 1000 in one call", pages, 1000);
+    report("CPU time of a run that has the turn and computes", spins, 1);
+    report("a read behind it", behind, 1);
+
+    // Storage hangs, and as many copies as there are threads open the database.
+    let sandbox = Sandbox::start_binary(binary, None);
     sandbox.attach(&storage, &[id]);
     let mut host = sandbox.connect();
-    host.program("w", Some(id));
-    host.json("w", "await env.db.query('CREATE TABLE t (n)'); return 1");
-    host.json(
-        "w",
-        "await env.db.query('INSERT INTO t VALUES (0)'); return 1",
+    host.program("free", None);
+    host.program("p", Some(id));
+    host.json("free", "return 1");
+    storage.signal(libc::SIGSTOP);
+    let limit = Times {
+        wall: Some(500),
+        ..Times::default()
+    };
+    let hanging = host.start("p", "await env.db.query('SELECT 1')", limit);
+    std::thread::sleep(Duration::from_millis(50));
+    let free = Instant::now();
+    host.json("free", "return 1");
+    println!(
+        "one copy waits for hanging storage: another program {:.1?}",
+        free.elapsed()
     );
-    let sandbox = &sandbox;
-    // The sandbox runs code on 4 threads.
-    for writers in [0, 1, 4, 16] {
-        let stop = AtomicBool::new(false);
-        let stop = &stop;
-        std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..writers)
-                .map(|writer| {
-                    scope.spawn(move || {
-                        let mut host = sandbox.connect();
-                        // Another program each, so another running copy.
-                        let program = format!("writer{writer}");
-                        host.program(&program, Some(id));
-                        let mut saves = 0;
-                        while !stop.load(Ordering::Relaxed) {
-                            let body = "for (let i = 0; i < 5; i++) \
-                                await env.db.query('UPDATE t SET n = n + 1'); return 1";
-                            if run_or_refused(&mut host, &program, body) {
-                                saves += 5;
-                            }
-                        }
-                        saves
-                    })
-                })
-                .collect();
-            let mut host = sandbox.connect();
-            host.program("other", None);
-            host.json("other", "return 1");
-            let (mut times, mut refused) = (Vec::new(), 0);
-            let start = Instant::now();
-            while start.elapsed() < time {
-                let sent = Instant::now();
-                if run_or_refused(&mut host, "other", "return 1") {
-                    times.push(sent.elapsed());
-                } else {
-                    refused += 1;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            stop.store(true, Ordering::Relaxed);
-            let saves: u32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
-            report(
-                &format!("another program's call, {writers} copies writing"),
-                times,
-                1,
-            );
-            println!(
-                "    its calls refused: {refused}, saves of the others: {:.0}/s",
-                f64::from(saves) / time.as_secs_f64()
-            );
-        });
-    }
+    host.finish(hanging);
+    println!(
+        "    and it has its thread for {:.0?}, its limit is 500 ms",
+        free.elapsed()
+    );
+    storage.signal(libc::SIGCONT);
 }
 
 /// Whether the run was taken; any other failure ends the benchmark.
