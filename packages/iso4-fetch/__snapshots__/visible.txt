@@ -1,0 +1,19 @@
+# What users of @iso4/fetch can notice, besides the types in tsnapi/.
+# Made by `pnpm visible`. Do not edit.
+
+entry | .
+limit | SafeFetchOptions.maxBodyBytes | 16777216 bytes | 0: only empty bodies from the network
+limit | SafeFetchOptions.maxRedirects | 0 redirects | 0: a redirect is returned, not followed
+limit | SafeFetchOptions.timeoutMs | 30000 ms | 0: the request times out at once
+option | FetchOriginRule.httpsOnly | true
+option | FetchOriginRule.middleware | none
+option | FetchOriginRule.port | 443 for https, 80 for http
+option | FetchRouteRule.methods | every method
+option | FetchRouteRule.middleware | none
+option | SafeFetchOptions.allowCompressedResponses | false
+option | SafeFetchOptions.middleware | none
+option | SafeFetchOptions.onDenied | none
+option | SafeFetchOptions.pinDns | true
+option | SafeFetchOptions.policy | none, required without rules
+option | SafeFetchOptions.rules | none, required without policy
+system | node | >=24.0.0

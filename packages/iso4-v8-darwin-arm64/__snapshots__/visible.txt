@@ -1,0 +1,8 @@
+# What users of @iso4/v8-darwin-arm64 can notice, besides the types in tsnapi/.
+# Made by `pnpm visible`. Do not edit.
+
+entry | .
+entry | ./bin/iso4-v8
+program | iso4-v8
+system | darwin arm64
+system | node | >=24.0.0

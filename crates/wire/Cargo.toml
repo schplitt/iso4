@@ -17,5 +17,8 @@ iso4-types = { path = "../types" }
 # The prefix code hash over each Precompile
 sha2 = "0.11"
 
+[dev-dependencies]
+iso4-types = { path = "../types", features = ["test-support"] }
+
 [lints]
 workspace = true

@@ -23,7 +23,7 @@ const MAX_JOBS = 6
 // What one of them can spend on changes, of the 39 minutes the workflow gives it.
 const SECONDS_PER_JOB = 30 * 60
 // Declared as modules that only tests and benches compile, which the files themselves do not show.
-const TEST_FILES = ['crates/core/src/testing.rs', 'crates/core/src/testval.rs', 'crates/core/src/v8/testsupport.rs', 'crates/server/src/database_in_sandbox.rs', 'crates/storage/src/faults.rs']
+const TEST_FILES = ['crates/core/src/testing.rs', 'crates/core/src/testval.rs', 'crates/core/src/v8/testsupport.rs', 'crates/core/src/v8/visible.rs', 'crates/server/src/database_in_sandbox.rs', 'crates/storage/src/faults.rs']
 const ROOT = resolve(import.meta.dirname, '..')
 
 export const DIFF_ARGS = [

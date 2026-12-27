@@ -35,7 +35,7 @@ pub fn admission_line_bytes() -> u64 {
     }
 }
 
-fn line_from(limit_bytes: u64, reserve_bytes: u64) -> u64 {
+pub(crate) fn line_from(limit_bytes: u64, reserve_bytes: u64) -> u64 {
     limit_bytes.saturating_sub(reserve_bytes) / 10 * 9
 }
 

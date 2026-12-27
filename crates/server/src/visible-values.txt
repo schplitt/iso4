@@ -1,0 +1,2 @@
+# Limits users can notice and cannot set. `visible_values_match_the_code` compares the numbers.
+limit | own fields of an error, larger ones are left out | 1048576 bytes

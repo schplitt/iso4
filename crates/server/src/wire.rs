@@ -635,6 +635,18 @@ mod tests {
     use iso4_core::wire::MAX_ERROR_TEXT_BYTES;
     use iso4_types::RunFailurePayload;
 
+    #[test]
+    fn visible_values_match_the_code() {
+        iso4_types::assert_visible_values(
+            include_str!("visible-values.txt"),
+            &[(
+                "own fields of an error, larger ones are left out",
+                MAX_ERROR_FIELDS_BYTES as u64,
+                "bytes",
+            )],
+        );
+    }
+
     fn failure_payload(message: String, stack: Option<String>, fields: Option<Vec<u8>>) -> Vec<u8> {
         encode_run_completion_payload(
             7,
