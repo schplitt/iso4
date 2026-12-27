@@ -62,13 +62,13 @@ pub const VACUUM_INTO: &str = "VACUUM INTO is not allowed: there are no files; u
 
 /// Whether this is a VACUUM INTO. The authorizer hears nothing of the name if it
 /// is empty, so the compiled statement tells.
-pub fn is_vacuum_into(connection: &Connection, sql: &str) -> bool {
+pub fn is_vacuum_into(connection: &Connection, sql: &str) -> rusqlite::Result<bool> {
     let sql = first_word_on(sql);
     if !sql
         .get(..6)
         .is_some_and(|word| word.eq_ignore_ascii_case("vacuum"))
     {
-        return false;
+        return Ok(false);
     }
     let explain = format!("EXPLAIN {sql}");
     let limit = |bytes: usize| {
@@ -94,7 +94,7 @@ pub fn is_vacuum_into(connection: &Connection, sql: &str) -> bool {
         Ok(false)
     });
     limit(MAX_SQL);
-    into.unwrap_or(true)
+    into
 }
 
 /// The SQL from its first word on. SQLite skips empty statements, but not after

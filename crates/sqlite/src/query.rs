@@ -191,7 +191,7 @@ fn run(
     output: &mut impl Output,
 ) -> Result<Counters, QueryError> {
     let mut statement = hooks.prepare(connection, sql)?;
-    if rules::is_vacuum_into(connection, sql) {
+    if rules::is_vacuum_into(connection, sql)? {
         return Err(QueryError::Blocked(rules::VACUUM_INTO.into()));
     }
     let expected = statement.parameter_count();
