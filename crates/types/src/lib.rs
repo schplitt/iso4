@@ -510,3 +510,81 @@ pub struct BridgeErrorPayload {
     /// holding a plain object. `None` when the handler carried none.
     pub fields: Option<Vec<u8>>,
 }
+
+/// Fails unless `table` (a `visible-values.txt`) names exactly `code`, with the same values.
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_visible_values(table: &str, code: &[(&str, u64, &str)]) {
+    let mut listed: Vec<String> = table
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            line.split(" | ")
+                .skip(1)
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .collect();
+    let mut code: Vec<String> = code
+        .iter()
+        .map(|(name, value, unit)| format!("{name} | {value} {unit}"))
+        .collect();
+    listed.sort();
+    code.sort();
+    assert_eq!(listed, code, "left: visible-values.txt, right: the code");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_values_match_the_code() {
+        let limits = RunLimits::default();
+        let rows = [
+            ("ResourceLimits.cpuTimeMs", limits.cpu_time_ms, "ms"),
+            ("ResourceLimits.graceMs", limits.grace_ms, "ms"),
+            (
+                "ResourceLimits.maxBridgeCallBytes",
+                limits.max_bridge_call_bytes,
+                "bytes",
+            ),
+            (
+                "ResourceLimits.maxBridgeCalls",
+                limits.max_bridge_calls,
+                "calls",
+            ),
+            (
+                "ResourceLimits.maxExportBytes",
+                limits.max_export_bytes,
+                "bytes",
+            ),
+            (
+                "ResourceLimits.maxStderrBytes",
+                limits.max_stderr_bytes,
+                "bytes",
+            ),
+            (
+                "ResourceLimits.maxStdoutBytes",
+                limits.max_stdout_bytes,
+                "bytes",
+            ),
+            ("ResourceLimits.wallTimeMs", limits.wall_time_ms, "ms"),
+            ("SandboxOptions.memoryMb", DEFAULT_MEMORY_MB, "MB"),
+            (
+                "hard line of a prefix with memoryMb 128",
+                HeapLimits::default().hard_memory_mb,
+                "MB",
+            ),
+            (
+                "host module, nesting",
+                MAX_HOST_MODULE_DEPTH as u32,
+                "levels",
+            ),
+        ];
+        assert_visible_values(
+            include_str!("visible-values.txt"),
+            &rows.map(|(name, value, unit)| (name, value.into(), unit)),
+        );
+    }
+}

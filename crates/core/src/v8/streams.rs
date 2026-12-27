@@ -72,7 +72,7 @@ impl StreamTable {
 /// grant, no cancel) before the runtime drops it: the fallback for a consumer
 /// that goes silent without cancelling, since in-process JS has no socket to
 /// error on abandonment.
-const OUT_STREAM_IDLE_MS: u64 = 10_000;
+pub(super) const OUT_STREAM_IDLE_MS: u64 = 10_000;
 
 /// Test hook: a nonzero override shrinks the idle allowance so the
 /// deadline path is testable without 10 s waits.

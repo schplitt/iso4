@@ -165,9 +165,9 @@ fn is_json_renderable(value: v8::Local<v8::Value>) -> bool {
 }
 
 /// Rendered JSON per argument; the walk stops there and marks the cut.
-const JSON_ARG_BYTES: usize = 64 * 1024;
+pub(super) const JSON_ARG_BYTES: usize = 64 * 1024;
 /// Deeper nesting fails the render, as V8's stack limit fails `JSON.stringify`.
-const JSON_MAX_DEPTH: usize = 256;
+pub(super) const JSON_MAX_DEPTH: usize = 256;
 
 /// What `JSON.stringify(value)` gives, walked here so no guest string is ever
 /// flattened. `None` where JSON throws (a cycle, a BigInt) or yields
