@@ -1,8 +1,10 @@
-//! `ctl.sock`: tells the host about its process. A connection is a membership;
-//! the pool ends with the last one.
+//! `ctl.sock`: tells the members about their process. A connection that was
+//! welcomed is a membership; the pool ends with the last one.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{self, Read as _, Write as _};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::ExitStatus;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -13,11 +15,19 @@ use iso4_pool::{
 };
 use iso4_wire::frame::write_frame;
 
+use crate::join::{self, Common, Join, Refusal, Request, Secret};
+
 /// How often the host process is looked at. Its end mostly shows at once, by
 /// the closed connection.
 const HOST_POLL: Duration = Duration::from_secs(1);
 /// Without a member for this long after its start, the pool ends.
 const JOIN_WAIT: Duration = Duration::from_secs(10);
+/// One that follows a dead supervisor does not end before this, so that the
+/// other members can come back. While their runs go on in the process it waits
+/// for them up to [`JOIN_WAIT`].
+const REJOIN_WAIT: Duration = Duration::from_millis(500);
+/// How often the main process is looked at in that time.
+const REJOIN_POLL: Duration = Duration::from_millis(10);
 /// Before the next try, when the pool has no thread for a process: it doubles
 /// up to the longest one, until a process is ready.
 const RETRY_FIRST: Duration = Duration::from_millis(250);
@@ -28,16 +38,17 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 const WRITE_WAIT: Duration = Duration::from_millis(100);
 
 enum Input {
-    Joined(UnixStream),
+    /// The first message of a connection; `Left` follows once it has ended.
+    Asked(u64, UnixStream, Request),
     Left(u64),
     Pool(PoolEvent),
 }
 
 /// One message to the host, as `docs/protocol.md` §9 lays it out.
 #[derive(PartialEq, Eq)]
-struct Message {
-    kind: u8,
-    payload: Vec<u8>,
+pub(crate) struct Message {
+    pub(crate) kind: u8,
+    pub(crate) payload: Vec<u8>,
 }
 
 impl Message {
@@ -67,6 +78,11 @@ impl Message {
         Self { kind: 2, payload }
     }
 
+    /// `Gone`, with `wasReady`.
+    fn ended_a_ready_one(&self) -> bool {
+        self.kind == 2 && self.payload.get(8) == Some(&1)
+    }
+
     fn unavailable(no_memory: bool, text: &str) -> Self {
         let mut payload = vec![no_memory.into()];
         push_text(&mut payload, text);
@@ -89,7 +105,7 @@ fn exit_of(status: ExitStatus) -> (u8, i32) {
     }
 }
 
-fn push_text(payload: &mut Vec<u8>, text: &str) {
+pub(crate) fn push_text(payload: &mut Vec<u8>, text: &str) {
     // The causes hold at most one frame of the handshake.
     payload.extend((text.len() as u32).to_be_bytes());
     payload.extend(text.as_bytes());
@@ -98,13 +114,21 @@ fn push_text(payload: &mut Vec<u8>, text: &str) {
 pub(crate) struct Serving {
     pool: Pool,
     layout: Layout,
+    common: Common,
+    /// The app's main process: with it the pool ends.
+    main: HostProcess,
+    /// `None` until there is a member, unless an earlier supervisor left it.
+    secret: Option<Secret>,
     inputs: Receiver<Input>,
-    /// For the reader of each member.
-    sender: Sender<Input>,
+    /// Keeps `inputs` open.
+    _sender: Sender<Input>,
     members: HashMap<u64, UnixStream>,
-    last_member: u64,
     /// Since when there is none.
     alone: Option<Instant>,
+    /// Since when members of a dead supervisor may come back to its process.
+    follows_since: Option<Instant>,
+    /// The only member has left, and its connection is still open.
+    last_left: bool,
     /// The process that was reported ready and not gone.
     ready: Option<ChildId>,
     /// What a new member is told: the last end, then what followed it.
@@ -113,14 +137,24 @@ pub(crate) struct Serving {
 
 /// Why it is over.
 enum End {
-    /// The host is gone or has left.
-    Host,
+    /// The last member has left, or the main process is gone.
+    App,
     /// Another supervisor owns the directory and what is in it.
     TakenOver,
 }
 
 impl Serving {
-    pub(crate) fn new(pool: Pool, events: Receiver<PoolEvent>, layout: Layout) -> io::Result<Self> {
+    /// `secret` is what an earlier supervisor left, and `follows` says that it
+    /// left a child too.
+    pub(crate) fn new(
+        pool: Pool,
+        events: Receiver<PoolEvent>,
+        layout: Layout,
+        common: Common,
+        main: HostProcess,
+        secret: Option<Secret>,
+        follows: bool,
+    ) -> io::Result<Self> {
         let path = layout.control();
         // The one of a dead supervisor; this one owns the directory by now.
         match std::fs::remove_file(&path) {
@@ -129,16 +163,22 @@ impl Serving {
         }
         let listener = UnixListener::bind(path)?;
         let (sender, inputs) = channel();
-        let joined = sender.clone();
-        start_thread(move || loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if joined.send(Input::Joined(stream)).is_err() {
-                        return;
+        let asked = sender.clone();
+        start_thread(move || {
+            for member in 1..=u64::MAX {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let asked = asked.clone();
+                        // Without a reader its end would go unseen; the host
+                        // connects again.
+                        let reader = start_thread(move || read_member(member, &stream, &asked));
+                        if let Err(e) = reader {
+                            iso4_pool::log(format_args!("a host connection is refused: {e}"));
+                        }
                     }
+                    // No free descriptor, for one: it may pass.
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
-                // No free descriptor, for one: it may pass.
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         })?;
         let told = sender.clone();
@@ -152,19 +192,28 @@ impl Serving {
         Ok(Self {
             pool,
             layout,
+            common,
+            main,
+            secret,
             inputs,
-            sender,
+            _sender: sender,
             members: HashMap::new(),
-            last_member: 0,
             alone: Some(Instant::now()),
+            follows_since: follows.then(Instant::now),
+            last_left: false,
             ready: None,
             state: Vec::new(),
         })
     }
 
-    /// Returns once the pool is over and nothing of it is left.
-    pub(crate) fn run(mut self, host: &HostProcess) {
-        let end = self.serve(host);
+    /// Returns once the pool is over and nothing of it is left. Connections
+    /// that wait then are closed with the process, without an answer.
+    pub(crate) fn run(mut self) {
+        let end = self.serve();
+        if matches!(end, End::App) {
+            // From here on nobody finds it; the end of the removal says if that failed.
+            let _ = std::fs::remove_file(self.layout.control());
+        }
         let Self {
             pool,
             layout,
@@ -175,7 +224,7 @@ impl Serving {
         // Ends the processes, unless another supervisor has them.
         drop(pool);
         let removed = match end {
-            End::Host => layout.remove(incarnation),
+            End::App => layout.remove(incarnation),
             End::TakenOver => Ok(()),
         };
         // Their close tells the host that all of the above is done.
@@ -186,7 +235,7 @@ impl Serving {
         }
     }
 
-    fn serve(&mut self, host: &HostProcess) -> End {
+    fn serve(&mut self) -> End {
         let mut wake_at = Some(Instant::now());
         let mut retry = RETRY_FIRST;
         loop {
@@ -213,21 +262,50 @@ impl Serving {
                 };
             }
             let until = wake_at.map_or(HOST_POLL, |at| at.saturating_duration_since(now));
-            match self.inputs.recv_timeout(until.min(HOST_POLL)) {
-                Ok(Input::Joined(stream)) => self.join(stream),
-                Ok(Input::Left(member)) => {
+            let poll = if self.last_left {
+                REJOIN_POLL
+            } else {
+                HOST_POLL
+            };
+            let input = self.inputs.recv_timeout(until.min(poll));
+            // Before a join is answered.
+            if self.main.is_gone() {
+                return End::App;
+            }
+            match input {
+                Ok(Input::Asked(member, stream, Request::Join(join))) => {
+                    self.join(member, stream, &join);
+                }
+                Ok(Input::Asked(_, stream, Request::OtherVersion)) => {
+                    refuse(&stream, &Refusal::version());
+                    // Its host started this one and can do nothing with it,
+                    // unless somebody was a member before.
+                    if self.secret.is_none() {
+                        return End::App;
+                    }
+                }
+                Ok(Input::Left(member)) if self.members.contains_key(&member) => {
                     // The last one stays open until everything is cleaned up.
                     if self.members.len() == 1 {
-                        return End::Host;
+                        self.last_left = true;
+                    } else {
+                        self.members.remove(&member);
                     }
-                    self.members.remove(&member);
                 }
+                // One that was refused.
+                Ok(Input::Left(_)) => {}
                 Ok(Input::Pool(PoolEvent { event, .. })) => match event {
                     ChildEvent::Ready { id, pid } | ChildEvent::Adopted { id, pid, .. } => {
+                        // A new process has no runs of others.
+                        if matches!(event, ChildEvent::Ready { .. }) {
+                            self.follows_since = None;
+                        }
                         self.ready = Some(id);
                         retry = RETRY_FIRST;
-                        let socket = self.layout.socket(id);
-                        let socket = socket.to_string_lossy();
+                        // Below the directory: a host goes by its own open one.
+                        let socket = format!("{id}/sock");
+                        // What failed before it is over; a new member would take it as the present.
+                        self.state.retain(Message::ended_a_ready_one);
                         self.tell(Message::ready(number_of(id), pid, &socket));
                     }
                     ChildEvent::Gone(gone) => {
@@ -249,14 +327,22 @@ impl Serving {
                 // This side holds a sender, so it is never disconnected.
                 Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
             }
-            if host.is_gone() {
-                return End::Host;
+            if self.last_left && !self.others_may_come() {
+                return End::App;
             }
             if self.alone.is_some_and(|since| since.elapsed() >= JOIN_WAIT) {
-                iso4_pool::log(format_args!("the host did not connect, so the pool ends"));
-                return End::Host;
+                iso4_pool::log(format_args!("no host joined, so the pool ends"));
+                return End::App;
             }
         }
+    }
+
+    /// Whether members of the dead supervisor before this one are waited for.
+    fn others_may_come(&self) -> bool {
+        self.follows_since.is_some_and(|since| {
+            let waited = since.elapsed();
+            waited < REJOIN_WAIT || (waited < JOIN_WAIT && self.pool.running() > 0)
+        })
     }
 
     fn unavailable(&mut self, no_memory: bool, text: &str) {
@@ -269,29 +355,46 @@ impl Serving {
         self.tell(message);
     }
 
-    fn join(&mut self, stream: UnixStream) {
-        self.last_member += 1;
-        let member = self.last_member;
-        let reader = stream.try_clone().and_then(|mut reader| {
-            let left = self.sender.clone();
-            start_thread(move || {
-                // It says nothing; the end of its side is what counts.
-                let mut ignored = [0; 256];
-                while matches!(reader.read(&mut ignored), Ok(n) if n > 0) {}
-                let _ = left.send(Input::Left(member));
-            })
-        });
-        // Without a reader its end would go unseen; the host connects again.
-        if let Err(e) = reader {
-            iso4_pool::log(format_args!("a host connection is refused: {e}"));
-            return;
+    fn join(&mut self, member: u64, stream: UnixStream, join: &Join) {
+        if let Err(refusal) = self.common.check(join) {
+            return refuse(&stream, &refusal);
         }
+        let secret = match self.keep_secret(join.secret) {
+            Ok(secret) => secret,
+            Err(e) => {
+                iso4_pool::log(format_args!("a host connection is refused: {e}"));
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+        };
         let _ = stream.set_write_timeout(Some(WRITE_WAIT));
+        send(&stream, &self.common.welcome(&self.main, &secret));
         for message in &self.state {
             send(&stream, message);
         }
+        if std::mem::take(&mut self.last_left) {
+            self.members.clear();
+        }
         self.members.insert(member, stream);
         self.alone = None;
+    }
+
+    /// The one secret of the directory. It is on disk before anybody is told it.
+    fn keep_secret(&mut self, known: Option<Secret>) -> io::Result<Secret> {
+        if let Some(secret) = self.secret {
+            return Ok(secret);
+        }
+        let secret = match known {
+            Some(secret) => secret,
+            None => {
+                let mut drawn = Secret::default();
+                File::open("/dev/urandom")?.read_exact(&mut drawn)?;
+                drawn
+            }
+        };
+        self.layout.write_token(&secret)?;
+        self.secret = Some(secret);
+        Ok(secret)
     }
 
     fn tell(&mut self, message: Message) {
@@ -302,6 +405,34 @@ impl Serving {
     }
 }
 
+/// Runs on a thread of its own, until the connection has ended.
+fn read_member(member: u64, mut stream: &UnixStream, inputs: &Sender<Input>) {
+    // Closed without a word: this is no host, or one that stands still.
+    let Ok(request) = join::read(stream) else {
+        return;
+    };
+    match stream.try_clone() {
+        Ok(copy) => {
+            let _ = inputs.send(Input::Asked(member, copy, request));
+        }
+        Err(e) => {
+            iso4_pool::log(format_args!("a host connection is refused: {e}"));
+            return;
+        }
+    }
+    // It says nothing more; the end of its side is what counts.
+    let mut ignored = [0; 256];
+    while matches!(stream.read(&mut ignored), Ok(n) if n > 0) {}
+    let _ = inputs.send(Input::Left(member));
+}
+
+/// Also ends the reader's side; what was sent still arrives.
+fn refuse(stream: &UnixStream, refusal: &Refusal) {
+    let _ = stream.set_write_timeout(Some(WRITE_WAIT));
+    send(stream, &refusal.message());
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
 /// A member that takes no message counts as one that left: it must not go on
 /// without knowing, and its reader sees the end.
 fn send(mut stream: &UnixStream, message: &Message) {
@@ -309,7 +440,7 @@ fn send(mut stream: &UnixStream, message: &Message) {
     let sent = write_frame(&mut bytes, message.kind, &message.payload)
         .and_then(|()| stream.write_all(&bytes));
     if sent.is_err() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = stream.shutdown(Shutdown::Both);
     }
 }
 

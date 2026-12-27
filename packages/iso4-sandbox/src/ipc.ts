@@ -1180,7 +1180,10 @@ export interface ProcessExit {
 }
 
 export type SupervisorEvent =
-  | { type: 'ready', id: bigint, pid: number, socketPath: string }
+  /**
+   * `socket` is below the pool directory.
+   */
+  | { type: 'ready', id: bigint, pid: number, socket: string }
   | {
     type: 'gone'
     id: bigint
@@ -1201,7 +1204,82 @@ export type SupervisorEvent =
   | { type: 'unavailable', noMemory: boolean, text: string }
 
 /**
- * Decode one message of the supervisor.
+ * What the supervisor says to a {@link encodeJoin}.
+ */
+export type JoinAnswer =
+  | {
+    type: 'welcome'
+    warmBudgetBytes: number
+    hostReserveBytes: number
+    binaryPath: string
+    /**
+     * The main process of the app, whose end ends the supervisor.
+     */
+    mainPid: number
+    mainStart: bigint
+    /**
+     * The descriptor token (§5.1) of all members.
+     */
+    secret: Uint8Array
+  }
+  | { type: 'refused', setting: 'memory budget' | 'host reserve' | 'sandbox program' | 'app' | 'OS sandbox', running: string }
+  | { type: 'otherVersion', version: string }
+
+/**
+ * The first message to the supervisor. It names no settings: the program was
+ * started with those of this host.
+ * @param app the one whose directory it must be
+ * @param secret the one of an earlier `Welcome`
+ */
+export function encodeJoin(app: string, secret?: Uint8Array): Buffer {
+  const payload = new PayloadWriter().writeString(VERSION).writeU8(0).writeU8(0).writeU8(0).writeU8(0)
+  if (secret === undefined)
+    payload.writeU8(0)
+  else
+    payload.writeU8(1).writeLengthPrefixedBytes(secret)
+  payload.writeU8(1).writeString(app)
+  return encodeFrame(1, payload.toBuffer())
+}
+
+/**
+ * Decode the supervisor's first message.
+ * @param messageType
+ * @param payload
+ */
+export function decodeJoinAnswer(messageType: number, payload: Uint8Array): JoinAnswer {
+  if (messageType !== 4 && messageType !== 5)
+    throw new PayloadDecodeError(`not an answer to a join: ${formatByte(messageType)}`)
+  const reader = new PayloadReader(payload)
+  // Past the version, another version's layout may differ.
+  const version = reader.readString()
+  if (version !== VERSION)
+    return { type: 'otherVersion', version }
+  let answer: JoinAnswer
+  if (messageType === 4) {
+    answer = {
+      type: 'welcome',
+      warmBudgetBytes: reader.readU64(),
+      hostReserveBytes: reader.readU64(),
+      binaryPath: reader.readString(),
+      mainPid: reader.readU32(),
+      mainStart: Buffer.from(reader.readRawBytes(8)).readBigUInt64BE(0),
+      secret: reader.readRawBytes(reader.readU32()),
+    }
+    if (answer.secret.byteLength !== DESCRIPTOR_TOKEN_LEN)
+      throw new PayloadDecodeError(`the secret must be ${DESCRIPTOR_TOKEN_LEN} bytes, got ${answer.secret.byteLength}`)
+  } else {
+    const number = reader.readU8()
+    const setting = ([undefined, 'memory budget', 'host reserve', 'sandbox program', 'app', 'OS sandbox'] as const)[number]
+    if (setting === undefined)
+      throw new PayloadDecodeError(`unknown setting ${number}`)
+    answer = { type: 'refused', setting, running: reader.readString() }
+  }
+  reader.assertDone()
+  return answer
+}
+
+/**
+ * Decode one message of the supervisor after the first.
  * @param messageType
  * @param payload
  */
@@ -1210,7 +1288,10 @@ export function decodeSupervisorEvent(messageType: number, payload: Uint8Array):
   const readId = (): bigint => Buffer.from(reader.readRawBytes(8)).readBigUInt64BE(0)
   let event: SupervisorEvent
   if (messageType === 1) {
-    event = { type: 'ready', id: readId(), pid: reader.readU32(), socketPath: reader.readString() }
+    event = { type: 'ready', id: readId(), pid: reader.readU32(), socket: reader.readString() }
+    // Nothing may lead out of the directory.
+    if (event.socket.split('/').some((part) => ['', '.', '..'].includes(part)))
+      throw new PayloadDecodeError(`not a path in the pool directory: ${event.socket}`)
   } else if (messageType === 2) {
     const id = readId()
     const wasReady = reader.readBool()

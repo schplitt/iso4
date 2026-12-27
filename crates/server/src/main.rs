@@ -69,8 +69,9 @@ fn main() {
     // Before any thread: the file rules cover only this thread and later ones.
     let sandbox = hardening::lock_files(&socket_path);
 
-    if let Some(node) = node {
-        node.watch();
+    let peers = Arc::new(process::Peers::default());
+    if node_pid.is_some() {
+        process::watch(node, Arc::clone(&peers));
     }
 
     let engine = match preloaded.start() {
@@ -81,6 +82,10 @@ fn main() {
         }
     };
 
+    // A relative path says little in a log. Asked for before the syscall lock.
+    let shown = std::path::absolute(&socket_path).unwrap_or_else(|_| socket_path.clone().into());
+    let shown = shown.display();
+
     // No pre-bind cleanup: the host hands this process a fresh path inside a
     // per-sandbox private directory, so a file already at it means two
     // children were given the same path. Deleting it would hide that bug;
@@ -88,12 +93,12 @@ fn main() {
     let listener = match UnixListener::bind(&socket_path) {
         Ok(l) => l,
         Err(e) => {
-            iso4_core::log!("[iso4-v8] failed to bind socket at {socket_path}: {e}");
+            iso4_core::log!("[iso4-v8] failed to bind socket at {shown}: {e}");
             std::process::exit(1);
         }
     };
 
-    iso4_core::log!("[iso4-v8] listening on {socket_path}");
+    iso4_core::log!("[iso4-v8] listening on {shown}");
 
     // One line answering what a capacity refusal makes an operator ask:
     // where the lines sit and what derived them.
@@ -135,8 +140,10 @@ fn main() {
                 let engine = Arc::clone(&engine);
                 let child = Arc::clone(&child);
                 let conns = Arc::clone(&conns);
+                let present = peers.enter();
                 std::thread::spawn(move || {
-                    session::handle_client(stream, engine, child, conns, tick)
+                    session::handle_client(stream, engine, child, conns, tick);
+                    drop(present);
                 });
             }
             Err(e) => {
@@ -272,7 +279,7 @@ fn parse_args() -> Args {
                 i += 2;
             }
             "--node-pid" if i + 1 < args.len() => {
-                // Exit once this pid is gone.
+                // Exit once this pid is gone, or nobody is connected for 30 s.
                 match args[i + 1].parse::<i32>() {
                     Ok(n) if n >= 1 => node_pid = Some(n),
                     _ => {

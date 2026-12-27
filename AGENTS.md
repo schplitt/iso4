@@ -48,6 +48,7 @@ iso4/                              ← workspace root
         client.ts, pool.ts, ipc.ts ← IPC client, connection pool, frame codec
         runtime-process.ts         ← everything that belongs to one sandbox process
         supervisor.ts              ← starts iso4-supervisor and reads its control socket
+        pool-dir.ts                ← the pool directory as the host reaches it: opened once, never by its path again
         process-keeper.ts          ← the one process across crashes: who waits for the next, why there is none
         utils.ts                   ← @iso4/sandbox/utils entry; re-exports names.ts
         names.ts                   ← name rules; imports nothing (no client/binary)
@@ -124,11 +125,14 @@ iso4/                              ← workspace root
       src/
         main.rs                    ← the program: arguments, start lines, leaving the host's process group
         control.rs                 ← the program: `ctl.sock`, one membership per connection, the end
+        join.rs                    ← the program: a host's first message and its two answers
         lib.rs                     ← the export list
+        app.rs                     ← which app a host process belongs to, and that app's directory
         container.rs               ← the container's memory limit and use: its cgroup files (v2, v1), else the machine's total
+        inspect.rs                 ← what the system knows of a process: parent, command line, start environment
         decider.rs                 ← the pod memory decider, sans IO: stats in; free room, grants, sheds out
         memory.rs                  ← the thread that reads the container every tick and what follows from it: each child's ceiling, room for another child, requests for memory; every 10 ms the look that ends the biggest child of a nearly full container
-        layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (key, lock, process, sock, crash)
+        layout.rs                  ← the pool directory: incarnation file, the program's lock and token, one `<inc>.<n>/` per child (key, lock, process, sock, crash)
         pool.rs                    ← `Pool`: one child per key, `wake`, `max_children`, `--cores`, the backoff, blocked keys; the state all threads share
         slot.rs                    ← the thread of one key: adoption or spawn, supervisor handshake, memory grant and requests for memory, idle end, exit; the clean-up of keyless directories
         hang.rs                    ← sans IO: tells a stuck child from a busy one by its stats pushes
@@ -158,7 +162,7 @@ Five crates. `server` → `core` → `types`; `server` → `wire` → `types`;
   per-connection demux and writer. It has no lib target.
 - **`iso4-pool`** owns the pool supervisor (DESIGN §17): its children, their
   records on disk, and the program `iso4-supervisor` that keeps one child for
-  one host object and tells it over `ctl.sock` (`docs/protocol.md` §9). It never links V8, so it never
+  one app and tells its members over `ctl.sock` (`docs/protocol.md` §9). It never links V8, so it never
   depends on `core`.
 
 ### `packages/iso4-sandbox`

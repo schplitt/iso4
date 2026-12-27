@@ -55,6 +55,10 @@ fn is_child_env(name: &str) -> bool {
         || name.starts_with("ISO4_")
 }
 
+/// `1` in a child's environment turns its OS sandbox off, as in
+/// `crates/server/src/hardening.rs`.
+pub const NO_OS_SANDBOX: &str = "ISO4_NO_OS_SANDBOX";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildEvent {
     /// The handshake is done and the memory ceiling in force; the child serves
@@ -807,7 +811,10 @@ impl Keeper {
             log(format_args!(
                 "child {} may still run, so its key gets no other: {why}; {} is left",
                 old.id,
-                self.pool.layout.child_dir(old.id).display()
+                self.pool
+                    .layout
+                    .shown(&self.pool.layout.child_dir(old.id))
+                    .display()
             ));
         }
     }
@@ -843,6 +850,7 @@ impl Keeper {
         }));
         log(format_args!("{line}"));
         if dir.exists() {
+            let dir = self.pool.layout.shown(&dir);
             log(format_args!("cannot remove {}", dir.display()));
         }
     }
@@ -936,7 +944,8 @@ impl Keeper {
                 Found::Unknown(e) => format!("it is left: {e}"),
                 Found::TakenOver => return self.note_taken_over(),
             };
-            let dir = self.pool.layout.child_dir(id);
+            let layout = &self.pool.layout;
+            let dir = layout.shown(&layout.child_dir(id));
             log(format_args!("cleaning up {}: {end}", dir.display()));
         }
     }
@@ -1550,12 +1559,15 @@ impl Keeper {
                 command.arg(flag).arg(value.to_string());
             }
         }
-        let child = command
+        command
             .env_clear()
-            .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_child_env)))
-            .stdin(lock)
-            .stdout(Stdio::null())
-            .spawn()?;
+            .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(is_child_env)));
+        match program.os_sandbox {
+            Some(true) => command.env_remove(NO_OS_SANDBOX),
+            Some(false) => command.env(NO_OS_SANDBOX, "1"),
+            None => &mut command,
+        };
+        let child = command.stdin(lock).stdout(Stdio::null()).spawn()?;
         // Not reaped yet, so the pid is its own. One that has ended needs no note.
         let noted = Peer::of_child(child.id()).and_then(|peer| match peer {
             Some(peer) => self.pool.layout.write_process(id, &peer, &self.pool.place),

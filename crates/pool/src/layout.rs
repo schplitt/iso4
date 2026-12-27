@@ -1,20 +1,31 @@
-//! The pool directory: `incarnation` (and its `.lock`) at the top, one
-//! directory per child holding its `key`, `lock`, `process`, `sock` and `crash` files.
+//! The pool directory: `incarnation` (and its `.lock`) at the top, for the
+//! supervisor program also `owner.lock`, `app`, `token`, `settings` and
+//! `ctl.sock`, one directory per child holding its `key`, `lock`, `process`, `sock` and `crash` files.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use iso4_wire::frame::MAX_KEY_BYTES;
+use iso4_types::DESCRIPTOR_TOKEN_LEN;
+use iso4_wire::frame::{MAX_KEY_BYTES, VERSION};
 
 use crate::log::log;
-use crate::peer::{Peer, Place, BOOT_BYTES};
+use crate::peer::{Noted, Peer, Place, BOOT_BYTES};
 
 /// Every key file has this size: a locked child can see the size of any file,
 /// so it must not tell keys apart.
 const KEY_FILE_BYTES: usize = 4 + MAX_KEY_BYTES;
+/// The root of a directory that this process is in.
+const ENTERED: &str = ".";
+/// Of the `app` file: longer than any name of an app.
+const MAX_APP_BYTES: u64 = 4096;
+/// Of the `settings` file: longer than any path.
+const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 const PROCESS_FILE_BYTES: usize = 4 + 8 + 8 + BOOT_BYTES;
 
 /// A child's id: never reused within a pool directory, because each
@@ -43,6 +54,24 @@ impl fmt::Display for ChildId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.incarnation, self.n)
     }
+}
+
+/// What the supervisor program gives every process it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub warm_budget_bytes: u64,
+    pub host_reserve_bytes: u64,
+    /// Whether they lock themselves (DESIGN.md §1.2).
+    pub os_sandbox: bool,
+    /// The real path of the sandbox program, if it has one.
+    pub binary: PathBuf,
+}
+
+/// What the file `settings` says.
+enum Record {
+    Ours(Settings),
+    OtherVersion(String),
+    Unreadable,
 }
 
 /// One incarnation of the pool: its number, and the ids of the children it spawns.
@@ -74,11 +103,34 @@ impl Incarnation {
 #[derive(Clone, Debug)]
 pub struct Layout {
     root: PathBuf,
+    /// What people are told; only `root` is ever used.
+    name: PathBuf,
 }
 
 impl Layout {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        let name = root.clone();
+        Self { root, name }
+    }
+
+    /// Goes into this open directory. All paths are relative from then on, so
+    /// they stay in it whatever becomes of `name`, its path.
+    pub fn enter(dir: &File, name: PathBuf) -> io::Result<Self> {
+        // SAFETY: plain syscall on an open descriptor.
+        if unsafe { libc::fchdir(dir.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let root = PathBuf::from(ENTERED);
+        Ok(Self { root, name })
+    }
+
+    /// For messages.
+    pub(crate) fn shown(&self, path: &Path) -> PathBuf {
+        match path.strip_prefix(&self.root) {
+            Ok(rest) => self.name.join(rest),
+            Err(_) => path.to_path_buf(),
+        }
     }
 
     /// The supervisor program's socket, `docs/protocol.md` §9.
@@ -86,9 +138,132 @@ impl Layout {
         self.root.join("ctl.sock")
     }
 
+    /// Makes this process the only supervisor program of the directory for as
+    /// long as the file is open. `WouldBlock` if another one is, `NotFound` if
+    /// the directory was removed meanwhile.
+    pub fn own(&self) -> io::Result<File> {
+        let path = self.owner_lock();
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)?;
+        lock.try_lock()?;
+        is_at(&lock, &path)?;
+        Ok(lock)
+    }
+
+    fn owner_lock(&self) -> PathBuf {
+        self.root.join("owner.lock")
+    }
+
+    /// The secret of the app's members, kept for a later supervisor.
+    fn token(&self) -> PathBuf {
+        self.root.join("token")
+    }
+
+    /// `None` without a whole one: nobody was ever told that.
+    pub fn read_token(&self) -> io::Result<Option<[u8; DESCRIPTOR_TOKEN_LEN]>> {
+        let mut bytes = Vec::new();
+        match open_file(&self.token()) {
+            Ok(file) => file
+                .take(DESCRIPTOR_TOKEN_LEN as u64 + 1)
+                .read_to_end(&mut bytes)?,
+            Err(e) if is_absent(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(bytes.try_into().ok())
+    }
+
+    pub fn write_token(&self, token: &[u8; DESCRIPTOR_TOKEN_LEN]) -> io::Result<()> {
+        remove_if_there(&self.token())?;
+        write_new(&self.token(), token)
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.root.join("settings")
+    }
+
+    /// The other package version whose process may still run here. For the owner,
+    /// before it changes anything.
+    pub fn other_version(&self) -> io::Result<Option<String>> {
+        let Record::OtherVersion(version) = read_settings(&self.settings()) else {
+            return Ok(None);
+        };
+        let here = Place::here()?;
+        for id in self.children()? {
+            let dir = self.child_dir(id);
+            // Either alone could be wrong about a process that lives.
+            let lives = |noted: Noted| !matches!(noted, Noted::Gone);
+            let noted = read_process(&dir).map(|(peer, at)| peer.judge(&at, &here));
+            if is_locked(&dir).unwrap_or(true) || noted.is_ok_and(lives) {
+                return Ok(Some(version));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The settings of the processes that were started here, for a later
+    /// supervisor: theirs if a directory of one is left, else `own`. They are on
+    /// disk before this returns, but for `false`: a process that is left may run
+    /// with others, and once it has ended this must be called again with the
+    /// settings returned. For the owner.
+    pub fn settle(&self, own: Settings) -> io::Result<(Settings, bool)> {
+        let path = self.settings();
+        let settings = match self.has_children()?.then(|| read_settings(&path)) {
+            Some(Record::Ours(settings)) => settings,
+            None | Some(Record::OtherVersion(_)) => own,
+            // Nobody knows whether they are locked, so the next ones are. A record
+            // now would say so of the old one too.
+            Some(Record::Unreadable) => {
+                let os_sandbox = true;
+                return Ok((Settings { os_sandbox, ..own }, false));
+            }
+        };
+        // Not synced, as `app`.
+        let whole = self.root.join("settings.tmp");
+        remove_if_there(&whole)?;
+        write_new(&whole, &encode_settings(&settings))?;
+        fs::rename(whole, path)?;
+        Ok((settings, true))
+    }
+
+    /// Whether the directory is this app's; `None` for one that belongs to no
+    /// named app. For the owner. A directory that names none yet is taken only
+    /// while there is nothing in it.
+    pub fn claim(&self, app: Option<&str>) -> io::Result<bool> {
+        let path = self.root.join("app");
+        let known = match open_file(&path) {
+            Ok(file) => {
+                let mut bytes = Vec::new();
+                file.take(MAX_APP_BYTES + 1).read_to_end(&mut bytes)?;
+                Some(bytes)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let Some(app) = app else {
+            return Ok(known.is_none());
+        };
+        if let Some(known) = known {
+            return Ok(known == app.as_bytes());
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let name = entry?.file_name();
+            if name != "owner.lock" && name != "app.tmp" {
+                return Ok(false);
+            }
+        }
+        // Not synced: after a crash of the machine no process of the app is left.
+        let whole = self.root.join("app.tmp");
+        fs::write(&whole, app)?;
+        fs::rename(whole, path)?;
+        Ok(true)
+    }
+
     /// Removes the directory of a pool that is over, unless a later incarnation
-    /// took it or is just taking it. A child that is left keeps it: only what
-    /// the pool itself put there goes.
+    /// took it or is just taking it. A child that is left keeps it.
     pub fn remove(&self, incarnation: u64) -> io::Result<()> {
         let _lock = match self.recorded(|lock| Ok(lock.try_lock()?)) {
             Ok((lock, last)) if last == incarnation => lock,
@@ -96,21 +271,55 @@ impl Layout {
             Err(e) if is_absent(&e) || e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(e),
         };
+        self.clear()
+    }
+
+    /// As [`Layout::remove`], for the supervisor program that owns the directory
+    /// and has no incarnation yet.
+    pub fn clear(&self) -> io::Result<()> {
+        remove_if_there(&self.control())?;
+        // The next supervisor needs the numbers and the secret for it.
+        match self.children() {
+            Ok(left) if left.is_empty() => {}
+            Ok(_) => return Err(io::Error::other("a process may still run in it")),
+            Err(e) if is_absent(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        // The owner's lock last: without it the directory is anybody's.
         for name in [
-            "ctl.sock",
+            "token",
+            "settings.tmp",
+            "settings",
             "incarnation.tmp",
             "incarnation",
             "incarnation.lock",
+            "app.tmp",
+            "app",
+            "owner.lock",
         ] {
-            match fs::remove_file(self.root.join(name)) {
-                Err(e) if !is_absent(&e) => return Err(e),
-                _ => {}
-            }
+            remove_if_there(&self.root.join(name))?;
         }
-        match fs::remove_dir(&self.root) {
+        match self.remove_root() {
+            // The next owner was faster, so it is that one's now.
+            Err(_) if self.owner_lock().exists() => Ok(()),
             Err(e) if !is_absent(&e) => Err(e),
             _ => Ok(()),
         }
+    }
+
+    /// An entered directory is removed where it is now, and only if that is
+    /// still this one.
+    fn remove_root(&self) -> io::Result<()> {
+        if self.root != Path::new(ENTERED) {
+            return fs::remove_dir(&self.root);
+        }
+        let path = std::env::current_dir()?;
+        let (there, own) = (fs::symlink_metadata(&path)?, fs::metadata(&self.root)?);
+        if (there.dev(), there.ino()) != (own.dev(), own.ino()) {
+            let text = format!("another directory is at {}", path.display());
+            return Err(io::Error::other(text));
+        }
+        fs::remove_dir(path)
     }
 
     pub fn child_dir(&self, id: ChildId) -> PathBuf {
@@ -186,7 +395,17 @@ impl Layout {
 
     /// The pool directory itself was deleted.
     pub(crate) fn is_gone(&self) -> bool {
+        if self.root == Path::new(ENTERED) {
+            // `.` itself stays there for the one who is in it.
+            return std::env::current_dir().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        }
         matches!(self.root.try_exists(), Ok(false))
+    }
+
+    /// Whether an earlier supervisor left a child's directory. For the owner,
+    /// before it starts a pool.
+    pub fn has_children(&self) -> io::Result<bool> {
+        Ok(!self.children()?.is_empty())
     }
 
     /// The children that have a directory, oldest first.
@@ -220,17 +439,13 @@ impl Layout {
         let lock_path = self.root.join("incarnation.lock");
         let lock = File::create(&lock_path)?;
         lock_with(&lock)?;
-        // An owner that ended meanwhile removed the file, and the lock on it
-        // keeps no other out.
-        if lock.metadata()?.ino() != fs::metadata(&lock_path)?.ino() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        is_at(&lock, &lock_path)?;
         let path = self.root.join("incarnation");
         let last = match fs::read_to_string(&path) {
             Ok(text) => text.trim_end_matches('\n').parse::<u64>().map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("{}: {e}", path.display()),
+                    format!("{}: {e}", self.shown(&path).display()),
                 )
             })?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -261,11 +476,76 @@ impl Layout {
             number,
             last_child: 0,
         })?;
-        write_atomic(&path, format!("{number}\n").as_bytes())?;
+        self.write_atomic(&path, format!("{number}\n").as_bytes())?;
         // Not left to the close: a process just being started may have a copy.
         let _ = lock.unlock();
         Ok(prepared)
     }
+
+    /// Writes a temporary file and renames it over `path`, both synced, so a
+    /// crash leaves the old contents or the new, never a torn file. After an error
+    /// the old contents are still there.
+    fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = dir.join(tmp_name);
+        let mut file = File::create(&tmp)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        // Before the rename: after it only the sync can fail.
+        let dir = File::open(dir)?;
+        fs::rename(&tmp, path)?;
+        // The new contents are in force already: only a crash of the machine could
+        // still undo them.
+        let synced = dir.sync_all();
+        #[cfg(test)]
+        let synced = synced.and(tests::refuse_sync(path));
+        if let Err(e) = synced {
+            log(format_args!(
+                "cannot sync after {}: {e}",
+                self.shown(path).display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `NotFound` if a lock file is no longer the one at its path: an owner that
+/// ended meanwhile removed it, and the lock on it keeps no other out.
+fn is_at(lock: &File, path: &Path) -> io::Result<()> {
+    match lock.metadata()?.ino() == fs::metadata(path)?.ino() {
+        true => Ok(()),
+        false => Err(io::ErrorKind::NotFound.into()),
+    }
+}
+
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if !is_absent(&e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// An error unless this is a directory, not a link to one, that belongs to this
+/// user and that no other user can open.
+pub fn open_private(dir: &Path) -> io::Result<File> {
+    let open = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let meta = open.metadata()?;
+    // SAFETY: plain syscall.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other("it belongs to another user"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other("other users have rights on it"));
+    }
+    Ok(open)
 }
 
 /// Whether a host can name this key. Inside the crate the empty one stands for
@@ -291,6 +571,66 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .mode(0o400)
         .open(path)?
         .write_all(bytes)
+}
+
+/// Lines: the package version, which is first in every version, the two numbers,
+/// 1 or 0 for the OS sandbox, then the path, which is the rest.
+fn encode_settings(settings: &Settings) -> Vec<u8> {
+    let Settings {
+        warm_budget_bytes,
+        host_reserve_bytes,
+        os_sandbox,
+        binary,
+    } = settings;
+    let os_sandbox = u8::from(*os_sandbox);
+    let text = format!("{VERSION}\n{warm_budget_bytes}\n{host_reserve_bytes}\n{os_sandbox}\n");
+    let mut bytes = text.into_bytes();
+    bytes.extend(binary.as_os_str().as_bytes());
+    bytes
+}
+
+fn decode_settings(bytes: &[u8]) -> Record {
+    let Some((version, rest)) = split_line(bytes) else {
+        return Record::Unreadable;
+    };
+    if version == VERSION.as_bytes() {
+        return decode_own_settings(rest).map_or(Record::Unreadable, Record::Ours);
+    }
+    match std::str::from_utf8(version) {
+        Ok(version) if !version.is_empty() => Record::OtherVersion(version.to_string()),
+        _ => Record::Unreadable,
+    }
+}
+
+fn split_line(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = bytes.iter().position(|b| *b == b'\n')?;
+    Some((&bytes[..end], &bytes[end + 1..]))
+}
+
+/// What follows the version.
+fn decode_own_settings(bytes: &[u8]) -> Option<Settings> {
+    let mut parts = bytes.splitn(4, |b| *b == b'\n');
+    let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
+    let (warm_budget_bytes, host_reserve_bytes) = (number()?, number()?);
+    let os_sandbox = match parts.next()? {
+        b"0" => false,
+        b"1" => true,
+        _ => return None,
+    };
+    let binary = parts.next().filter(|path| !path.is_empty())?;
+    Some(Settings {
+        warm_budget_bytes,
+        host_reserve_bytes,
+        os_sandbox,
+        binary: OsString::from_vec(binary.to_vec()).into(),
+    })
+}
+
+fn read_settings(path: &Path) -> Record {
+    let mut bytes = Vec::new();
+    let read =
+        open_file(path).and_then(|file| file.take(MAX_SETTINGS_BYTES).read_to_end(&mut bytes));
+    read.map_or(Record::Unreadable, |_| decode_settings(&bytes))
 }
 
 fn process_in(dir: &Path) -> PathBuf {
@@ -400,34 +740,6 @@ pub(crate) fn is_absent(error: &io::Error) -> bool {
     matches!(error.kind(), NotFound | NotADirectory | InvalidData)
 }
 
-/// Writes a temporary file and renames it over `path`, both synced, so a
-/// crash leaves the old contents or the new, never a torn file. After an error
-/// the old contents are still there.
-fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let dir = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = dir.join(tmp_name);
-    let mut file = File::create(&tmp)?;
-    file.write_all(contents)?;
-    file.sync_all()?;
-    // Before the rename: after it only the sync can fail.
-    let dir = File::open(dir)?;
-    fs::rename(&tmp, path)?;
-    // The new contents are in force already: only a crash of the machine could
-    // still undo them.
-    let synced = dir.sync_all();
-    #[cfg(test)]
-    let synced = synced.and(tests::refuse_sync(path));
-    if let Err(e) = synced {
-        log(format_args!("cannot sync after {}: {e}", path.display()));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -439,10 +751,13 @@ pub(crate) mod tests {
 
     impl TempDir {
         pub(crate) fn new(name: &str) -> Self {
+            Self::new_in(&std::env::temp_dir(), name)
+        }
+
+        pub(crate) fn new_in(base: &Path, name: &str) -> Self {
             let mut n = 0u32;
             loop {
-                let dir = std::env::temp_dir()
-                    .join(format!("iso4-pool-{name}-{}-{n}", std::process::id()));
+                let dir = base.join(format!("iso4-pool-{name}-{}-{n}", std::process::id()));
                 match fs::create_dir(&dir) {
                     Ok(()) => return Self(dir),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
@@ -553,6 +868,130 @@ pub(crate) mod tests {
         layout.remove(new).unwrap();
         assert!(!root.exists());
         layout.remove(new).unwrap();
+    }
+
+    #[test]
+    fn one_at_a_time_owns_the_directory_and_none_a_removed_one() {
+        let tmp = TempDir::new("own");
+        let root = tmp.0.join("pool");
+        fs::create_dir(&root).unwrap();
+        let layout = Layout::new(&root);
+        let own = || layout.own().map_err(|e| e.kind());
+        let first = own().unwrap();
+        assert_eq!(own().err(), Some(io::ErrorKind::WouldBlock));
+        // A copy of the old file, as one has that opened it just before the end.
+        let late = File::open(root.join("owner.lock")).unwrap();
+        layout.clear().unwrap();
+        assert!(!root.exists());
+        assert_eq!(own().err(), Some(io::ErrorKind::NotFound));
+        fs::create_dir(&root).unwrap();
+        let next = own().unwrap();
+        // The old lock is worth nothing in the new directory.
+        drop(first);
+        late.try_lock().unwrap();
+        let stale = is_at(&late, &root.join("owner.lock")).unwrap_err();
+        assert_eq!(stale.kind(), io::ErrorKind::NotFound);
+        assert_eq!(own().err(), Some(io::ErrorKind::WouldBlock));
+        drop(next);
+        own().unwrap();
+    }
+
+    fn settings(warm_budget_bytes: u64, binary: &[u8]) -> Settings {
+        Settings {
+            warm_budget_bytes,
+            host_reserve_bytes: 0,
+            os_sandbox: false,
+            binary: OsString::from_vec(binary.to_vec()).into(),
+        }
+    }
+
+    fn decoded(bytes: &[u8]) -> Option<Settings> {
+        match decode_settings(bytes) {
+            Record::Ours(settings) => Some(settings),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn settings_are_read_whole_or_not_at_all() {
+        for binary in [&b"/a"[..], b"/a\nb\n", b"/\xFF", b"bare"] {
+            let settings = settings(u64::MAX, binary);
+            let bytes = encode_settings(&settings);
+            assert_eq!(decoded(&bytes), Some(settings));
+        }
+        let text = |rest: &str| format!("{VERSION}\n{rest}").into_bytes();
+        let whole = text("1\n2\n1\n/a");
+        assert!(decoded(&whole).is_some_and(|settings| settings.os_sandbox));
+        for cut in 0..whole.len() - 1 {
+            let read = decode_settings(&whole[..cut]);
+            assert!(matches!(read, Record::Unreadable), "{cut}");
+        }
+        for rest in ["-1\n2\n1\n/a", "1\nx\n1\n/a", "1\n2\n2\n/a", "1\n2\n/a"] {
+            assert_eq!(decoded(&text(rest)), None, "{rest}");
+        }
+        for rest in ["", "1\n2\n/a", "x"] {
+            let read = decode_settings(format!("0.0.0-other\n{rest}").as_bytes());
+            assert!(matches!(read, Record::OtherVersion(v) if v == "0.0.0-other"));
+        }
+        assert!(matches!(decode_settings(b"\n1"), Record::Unreadable));
+    }
+
+    #[test]
+    fn the_settings_stay_as_long_as_a_child_directory_does() {
+        let (tmp, layout, id) = child_dir("settings");
+        let (first, other) = (settings(1, b"/a"), settings(2, b"/b"));
+        let locked = Settings {
+            os_sandbox: true,
+            ..first.clone()
+        };
+        // Without a record that is no certainty.
+        assert_eq!(layout.settle(first.clone()).unwrap(), (locked, false));
+        assert!(!layout.settings().exists());
+        write_new(&layout.settings(), &encode_settings(&first)).unwrap();
+        // One that a crash left half written counts for nothing.
+        fs::write(tmp.0.join("settings.tmp"), "torn").unwrap();
+        assert_eq!(layout.settle(other.clone()).unwrap(), (first, true));
+        fs::remove_dir(layout.child_dir(id)).unwrap();
+        assert_eq!(layout.settle(other.clone()).unwrap(), (other, true));
+        assert!(!tmp.0.join("settings.tmp").exists());
+        layout.clear().unwrap();
+        assert!(!tmp.0.exists());
+    }
+
+    #[test]
+    fn a_child_that_is_left_keeps_the_numbers_and_the_secret() {
+        let (tmp, layout, _) = child_dir("leftchild");
+        let _lock = layout.own().unwrap();
+        fs::write(layout.control(), "").unwrap();
+        layout.write_token(&[7; 16]).unwrap();
+        assert!(layout.remove(1).is_err());
+        assert!(!layout.control().exists());
+        assert_eq!(layout.read_token().unwrap(), Some([7; 16]));
+        assert_eq!(layout.next_incarnation().unwrap().number(), 2);
+        assert!(tmp.0.join("owner.lock").exists());
+    }
+
+    #[test]
+    fn only_a_private_directory_of_this_user_is_one() {
+        let tmp = TempDir::new("private");
+        let set = |mode| fs::set_permissions(&tmp.0, fs::Permissions::from_mode(mode)).unwrap();
+        set(0o700);
+        open_private(&tmp.0).unwrap();
+        for mode in [0o710, 0o701, 0o720, 0o777] {
+            set(mode);
+            assert!(open_private(&tmp.0).is_err(), "{mode:o}");
+        }
+        set(0o700);
+        let link = tmp.0.join("link");
+        std::os::unix::fs::symlink(&tmp.0, &link).unwrap();
+        assert!(open_private(&link).is_err());
+        let missing = open_private(&tmp.0.join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        // SAFETY: plain syscall.
+        if unsafe { libc::geteuid() } != 0 {
+            let foreign = open_private(Path::new("/")).unwrap_err();
+            assert_eq!(foreign.to_string(), "it belongs to another user");
+        }
     }
 
     #[test]

@@ -17,7 +17,8 @@ export interface SandboxProcess {
 
 interface Runtime {
   pid: number
-  socketPath: string
+  socket: string
+  dir: { path: string }
   connections: {
     connect: () => Promise<RuntimeIpcClient>
     connections: { client: RuntimeIpcClient }[]
@@ -65,8 +66,13 @@ export function supervisorPid(sandbox: Sandbox): number {
   return supervisorOf(socketPathOf(sandbox))
 }
 
+/**
+ * By the directory's path, which other processes and the tests can use too.
+ * @param sandbox
+ */
 export function socketPathOf(sandbox: Sandbox): string {
-  return runtimeOf(sandbox).socketPath
+  const { dir, socket } = runtimeOf(sandbox)
+  return join(dir.path, socket)
 }
 
 /**

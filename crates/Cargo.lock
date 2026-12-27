@@ -618,6 +618,8 @@ dependencies = [
  "iso4-types",
  "iso4-wire",
  "libc",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

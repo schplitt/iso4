@@ -22,6 +22,10 @@ iso4-wire = { path = "../wire" }
 
 # Peer credentials, kill and process start times
 libc = "0.2"
+# What PM2 tells its workers about their app
+serde_json = "1"
+# The name of an app's directory; the version of iso4-wire
+sha2 = "0.11"
 
 [lints]
 workspace = true

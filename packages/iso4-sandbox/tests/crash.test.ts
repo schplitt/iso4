@@ -5,7 +5,7 @@
 
 import { Buffer } from 'node:buffer'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readlink, rm, symlink } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -293,12 +293,13 @@ describe('while the next process waits for its start', () => {
 
 describe('a next process that cannot be started', () => {
   test('fails calls at once, and is tried again without one', async () => {
-    const link = join(dir, `iso4-v8-${crypto.randomUUID()}`)
-    const real = resolveRuntimeBinary()
-    await symlink(real, link)
-    await withSandbox({ binaryPath: link }, async (sb) => {
+    // Not a link: the supervisor would go on with what it leads to.
+    const path = join(dir, `iso4-v8-${crypto.randomUUID()}`)
+    const write = (): Promise<void> => writeFile(path, `#!/bin/sh\nexec '${resolveRuntimeBinary()}' "$@"\n`, { mode: 0o755 })
+    await write()
+    await withSandbox({ binaryPath: path }, async (sb) => {
       const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
-      await rm(link)
+      await rm(path)
       processOf(sb).kill('SIGKILL')
       // Until the first try has failed calls wait for it.
       await vi.waitFor(async () => {
@@ -313,11 +314,10 @@ describe('a next process that cannot be started', () => {
       expect(performance.now() - start).toBeLessThan(100)
       expect(sb.alive).toBe(true)
 
-      await symlink(real, link)
+      await write()
       await vi.waitFor(() => expect(processOf(sb).running()).toBe(true), { timeout: 10_000, interval: 10 })
       expect(await prefix.call({ export: 'default' })).toMatchObject({ value: 1 })
     })
-    expect(await readlink(link)).toBe(real)
   })
 })
 

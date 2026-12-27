@@ -1,11 +1,14 @@
 //! The supervisor program as a host sees it: the start lines and `ctl.sock`.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use iso4_wire::frame::VERSION;
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -19,7 +22,10 @@ impl TempDir {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let name = format!("iso4-sup-{}-{n}-{}", std::process::id(), nanos.as_nanos());
         let path = std::env::temp_dir().join(name);
-        std::fs::create_dir(&path).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
         Self(path)
     }
 }
@@ -54,9 +60,18 @@ pub enum Message {
     },
 }
 
+/// As [`run`]; a start that worked must also name the directory, which is left out.
+pub fn start(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
+    let mut lines = run(program, dir, binary);
+    if lines.last().is_some_and(|last| last.starts_with("dir ")) {
+        assert_eq!(lines.pop(), Some(format!("dir {}", dir.display())));
+    }
+    lines
+}
+
 /// Starts the program for `binary` with this process as the host; returns what
 /// it said, once the first process is over.
-pub fn start(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
+pub fn run(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
     let pid = std::process::id().to_string();
     let args = ["--node-pid", &pid, "--warm-budget-bytes", "1000000000"];
     let mut command = Command::new(program);
@@ -73,14 +88,30 @@ pub fn start(program: &Path, dir: &Path, binary: &Path) -> Vec<String> {
     text.lines().map(str::to_string).collect()
 }
 
+/// A member without settings of its own, welcomed.
 pub fn join(dir: &Path) -> UnixStream {
-    let stream = UnixStream::connect(dir.join("ctl.sock")).unwrap();
+    let mut stream = UnixStream::connect(dir.join("ctl.sock")).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.write_all(&join_frame(VERSION, &[0; 6])).unwrap();
+    let (kind, _) = frame(&mut stream).unwrap();
+    assert_eq!(kind, 4, "not welcome");
     stream
 }
 
-/// `None` once the other side has closed.
-pub fn next(stream: &mut UnixStream) -> Option<Message> {
+/// `Join` with what follows the version.
+pub fn join_frame(version: &str, rest: &[u8]) -> Vec<u8> {
+    let mut bytes = ((1 + 4 + version.len() + rest.len()) as u32)
+        .to_be_bytes()
+        .to_vec();
+    bytes.push(1);
+    bytes.extend((version.len() as u32).to_be_bytes());
+    bytes.extend(version.as_bytes());
+    bytes.extend(rest);
+    bytes
+}
+
+/// Type and payload; `None` once the other side has closed.
+pub fn frame(stream: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
     let mut head = [0; 5];
     match stream.read(&mut head[..1]).unwrap() {
         0 => return None,
@@ -89,6 +120,12 @@ pub fn next(stream: &mut UnixStream) -> Option<Message> {
     let [l0, l1, l2, l3, kind] = head;
     let mut payload = vec![0; u32::from_be_bytes([l0, l1, l2, l3]) as usize - 1];
     stream.read_exact(&mut payload).unwrap();
+    Some((kind, payload))
+}
+
+/// `None` once the other side has closed.
+pub fn next(stream: &mut UnixStream) -> Option<Message> {
+    let (kind, payload) = frame(stream)?;
     let mut rest = &payload[..];
     let mut take = |n: usize| {
         let (taken, left) = rest.split_at(n);
@@ -117,7 +154,7 @@ pub fn next(stream: &mut UnixStream) -> Option<Message> {
         },
         other => panic!("message type {other}"),
     };
-    assert_eq!(rest, []);
+    assert!(rest.is_empty(), "{rest:?}");
     Some(message)
 }
 

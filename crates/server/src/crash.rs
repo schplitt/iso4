@@ -55,7 +55,7 @@ pub fn install(socket_path: &str, key: Option<&str>) {
         Ok(file) => CRASH_FD.store(file.into_raw_fd(), Ordering::Relaxed),
         Err(e) => iso4_core::log!(
             "[iso4-v8] cannot open the crash file at {}, a fatal line goes to stderr only: {e}",
-            path.display()
+            std::path::absolute(&path).unwrap_or(path).display()
         ),
     }
     // SAFETY: all zeros is a valid sigaction; the fields are set below.

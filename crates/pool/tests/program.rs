@@ -38,6 +38,24 @@ fn a_bad_start_names_the_version_and_the_reason() {
         ),
         (
             [
+                &["--dir", path, "--binary", "/x", "--node-pid", &own][..],
+                &["--main-pid", &own, "--main-start", "1"],
+                &rest,
+            ]
+            .concat(),
+            "the app's main process has ended",
+        ),
+        (
+            vec!["--dir", path, "--main-pid", "1"],
+            "--main-pid and --main-start go together",
+        ),
+        (vec![], "either --dir or --shared-in is required"),
+        (
+            vec!["--shared-in", path, "--connected"],
+            "--script, --no-script or --thread is required",
+        ),
+        (
+            [
                 &["--dir", "/nowhere", "--binary", "/x", "--node-pid", &own][..],
                 &rest,
             ]
@@ -86,6 +104,19 @@ fn a_process_that_ends_before_it_is_ready_is_tried_again_after_a_doubling_wait()
     host.shutdown(Shutdown::Write).unwrap();
     read_to_end(host);
     assert!(!dir.0.exists());
+}
+
+#[test]
+fn a_directory_that_others_can_open_is_refused_and_left() {
+    let dir = TempDir::new();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o701);
+    std::fs::set_permissions(&dir.0, mode).unwrap();
+    let lines = start(Path::new(PROGRAM), &dir.0, &script("sleeps.sh"));
+    assert!(
+        lines[1].contains("other users have rights on it"),
+        "{lines:?}"
+    );
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
 }
 
 #[test]

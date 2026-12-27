@@ -7,6 +7,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use crate::inspect;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Peer {
     pid: i32,
@@ -52,8 +54,8 @@ pub(crate) enum Noted {
 }
 
 impl Peer {
-    /// A child of this process that is not reaped, or its parent; `None` if it
-    /// has ended.
+    /// A child of this process that is not reaped, or a process that the caller
+    /// then sees to be a parent still; `None` if it has ended.
     pub(crate) fn of_child(pid: u32) -> io::Result<Option<Self>> {
         let pid = i32::try_from(pid).map_err(io::Error::other)?;
         match imp::record(pid) {
@@ -156,6 +158,25 @@ impl HostProcess {
         let found = Peer::of_child(pid)?;
         // Still the parent, so the start time is its own.
         Ok(found.filter(|_| parent() == pid).map(Self))
+    }
+
+    /// The process that started this host; `None` if that has ended.
+    pub(crate) fn parent_of(&self) -> io::Result<Option<Self>> {
+        let pid = inspect::parent(self.pid())?;
+        // 0: a process of another pid namespace.
+        if pid == 0 {
+            return Ok(None);
+        }
+        let found = Peer::of_child(pid)?;
+        // Still the parent, so the start time is its own.
+        let still = inspect::parent(self.pid())? == pid;
+        Ok(found.filter(|_| still).map(Self))
+    }
+
+    /// One identified earlier, by its pid and start time; `None` for a pid that
+    /// no process can have.
+    pub fn noted(pid: u32, start: u64) -> Option<Self> {
+        Peer::from_parts(pid, start).map(Self)
     }
 
     pub fn pid(&self) -> u32 {

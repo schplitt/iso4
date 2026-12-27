@@ -82,7 +82,7 @@ can read; access control is that directory, not a token.
   `/proc/<pid>/stat` once at start and re-reads that open file; if the open
   fails and `kill(pid, 0)` says the pid is gone it exits at once, on any other
   failure (also a `/proc` that hides the pid) it logs one line and does not
-  watch.
+  watch the pid. In every case it also exits once nobody has been connected for 30 s.
 - `--key <s>` (1 to 200 bytes): every `Run` and `Precompile` must carry this
   key; absent, they must carry none. A mismatch fails that request with
   `ERR_INTERNAL` and the connection stays. The crash line prints it.

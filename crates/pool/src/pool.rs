@@ -47,6 +47,9 @@ pub struct ChildProgram {
     /// Leave no thread to the host: for a pool with one child that has it to
     /// itself.
     pub all_cores: bool,
+    /// Whether they lock themselves; without it the environment of this process
+    /// says so.
+    pub os_sandbox: Option<bool>,
 }
 
 impl From<PathBuf> for ChildProgram {
@@ -57,6 +60,7 @@ impl From<PathBuf> for ChildProgram {
             host_reserve_bytes: None,
             host: None,
             all_cores: false,
+            os_sandbox: None,
         }
     }
 }
@@ -276,6 +280,11 @@ impl Pool {
     /// Its number among the supervisors that owned the pool directory.
     pub fn incarnation(&self) -> u64 {
         self.shared.incarnation
+    }
+
+    /// The runs in flight, as the children last reported them.
+    pub fn running(&self) -> u64 {
+        self.shared.memory.running()
     }
 
     /// Makes sure this key has a child or gets one. While its child is ready
