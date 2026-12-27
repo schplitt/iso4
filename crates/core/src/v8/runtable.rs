@@ -230,6 +230,9 @@ pub struct RunTable {
     /// Until when the current turn may wait in a native call. `None` without
     /// a limit.
     pub(super) wait_deadline: Cell<Option<Instant>>,
+    /// What batches take outside of V8 from their call until they ran, in bytes. A
+    /// getter in the list of one can call the next.
+    pub(super) batch_bytes: Cell<usize>,
 }
 
 impl RunTable {
@@ -244,6 +247,7 @@ impl RunTable {
             copies: RefCell::new(None),
             ready_queries: Arc::default(),
             wait_deadline: Cell::new(None),
+            batch_bytes: Cell::new(0),
         })
     }
 

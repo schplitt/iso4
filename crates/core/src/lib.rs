@@ -31,7 +31,7 @@ pub mod wire;
 
 pub use database::{
     Copies, Database, DatabaseBinding, Interrupt, Place, PrepareDatabase, Query, QueryCounters,
-    QueryError, QueryLimits, QueryRows, Ran, RowsRefused, RunEnd, SqlValue, Statement, Wake,
+    QueryError, QueryLimits, QueryRows, Ran, RowsRefused, RunEnd, SqlValue, Statement, Wake, Work,
 };
 pub use engine::{
     Admission, AdmissionLine, Ask, AskKind, Caller, Capacity, Engine, EngineOptions, PrefixInfo,

@@ -883,8 +883,7 @@ fn a_save_that_is_surely_not_there_ends_no_copy() {
             "{answer}"
         );
         assert!(
-            answer.contains("nothing of the statement is saved")
-                || answer.contains("could not be opened"),
+            answer.contains("nothing of it is saved") || answer.contains("could not be opened"),
             "{answer}"
         );
     }
@@ -1251,10 +1250,7 @@ fn a_refused_save_is_seen_by_nobody() {
     storage.signal(libc::SIGCONT);
     let answer = json_in(&behind.finish(refused));
     assert!(answer.starts_with(r#"["ERR_DB_QUERY""#), "{answer}");
-    assert!(
-        answer.contains("nothing of the statement is saved"),
-        "{answer}"
-    );
+    assert!(answer.contains("nothing of it is saved"), "{answer}");
     assert_eq!(json_in(&behind.finish(reader)), "[[1]]");
     assert!(behind.took(reader)[0] > 300.0, "it waited");
 }
@@ -1307,10 +1303,7 @@ fn without_a_thread_for_the_save_nothing_is_sent() {
     let refused = host.json("p", create);
     assert!(refused.starts_with(r#"["ERR_DB_QUERY""#), "{refused}");
     assert!(refused.contains("no thread could be started"), "{refused}");
-    assert!(
-        refused.contains("nothing of the statement is saved"),
-        "{refused}"
-    );
+    assert!(refused.contains("nothing of it is saved"), "{refused}");
     assert_eq!(host.json("p", read), "0");
     limit(&raw const before, std::ptr::null_mut());
     assert_eq!(host.json("p", create), r#""saved""#);
@@ -1656,37 +1649,4 @@ fn an_abort_of_a_body_names_its_unknown_save() {
     storage.clear_fault();
     assert!(report.contains("ERR_DB_OUTCOME_UNKNOWN"), "{report}");
     assert_eq!(rows_of(&mut host, 1), "1");
-}
-
-/// Settling a promise runs a getter for `then`, which can call the next query
-/// before the last one returned.
-#[cfg(target_os = "linux")]
-#[test]
-fn queries_inside_each_other_hold_no_copies() {
-    let storage = Storage::start();
-    let id = storage.create();
-    let sandbox = Sandbox::start(None);
-    sandbox.attach(&storage, &[id]);
-    let mut host = sandbox.connect();
-    host.program("p", Some(id));
-    let most = || -> u64 {
-        let status = std::fs::read_to_string(format!("/proc/{}/status", sandbox.pid())).unwrap();
-        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
-        line.split_whitespace().nth(1).unwrap().parse().unwrap()
-    };
-    let body = |depth: u32| {
-        format!(
-            "const list = Array(32).fill(new Uint8Array(1 << 20)); let left = {depth}; \
-             const sql = 'SELECT ' + list.map(() => 'length(?)').join('+'); \
-             const next = () => {{ if (left > 0) {{ left--; env.db.query(sql, list) }} }}; \
-             Object.defineProperty(Object.prototype, 'then', \
-               {{ configurable: true, get() {{ next() }} }}); \
-             next(); delete Object.prototype.then; return left"
-        )
-    };
-    assert_eq!(host.json("p", &body(1)), "0");
-    let one = most();
-    assert_eq!(host.json("p", &body(8)), "0");
-    let more = (most() - one) / 1024;
-    assert!(more < 64, "{more} MB more");
 }

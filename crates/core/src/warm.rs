@@ -3273,10 +3273,14 @@ mod tests {
         fn query(
             &mut self,
             _: &crate::database::Query<'_>,
-            _: &mut dyn crate::database::QueryRows,
+            rows: &mut dyn crate::database::QueryRows,
         ) -> Result<crate::database::Ran, crate::database::QueryError> {
             self.0.ran.fetch_add(1, Ordering::SeqCst);
-            Ok(crate::database::Ran::default())
+            let _ = rows.columns(&mut std::iter::empty());
+            Ok(crate::database::Ran {
+                counters: vec![crate::database::QueryCounters::default()],
+                saving: false,
+            })
         }
 
         fn saved(&self) -> Result<(), crate::database::QueryError> {
@@ -4808,10 +4812,14 @@ mod tests {
         fn query(
             &mut self,
             _: &crate::database::Query<'_>,
-            _: &mut dyn crate::database::QueryRows,
+            rows: &mut dyn crate::database::QueryRows,
         ) -> Result<crate::database::Ran, crate::database::QueryError> {
             self.0.end_untold();
-            Ok(crate::database::Ran::default())
+            let _ = rows.columns(&mut std::iter::empty());
+            Ok(crate::database::Ran {
+                counters: vec![crate::database::QueryCounters::default()],
+                saving: false,
+            })
         }
 
         fn saved(&self) -> Result<(), crate::database::QueryError> {

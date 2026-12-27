@@ -256,6 +256,32 @@ runs; uncaught, that is `ERR_HOST_BRIDGE`. Exports may still carry holes.
 
 ---
 
+## Databases (`env.db`)
+
+Internal for now: no option of `@iso4/sandbox` gives code a database, and without one there is no
+`env.db`. Code prepared with a database finds it in the prefix's functions; while the prefix
+evaluates, `query` and `batch` are refused with `ERR_PREFIX_BRIDGE_CALL`.
+
+| API                         |     | Notes                                                                                                        |
+| --------------------------- | --- | ------------------------------------------------------------------------------------------------------------ |
+| `env.db.query(sql, params)` | ✅  | One statement. Gives `{ columns, raw, rows, meta }`                                                          |
+| `env.db.batch(statements)`  | ✅  | A list of `[sql, params]` as one save, all or nothing. Gives a list of results. A second argument is refused |
+| `env.db.transaction()`      | 🔴  | Always rejects with `ERR_DB_TRANSACTION_UNSUPPORTED`                                                         |
+| prepared statements         | ❌  | The runtime keeps compiled statements itself                                                                 |
+
+Deviations from plain SQLite, the same in both calls:
+
+- Refused with `ERR_DB_BLOCKED`: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints, `ATTACH`,
+  `VACUUM INTO`, temporary tables, `changes()` and `total_changes()`, names that begin with
+  `_iso4_`, and every `PRAGMA` that is not on a short list (`DESIGN.md` §18.4).
+- Foreign keys are checked. `VACUUM` runs only in `query`.
+- A whole number beyond 2^53 - 1 cannot be read (`ERR_DB_INT_PRECISION`); `CAST(x AS TEXT)` can.
+- SQL sees the frozen clock, and `last_insert_rowid()` gives the last row the same run inserted.
+
+The error of a statement in a batch has its place in the list as `statement`, from 0.
+
+---
+
 ## Language and engine
 
 | API                                   |     | Notes                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -323,6 +349,7 @@ The behavior above is pinned by tests, not by prose:
 - Frozen clock, including console timing inertness:
   `packages/iso4-sandbox/tests/clock.test.ts`.
 - Timers: `DESIGN.md` §7.8 and the timer tests in `crates/core/src/v8/timers.rs`.
+- `env.db`: `crates/server/tests/database.rs` and `crates/server/tests/batch.rs`.
 - Prefix/run environment parity: `the_console_surface_is_identical_in_prefix_and_run_code`.
 
 If you change what the sandbox exposes, update this file in the same commit.

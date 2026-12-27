@@ -71,6 +71,8 @@ fn at_fault(fault: &Path, op: &faults::Op<'_>) -> faults::Answer {
             return faults::Answer::Fail;
         }
         "Hang" if flush => {
+            let hangs = fault.with_extension("hangs");
+            std::fs::write(&hangs, "").unwrap();
             while fault.exists() {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -158,6 +160,15 @@ impl Storage {
         let new = self.dir.join("fault.new");
         std::fs::write(&new, format!("{fault:?} {store}")).unwrap();
         std::fs::rename(new, self.dir.join("fault")).unwrap();
+    }
+
+    /// Until a save hangs because of [`Fault::Hang`].
+    pub fn wait_for_hang(&self) {
+        let until = Instant::now() + LIMIT;
+        while std::fs::remove_file(self.dir.join("fault.hangs")).is_err() {
+            assert!(Instant::now() < until, "no save hangs");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub fn clear_fault(&self) {
@@ -253,6 +264,15 @@ impl Sandbox {
 
     pub fn pid(&self) -> u32 {
         self.process.0.id()
+    }
+
+    /// The CPU time of the process so far, in ticks of 10 ms.
+    #[cfg(target_os = "linux")]
+    pub fn cpu_ticks(&self) -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.pid())).unwrap();
+        let after_name = stat.rsplit_once(") ").unwrap().1;
+        let times = after_name.split(' ').skip(11).take(2);
+        times.map(|ticks| ticks.parse::<u64>().unwrap()).sum()
     }
 
     pub fn log(&self) -> String {
@@ -539,7 +559,9 @@ const PREFIX_RUN: u8 = 0x04;
 /// What code of [`code`] returned. Raw bytes follow it, and they can be `>>` too, so
 /// the value itself must not contain that.
 pub fn json_in(answer: &str) -> String {
-    let json = answer
+    // V8 sends some texts with two bytes a character. JSON itself has no zeros.
+    let text = answer.replace('\0', "");
+    let json = text
         .split_once("<<")
         .and_then(|(_, rest)| rest.split_once(">>"));
     json.unwrap_or_else(|| panic!("the run failed: {answer}"))

@@ -3627,7 +3627,7 @@ prefix store's lock. It does so only for a prefix with both a database and a dat
 global `env`; no code is evaluated, and every other `prepare()` makes no isolate. All
 of this is in `core/src/v8/database.rs`.
 
-**The call.** `query(sql, params?)` runs one statement and returns a promise.
+**A query.** `query(sql, params?)` runs one statement and returns a promise.
 
 | In                                              | SQL       | Out                                                   |
 | ----------------------------------------------- | --------- | ----------------------------------------------------- |
@@ -3655,6 +3655,30 @@ Errors are `Error`s with a `code`: `ERR_DB_QUERY`, with SQLite's own code as
 below, is no error of the call but of the run.) While the prefix
 evaluates the call is refused like one to the host (`ERR_PREFIX_BRIDGE_CALL`). It is
 no bridge call and does not count as one.
+
+**A batch.** `batch(statements)` runs several as one save: all of it is there or nothing.
+
+```ts
+const [added, left] = await env.db.batch([
+  ['INSERT INTO orders VALUES (?)', [1]],
+  ['UPDATE stock SET n = n - 1 WHERE id = ? RETURNING n', [7]],
+])
+```
+
+It takes one place in the line, so nothing of other calls comes in between, and gives a list
+with the result of each statement. Their `durationMs` is the time of the whole batch. An
+empty list gives an empty list and asks no database. A second argument is refused, so that
+options can come later. What holds for a query holds for each statement and for the batch: the
+rules for SQL, stops and limits, the unknown outcome, the end of the run. An error has the
+place of the statement as `statement`, from 0, and in its text (`statements[1]: …`). It has
+none if it is no single one's: a deferred foreign key, which SQLite checks at the commit, a
+failed save, or a batch that is too large. `VACUUM` does not run in a batch.
+
+The parameters of a batch together have the limit of one query, and so have its results. Its
+SQL may have 16 MB in all, with 256 bytes added for each statement and 96 for each parameter:
+the texts are copied out of the sandbox before the first one runs, and one text can be in the
+list many times. If a getter in the list calls another batch, both together never have more
+than these 16 MB outside of the sandbox at one time.
 
 **The size of a result.** It may take half of the memory the sandbox has left when the
 query starts, 64 MB without a memory limit. Every value is counted before it is made, so
