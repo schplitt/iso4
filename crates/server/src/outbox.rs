@@ -1867,7 +1867,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_message_gets_in_at_once_whatever_large_ones_wait() {
+    fn small_messages_get_in_at_once_within_their_reserve() {
         const MAX_VALUE: usize = DEFAULT_MAX_FRAME_LENGTH as usize - 1;
         // As much as two large ones may add up to, their type bytes included.
         const HALF: usize = OUTBOX_MAX_HELD / 2 - MIB / 2 - 1;
@@ -1899,7 +1899,14 @@ mod tests {
                 took < OUTBOX_STALL_TIMEOUT / 2,
                 "{first} {second}: {took:?}"
             );
-            assert_eq!(sink.inner.state.lock().unwrap().begun.len(), begun);
+            let state = sink.inner.state.lock().unwrap();
+            assert_eq!(state.begun.len(), begun);
+            if begun == 2 {
+                // Each value counts once, its type byte included.
+                let values = (first + 1) + (second + 1);
+                assert_eq!(state.held_bytes(), values + state.small_waiting);
+            }
+            drop(state);
             assert_within_bound(&sink);
             let done = host.messages(small as usize + 2);
             let expected: Vec<_> = (3..3 + small).map(|id| (Kind::Result, id)).collect();
@@ -1921,27 +1928,45 @@ mod tests {
         assert_within_bound(&sink);
     }
 
+    /// Keeps the writer thread from taking frames until dropped. A failed
+    /// check drops it too, or the thread would stay parked for good.
+    struct WriterHeld<'a>(&'a OutboxShared);
+
+    impl<'a> WriterHeld<'a> {
+        fn new(sink: &'a Outbox) -> Self {
+            sink.inner.state.lock().unwrap().writing = true;
+            WriterHeld(&sink.inner)
+        }
+    }
+
+    impl Drop for WriterHeld<'_> {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.writing = false;
+            self.0.not_empty.notify_one();
+        }
+    }
+
     #[test]
     fn small_messages_alone_stop_at_their_budget() {
+        // Not `OUTBOX_CAP_BYTES`: a changed budget must fail here.
+        const LEFT: usize = 16 * MIB - 279 * 60_000;
         let (mut host, sink) = pair();
-        // The writer thread takes nothing out of the queue meanwhile.
-        sink.inner.state.lock().unwrap().writing = true;
+        let writer = WriterHeld::new(&sink);
         send(&sink, Kind::Result, 1, 40 * MIB).unwrap();
-        let fit = (OUTBOX_CAP_BYTES / 60_000) as u32;
-        for run_id in 2..2 + fit {
+        for run_id in 2..2 + 279 {
             send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
         }
-        let more = sending(&sink, Kind::StreamPull, 1000, 60_000);
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(!more.is_finished());
         assert_within_bound(&sink);
-        let mut state = sink.inner.state.lock().unwrap();
-        assert!(!state.admits(60_000, false, None));
-        state.writing = false;
+        let state = sink.inner.state.lock().unwrap();
+        assert!(state.admits(LEFT, false, None));
+        assert!(!state.admits(LEFT + 1, false, None));
         drop(state);
-        sink.inner.not_empty.notify_one();
-        assert_eq!(host.messages(fit as usize + 2).len(), fit as usize + 2);
-        more.join().unwrap().unwrap();
+        drop(writer);
+        // The small ones go out between the value's pieces.
+        let mut expected: Vec<_> = (2..2 + 279).map(|id| (Kind::StreamPull, id)).collect();
+        expected.push((Kind::Result, 1));
+        assert_eq!(host.messages(expected.len()), expected);
         assert_idle(&sink);
     }
 
