@@ -38,6 +38,11 @@ export class RuntimeProcess {
    */
   readonly connections: ConnectionRegistry
   /**
+   * The descriptor token of every connection to it. A process does not outlive
+   * its token: warm copies in it know no other.
+   */
+  readonly token: Uint8Array
+  /**
    * One wait per lost connection, shared by its runs.
    */
   private readonly waits = new WeakMap<object, Promise<void>>()
@@ -67,6 +72,7 @@ export class RuntimeProcess {
     this.supervision = supervision
     this.pid = ready.pid
     this.dir = supervision.dir
+    this.token = supervision.secret
     this.socket = ready.socket
     this.connect = async () => {
       const client = await connect(this)
@@ -213,21 +219,37 @@ export class RuntimeProcess {
   /**
    * End it without a supervisor. Its number alone could be another process's
    * by now, so the start time has to match the one the supervisor noted.
+   * `false` if it is gone, or cannot be told apart from another.
    */
-  kill(): void {
+  kill(): boolean {
     try {
       // `crates/pool/src/layout.rs`: the pid, then the start time.
       const noted = readFileSync(this.dir.at(join(dirname(this.socket), 'process')))
-      if (noted.readUInt32BE(0) === this.pid && startsAt(this.pid, noted.readBigUInt64BE(4)))
-        process.kill(this.pid, 'SIGKILL')
+      return noted.readUInt32BE(0) === this.pid && startsAt(this.pid, noted.readBigUInt64BE(4))
+        && process.kill(this.pid, 'SIGKILL')
     } catch {
-      // It is gone, or cannot be told apart from another.
+      return false
     }
   }
 }
 
 /**
- * Whether the process with this number is the one that started then.
+ * Whether the process that started then has ended. `false` if it cannot be told.
+ * @param pid
+ * @param start
+ */
+export function isGone(pid: number, start: bigint): boolean {
+  try {
+    return !startsAt(pid, start)
+  } catch (error) {
+    // No such process: the first two from /proc, the last from `ps`.
+    const { code, status } = error as { code?: string, status?: number }
+    return code === 'ENOENT' || code === 'ESRCH' || status === 1
+  }
+}
+
+/**
+ * Whether the process with this number is the one that started then, and runs.
  * @param pid
  * @param start as `crates/pool/src/peer.rs` reads it
  */
@@ -235,7 +257,8 @@ function startsAt(pid: number, start: bigint): boolean {
   if (process.platform === 'linux') {
     // The name before it may hold spaces and parentheses.
     const stat = readFileSync(`/proc/${pid}/stat`, 'latin1')
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] === String(start)
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
+    return fields[19] === String(start) && !['Z', 'X'].includes(fields[0]!)
   }
   // macOS: microseconds since 1970, and `ps` knows the second. A number comes
   // back only after all others were used, which takes far longer.

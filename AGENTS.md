@@ -47,9 +47,9 @@ iso4/                              ← workspace root
         types.ts                   ← canonical API types
         client.ts, pool.ts, ipc.ts ← IPC client, connection pool, frame codec
         runtime-process.ts         ← everything that belongs to one sandbox process
-        supervisor.ts              ← starts iso4-supervisor and reads its control socket
+        supervisor.ts              ← starts iso4-supervisor, joins the one of the app over its control socket, replaces a dead one
         pool-dir.ts                ← the pool directory as the host reaches it: opened once, never by its path again
-        process-keeper.ts          ← the one process across crashes: who waits for the next, why there is none
+        process-keeper.ts          ← the process this sandbox uses, across crashes: who waits for the next, why there is none
         utils.ts                   ← @iso4/sandbox/utils entry; re-exports names.ts
         names.ts                   ← name rules; imports nothing (no client/binary)
       tests/

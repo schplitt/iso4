@@ -265,8 +265,8 @@ const outcomes: Record<string, { status: 'failed' | 'aborted', code: string, sta
     code: 'ERR_PREFIX_UNKNOWN',
     started: false,
     result: () => withSandbox({}, async (sb) => {
-      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' });
-      (prefix as unknown as { hash: Uint8Array }).hash = new Uint8Array(16)
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      ;(prefix as unknown as { hold: { hash: Uint8Array } }).hold.hash = new Uint8Array(16)
       return prefix.call({ export: 'default' })
     }),
   },

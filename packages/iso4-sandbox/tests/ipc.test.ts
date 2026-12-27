@@ -20,6 +20,7 @@ import {
   parseTsToRustMessageType,
   encodeRunPayload,
   encodePrecompilePayload,
+  restampPrecompilePayload,
   encodePrefixRunPayload,
   encodeDisposePrefixPayload,
   bridgeErrorPayloadFromUnknown,
@@ -31,6 +32,7 @@ import {
   PeerRole,
 } from '../src/ipc'
 import { deserializeValue, serializationProbe, serializeValue } from '../src/v8-codec'
+import { brandKeyForToken } from '../src/web-codec'
 
 import { Buffer } from 'node:buffer'
 import process from 'node:process'
@@ -751,6 +753,21 @@ describe('payload encoders', () => {
     expect(encodePrecompilePayload({ ...base, filename: 'a.js' }).hash.equals(hash)).toBe(false)
     expect(encodePrecompilePayload({ ...base, globals: [{ kind: 'data', name: 'cfg', value: { a: 2 } }] }).hash.equals(hash)).toBe(false)
     expect(encodePrecompilePayload({ ...base, imports: [{ specifier: 'lib:x', source: '' }] }).hash.equals(hash)).toBe(false)
+  })
+
+  test('a restamped Precompile is the one the other brand key would have made', () => {
+    const [from, to] = [brandKeyForToken(Buffer.alloc(16, 1)), brandKeyForToken(Buffer.alloc(16, 2))]
+    const made = (key: string): Buffer => encodePrecompilePayload({
+      requestId: 1,
+      id: 'p',
+      code: 'export default 1',
+      filename: 'a.js',
+      heap: { memoryMb: 64 },
+      globals: [{ kind: 'data', name: 'cfg', value: { a: { [key]: 3, status: 200 }, b: { [key]: 1 } } }],
+      imports: [{ specifier: 'lib:x', source: 'export const x = 1' }],
+    }).payload
+    expect(made(from).equals(made(to))).toBe(false)
+    expect(restampPrecompilePayload(made(from), from, to)).toEqual(made(to))
   })
 
   test('encodePrefixRunPayload encodes runId, prefixId, and the call', () => {

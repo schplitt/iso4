@@ -43,6 +43,8 @@ import {
   encodeStreamEndPayload,
   encodeStreamPullPayload,
   decodeImportKey,
+  precompileHashOf,
+  restampPrecompilePayload,
 } from './ipc'
 import type { WireHeapLimits, BridgeTarget, CallPayload, DecodedRunComplete, GlobalDefPayload, HelloPayload, ImportBindingPayload, ImportRebindPayload, RustToTsFrame, RuntimeStatsPayload } from './ipc'
 import { Outbound, RunLane, travelsInPieces } from './outbound'
@@ -50,17 +52,22 @@ import type { HostExportFunction, ResourceLimits } from './types.js'
 import type { ImportHandlerMap } from './imports.js'
 import { deserializeValue, serializationProbe, serializeHostValue } from './v8-codec.js'
 import type { StreamSourceRegistry } from './web-codec.js'
-import { OutboundStreamRegistry, brandKeyForToken } from './web-codec.js'
+import { OutboundStreamRegistry, brandKeyForToken, restamp } from './web-codec.js'
 
 export interface RuntimeIpcClientOptions {
   socketPath: string
   /**
-   * The sandbox's random descriptor token (16 bytes), sent in the
+   * The backend's random descriptor token (16 bytes), sent in the
    * `Authenticate` frame. The runtime rehydrates only host-type descriptors
    * stamped with the brand key derived from it — see `web-codec.ts`. One token
-   * per sandbox, shared by every pooled connection.
+   * for all members of a backend and all their connections.
    */
   descriptorToken: Uint8Array
+  /**
+   * The brand key that the caller stamps with, if it can be another token's:
+   * what it hands over is changed to this connection's.
+   */
+  stampedWith?: string
   /**
    * The sandbox's member number (16 random bytes), the same on every
    * connection: the runtime keeps the sandbox's prefixes under it.
@@ -403,6 +410,10 @@ export class RuntimeIpcClient {
    */
   private readonly brandKey: string
   /**
+   * Set by {@link connect} — see `RuntimeIpcClientOptions.stampedWith`.
+   */
+  private stampedWith: string
+  /**
    * Set by {@link connect} — see `RuntimeIpcClientOptions.onSlotAllowance`.
    */
   private onSlotAllowance: ((allowance: number) => void) | undefined
@@ -418,6 +429,7 @@ export class RuntimeIpcClient {
   private constructor(socket: Socket, brandKey: string) {
     this.socket = socket
     this.brandKey = brandKey
+    this.stampedWith = brandKey
     this.reader = new FrameReader()
     this.outbound = new Outbound(socket, (error) => this.lossOf(error))
     socket.on('data', (chunk: Buffer) => {
@@ -488,6 +500,8 @@ export class RuntimeIpcClient {
     const client = new RuntimeIpcClient(socket, brandKeyForToken(options.descriptorToken))
     client.onSlotAllowance = options.onSlotAllowance
     client.onSlotLimit = options.onSlotLimit
+    if (options.stampedWith !== undefined)
+      client.stampedWith = options.stampedWith
     if (options.runIds)
       client.runIds = options.runIds
 
@@ -618,6 +632,10 @@ export class RuntimeIpcClient {
     return ids.last
   }
 
+  private stamped(payload: Buffer): Buffer {
+    return this.stampedWith === this.brandKey ? payload : restamp(payload, this.stampedWith, this.brandKey)
+  }
+
   // `globals` is the wire-shaped `GlobalDefPayload[]` produced by
   // `processGlobals()` in index.ts — Rust installs each kind natively.
   // `dispatch` is the separate `name → handler` map the client routes incoming
@@ -648,7 +666,7 @@ export class RuntimeIpcClient {
     return this.executeRun(
       runId,
       TsToRustMessageTypes.Run,
-      encodeRunPayload({
+      this.stamped(encodeRunPayload({
         runId,
         code,
         filename: options?.filename,
@@ -657,7 +675,7 @@ export class RuntimeIpcClient {
         globals: options?.globals,
         imports: options?.imports,
         call: options?.call,
-      }),
+      })),
       makeDispatcher(options?.dispatch ?? {}, options?.importDispatch),
       options?.signal,
       options?.hardAbortSignal,
@@ -689,7 +707,7 @@ export class RuntimeIpcClient {
     return this.executeRun(
       runId,
       TsToRustMessageTypes.PrefixRun,
-      encodePrefixRunPayload({
+      this.stamped(encodePrefixRunPayload({
         prefixId: options.prefixId,
         hash: options.hash,
         limits: options.limits,
@@ -697,7 +715,7 @@ export class RuntimeIpcClient {
         importRebinds: options.importRebinds,
         call: options.call,
         runId,
-      }),
+      })),
       makeDispatcher(options.dispatch ?? {}, options.importDispatch),
       options.signal,
       options.hardAbortSignal,
@@ -961,7 +979,7 @@ export class RuntimeIpcClient {
       throw new Error('runtime IPC client is disposed')
 
     const requestId = this.nextRequestIdValue()
-    const { payload, hash } = encodePrecompilePayload({
+    const { payload } = encodePrecompilePayload({
       requestId,
       id: options.id,
       code: options.code,
@@ -970,14 +988,23 @@ export class RuntimeIpcClient {
       globals: options.globals,
       imports: options.imports,
     })
-    const frame = encodeTsToRustFrame(TsToRustMessageTypes.Precompile, payload)
+    const sent = this.stampedPrecompile(payload)
+    const frame = encodeTsToRustFrame(TsToRustMessageTypes.Precompile, sent)
     const { reply } = await this.idRequest(requestId, frame, RustToTsMessageTypes.PrecompileResult)
-    return { reply: await reply, hash, payload }
+    return { reply: await reply, hash: precompileHashOf(sent), payload }
+  }
+
+  /**
+   * The payload of a {@link precompile} as this connection takes it.
+   * @param payload
+   */
+  stampedPrecompile(payload: Buffer): Buffer {
+    return this.stampedWith === this.brandKey ? payload : restampPrecompilePayload(payload, this.stampedWith, this.brandKey)
   }
 
   /**
    * Send a prefix once more, byte for byte, to a process that does not have it.
-   * @param payload what {@link precompile} returned
+   * @param payload what {@link precompile} returned, as {@link stampedPrecompile} gives it
    */
   async precompileAgain(payload: Buffer): Promise<Uint8Array> {
     if (this.disposed)

@@ -6,7 +6,7 @@
 import type { RuntimeIpcClient } from './client'
 import type { RuntimeStatsPayload, SupervisorEvent } from './ipc'
 import type { Connections } from './pool'
-import type { SupervisorOptions } from './supervisor'
+import type { StartOptions } from './supervisor'
 import { ConnectionLostError, HandshakeError, PeerLostError, RunAbortedError } from './client'
 import { VERSION } from './ipc'
 import { untilAborted } from './pool'
@@ -44,16 +44,43 @@ export class ProcessKeeper implements Connections {
 
   /**
    * @param options
+   * @param share whether to use one process with the rest of the app
    * @param connect
    * @param onNext a new process took the place of one that is gone
    */
-  constructor(options: SupervisorOptions, connect: ConnectToProcess, onNext: () => void) {
+  constructor(options: StartOptions, share: boolean, connect: ConnectToProcess, onNext: () => void) {
     this.connect = connect
     this.onNext = onNext
-    this.supervision = new Supervision(options, (event) => this.follow(event), (error) => {
-      if (this.current === undefined)
-        this.changed(undefined, error)
+    this.supervision = new Supervision(options, share, {
+      onEvent: (event) => this.follow(event),
+      onFailure: (error, final) => {
+        if (final)
+          this.takeBack()
+        if (this.current === undefined)
+          this.changed(undefined, error)
+        // Nobody will see its end.
+        if (final)
+          this.leaving?.endWaits()
+      },
+      onOtherSecret: () => this.takeBack(),
     })
+  }
+
+  /**
+   * No run goes to the process any more; what follows says what became of it.
+   */
+  private takeBack(): void {
+    if (this.current === undefined)
+      return
+    this.leaving = this.current
+    this.changed(undefined, undefined)
+  }
+
+  /**
+   * The settings that count for all who use the process, once it has started.
+   */
+  get running(): Supervision['running'] {
+    return this.supervision.running
   }
 
   /**
@@ -64,7 +91,7 @@ export class ProcessKeeper implements Connections {
     try {
       // `stats()` keeps this connection, and its handshake finds a V8 format
       // mismatch now instead of at the first run.
-      await (await this.running()).openStats()
+      await (await this.next()).openStats()
     } catch (error) {
       await this.dispose()
       throw error instanceof ConnectionLostError
@@ -85,12 +112,19 @@ export class ProcessKeeper implements Connections {
     }
     // The next supervisor took it over. The id alone does not tell: it starts
     // again in a new directory.
-    if (event.type === 'ready' && event.pid === old?.pid && event.socket === old.socket && old.dir === this.supervision.dir)
+    if (event.type === 'ready' && event.pid === old?.pid && event.socket === old.socket && old.dir === this.supervision.dir) {
+      // It knows another secret than its members do now: the next one will not.
+      if (old.token !== this.supervision.secret && !old.kill())
+        this.changed(undefined, new ProcessUnavailableError('the V8 process is of an earlier backend and cannot be ended'))
       return
+    }
     this.leaving = undefined
     // A later id is proof that every earlier process is gone.
     old?.ended(event.type === 'gone' && event.id === old.id ? endText(event) : 'its end was not seen')
     if (event.type === 'ready') {
+      // If only its directory is gone, it still runs, with the old secret.
+      if (old !== undefined && old.token !== this.supervision.secret)
+        old.leave().catch(() => {})
       this.changed(new RuntimeProcess(event, this.connect, this.supervision), undefined)
       this.onNext()
     } else {
@@ -126,7 +160,7 @@ export class ProcessKeeper implements Connections {
    * @param signal
    * @param hardAbortSignal
    */
-  private async running(signal?: AbortSignal, hardAbortSignal?: AbortSignal): Promise<RuntimeProcess> {
+  private async next(signal?: AbortSignal, hardAbortSignal?: AbortSignal): Promise<RuntimeProcess> {
     for (;;) {
       if (this.disposed)
         throw new Error('runtime is disposed')
@@ -174,10 +208,12 @@ export class ProcessKeeper implements Connections {
    */
   async openOrWait(signal?: AbortSignal, hardAbortSignal?: AbortSignal): Promise<RuntimeIpcClient> {
     for (;;) {
-      const process = await this.running(signal, hardAbortSignal)
+      const process = await this.next(signal, hardAbortSignal)
       try {
         const { connections } = process
         const client = connections.tryAcquire() ?? await untilAborted(connections.openOrWait(), signal, hardAbortSignal)
+        if (process !== this.current)
+          continue
         this.owners.set(client, process)
         return client
       } catch (error) {
@@ -200,7 +236,7 @@ export class ProcessKeeper implements Connections {
    */
   async stats(): Promise<RuntimeStatsPayload> {
     for (;;) {
-      const process = await this.running()
+      const process = await this.next()
       try {
         return await process.stats()
       } catch (error) {
@@ -212,7 +248,8 @@ export class ProcessKeeper implements Connections {
   }
 
   /**
-   * End the process and everything that waits for one.
+   * End everything that waits for a process, and the process itself if nobody
+   * else uses it.
    */
   async dispose(): Promise<void> {
     this.disposed = true
@@ -240,5 +277,5 @@ function startError(event: Extract<SupervisorEvent, { type: 'gone' }>): Error {
   return new ProcessUnavailableError(event.exit === undefined
     ? `the V8 process cannot be started: ${event.text}`
     : `the V8 process exited before its socket appeared (${endText(event)}). `
-      + 'Its own diagnostics are on this process\'s stderr.', undefined, event.noMemory)
+      + 'Its own diagnostics are on the stderr of the process that started the backend.', undefined, event.noMemory)
 }

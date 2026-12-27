@@ -484,7 +484,7 @@ by a plain object carrying the same fields plus a **brand key** holding its
 type tag, the graph is serialized normally, and the runtime walks the result
 substituting real instances.
 
-The brand key is `__iso4_ht_` followed by the sandbox's 16-byte descriptor
+The brand key is `__iso4_ht_` followed by the backend's 16-byte descriptor
 token (§5.1) in lowercase hex — 42 characters total. The runtime rehydrates a
 descriptor **only** under that exact key: because the key contains the
 session's random token, inbound structured data cannot name it, so a
@@ -567,8 +567,8 @@ built without it carries `0.0.0-dev`.
 The payload ends with `pinned`, or with the absent member number; a wrong-size
 token, a `role` other than 0 or 1, a member number missing from a `node` or
 sent by a `supervisor`, a `pinned` other than 0 or 1, and trailing bytes are
-rejected as malformed. There is no auth token — access to the socket is controlled by the owner-only (0700) per-sandbox
-directory the host creates it in, which the kernel checks on every
+rejected as malformed. There is no auth token — access to the socket is controlled by the owner-only (0700)
+pool directory it lies in (§9), which the kernel checks on every
 `connect(2)`.
 
 **The role.** The runtime believes the role as sent; the socket directory
@@ -585,8 +585,9 @@ with a lower one. A supervisor without an `incarnation` takes no part in the
 fence. `node` connections are never fenced.
 
 **The descriptor token** is not an authentication secret; it authenticates
-**data**, not peers. The host draws 16 random bytes once per sandbox and sends
-the same token on every connection. Host-emitted host-type descriptors
+**data**, not peers. It is the `secret` of the `Welcome` (§9): 16 random bytes,
+the same for every connection of every sandbox object that shares the process, so
+that a warm instance that one of them caused reads what another one sends. Host-emitted host-type descriptors
 (§4.4.6) are stamped with the brand key derived from it, and the runtime
 rehydrates only descriptors carrying that key — so inbound structured data
 that merely looks like a descriptor is never reinterpreted as a host type.
@@ -1851,9 +1852,12 @@ connection, and up to 5 s while the supervisor is being replaced (§9). If it do
 There is no wait when the host closed a connection that still worked. The next
 process knows nothing of the old one: before the first `PrefixRun` of a prefix
 the host sends its `Precompile` again, with the same bytes but the `requestId`,
-and waits for the answer. It does the same when the process lives on but every
+and waits for the answer. If the descriptor token is another one by then (§9), the
+brand keys in it change too, and `hash` with them. It does the same when the
+process lives on but every
 connection to it may have ended at some moment, since the process dropped the
-prefix then (§5.1).
+prefix then (§5.1). If the host learns of that only from an `ERR_PREFIX_UNKNOWN`,
+it prepares again and sends the `PrefixRun` once more, unless it has a streamed body.
 
 **Closing a connection.** A host that is done with a connection (sandbox
 dispose, an idle connection reaped by the pool) sends `Close` and then ends
@@ -1977,7 +1981,10 @@ and `--main-start` name another one, from an earlier `Welcome`. With
 `--shared-in` the program works out the app that the host belongs to (DESIGN.md
 §17) and creates or finds that app's directory. `--script` is for the main
 thread, `--connected` says that its process has an open channel to a parent, and
-every other thread passes `--thread`. Node uses only `--dir` so far.
+every other thread passes `--thread`. Node starts with `--shared-in`. It uses
+`--dir` for a private backend, after `unclear` for one, and to replace a supervisor
+that died. A process that started an app's first supervisor from `--shared-in` is
+not always its main process; `Welcome` names that.
 
 `--app` names the app that a `--dir` belongs to; the program does not start in the
 directory of another one. `--by-descriptor` says that the host reaches everything
@@ -2006,15 +2013,15 @@ ignores names it does not know.
 connect. A connection without that, or with anything else, is closed without an
 answer.
 
-| Field              | Encoding           | Notes                                                                          |
-| ------------------ | ------------------ | ------------------------------------------------------------------------------ |
-| `version`          | `String`           | The host's package version.                                                    |
-| `warmBudgetBytes`  | `Optional<u64>`    | This and the next two only if they were set explicitly.                        |
-| `hostReserveBytes` | `Optional<u64>`    |                                                                                |
-| `binary`           | `Optional<String>` | The sandbox program; compared as a real path.                                  |
-| `osSandbox`        | `Optional<bool>`   | Whether the process must lock itself (DESIGN.md §1.2).                         |
-| `secret`           | `Optional<Bytes>`  | 16 bytes, from an earlier `Welcome`; used if the directory has none.           |
-| `app`              | `Optional<String>` | The name from the start lines or `--app`. Any other one is refused, also none. |
+| Field              | Encoding           | Notes                                                                                                 |
+| ------------------ | ------------------ | ----------------------------------------------------------------------------------------------------- |
+| `version`          | `String`           | The host's package version.                                                                           |
+| `warmBudgetBytes`  | `Optional<u64>`    | This and the next two only if they were set explicitly.                                               |
+| `hostReserveBytes` | `Optional<u64>`    |                                                                                                       |
+| `binary`           | `Optional<String>` | The sandbox program; compared as a real path.                                                         |
+| `osSandbox`        | `Optional<bool>`   | Whether the process must lock itself (DESIGN.md §1.2). A host on Linux always names it, others never. |
+| `secret`           | `Optional<Bytes>`  | 16 bytes, from an earlier `Welcome`; used if the directory has none.                                  |
+| `app`              | `Optional<String>` | The name from the start lines or `--app`. Any other one is refused, also none.                        |
 
 The answer is `Welcome` or `Refused`, and `version` is the frozen front of all
 three messages (§5.1): past it, another version's layout may differ.
@@ -2031,13 +2038,21 @@ connection that still waits ends without an answer. A host whose connection ends
 so, or that cannot connect after `running`, starts over with the program.
 
 A stream also ends when the supervisor itself dies: then the process goes on, and
-a new supervisor on the same directory takes it over. While a process of the old one
-is left, the new one goes by the settings recorded in the directory, not by those it
-was started with. If the directory has no whole secret or no whole record of the
+a new supervisor on the same directory takes it over. Every member starts one, with
+`--dir`, `--app`, `--main-pid`, `--main-start` and the settings of its `Welcome`; one
+gets `ready`, the others `running`, and all join. While a process of the old one is
+left, the new one goes by the settings recorded in the directory, not by those it was
+started with. If the directory has no whole secret or no whole record of the
 settings, it ends that process before it writes `ready`, and starts a new one; without
 the record, one with the OS sandbox on. If the process that is left is of another
-version, the program writes `other` and changes nothing: only a supervisor of that
-other version can go on with it.
+version, the program writes `other` and changes nothing, and the host fails with
+`ERR_VERSION_MISMATCH`: only a supervisor of that other version can go on with it. No
+member starts a supervisor once the main process is gone.
+
+If the new `Welcome` names another secret than the old one, the host uses no
+connection from before any more. A `Ready` for a process that it has connected to
+with the old secret does not count: the host kills that process, and waits for
+the next one.
 
 **Supervisor → host:**
 

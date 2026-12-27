@@ -6,4 +6,6 @@ import { defineConfig } from 'vitest/config'
 // runner, so local test and bench runs are unaffected.
 export default defineConfig({
   plugins: [codspeedPlugin()],
+  // Each sandbox gets a backend of its own; tests of a shared one unset it.
+  test: { env: { ISO4_PRIVATE_BACKEND: '1' } },
 })

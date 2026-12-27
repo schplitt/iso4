@@ -2,7 +2,8 @@
 
 Fast, sandboxed V8 isolate runtime for agent-generated JavaScript. Runs user
 code in a separate Rust process for full crash isolation — an OOM or panic in
-the sandbox kills only the subprocess, not your host application.
+the sandbox kills only the subprocess, not your host application. All sandboxes
+of one app share that process (see [One backend per app](#one-backend-per-app)).
 
 Built for the prepare-once, call-many pattern: prepare host setup (globals,
 libraries, tool bindings) together with the code that uses them once, then
@@ -32,8 +33,10 @@ On Linux the V8 child sandboxes itself with Landlock and a seccomp syscall
 filter, so it needs Linux 5.13 or newer with `landlock` in the kernel's LSM
 list, and, in a container, a seccomp profile that allows the `landlock_*` and
 `seccomp` calls. Where Landlock or seccomp is unavailable the child
-refuses to start and says why on stderr. `ISO4_NO_OS_SANDBOX=1` in the host's
-environment turns this OS sandbox off; use it only as an emergency switch.
+refuses to start and says why on stderr. `ISO4_NO_OS_SANDBOX=1` in the
+environment of the app turns this OS sandbox off; use it only as an emergency
+switch. It has to be the same in all processes of the app that call
+`createSandbox()`: another value throws a `TypeError`.
 
 ## Quick start
 
@@ -75,7 +78,7 @@ await sandbox.dispose()
 
 `id` is required: any non-empty string of at most 200 UTF-8 bytes. Preparing
 an id the sandbox still holds with the same code and `memoryMb` returns
-another handle to the same prefix; the runtime drops it when the last handle
+another handle to the same prefix; the sandbox gives it up when its last handle
 is disposed. Other code or other memory limits under a held id throw
 `ERR_PREFIX_ID_TAKEN`.
 
@@ -251,12 +254,11 @@ patching prototypes, which then affects that later run. This is intended and
 matches a shared-isolate worker: run one prefix only for callers that trust
 each other, and give mutually-distrusting workloads separate prefixes.
 
-Instances of one prefix share no state with each other; today each serves
-one call at a time, so concurrency means more instances (the engine can
-already interleave several runs on one instance — that switches on with
-wire multiplexing). Top-level names never collide across runs
-(each run is its own module). A prefix that can't finish evaluating under
-the fixed warm-up budget fails the cold-starting call with
+Instances of one prefix share no state with each other, but one instance can
+serve several calls at once: while one waits on I/O, another runs. Those calls
+can come from different sandboxes of your app. Top-level names never collide
+across runs (each run is its own module). A prefix that can't finish evaluating
+under the fixed warm-up budget fails the cold-starting call with
 `ERR_WARMUP_LIMIT`. `console.*` from prefix evaluation arrives on the
 cold-starting call's result.
 
@@ -265,8 +267,8 @@ Residency is bounded by memory, not by a count:
 ```ts
 const sandbox = await createSandbox({
   memoryMb: 128, // default heap cap per isolate (override per prefix at prepare())
-  memoryBudgetMb: 2048, // RSS mark for the whole runtime process (> 0)
-  hostReserveMb: 128, // container memory held back for this host process (what Node uses)
+  memoryBudgetMb: 2048, // RSS mark for the one runtime process of your app (> 0)
+  hostReserveMb: 128, // container memory held back for all Node processes of your app
 })
 ```
 
@@ -303,9 +305,13 @@ warm instance already serving runs fails with `ERR_CAPACITY_MEMORY`. `maxConcurr
 memory.
 The default is derived from the memory available to the process
 (container-aware), so most hosts never set it: 80 % of the container limit
-minus `hostReserveMb`, the memory this host process uses (this line does not
-meter Node) — set it to the host's peak, raise it when the host caches heavily,
+minus `hostReserveMb`, the memory your Node processes use (this line does not
+meter Node) — set it to their peak, raise it when they cache heavily,
 `0` to hand the sandbox the whole limit.
+
+Both numbers count for the whole backend, not per sandbox. With several cluster
+workers, `hostReserveMb` must cover all of them and the main process together;
+the default of 128 is meant for one small Node process.
 
 In a container with a memory limit, everything in it counts as well, Node
 included. A run that needs a new isolate also fails with `ERR_CAPACITY_MEMORY`
@@ -331,8 +337,10 @@ the container is genuinely too small for `maxConcurrentRuns × memoryMb` —
 
 `sandbox.stats()` reports the live picture — active runs, queue depth, warm and
 idle instance counts, summed idle memory, `budgetBytes` / `rssBytes`, whether the
-runtime is currently `underPressure`, and per-prefix counts. It answers on a
-dedicated connection, so it works even when every run slot is busy.
+runtime is currently `underPressure`, and per-prefix counts. `activeRuns`,
+`queueDepth`, `slotLimit` and `openConnections` are those of this sandbox;
+everything about memory and warm instances is that of the whole backend. It
+answers on a dedicated connection, so it works even when every run slot is busy.
 
 ## Concurrency, and why shedding is yours
 
@@ -353,6 +361,11 @@ const sandbox = await createSandbox({
 })
 ```
 
+Both options count per sandbox object. The derived number is for the whole
+backend, and its sandboxes split it. A `maxConcurrentRuns` set by hand is used
+as it is, even if all together exceed the derived number; sandboxes without one
+share what is left, at least one run each.
+
 That number is about the sandbox, not about your process. For wait-heavy
 work it grows into the thousands, and every one of those runs is also
 promises, frames and host handlers on **your** Node event loop — the same
@@ -369,6 +382,63 @@ in-flight bound upstream of `call()` and reject or defer past it —
 `maxConcurrentRuns` to a number you have measured this host at. A pin is a
 fixed number, not a cap on the derived one: it opts out of derivation for
 every workload the sandbox serves.
+
+## One backend per app
+
+All `createSandbox()` calls of one running app share one backend: one sandbox
+process and the small program that watches it. That includes threads and the
+workers that Node's `cluster` starts, for example in Nitro's cluster mode.
+There is no option to set:
+
+```ts
+// the same line in every thread and every worker
+const sandbox = await createSandbox()
+```
+
+One app means the same main process, main script and user:
+
+- A cluster worker shares if its main script is the same file as that of the
+  process that started it, or belongs to the same package: the same nearest
+  `package.json`, and no `node_modules` in either path.
+- Under PM2, the cluster workers of one started app share.
+- A program that starts several apps from its own single file counts as one
+  app. Today only another app is kept apart, not two sandboxes of one app.
+  The same can happen to a manager that is started with a relative path and
+  without `PWD` in its environment, and then goes into the folder of an app that
+  has a file of the same name. Start such a manager with its full path.
+
+Where this is not certain, nothing is shared and each sandbox gets a backend of
+its own. The usual cases:
+
+- `node -e` and other code without a main script;
+- a main script that cannot be read from the command line. For threads and
+  workers that is so once the main process has set `process.title`, so set it
+  only after they have created their sandboxes;
+- on macOS, or without `/proc`: a temporary directory that other users can write
+  to and that has no sticky bit.
+
+What sharing means for you:
+
+- **Crashes.** The code of all sandboxes runs in one process. If it crashes, the
+  runs of all of them fail.
+- **Module state.** The same prepared code under the same `id` shares warm
+  instances, and with them module state, also between workers. When a run is
+  stopped in the middle of its code (a limit, a hard abort, or the end of its
+  process while it computes), runs of other
+  sandboxes on the same instance fail with `ERR_INSTANCE_RESET`. Use different
+  ids to keep them apart. Your host functions are not shared: each call uses
+  those of the sandbox that made it.
+- **Settings.** `memoryBudgetMb`, `hostReserveMb` and `binaryPath` belong to the
+  backend, and the first sandbox decides them. Leave them out and a later one
+  takes the running values; set another value and `createSandbox()` throws a
+  `TypeError` that names both. Another version of `@iso4/sandbox` throws
+  `ERR_VERSION_MISMATCH`.
+- **The end.** `dispose()` leaves the backend. It ends with its last sandbox, or
+  with the main process of the app. Workers that outlive the main process get
+  `ERR_CHILD_UNREACHABLE` for every further call, and iso4 does not try again.
+- **Logs and environment.** The backend writes its log lines to the stderr of
+  the Node process that started it, and takes its environment, such as `TZ`,
+  from there.
 
 ## Async context (`AsyncLocalStorage`)
 
@@ -516,9 +586,11 @@ if (result.status === 'failed' && !result.started)
 
 A sandbox process that dies is a failed result too, not a thrown error:
 
-- `ERR_CHILD_CRASHED`: the process exited while the run was in it.
+- `ERR_CHILD_CRASHED`: the process exited while the run was in it. The run that
+  caused it can be one of another sandbox of your app.
 - `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
-  the process was not seen to exit; or no process can be started right now.
+  the process was not seen to exit; or no process can be started right now, or
+  ever again because the app's main process has ended.
   If the system or the container has no memory left for one, it is
   `ERR_CAPACITY_MEMORY`.
 
@@ -532,7 +604,8 @@ started at all fails calls at once instead, until a later try works.
 
 `createSandbox()`, `prepare()` and `readExports()` throw an `Error` with these
 codes instead, and a run throws when you call `sandbox.dispose()` while it
-is going.
+is going. `createSandbox()` also throws if its settings or its package version
+differ from those of the [running backend](#one-backend-per-app).
 
 Invalid options throw as well, the same way they do from `prepare()`.
 `sandbox.run()` and `prefix.call()` reject with an
@@ -576,7 +649,8 @@ try {
 
 One code is about a _neighbor_, not your own run: `ERR_INSTANCE_RESET` means a
 run sharing the same warm instance had to be terminated mid-execution
-(`resetCause` says why, `culpritRunId` names it), so this run — in flight on
+(`resetCause` says why, `culpritRunId` names it, or is `0` if it was a run of
+another sandbox of your app), so this run — in flight on
 the now-untrusted instance — was failed with its real partial telemetry. It is
 never retried automatically, because it may already have had side effects.
 
@@ -606,14 +680,15 @@ Thrown errors keep their identity across the bridge, in both directions:
 
 V8 runs in a separate Rust subprocess communicating over a Unix domain socket.
 A second small program, `iso4-supervisor`, starts and watches it: the process
-ends with your host, also when the host is killed, and a process that is stuck
-for some seconds is ended and replaced. That can hit one long native call that
-no limit interrupts, a search through a huge string for example.
+ends with the last sandbox or the main process of
+[your app](#one-backend-per-app), also when that one is killed, and a process
+that is stuck for some seconds is ended and replaced. That can hit one long
+native call that no limit interrupts, a search through a huge string for example.
 A slot pool admits as many runs at once as the runtime currently grants (the
 rest queue FIFO — an `AbortSignal`, e.g. `AbortSignal.timeout()`, bounds the
 wait);
 connections to the subprocess open on demand and are reused, and `stats()`
-reports the live count as `openConnections`. Five concurrent
+reports this sandbox's count as `openConnections`. Five concurrent
 `prefix.call()` calls each get their own run slot and execute in
 parallel.
 

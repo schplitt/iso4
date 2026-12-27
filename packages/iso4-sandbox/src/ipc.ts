@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { version as packageVersion } from '../package.json' with { type: 'json' }
 import { deserializeValue, serializeValue } from './v8-codec.js'
-import { DESCRIPTOR_TOKEN_LEN } from './web-codec.js'
+import { DESCRIPTOR_TOKEN_LEN, restamp } from './web-codec.js'
 import type {
   BridgeCallEntry,
   BridgeCallFailureReason,
@@ -1034,6 +1034,14 @@ class PayloadWriter {
     return this
   }
 
+  writeOptionalU64(n: number | undefined): this {
+    if (n === undefined)
+      return this.writeU8(0)
+    const bytes = Buffer.alloc(8)
+    bytes.writeBigUInt64BE(BigInt(n))
+    return this.writeU8(1).writeBytes(bytes)
+  }
+
   writeGlobalDefs(defs: readonly GlobalDefPayload[]): this {
     // Wire layout per docs/protocol.md §5.2: a length-prefixed list of
     // tagged global definitions. Each entry is `u8 kind, String name,
@@ -1222,17 +1230,41 @@ export type JoinAnswer =
      */
     secret: Uint8Array
   }
-  | { type: 'refused', setting: 'memory budget' | 'host reserve' | 'sandbox program' | 'app' | 'OS sandbox', running: string }
+  | { type: 'refused', setting: RefusedSetting, running: string }
   | { type: 'otherVersion', version: string }
 
+export type RefusedSetting = 'memory budget' | 'host reserve' | 'sandbox program' | 'app' | 'OS sandbox'
+
 /**
- * The first message to the supervisor. It names no settings: the program was
- * started with those of this host.
+ * What the caller of `createSandbox` set by hand; a running supervisor with
+ * another value refuses the host.
+ */
+export interface JoinSettings {
+  warmBudgetBytes?: number
+  hostReserveBytes?: number
+  binaryPath?: string
+  /**
+   * Whether the sandbox process has to lock itself. Named on Linux only.
+   */
+  osSandbox?: boolean
+}
+
+/**
+ * The first message to the supervisor.
  * @param app the one whose directory it must be
  * @param secret the one of an earlier `Welcome`
+ * @param settings
  */
-export function encodeJoin(app: string, secret?: Uint8Array): Buffer {
-  const payload = new PayloadWriter().writeString(VERSION).writeU8(0).writeU8(0).writeU8(0).writeU8(0)
+export function encodeJoin(app: string, secret?: Uint8Array, settings: JoinSettings = {}): Buffer {
+  const payload = new PayloadWriter()
+    .writeString(VERSION)
+    .writeOptionalU64(settings.warmBudgetBytes)
+    .writeOptionalU64(settings.hostReserveBytes)
+    .writeOptionalString(settings.binaryPath)
+  if (settings.osSandbox === undefined)
+    payload.writeU8(0)
+  else
+    payload.writeU8(1).writeU8(Number(settings.osSandbox))
   if (secret === undefined)
     payload.writeU8(0)
   else
@@ -1643,6 +1675,42 @@ export function encodePrecompilePayload(options: PrecompilePayloadOptions): { pa
   const hash = prefixHash(payload.subarray(codeStart, codeEnd), payload.subarray(shapeStart))
   hash.copy(payload, 4)
   return { payload, hash }
+}
+
+/**
+ * The code hash in an encoded `PrecompilePayload`.
+ * @param payload
+ */
+export function precompileHashOf(payload: Buffer): Buffer {
+  return payload.subarray(4, 20)
+}
+
+/**
+ * {@link restamp} for an encoded `PrecompilePayload`: its hash follows.
+ * @param payload
+ * @param from
+ * @param to
+ */
+export function restampPrecompilePayload(payload: Buffer, from: string, to: string): Buffer {
+  const out = restamp(payload, from, to)
+  const reader = new PayloadReader(out)
+  const at = (): number => out.byteLength - reader.remaining
+  const skipOptional = (skip: () => void): void => {
+    if (reader.readBool())
+      skip()
+  }
+  const skipString = (): void => reader.skipBytes(reader.readU32())
+  reader.skipBytes(20)
+  skipString()
+  skipOptional(skipString)
+  const codeStart = at()
+  skipString()
+  skipOptional(skipString)
+  const codeEnd = at()
+  skipOptional(() => reader.skipBytes(4))
+  skipOptional(() => reader.skipBytes(4))
+  prefixHash(out.subarray(codeStart, codeEnd), out.subarray(at())).copy(out, 4)
+  return out
 }
 
 // ── PrefixRunPayload ────────────────────────────────────────────
