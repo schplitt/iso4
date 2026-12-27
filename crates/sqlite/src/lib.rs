@@ -19,7 +19,7 @@ use iso4_storage::OpenStore;
 use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags};
 
-pub use query::{Counters, Output, QueryError, Refused, Run};
+pub use query::{BatchError, Counters, Output, QueryError, Refused, Run, Statement};
 pub use rules::{MAX_MEMORY, MAX_PARAMS, MAX_SQL, MAX_VALUE};
 pub use rusqlite::types::ValueRef;
 pub use rusqlite::InterruptHandle;
@@ -152,6 +152,13 @@ impl Database {
 
 fn interrupted() -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_INTERRUPT), None)
+}
+
+fn no_memory() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        ffi::Error::new(ffi::SQLITE_NOMEM),
+        Some("out of memory".into()),
+    )
 }
 
 fn storage_failed() -> rusqlite::Error {

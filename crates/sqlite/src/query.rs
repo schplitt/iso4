@@ -1,31 +1,38 @@
-//! One statement with plain values: what it returns, what it changed, and the
-//! names of SQLite's error codes.
+//! Statements with plain values, one or several that are saved together: what
+//! they return, what they changed, and the names of SQLite's error codes.
 
 use rusqlite::types::ValueRef;
 use std::cell::Cell;
 
-use rusqlite::{ffi, Connection, Statement, StatementStatus};
+use rusqlite::fallible_iterator::FallibleIterator as _;
+use rusqlite::{ffi, Batch, Connection, StatementStatus};
 
 use crate::hooks::Hooks;
 use crate::rules::{self, MAX_MEMORY, MAX_VALUE};
 use crate::stop::{self, Stop};
-use crate::{interrupted, storage_failed, vfs, Database};
+use crate::{interrupted, no_memory, storage_failed, vfs, Database};
 
-/// What a statement gets from the run it belongs to.
+/// What statements get from the run they belong to.
 pub struct Run<'a> {
     /// What SQL sees as the current time, in Unix milliseconds.
     pub now_ms: i64,
-    /// Asked often. Once it says so, the statement ends.
+    /// Asked often. Once it says so, the statement ends, and no other begins.
     pub stop: &'a dyn Fn() -> bool,
-    /// What SQL's own `last_insert_rowid()` gives. A statement that succeeds
-    /// writes back what it is then.
+    /// What SQL's own `last_insert_rowid()` gives. What succeeds writes back
+    /// what it is then.
     pub last_rowid: &'a Cell<i64>,
+}
+
+/// One of a batch.
+pub struct Statement<'a> {
+    pub sql: &'a str,
+    pub params: &'a [ValueRef<'a>],
 }
 
 /// Takes what a statement returns. The values are only borrowed; after the
 /// first [`Refused`] nothing more comes.
 pub trait Output {
-    /// Once, before the first row, also if there is no row.
+    /// Once for each statement, before its first row, also if there is no row.
     fn columns(&mut self, names: &mut dyn ExactSizeIterator<Item = &str>) -> Result<(), Refused>;
     /// As many values as there are columns.
     fn row(
@@ -59,10 +66,28 @@ pub enum QueryError {
         /// statement or its values.
         code: Option<&'static str>,
     },
-    /// SQL that is not allowed. Nothing of the statement is saved.
+    /// SQL that is not allowed. Nothing of it is saved.
     Blocked(String),
-    /// The [`Output`] refused a value. Nothing of the statement is saved.
+    /// The [`Output`] refused a value. Nothing of it is saved.
     Refused,
+}
+
+/// Why nothing of a batch is saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchError {
+    /// Counted from 0; none if it was no single one, such as a deferred foreign
+    /// key, which SQLite looks at only in the end.
+    pub statement: Option<usize>,
+    pub error: QueryError,
+}
+
+impl From<rusqlite::Error> for BatchError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self {
+            statement: None,
+            error: e.into(),
+        }
+    }
 }
 
 impl QueryError {
@@ -138,10 +163,88 @@ impl Database {
         params: &[ValueRef<'_>],
         output: &mut impl Output,
     ) -> Result<Counters, QueryError> {
-        // SQLite would stop reading there and run what came before.
-        if sql.contains('\0') {
-            return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
-        }
+        self.unsaved(of, || {
+            run(&self.connection, &self.hooks, sql, params, output)
+        })
+    }
+
+    /// Runs the statements one after another in one transaction: one save, or
+    /// after an error none. Otherwise like [`Database::query_unsaved`].
+    pub fn batch_unsaved(
+        &self,
+        of: &Run<'_>,
+        statements: &[Statement<'_>],
+        output: &mut impl Output,
+    ) -> Result<Vec<Counters>, BatchError> {
+        let work = || {
+            let mut counters = Vec::with_capacity(statements.len());
+            for (i, statement) in statements.iter().enumerate() {
+                let failed = |error| BatchError {
+                    statement: Some(i),
+                    error,
+                };
+                if stop::must_stop() {
+                    return Err(failed(interrupted().into()));
+                }
+                let Statement { sql, params } = statement;
+                let done = run(&self.connection, &self.hooks, sql, params, output);
+                counters.push(done.map_err(failed)?);
+            }
+            Ok(counters)
+        };
+        let done = self.unsaved(of, || transaction(&self.connection, work));
+        done.map_err(|mut e| {
+            if let (None, QueryError::Failed { message, .. }) = (e.statement, &mut e.error) {
+                message.push_str("; nothing of the batch is saved");
+            }
+            e
+        })
+    }
+
+    /// Runs all statements of a text, which have no parameters, in one
+    /// transaction. What they return is dropped. Otherwise like
+    /// [`Database::query_unsaved`].
+    pub fn exec_unsaved(&self, of: &Run<'_>, sql: &str) -> Result<(), QueryError> {
+        let work = || {
+            no_nul(sql)?;
+            let mut statements = Batch::new(&self.connection, sql);
+            loop {
+                if stop::must_stop() {
+                    return Err(interrupted().into());
+                }
+                // Each only once those before it ran: it can need their tables.
+                let next = self.hooks.compile(&self.connection, || statements.next())?;
+                let Some(mut statement) = next else {
+                    return Ok(());
+                };
+                let Some(own) = statement.expanded_sql() else {
+                    return Err(no_memory().into());
+                };
+                if statement.parameter_count() > 0 {
+                    return Err(QueryError::before_sqlite(
+                        "env.db.exec() takes no parameters; use env.db.query() or env.db.batch()",
+                    ));
+                }
+                run_compiled(
+                    &self.connection,
+                    &self.hooks,
+                    &mut statement,
+                    &own,
+                    &[],
+                    &mut Dropped,
+                )?;
+            }
+        };
+        self.unsaved(of, || transaction(&self.connection, work))
+    }
+
+    /// `work` with everything that belongs to a run. After an error of it
+    /// nothing is committed.
+    fn unsaved<T, E: Fails>(
+        &self,
+        of: &Run<'_>,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         let _clock = vfs::Clock::set(of.now_ms);
         let _rules = self.hooks.rules();
         let _stop = Stop::set(of.stop);
@@ -150,25 +253,29 @@ impl Database {
         unsafe {
             ffi::sqlite3_set_last_insert_rowid(self.connection.handle(), of.last_rowid.get());
         }
-        let done = run(&self.connection, &self.hooks, sql, params, output);
+        let done = work();
         self.share_memory();
         // An error has to mean that nothing is saved.
         if done.is_err() && self.is_unsaved() {
             self.control(vfs::DISCARD);
         }
-        let counters = done.map_err(|e| {
+        let done = done.map_err(|mut e| {
+            let error = e.error();
             match self.hooks.refused() {
-                Some(why) => QueryError::Blocked(why),
+                Some(why) => *error = QueryError::Blocked(why),
                 // SQLite may call it something else, such as out of memory.
-                None if stop::told() && e != QueryError::Refused => interrupted().into(),
-                None => e,
+                None if stop::told() && *error != QueryError::Refused => {
+                    *error = interrupted().into();
+                }
+                None => {}
             }
+            e
         })?;
         if self.failure().is_some() {
             return Err(storage_failed().into());
         }
         of.last_rowid.set(self.connection.last_insert_rowid());
-        Ok(counters)
+        Ok(done)
     }
 
     /// Idle databases keep no cache once all together use half of what they may,
@@ -183,6 +290,44 @@ impl Database {
     }
 }
 
+/// An error that can come from SQLite itself.
+trait Fails: From<rusqlite::Error> {
+    fn error(&mut self) -> &mut QueryError;
+}
+
+impl Fails for QueryError {
+    fn error(&mut self) -> &mut QueryError {
+        self
+    }
+}
+
+impl Fails for BatchError {
+    fn error(&mut self) -> &mut QueryError {
+        &mut self.error
+    }
+}
+
+/// Takes no notice of what comes back.
+struct Dropped;
+
+impl Output for Dropped {
+    fn columns(&mut self, _: &mut dyn ExactSizeIterator<Item = &str>) -> Result<(), Refused> {
+        Ok(())
+    }
+
+    fn row(&mut self, _: &mut dyn ExactSizeIterator<Item = ValueRef<'_>>) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+/// SQLite would stop reading there and run what came before.
+fn no_nul(sql: &str) -> Result<(), QueryError> {
+    if sql.contains('\0') {
+        return Err(QueryError::before_sqlite("the SQL holds a NUL character"));
+    }
+    Ok(())
+}
+
 fn run(
     connection: &Connection,
     hooks: &Hooks,
@@ -190,7 +335,28 @@ fn run(
     params: &[ValueRef<'_>],
     output: &mut impl Output,
 ) -> Result<Counters, QueryError> {
-    let mut statement = hooks.prepare(connection, sql)?;
+    no_nul(sql)?;
+    // `Connection::prepare` takes more of the stack for each further statement.
+    let mut statement = hooks.compile(connection, || {
+        let mut statements = Batch::new(connection, sql);
+        let first = statements.next()?.ok_or(rusqlite::Error::Empty)?;
+        match statements.next()? {
+            None => Ok(first),
+            Some(_) => Err(rusqlite::Error::MultipleStatement),
+        }
+    })?;
+    run_compiled(connection, hooks, &mut statement, sql, params, output)
+}
+
+/// `sql` is the text of `statement`.
+fn run_compiled(
+    connection: &Connection,
+    hooks: &Hooks,
+    statement: &mut rusqlite::Statement<'_>,
+    sql: &str,
+    params: &[ValueRef<'_>],
+    output: &mut impl Output,
+) -> Result<Counters, QueryError> {
     if rules::is_vacuum_into(connection, sql)? {
         return Err(QueryError::Blocked(rules::VACUUM_INTO.into()));
     }
@@ -262,10 +428,10 @@ fn reserved_names(connection: &Connection) -> rusqlite::Result<Vec<String>> {
 
 /// Saves what `work` changes only if it succeeds. On its own, a statement that
 /// writes and returns rows is saved also when its rows are not read to the end.
-fn transaction<T>(
+fn transaction<T, E: From<rusqlite::Error>>(
     connection: &Connection,
-    work: impl FnOnce() -> Result<T, QueryError>,
-) -> Result<T, QueryError> {
+    work: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     if !connection.is_autocommit() {
         return work();
     }
@@ -288,12 +454,15 @@ fn transaction<T>(
 
 /// Runs the statement to its end. The rows it returned, and the steps of its
 /// full scans.
-fn step(mut statement: Statement<'_>, output: &mut impl Output) -> Result<(u64, u64), QueryError> {
+fn step(
+    statement: &mut rusqlite::Statement<'_>,
+    output: &mut impl Output,
+) -> Result<(u64, u64), QueryError> {
     let mut returned = 0;
     let mut rows = statement.raw_query();
     while let Some(row) = rows.next()? {
         // Only right after the first step: it may compile the statement again.
-        let statement: &Statement<'_> = row.as_ref();
+        let statement: &rusqlite::Statement<'_> = row.as_ref();
         if returned == 0 {
             output.columns(&mut statement.column_names())?;
         }
