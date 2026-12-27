@@ -6,6 +6,6 @@ describe('planted', () => {
   })
 
   test('slow', async () => {
-    await new Promise((done) => setTimeout(done, 20_000))
+    await new Promise((done) => setTimeout(done, 20_001))
   }, 60_000)
 })
