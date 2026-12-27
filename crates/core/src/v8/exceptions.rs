@@ -9,9 +9,12 @@ use crate::v8::isolate::ReasonCell;
 
 /// Error text budget: leaves room for our marker under the wire clamp, so
 /// only one marker, with the true length, reaches the host.
-const ERROR_TEXT_BYTES: usize = errors::MAX_ERROR_TEXT_BYTES - 128;
+pub(super) const ERROR_TEXT_BYTES: usize = errors::MAX_ERROR_TEXT_BYTES - 128;
 
-/// Copy at most 64 Ki UTF-16 units, then at most `max_bytes` of UTF-8, of
+/// How much of a console text or an error text is copied out of V8.
+pub(super) const MAX_UNITS: usize = 64 * 1024;
+
+/// Copy at most [`MAX_UNITS`], then at most `max_bytes` of UTF-8, of
 /// guest text out of V8. `write_v2` reads a cons string in place;
 /// `to_rust_string_lossy` would flatten it first.
 pub(super) fn capped_text_lossy(
@@ -19,7 +22,6 @@ pub(super) fn capped_text_lossy(
     text: v8::Local<v8::String>,
     max_bytes: usize,
 ) -> String {
-    const MAX_UNITS: usize = 64 * 1024;
     let len = text.length();
     let mut out = if len <= MAX_UNITS {
         text.to_rust_string_lossy(scope)

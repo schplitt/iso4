@@ -1,0 +1,222 @@
+# What users of @iso4/sandbox can notice, besides the types in tsnapi/.
+# Made by `pnpm visible`. Do not edit.
+
+entry | .
+entry | ./utils
+env | ISO4_* | passed on to the runtime
+env | ISO4_NO_OS_SANDBOX | read by the runtime
+env | ISO4_V8_TRACE | read by the runtime
+env | LANG | passed on to the runtime
+env | LC_* | passed on to the runtime
+env | RUST_BACKTRACE | passed on to the runtime
+env | TMPDIR | directory of the socket
+env | TZ | passed on to the runtime
+error | ERR_ABORTED | RunErrorCode
+error | ERR_BRIDGE_CALL_LIMIT_EXCEEDED | RunErrorCode
+error | ERR_BRIDGE_PAYLOAD_TOO_LARGE | RunErrorCode
+error | ERR_CALL_TARGET_NOT_FOUND | RunErrorCode
+error | ERR_CAPACITY_CPU | RunErrorCode
+error | ERR_CAPACITY_MEMORY | RunErrorCode
+error | ERR_CPU_TIMEOUT | RunErrorCode
+error | ERR_EXPORT_NOT_SERIALIZABLE | RunErrorCode
+error | ERR_EXPORT_TOO_LARGE | RunErrorCode
+error | ERR_FROZEN_BINDING | SetupErrorCode
+error | ERR_FUNCTION_ARGUMENT_NOT_SUPPORTED | RunErrorCode
+error | ERR_HOST_BRIDGE | RunErrorCode
+error | ERR_IMPORT | RunErrorCode
+error | ERR_INSTANCE_RESET | RunErrorCode
+error | ERR_INTERNAL | RunErrorCode
+error | ERR_INVALID_REBIND | SetupErrorCode
+error | ERR_MEMORY_LIMIT | RunErrorCode
+error | ERR_MODULE_NOT_FOUND | RunErrorCode
+error | ERR_PREFIX_BRIDGE_CALL | RunErrorCode
+error | ERR_PREFIX_BROKEN | SetupErrorCode
+error | ERR_PREFIX_DID_NOT_SETTLE | RunErrorCode
+error | ERR_PREFIX_DISPOSED | SetupErrorCode
+error | ERR_PREFIX_ID_TAKEN | SetupErrorCode
+error | ERR_PREFIX_UNKNOWN | RunErrorCode
+error | ERR_PROTOCOL_DESYNC | RunErrorCode
+error | ERR_QUEUE_FULL | RunErrorCode
+error | ERR_RESERVED_NAME | SetupErrorCode
+error | ERR_TYPE_NOT_SERIALIZABLE | RunErrorCode
+error | ERR_UNDECLARED_BINDING | SetupErrorCode
+error | ERR_USER_CODE | RunErrorCode
+error | ERR_VERSION_MISMATCH | not in the types
+error | ERR_WALL_TIMEOUT | RunErrorCode
+error | ERR_WARMUP_LIMIT | RunErrorCode
+global | AggregateError
+global | Array
+global | ArrayBuffer
+global | AsyncDisposableStack
+global | Atomics
+global | BigInt
+global | BigInt64Array
+global | BigUint64Array
+global | Boolean
+global | DataView
+global | Date
+global | DisposableStack
+global | Error
+global | EvalError
+global | FinalizationRegistry
+global | Float16Array
+global | Float32Array
+global | Float64Array
+global | Function
+global | Headers
+global | Infinity
+global | Int16Array
+global | Int32Array
+global | Int8Array
+global | Intl
+global | Iterator
+global | JSON
+global | Map
+global | Math
+global | NaN
+global | Number
+global | Object
+global | Promise
+global | Proxy
+global | RangeError
+global | ReferenceError
+global | Reflect
+global | RegExp
+global | Request
+global | Response
+global | Set
+global | String
+global | SuppressedError
+global | Symbol
+global | SyntaxError
+global | Temporal
+global | TextDecoder
+global | TextEncoder
+global | TypeError
+global | URIError
+global | URL
+global | URLSearchParams
+global | Uint16Array
+global | Uint32Array
+global | Uint8Array
+global | Uint8ClampedArray
+global | WeakMap
+global | WeakRef
+global | WeakSet
+global | clearTimeout
+global | console
+global | decodeURI
+global | decodeURIComponent
+global | encodeURI
+global | encodeURIComponent
+global | escape
+global | eval
+global | globalThis
+global | isFinite
+global | isNaN
+global | parseFloat
+global | parseInt
+global | setTimeout
+global | undefined
+global | unescape
+global | waitUntil
+limit | MemoryLimit.hard | required, in MB | 0: not allowed
+limit | MemoryLimit.soft | none, in MB | 0: not allowed
+limit | OneOffResourceLimits.memoryMb | that of the sandbox, in MB | 0: no limit
+limit | PrecompileOptions.memoryMb | that of the sandbox, in MB | 0: no limit
+limit | Request or Response body that is no stream | 16777216 bytes
+limit | ResourceLimits.cpuTimeMs | 5000 ms | 0: not allowed
+limit | ResourceLimits.graceMs | 30000 ms | 0: work left after the result ends at once
+limit | ResourceLimits.maxBridgeCallBytes | 16777216 bytes | 0: no limit
+limit | ResourceLimits.maxBridgeCalls | 10 calls | 0: no limit
+limit | ResourceLimits.maxExportBytes | 16777216 bytes | 0: no limit
+limit | ResourceLimits.maxStderrBytes | 1048576 bytes | 0: no limit
+limit | ResourceLimits.maxStdoutBytes | 1048576 bytes | 0: no limit
+limit | ResourceLimits.wallTimeMs | 30000 ms | 0: not allowed
+limit | SandboxOptions.hostReserveMb | 128 MB | 0: no reserve
+limit | SandboxOptions.maxConcurrentRuns | starts at one per core, then follows the load | 0: not allowed
+limit | SandboxOptions.maxQueuedRuns | 10000 runs | 0: no queue
+limit | SandboxOptions.memoryBudgetMb | 80 % of the container limit after hostReserveMb, at least 64 MB | 0: not allowed
+limit | SandboxOptions.memoryMb | 128 MB | 0: no limit
+limit | answer of the runtime to a new connection | 5000 ms
+limit | buffer without a memory limit | 34359738367 bytes
+limit | console argument printed as JSON | 65536 bytes
+limit | console argument printed as JSON, nesting | 256 levels
+limit | entries of a Headers object | 1024 entries
+limit | hard line of a prefix with memoryMb 128 | 160 MB
+limit | host module, nesting | 64 levels
+limit | id of a prefix | 200 bytes
+limit | kept of a longer console text | 65536 UTF-16 units
+limit | kept of a longer message or stack of a thrown error | 65408 bytes
+limit | kept of a longer message or stack of any error | 65536 bytes
+limit | largest number in ResourceLimits and memoryMb | 4294967295
+limit | message between host and runtime | 67108864 bytes
+limit | new runs waiting for a core | 1024 runs
+limit | own fields of an error, larger ones are left out | 1048576 bytes
+limit | parts of a call's export path | 16 parts
+limit | prefix evaluation, CPU time | 1000 ms
+limit | prefix evaluation, wall time | 1000 ms
+limit | returned body stream without a reader | 10000 ms
+limit | share of the container limit after hostReserveMb for new isolates | 90 %
+limit | start of the runtime | 5000 ms
+limit | timer delay | 3153600000000 ms
+limit | timers pending per run | 10000 timers
+limit | wait for a core before new runs are refused | 20 ms
+module | iso4:runtime | waitUntil
+module | node:async_hooks | AsyncLocalStorage
+option | CallTarget.args | no arguments
+option | GlobalOptions.enumerable | true
+option | PrecompileOptions.filename | <prefix>
+option | PrecompileOptions.globals | none
+option | PrecompileOptions.imports | none
+option | PrecompileOptions.limits | the defaults of ResourceLimits
+option | PrefixCallOptions.globals | those of prepare()
+option | PrefixCallOptions.hardAbortSignal | none
+option | PrefixCallOptions.imports | those of prepare()
+option | PrefixCallOptions.limits | those of prepare()
+option | PrefixCallOptions.signal | none
+option | PrefixDisposeOptions.mode | graceful
+option | ReadExportsOptions.filename | <iso4>
+option | ReadExportsOptions.limits | the defaults of ResourceLimits
+option | RunOptions.filename | <iso4>
+option | RunOptions.globals | none
+option | RunOptions.hardAbortSignal | none
+option | RunOptions.imports | none
+option | RunOptions.limits | the defaults of ResourceLimits
+option | RunOptions.signal | none
+option | SandboxOptions.binaryPath | the program of the platform package
+reserved global | Headers
+reserved global | Infinity
+reserved global | NaN
+reserved global | Request
+reserved global | Response
+reserved global | TextDecoder
+reserved global | TextEncoder
+reserved global | URL
+reserved global | URLSearchParams
+reserved global | __proto__
+reserved global | clearTimeout
+reserved global | console
+reserved global | setTimeout
+reserved global | undefined
+reserved global | waitUntil
+system | darwin arm64 | @iso4/v8-darwin-arm64
+system | linux arm64 | @iso4/v8-linux-arm64-gnu
+system | linux x64 | @iso4/v8-linux-x64-gnu
+system | linux | glibc 2.34 or newer
+system | linux | kernel 5.13 or newer with Landlock
+system | node | >=24.0.0
+
+# Switches between our own programs. No promise to users.
+
+argument | server | --cores
+argument | server | --host-reserve-bytes
+argument | server | --id
+argument | server | --idle-settle-secs
+argument | server | --key
+argument | server | --kind
+argument | server | --max-waiting
+argument | server | --node-pid
+argument | server | --socket
+argument | server | --warm-budget-bytes
+build | ISO4_VERSION

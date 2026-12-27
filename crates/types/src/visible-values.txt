@@ -1,0 +1,12 @@
+# Limits users can notice. `visible_values_match_the_code` compares the numbers.
+limit | ResourceLimits.cpuTimeMs | 5000 ms | 0: not allowed
+limit | ResourceLimits.graceMs | 30000 ms | 0: work left after the result ends at once
+limit | ResourceLimits.maxBridgeCallBytes | 16777216 bytes | 0: no limit
+limit | ResourceLimits.maxBridgeCalls | 10 calls | 0: no limit
+limit | ResourceLimits.maxExportBytes | 16777216 bytes | 0: no limit
+limit | ResourceLimits.maxStderrBytes | 1048576 bytes | 0: no limit
+limit | ResourceLimits.maxStdoutBytes | 1048576 bytes | 0: no limit
+limit | ResourceLimits.wallTimeMs | 30000 ms | 0: not allowed
+limit | SandboxOptions.memoryMb | 128 MB | 0: no limit
+limit | hard line of a prefix with memoryMb 128 | 160 MB
+limit | host module, nesting | 64 levels

@@ -79,3 +79,5 @@ mod streams;
 #[cfg(test)]
 mod testsupport;
 mod timers;
+#[cfg(test)]
+mod visible;

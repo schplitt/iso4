@@ -62,7 +62,7 @@ fn tag_name(tag: u32) -> &'static str {
 
 /// Guard against a hostile or corrupt peer claiming an enormous header count
 /// before we allocate. Mirrors workerd's identical limit.
-const MAX_HEADER_ENTRIES: u32 = 1024;
+pub(crate) const MAX_HEADER_ENTRIES: u32 = 1024;
 
 // ── Errors ───────────────────────────────────────────────────────────────────
 

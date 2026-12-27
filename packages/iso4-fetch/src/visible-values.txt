@@ -1,0 +1,16 @@
+# What users can notice and `pnpm visible` cannot find by itself. `=options.NAME` is the
+# default the code next to this file gives. `tests/visible.test.ts` checks the other rows.
+limit | SafeFetchOptions.maxBodyBytes | =options.maxBodyBytes bytes | 0: only empty bodies from the network
+limit | SafeFetchOptions.maxRedirects | =options.maxRedirects redirects | 0: a redirect is returned, not followed
+limit | SafeFetchOptions.timeoutMs | =options.timeoutMs ms | 0: the request times out at once
+option | FetchOriginRule.httpsOnly | true
+option | FetchOriginRule.middleware | none
+option | FetchOriginRule.port | 443 for https, 80 for http
+option | FetchRouteRule.methods | every method
+option | FetchRouteRule.middleware | none
+option | SafeFetchOptions.allowCompressedResponses | =options.allowCompressedResponses
+option | SafeFetchOptions.middleware | none
+option | SafeFetchOptions.onDenied | none
+option | SafeFetchOptions.pinDns | true
+option | SafeFetchOptions.policy | none, required without rules
+option | SafeFetchOptions.rules | none, required without policy

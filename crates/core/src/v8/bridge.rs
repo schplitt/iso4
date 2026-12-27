@@ -407,7 +407,7 @@ pub(super) fn owned_bridge_error(err: &RunError) -> RunError {
 /// or two segments (`"named"`, `"default.fetch"`); the cap only bounds
 /// pathological input, since every segment is a property read that may run
 /// sandbox code (an accessor).
-const MAX_CALL_PATH_SEGMENTS: usize = 16;
+pub(super) const MAX_CALL_PATH_SEGMENTS: usize = 16;
 
 /// Resolve a call's export path against the module namespace: the
 /// callable, plus the receiver its `this` is bound to — the object the final

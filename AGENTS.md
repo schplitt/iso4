@@ -39,6 +39,7 @@ iso4/                              ← workspace root
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
+  scripts/visible.ts               ← writes and checks the `__snapshots__/visible.txt` of each package
   .github/workflows/               ← CI + release
   packages/
     iso4-sandbox/                  ← @iso4/sandbox (the runtime)
@@ -82,6 +83,7 @@ iso4/                              ← workspace root
           oom_label.rs             ← the fatal hook: the per-isolate OomRecord and the OOM and V8 fatal callbacks
           console.rs               ← console.* capture: wrapped methods, rendering, per-run buffers
           timers.rs                ← setTimeout/clearTimeout natives and the timer turn
+          visible.rs               ← test: `src/visible-values.txt` equals the limits in the code
           guard.rs                 ← limit guard: per-turn CPU/wall deadlines on one watchdog thread
           globals.rs               ← host globals installed natively, reserved names, waitUntil + PendingWork, iso4:runtime
           modules.rs               ← prefix evaluation, module resolver, native host modules, export extraction
@@ -184,7 +186,7 @@ internals.
 pnpm install           # bootstrap workspace
 pnpm build:dev         # build native binary (debug) + all TS packages — use for local dev
 pnpm build             # build native binary (release) + all TS packages — use for CI / release
-pnpm test:run          # cargo test (Rust unit tests) + vitest once across all TS packages
+pnpm test:run          # cargo test (Rust unit tests) + `pnpm visible check` + vitest once across all TS packages
 pnpm test              # vitest in watch mode (developer use only, TS only)
 pnpm lint              # eslint
 pnpm lint:fix          # eslint --fix
@@ -192,6 +194,7 @@ pnpm typecheck         # tsc --noEmit across packages
 pnpm changeset         # record a per-package version bump (use on every user-facing change)
 pnpm build:native      # build + copy release binary only (no TS build)
 pnpm build:native:dev  # build + copy debug binary only (no TS build)
+pnpm visible           # list again what users can notice, in packages/*/__snapshots__/visible.txt
 pnpm test:native       # cargo test only (Rust unit tests, no TS)
 pnpm lint:native       # cargo clippy, all targets, warnings are errors
 pnpm fmt:native        # cargo fmt
@@ -272,6 +275,14 @@ When making changes to the project:
   here is the published API documentation, so it must not describe removed
   behavior; changing it updates `__snapshots__/tsnapi/` (run
   `npx tsdown --update-snapshot` in the package and commit the result).
+- **`packages/<pkg>/__snapshots__/visible.txt`** — What users can notice besides
+  the types: error codes, limits, option defaults, environment variables, names
+  in the sandbox, supported systems. Never edit it: run `pnpm visible` after such
+  a change and after a rebase (on a conflict take either side first), and commit
+  the result. `pnpm visible check`, part of `pnpm test:run`, fails on an old list.
+  Names come from the code. Values it cannot read there stand in the
+  `visible-values.txt` next to the code, and a test compares them with the code:
+  a new option, a new sandbox module or a new fixed limit needs a row there.
 - **`AGENTS.md`** (this file) — Update with technical details, architecture,
   and best practices for AI agents.
 - **`README.md`** — Update with user-facing documentation for end users:
