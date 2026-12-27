@@ -10,7 +10,7 @@ use rusqlite::types::Value;
 /// 2026-01-02 03:04:05.678 UTC.
 const NOW: i64 = 1_767_323_045_678;
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Table {
     columns: Vec<String>,
     rows: Vec<Vec<Value>>,
@@ -439,6 +439,17 @@ fn blocked(db: &Database, sql: &str) -> String {
         Err(QueryError::Blocked(why)) => why,
         other => panic!("{sql}: {other:?}"),
     }
+}
+
+#[test]
+fn a_text_of_many_statements_is_refused_and_no_crash() {
+    with_database("many", |db| {
+        for sql in ["SELECT 1;".repeat(11_111), ";".repeat(100_000)] {
+            let done = query(db, &sql, &[]);
+            assert!(matches!(done, Err(QueryError::Failed { .. })), "{done:?}");
+        }
+        query(db, &format!("SELECT 1{}", ";".repeat(99_000)), &[]).unwrap();
+    });
 }
 
 #[test]
