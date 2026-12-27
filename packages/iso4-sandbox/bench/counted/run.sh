@@ -28,7 +28,7 @@ docker run --rm --memory 1g --memory-swap 1g --cpus 2 \
   -v "$ROOT":/src -w /src \
   -v iso4-counted-cargo-target:/cargo-target:ro \
   -e COUNTED_SHA="${COUNTED_SHA:-$(git -C "$ROOT" rev-parse HEAD)}" \
-  --tmpfs "/src/packages/$PLATFORM/bin:exec" -e PLATFORM="$PLATFORM" \
+  --tmpfs "/src/packages/$PLATFORM/bin:exec" -e PLATFORM="$PLATFORM" -e ISO4_PRIVATE_BACKEND=1 \
   "$IMAGE" sh -euc '
     cp /cargo-target/release/iso4-supervisor "packages/$PLATFORM/bin/"
     mkdir -p /node_modules/@iso4

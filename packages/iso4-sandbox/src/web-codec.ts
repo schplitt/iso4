@@ -95,6 +95,20 @@ export function brandKeyForToken(token: Uint8Array): string {
   return BRAND_PREFIX + Buffer.from(token.buffer, token.byteOffset, token.byteLength).toString('hex')
 }
 
+/**
+ * A payload whose descriptors carry another brand key, all else unchanged.
+ * Keys have one length, and V8 writes them as plain bytes.
+ * @param payload
+ * @param from
+ * @param to
+ */
+export function restamp(payload: Buffer, from: string, to: string): Buffer {
+  const out = Buffer.from(payload)
+  for (let at = out.indexOf(from, 0, 'latin1'); at !== -1; at = out.indexOf(from, at + from.length, 'latin1'))
+    out.write(to, at, 'latin1')
+  return out
+}
+
 // ── Streamed bodies (host → sandbox) ─────────────────────────────────────────
 
 /**

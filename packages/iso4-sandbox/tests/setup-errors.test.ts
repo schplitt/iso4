@@ -552,7 +552,7 @@ describe('the client mirrors the runtime', () => {
 
   test('a prefix run with another code hash', async () => {
     const prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: 'export default () => 1' })
-    const internals = prefix as unknown as { hash: Uint8Array }
+    const internals = (prefix as unknown as { hold: { hash: Uint8Array } }).hold
     const hash = internals.hash
     internals.hash = new Uint8Array(16)
     const runtime = await prefix.call({ export: 'default' })

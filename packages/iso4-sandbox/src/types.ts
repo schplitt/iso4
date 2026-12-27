@@ -645,6 +645,8 @@ export interface SandboxOptions {
    * number now moves with the workload, and a shed threshold moving with it
    * would tighten exactly when load rises.
    *
+   * It counts for this sandbox object alone.
+   *
    * `0` is valid: no queue at all. Must be an integer ≥ 0. Bounds queue
    * depth* only — a queued caller's wait *time* is bounded by its own
    * `AbortSignal`.
@@ -691,7 +693,7 @@ export interface SandboxOptions {
   /**
    * The runtime's memory budget (the shedding mark), in megabytes. The
    * runtime watches its own process's resident memory (RSS) against it;
-   * the Node host is not measured. At/above the mark it evicts idle warm
+   * Node is not measured. At/above the mark it evicts idle warm
    * instances by `memoryBytes × idleTime^1.2` score (highest first) AND stops
    * pooling new instances — prefix runs without a warm instance execute
    * on cold one-off isolates — until the child's RSS falls back to 80 %
@@ -714,13 +716,17 @@ export interface SandboxOptions {
    * A second such line counts everything in the container, the host too: the
    * run's `memoryMb` must also fit under 90 % of the container limit.
    *
+   * The budget counts for all sandboxes of the app together, since they share
+   * one process. Left out, it is the value that process runs with; another value
+   * than that throws a `TypeError` that names both.
+   *
    * Must be > 0. To never evict for this mark, pass a large number: a budget
    * above the container limit works. Idle instances are still dropped while the
    * whole container is over 90 % of its limit. Independent of
    * `memoryMb`: the child's RSS is measured, not derived from per-isolate caps.
    *
-   * Default: 80 % of what remains of the container limit after the
-   * `hostReserveMb` reserve (128 MB) — container/cgroup-aware via
+   * Default for the first sandbox: 80 % of what remains of the container
+   * limit after the `hostReserveMb` reserve (128 MB) — container/cgroup-aware via
    * `process.constrainedMemory()`, falling back to `os.totalmem()`.
    * Services with a large host-side footprint should raise `hostReserveMb`.
    * On a host too small for that subtraction the default floors at 64 MB
@@ -733,17 +739,21 @@ export interface SandboxOptions {
   memoryBudgetMb?: number
 
   /**
-   * Megabytes of the container limit reserved for the host process before
-   * either capacity line is drawn — the default budget is 80 % of what
+   * Megabytes of the container limit reserved for the Node processes of the
+   * app before either capacity line is drawn — the default budget is 80 % of what
    * remains after it, and the runtime's admission line 90 %.
    *
-   * Set it to what the Node host uses at its peak: both lines measure only
-   * the runtime's own process. The line that counts everything in the
-   * container (see `memoryBudgetMb`) counts the host as it is, whatever this
-   * says.
+   * Set it to what all Node processes of the app, the main process and its
+   * cluster workers, use together at their peak: both lines measure only the
+   * runtime's own process. The line that counts everything in the container
+   * (see `memoryBudgetMb`) counts Node as it is, whatever this says.
    * Raise it when the host caches heavily (a request-driven cache, parsed
    * specs, a large in-memory index); lower it for a thin host that does
    * little but drive the sandbox. `0` gives the sandbox the whole limit.
+   *
+   * Counts for all sandboxes of the app together, since they share one
+   * process. Left out, it is the value that process runs with; another value
+   * than that throws a `TypeError` that names both.
    *
    * Must be an integer ≥ 0.
    * @default 128
@@ -754,6 +764,9 @@ export interface SandboxOptions {
    * Override the path to the Rust V8 binary, `iso4-v8`.
    * Default: auto-detect from \@iso4/v8-* platform packages. The program that
    * starts and watches it, `iso4-supervisor`, always comes from there.
+   *
+   * All sandboxes of the app use one binary: another one than the running
+   * process has throws a `TypeError` that names both.
    */
   binaryPath?: string
 }
@@ -821,7 +834,7 @@ export interface SandboxStats {
   idleMemoryBytes: number
   /**
    * The memory mark the runtime sheds against, in bytes —
-   * `memoryBudgetMb` as the runtime received it.
+   * the `memoryBudgetMb` that counts for all sandboxes of the app.
    * Utilization is `rssBytes / budgetBytes`.
    */
   budgetBytes: number
@@ -966,8 +979,9 @@ export interface Sandbox {
   stats: () => Promise<SandboxStats>
 
   /**
-   * End the sandbox process and resolve once it is gone. Runs that are going
-   * or waiting reject; outstanding prefixes are invalidated.
+   * Leave the sandbox process. This sandbox's runs that are going or waiting
+   * reject, and its prefixes are invalidated; other sandboxes of the app go on.
+   * The last one to leave ends the process and resolves once it is gone.
    */
   dispose: () => Promise<void>
 
@@ -1004,9 +1018,12 @@ export interface PrecompileOptions<
    * The prefix's id, chosen by the host: any non-empty, well-formed string
    * of at most 200 UTF-8 bytes (a `TypeError` otherwise). Preparing an id
    * this sandbox still holds with the same code and memory limits returns
-   * another handle to the same prefix; the runtime drops it when the last
+   * another handle to the same prefix; the sandbox gives it up when the last
    * handle is disposed. Other code or other memory limits under a held id
    * throw `ERR_PREFIX_ID_TAKEN`.
+   *
+   * Other sandboxes of the app may use the id too: with the same code, globals,
+   * imports and memory limits they share its warm instances, else each has its own.
    */
   id: string
 
@@ -1094,8 +1111,12 @@ export interface PrecompileOptions<
  * state MAY survive between runs on one instance, but any instance can be
  * evicted at any moment (a CPU/memory limit firing mid-execution, an abort
  * landing on running code, memory pressure,
- * `dispose()`), and concurrent runs of one prefix are served by separate
- * instances that share no state. Do not rely on carryover, and do not rely
+ * `dispose()`), and concurrent runs of one prefix may share an instance or
+ * be served by separate ones that share no state. Other sandboxes of the app
+ * that prepared the same code under the same id use the same instances, and
+ * with them module-scope state; when a run of theirs is stopped in the middle
+ * of its code, yours on that instance fail with `ERR_INSTANCE_RESET`.
+ * Do not rely on carryover, and do not rely
  * on per-run isolation within a prefix either: keep durable state outside
  * the sandbox, and do per-request setup inside the handler — lazy init
  * (`conn ??= await setup()`) runs under that call's budget and re-runs
@@ -1140,8 +1161,9 @@ export interface Prefix<
    * cut too. Other handles of the same id are untouched. `dispose()` does
    * not wait for running calls.
    *
-   * The runtime drops the prefix when the last handle
-   * to its id is disposed; that handle's `dispose()` resolves once the
+   * The sandbox gives the prefix up when its last handle
+   * to the id is disposed, and the runtime drops it once no sandbox of the app
+   * holds it; that last handle's `dispose()` resolves once the
    * runtime confirmed it, or once the connection or the runtime ended
    * first (the next `prepare()` of the id then disposes it again). It
    * rejects only when the request could not be sent, such as after
@@ -2010,7 +2032,8 @@ export type RunErrorCode =
      * telemetry is zero. `started: false` means no sandbox code ran and the
      * run can be repeated; iso4 repeats none by itself. The sandbox goes on
      * with a new process: runs that were still waiting get it, and a repeat
-     * does too. Which run ended the process is not known.
+     * does too. All sandboxes of the app share the process, so its end fails
+     * the runs of all of them. Which run ended it is not known.
      *
      * A process that is stuck for some seconds is ended as well. One long
      * native call can do that, such as a search through a huge string, which
@@ -2027,7 +2050,8 @@ export type RunErrorCode =
      * answer in time, an answer to a host call could not be sent, this host
      * stopped reading, or it has no free file handles. While no process can
      * be started runs fail with this at once; iso4 goes on trying every 250 ms
-     * to 30 s. The message carries
+     * to 30 s. Once the main process of the app has ended, it does not: every
+     * later call of a worker that still lives fails with this. The message carries
      * the cause. Host-detected; telemetry is zero. `started: false` means no
      * sandbox code ran and the run can be repeated; the next run opens a new
      * connection.

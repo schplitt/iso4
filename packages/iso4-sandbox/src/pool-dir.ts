@@ -120,6 +120,25 @@ export class PoolDir {
   }
 }
 
+/**
+ * Whether this host can reach what is in this directory through an open one.
+ * @param path
+ */
+export function goesByDescriptor(path: string): boolean {
+  if (process.platform !== 'linux')
+    return false
+  try {
+    const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY)
+    try {
+      return isUsable(fd, fstatSync(fd, { bigint: true }))
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
+
 function isUsable(fd: number, stats: BigIntStats): boolean {
   try {
     return isSame(statSync(`/proc/self/fd/${fd}`, { bigint: true }), stats)

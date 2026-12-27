@@ -17,15 +17,15 @@ import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedErr
 import { QueueFullError, RunPool } from './pool'
 import { ProcessKeeper } from './process-keeper'
 import type { RuntimeProcess } from './runtime-process'
-import { PoolDir } from './pool-dir'
-import { ProcessUnavailableError } from './supervisor'
+import { ProcessUnavailableError, RefusedError } from './supervisor'
 import {
   MEMBER_LEN,
   PayloadDecodeError,
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
+  precompileHashOf,
 } from './ipc'
-import type { CallPayload, DecodedRunComplete, ImportBindingPayload, WireHeapLimits } from './ipc'
+import type { CallPayload, DecodedRunComplete, ImportBindingPayload, JoinSettings, WireHeapLimits } from './ipc'
 import type {
   CallResult,
   HostGlobals,
@@ -65,7 +65,7 @@ import {
 } from './imports.js'
 import type { ImportHandlerMap } from './imports.js'
 import { materializeHostTypesInGlobals, serializeHostValue } from './v8-codec.js'
-import { brandKeyForToken, DESCRIPTOR_TOKEN_LEN, StreamSourceRegistry, withBodyStreamBinder } from './web-codec.js'
+import { brandKeyForToken, StreamSourceRegistry, withBodyStreamBinder } from './web-codec.js'
 
 export type {
   ResourceLimits,
@@ -129,6 +129,16 @@ const DEFAULT_MAX_QUEUED_RUNS = 10_000
 
 // ── Public API ─────────────────────────────────────────────────────────────
 
+/**
+ * Create a sandbox. All sandboxes of one running app, also those in its threads
+ * and Node cluster workers, share one sandbox process. Where it is not certain
+ * that they belong to one app, each gets a process of its own.
+ *
+ * Rejects with a `TypeError` if `memoryBudgetMb`, `hostReserveMb` or
+ * `binaryPath` is set to another value than the running process has, and with
+ * the `code` `ERR_VERSION_MISMATCH` if that one is of another package version.
+ * @param options
+ */
 export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> {
   if (options !== undefined && 'maxIsolates' in options) {
     // Untyped callers would otherwise silently fall back to the default
@@ -156,8 +166,6 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
       '[@iso4/sandbox] maxConcurrentRuns must be an integer >= 1',
     )
   }
-  if (pinnedConcurrency !== undefined)
-    warnIfSlotsOutrunMemory(maxConcurrentRuns, options?.memoryMb, warmBudgetBytes, hostReserveMb)
   const maxQueuedRuns = options?.maxQueuedRuns ?? DEFAULT_MAX_QUEUED_RUNS
   if (!Number.isInteger(maxQueuedRuns) || maxQueuedRuns < 0) {
     // 0 is valid (no queue: slots full = fail immediately); fractional or
@@ -167,14 +175,27 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     )
   }
 
-  const dir = await PoolDir.create()
+  const hostReserveBytes = hostReserveMb * 1024 * 1024
+  // Once for the life of this sandbox: a later change of the variable must not
+  // give it a process with another lock.
+  const osSandbox = process.env['ISO4_NO_OS_SANDBOX'] !== '1'
+  const explicit: JoinSettings = {}
+  if (options?.memoryBudgetMb !== undefined)
+    explicit.warmBudgetBytes = warmBudgetBytes
+  if (options?.hostReserveMb !== undefined)
+    explicit.hostReserveBytes = hostReserveBytes
+  if (options?.binaryPath)
+    explicit.binaryPath = binaryPath
 
-  // Random per-sandbox descriptor token (docs/protocol.md §5.1): every
-  // connection sends it at handshake, and host-type descriptors are stamped
-  // with the brand key derived from it, so the runtime rehydrates only
-  // descriptors this host actually emitted. Never surfaced to sandbox code.
-  const descriptorToken = randomBytes(DESCRIPTOR_TOKEN_LEN)
-  const brandKey = brandKeyForToken(descriptorToken)
+  // Host-type descriptors are stamped with the key of the backend's descriptor
+  // token (docs/protocol.md §5.1), so the runtime rehydrates only those a
+  // member emitted. This sandbox keeps its first key. A connection to a backend
+  // with another token replaces it in what it sends.
+  let brandKey: string | undefined
+  const stamp = (token: Uint8Array): string => {
+    brandKey ??= brandKeyForToken(token)
+    return brandKey
+  }
   // On every connection too: the runtime keeps this sandbox's prefixes under it.
   const member = randomBytes(MEMBER_LEN)
 
@@ -187,7 +208,6 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   const processes = new ProcessKeeper({
     path: supervisorPath,
     binaryPath,
-    dir,
     // The process needs two capacity facts: the warm budget (the shedding
     // mark it holds its own RSS against) and the host reserve its admission
     // line subtracts from the container limit, so both lines share one base.
@@ -195,10 +215,13 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // there is no instance-count cap (celld's stance — their resident
     // ceiling defaults to unlimited).
     warmBudgetBytes,
-    hostReserveBytes: hostReserveMb * 1024 * 1024,
-  }, (process) => RuntimeIpcClient.connect({
+    hostReserveBytes,
+    osSandbox,
+    explicit,
+  }, process.env['ISO4_PRIVATE_BACKEND'] !== '1', (process) => RuntimeIpcClient.connect({
     socketPath: process.socketPath,
-    descriptorToken,
+    descriptorToken: process.token,
+    stampedWith: stamp(process.token),
     member,
     pinned: pinnedConcurrency !== undefined,
     runIds,
@@ -230,11 +253,59 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   try {
     await processes.start()
   } catch (error) {
-    dir.remove()
-    dir.close()
-    throw error
+    throw error instanceof RefusedError ? settingConflict(error, options, osSandbox) : error
   }
-  return new SandboxImpl(processes, pool, brandKey, options?.memoryMb)
+  // What was left out is that of the running backend by now.
+  const { running } = processes
+  const runningReserveMb = running.hostReserveBytes / (1024 * 1024)
+  if (options?.memoryBudgetMb === undefined && running.warmBudgetBytes === warmBudgetBytes)
+    warnIfBudgetFloored(runningReserveMb)
+  if (pinnedConcurrency !== undefined)
+    warnIfSlotsOutrunMemory(maxConcurrentRuns, options?.memoryMb, running.warmBudgetBytes, runningReserveMb)
+  return new SandboxImpl(processes, pool, brandKey!, options?.memoryMb)
+}
+
+/**
+ * The backend of this app runs with another value than the caller set.
+ * @param refused
+ * @param options
+ * @param osSandbox
+ */
+function settingConflict(refused: RefusedError, options: SandboxOptions | undefined, osSandbox: boolean): Error {
+  if (refused.setting === 'OS sandbox') {
+    return new TypeError(
+      `[@iso4/sandbox] this sandbox wants the OS sandbox ${osSandbox ? 'on' : 'off'} (ISO4_NO_OS_SANDBOX), `
+      + `but the sandboxes of this app share one backend, and it runs with it ${refused.running}. `
+      + 'Set the variable to the same value for all of them.',
+    )
+  }
+  const name = ({
+    'memory budget': 'memoryBudgetMb',
+    'host reserve': 'hostReserveMb',
+    'sandbox program': 'binaryPath',
+    'app': undefined,
+  } as const)[refused.setting]
+  if (name === undefined)
+    return refused
+  const running = name === 'binaryPath' ? refused.running : inMegabytes(Number(refused.running))
+  return new TypeError(
+    `[@iso4/sandbox] ${name} is ${options?.[name]}, but the sandboxes of this app share one backend, `
+    + `and it runs with ${running}. Set the same value, or leave it out to take the running one.`,
+  )
+}
+
+/**
+ * The shortest number of megabytes that stands for exactly these bytes.
+ * @param bytes
+ */
+function inMegabytes(bytes: number): number {
+  const megabytes = bytes / (1024 * 1024)
+  for (let digits = 0; digits < 10; digits++) {
+    const short = Number(megabytes.toFixed(digits))
+    if (Math.floor(short * 1024 * 1024) === bytes)
+      return short
+  }
+  return megabytes
 }
 
 /**
@@ -295,6 +366,8 @@ function resolveHostReserveMb(hostReserveMb: number | undefined): number {
   return Math.min(hostReserveMb, Math.floor(Number.MAX_SAFE_INTEGER / (1024 * 1024)))
 }
 
+const MIN_DEFAULT_BUDGET_MB = 64
+
 /**
  * Default memory budget (the 80% shedding mark): 80% of what remains of the
  * container limit after the Node-host reserve — container/cgroup-aware via
@@ -307,24 +380,29 @@ function resolveHostReserveMb(hostReserveMb: number | undefined): number {
  * to zero or negative, and a zero DEFAULT would silently disable the
  * watermarks on exactly the memory-starved machines that need them most.
  * The floor makes such a host shed warmth aggressively instead — degraded,
- * never unprotected — and says so on stderr.
+ * never unprotected — and {@link warnIfBudgetFloored} says so on stderr.
  * Must equal core's `container.rs` `default_budget_bytes` while this host
  * computes it; both run `crates/core/testdata/default-budget.txt`.
  * @param hostReserveMb the reserve both lines are drawn from
  */
 function defaultMemoryBudgetMb(hostReserveMb: number): number {
+  return Math.max(MIN_DEFAULT_BUDGET_MB, Math.floor((containerLimitMb() - hostReserveMb) * 0.8))
+}
+
+/**
+ * For a backend that runs with the default budget.
+ * @param hostReserveMb
+ */
+function warnIfBudgetFloored(hostReserveMb: number): void {
   const totalMb = containerLimitMb()
-  const budgetMb = Math.floor((totalMb - hostReserveMb) * 0.8)
-  if (budgetMb < 64) {
-    process.stderr.write(
-      `[@iso4/sandbox] host memory (${Math.floor(totalMb)} MB) leaves no room `
-      + `for a warm budget after the ${hostReserveMb} MB host reserve — `
-      + `flooring the budget at 64 MB (expect aggressive eviction); `
-      + `set memoryBudgetMb explicitly to tune\n`,
-    )
-    return 64
-  }
-  return budgetMb
+  if (Math.floor((totalMb - hostReserveMb) * 0.8) >= MIN_DEFAULT_BUDGET_MB)
+    return
+  process.stderr.write(
+    `[@iso4/sandbox] host memory (${Math.floor(totalMb)} MB) leaves no room `
+    + `for a warm budget after the ${hostReserveMb} MB host reserve — `
+    + `flooring the budget at ${MIN_DEFAULT_BUDGET_MB} MB (expect aggressive eviction); `
+    + `set memoryBudgetMb explicitly to tune\n`,
+  )
 }
 
 /**
@@ -692,6 +770,22 @@ async function askAgainIfEnding<T extends RunResult | CallResult>(
 }
 
 /**
+ * Whether the process may have forgotten this sandbox's prefixes since the
+ * connection was given out: it does when it closes the last one itself, and a
+ * new connection can have come right behind that.
+ * @param processes
+ * @param connection
+ * @param memory the {@link RuntimeProcess.memory} of that moment
+ */
+async function mayHaveForgotten(processes: ProcessKeeper, connection: object, memory: object | undefined): Promise<boolean> {
+  // The ends of the other connections may be in the same round of events.
+  await new Promise((resolve) => {
+    setImmediate(resolve)
+  })
+  return processes.ownerOf(connection)?.memory !== memory
+}
+
+/**
  * The longest `prepare({ id })`, in UTF-8 bytes; the runtime enforces it too.
  */
 const MAX_PREFIX_ID_BYTES = 200
@@ -776,6 +870,11 @@ class PrefixHold {
    */
   payload: Buffer | undefined
   /**
+   * The code hash that every run carries. It covers the brand key, so it is
+   * another one when that has changed.
+   */
+  hash: Uint8Array | undefined
+  /**
    * The cold-start failure a handle saw since the last `prepare()`, and the
    * {@link RuntimeProcess.memory} that has it. The next one does not, and
    * would evaluate the code again.
@@ -838,9 +937,11 @@ function restorePrefix(hold: PrefixHold, client: RuntimeIpcClient, processes: Pr
   hold.sent.add(process)
   const restored = (async () => {
     try {
-      const result = decodePrecompileResultPayload(await client.precompileAgain(payload))
+      const sent = client.stampedPrecompile(payload)
+      const result = decodePrecompileResultPayload(await client.precompileAgain(sent))
       if (!result.ok)
         throw new PrefixNotRestoredError(result.error as RunError)
+      hold.hash = precompileHashOf(sent)
       hold.stored.set(process, { memory, client })
     } catch (error) {
       hold.stored.delete(process)
@@ -865,9 +966,8 @@ class SandboxImpl implements Sandbox {
    */
   private readonly memoryMb: number | MemoryLimit | undefined
   /**
-   * Session brand key for host-type descriptors (see `web-codec.ts`) —
-   * derived from the sandbox's random descriptor token, stamped onto every
-   * descriptor this host emits.
+   * Brand key for host-type descriptors (see `web-codec.ts`), stamped onto
+   * every descriptor this host emits. The connections change it to their own.
    */
   private readonly brandKey: string
   private readonly prefixHolds = new Map<string, PrefixHold>()
@@ -1134,11 +1234,12 @@ class SandboxImpl implements Sandbox {
           throw thrownRunError(result.error)
 
         hold.payload = payload
+        hold.hash = hash
         hold.broken = undefined
         // One on its way sets it itself, and `dropPrefix` has to find it.
         if (hold.stored.get(process)?.pending === undefined)
           hold.stored.set(process, { memory, client })
-        return new PrefixImpl<G, M>(id, hash, this.pool, this.processes, hold, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
+        return new PrefixImpl<G, M>(id, this.pool, this.processes, hold, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
         // The runtime compares the code with what the other handles hold.
       }, undefined, undefined, (client) => restorePrefix(hold, client, this.processes))
     } catch (error) {
@@ -1181,6 +1282,9 @@ class SandboxImpl implements Sandbox {
     }
   }
 
+  /**
+   * Leave the backend; it ends with its last sandbox.
+   */
   dispose(): Promise<void> {
     if (this.end === undefined) {
       this.pool.dispose()
@@ -1200,10 +1304,6 @@ class SandboxImpl implements Sandbox {
 class PrefixImpl<G extends HostGlobals = {}, M extends Imports = {}>
 implements Prefix<G, M> {
   readonly id: string
-  /**
-   * The code hash sent at `prepare()`; every run carries it.
-   */
-  private readonly hash: Uint8Array
   private readonly pool: RunPool
   private readonly processes: ProcessKeeper
   private readonly hold: PrefixHold
@@ -1247,7 +1347,6 @@ implements Prefix<G, M> {
 
   constructor(
     id: string,
-    hash: Uint8Array,
     pool: RunPool,
     processes: ProcessKeeper,
     hold: PrefixHold,
@@ -1259,7 +1358,6 @@ implements Prefix<G, M> {
     defaultLimits: ResourceLimits = {},
   ) {
     this.id = id
-    this.hash = hash
     this.pool = pool
     this.processes = processes
     this.hold = hold
@@ -1382,7 +1480,8 @@ implements Prefix<G, M> {
         exportPath: options.export,
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
-      return await askAgainIfEnding(this.processes, streams, () => connection, () => {
+      let memory: object | undefined
+      const ask = (): Promise<CallResult> => askAgainIfEnding(this.processes, streams, () => connection, () => {
         open.sent = false
         return this.pool.withClient(async (client, queueWaitMs) => {
           connection = client
@@ -1390,10 +1489,10 @@ implements Prefix<G, M> {
           if (open.controller.signal.aborted)
             throw open.controller.signal.reason
           open.sent = true
-          const memory = this.processes.ownerOf(client)?.memory
+          memory = this.processes.ownerOf(client)?.memory
           const raw = await client.prefixRun({
             prefixId: this.id,
-            hash: this.hash,
+            hash: this.hold.hash!,
             limits: { ...this.defaultLimits, ...wireLimits(options.limits) },
             globals: defs,
             dispatch,
@@ -1443,6 +1542,17 @@ implements Prefix<G, M> {
             : Promise.reject(new PrefixAlreadyBrokenError('the prefix is broken', { cause: broken.error }))
         })
       })
+      const result = await ask()
+      // Nothing ran, and the next try prepares the prefix again.
+      if (result.status === 'failed' && !result.started && (result.error.code as string) === 'ERR_PREFIX_UNKNOWN'
+        && !streams.used && await mayHaveForgotten(this.processes, connection!, memory)) {
+        // Its answer counts more than an open connection.
+        const stored = this.hold.stored.get(this.processes.ownerOf(connection!)!)
+        if (stored !== undefined)
+          stored.client = undefined
+        return await ask()
+      }
+      return result
     } catch (error) {
       streams.releaseAll()
       // Disposed before the send: the same refusal as a call after dispose.

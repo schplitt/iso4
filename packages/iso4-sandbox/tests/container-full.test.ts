@@ -4,6 +4,7 @@
  */
 
 import { execFile } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
@@ -90,4 +91,69 @@ test.skipIf(SKIPPED)('a process ended for memory is named as that, and the sandb
   })
   expect(refused, stderr).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CAPACITY_MEMORY' } })
   expect({ next, alive }).toEqual({ next: true, alive: true })
+}, 60_000)
+
+test.skipIf(SKIPPED)('two sandboxes of one app lose one process, not two', async (context) => {
+  const under = await limiter()
+  if (under === undefined) {
+    expect(process.env['GITHUB_ACTIONS'], 'the runner has to give a memory limit').toBeUndefined()
+    return context.skip('no memory limit to be had (systemd-run, cgroup v2)')
+  }
+  const dir = await mkdtemp('/tmp/iso4-full-')
+  try {
+    await writeFile(join(dir, 'app.mjs'), `
+      const { createSandbox } = await import(${JSON.stringify(join(import.meta.dirname, '../src/index.ts'))})
+      const [holder, grower] = [await createSandbox({ hostReserveMb: 0 }), await createSandbox({ hostReserveMb: 0 })]
+      const wait = (ms) => new Promise((done) => setTimeout(done, ms))
+      const pids = new Set()
+      const look = () => {
+        for (const { processes } of [holder, grower]) {
+          if (processes.process !== undefined)
+            pids.add(processes.process.pid)
+        }
+      }
+      look()
+      const looks = setInterval(look, 5)
+      const limits = { memoryMb: 0, cpuTimeMs: 30_000, wallTimeMs: 30_000 }
+      const fill = (until) => \`
+        const held = []
+        for (;;) {
+          if (held.length < \${until})
+            held.push(new Uint8Array(4 << 20).fill(1))
+          await new Promise((done) => setTimeout(done, 20))
+        }
+      \`
+      try {
+        const before = pids.size
+        const holding = holder.run({ limits, code: fill(30) })
+        await wait(1500)
+        const ended = await Promise.all([holding, grower.run({ limits, code: fill(Infinity) })])
+        const next = []
+        for (const sandbox of [holder, grower]) {
+          const since = Date.now()
+          let result
+          do {
+            await wait(20)
+            result = await sandbox.run({ code: 'export default 1' })
+          } while (!result.ok && Date.now() - since < 10_000)
+          next.push(result.ok)
+        }
+        look()
+        console.log(JSON.stringify({ before, ended: ended.map(({ error }) => error), next, pids: pids.size }))
+      } finally {
+        clearInterval(looks)
+        await Promise.all([holder.dispose(), grower.dispose()])
+      }
+    `)
+    const { ISO4_PRIVATE_BACKEND: _, ...env } = process.env
+    const [command, ...args] = [...under, 'timeout', '--signal=KILL', '45', process.execPath, '--import', join(import.meta.dirname, 'ts-hooks.mjs'), join(dir, 'app.mjs')]
+    const { stdout, stderr } = await run(command!, args, { env: { ...env, NODE_OPTIONS: '', TMPDIR: dir } })
+    const { before, ended, next, pids } = JSON.parse(stdout)
+    expect(before, stderr).toBe(1)
+    const named = { code: 'ERR_CHILD_CRASHED', message: expect.stringMatching(/ended for want of memory/) }
+    expect(ended, stderr).toMatchObject([named, named])
+    expect({ next, pids }, stderr).toEqual({ next: [true, true], pids: 2 })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 }, 60_000)

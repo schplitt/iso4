@@ -141,7 +141,8 @@ children but their being two processes.
 Landlock and seccomp are both required: on a kernel without either, the
 child prints one `[iso4-v8] fatal: …` line naming the part and exits 1,
 with nothing in the crash file. `ISO4_NO_OS_SANDBOX=1` (exactly `1`) skips
-the sandbox steps above; it is an emergency switch, not an option. The
+the sandbox steps above; it is an emergency switch, not an option. It counts as
+it is at `createSandbox()`, for all processes of the app (§17). The
 random seed is not part of the sandbox and always applies. One startup
 line, after the capacity line, says which:
 `[iso4-v8] sandbox landlock=abi<N> seccomp=on` (the kernel's Landlock ABI),
@@ -165,7 +166,8 @@ documents, applied
 to every guest-visible clock; §7.11 lists the exact surfaces and the
 `SharedArrayBuffer`/`Atomics.wait` consequences. Process isolation
 remains the escape hatch for a prefix that must not share a process with
-others: give it its own `createSandbox()` runtime.
+others: call it from another app. A second `createSandbox()` in the same app
+shares the process (§17).
 
 There is no `SandboxOptions.backend` flag (§9.1).
 
@@ -1398,7 +1400,8 @@ The sandbox outlives its process; `alive` is `true` until `dispose()`. Only
 what was sent to the process fails. A run that still waits in the host, for a
 slot, a connection or the next process, goes to the next one; an abort or a
 `dispose()` ends the wait. A sent run is never repeated, not even one that is
-proven not started: that is the caller's choice. The one exception is a process
+proven not started: that is the caller's choice. There are two exceptions: a
+prefix that went with the last connection (§11.3), and a process
 that ends on purpose (a drain, §17): its refusal says that it was idle and runs
 nothing, so the host asks once more, on the next process. A run with a streamed
 body is not asked again, since its start may be read already. The host keeps the bytes of
@@ -1521,9 +1524,10 @@ the same signature later.
 Length-prefixed binary frames over a Unix domain socket. The canonical
 reference is `docs/protocol.md`; this section is the design summary.
 
-Access control on that socket is the directory it lives in: `createSandbox`
-creates a fresh owner-only (0700) directory per sandbox (`mkdtemp`) and binds
-the socket inside it, so the kernel refuses any other local user at
+Access control on that socket is the directory it lives in: an owner-only
+(0700) one, shared by the sandboxes of one app or, where the app is not certain, a
+fresh one per sandbox (§17). The socket is bound
+inside it, so the kernel refuses any other local user at
 `connect(2)` time. There is no application-level secret — a same-uid process
 can reach the socket, but a same-uid process can equally read this process's
 memory, so a token would add nothing. This is the same model workerd,
@@ -2078,7 +2082,7 @@ the repository; `pool` depends on `wire` and `types`, never on `core`. What each
 - `iso4-server` owns the Unix socket, the handshake, the per-connection
   demux and writer, and the encoders that take engine types.
 - `iso4-pool` owns the pool supervisor: its children, their records on disk
-  and the program that tells a host about its child (§17). It never links V8.
+  and the program that tells the sandboxes of an app about their child (§17). It never links V8.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
 
@@ -2296,7 +2300,11 @@ The runtime recomputes it over the bytes it received (a mismatch is a
 malformed frame, closing the connection) and stores it with the prefix.
 Every `PrefixRun` carries it; a run whose id its sandbox does not hold, or
 holds with another hash, fails with `ERR_PREFIX_UNKNOWN` (docs/protocol.md
-§5.2).
+§5.2). The runtime drops a sandbox's prefixes with its last connection, which can
+happen just as a call opens a new one. So the host prepares the prefix again and
+sends the call once more, if every connection may have ended since it was
+prepared. Nothing ran, so nothing runs twice. A call with a streamed body is not
+sent again, since its start may be read already.
 
 **Prefix ids.** The host chooses the id: `prepare({ id, code })`, `id`
 required, any well-formed string of 1 to 200 UTF-8 bytes (a `TypeError`
@@ -3489,8 +3497,8 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 ## 17. Pool supervisor (`iso4-pool`)
 
 `iso4-pool` is a library without V8, and the program `iso4-supervisor` over it,
-which keeps one `iso4-v8` child for one app or, as Node uses it so far, for one
-`createSandbox()`. The library holds the
+which keeps one `iso4-v8` child for one app: every `createSandbox()` of the app
+joins it, or gets one of its own where the app is not certain. The library holds the
 pool directory helpers, the `Pool` that runs one child per key on demand (across
 a restart of the supervisor) and shares out the container's memory, and the hang
 detector. **The memory of all children together has a limit** where the container
@@ -3526,7 +3534,7 @@ on no turn.
   the lock, so a supervisor that dies leaves it free. The lock comes on top of
   the incarnations below and replaces nothing of them.
 - **Which app a host belongs to** (`app.rs`) is worked out only when the host asks
-  to share (`--shared-in`), which Node does not do yet. The program reads the
+  to share (`--shared-in`), as every `createSandbox()` does. The program reads the
   command line, the start environment, the start time and the working directory of
   its parent and the parent's parent itself, and takes from the host only what no
   other process can see. The rule: sharing too little is allowed, sharing between
@@ -3594,30 +3602,43 @@ on no turn.
   so that every member reads what another one wrote. It lies in the file `token`,
   owner-only, before the first member is told it, and a later supervisor reads it
   there. If there is none, that of the first member that knows one is taken, else
-  16 random bytes. For now every sandbox object still has a backend of its own and
-  draws its own descriptor token. It is in no argument, environment or log line. On Linux a
+  16 random bytes. It is in no argument, environment or log line. On Linux a
   locked child cannot open the file (§1.2); it can see that it exists and its
   size, which is always the same.
   If a supervisor finds a child but no whole secret, it ends that child before it
   lets anybody join, and starts a new one: the warm copies in the old one know a
   secret that new members do not. Its runs are lost, as in a crash. It does so too if
   the one before died before its first member joined. The secret may then be another
-  one.
-- **The settings are those of the first member.** They lie in the file `settings`,
-  and a later supervisor goes by them as long as a child's directory is left,
-  whoever starts it. `binaryPath` is resolved once, at the first start, so a link
-  that moves changes nothing for a running backend.
+  one. A member drops its connections in that case, and what it kept to prepare
+  again gets the new brand key, and with it a new code hash.
+- **What a member brings and takes over.** It names only the settings that its
+  caller set (`memoryBudgetMb`, `hostReserveMb`, `binaryPath`). The first member's
+  values count, with the defaults for what it left out. Everybody else takes them
+  from `Welcome`, also for its own warnings and the next supervisor. Another value
+  rejects `createSandbox()` with a `TypeError` that names the option and both
+  values; another package version with `ERR_VERSION_MISMATCH`. Neither starts
+  anything or touches the others. The values lie in the file `settings`, and a
+  later supervisor goes by them as long as a child's directory is left, whoever
+  starts it. If they cannot be read then, it ends the child, since nobody knows
+  how it was started, and starts a new one with the OS sandbox on. `binaryPath` is resolved once, at the first start, so a link that
+  moves changes nothing for a running backend.
+- **One lock for all.** `ISO4_NO_OS_SANDBOX` (§1.2) is such a setting too, but
+  every member names it, set or not: nobody may get a process that is not locked
+  without having asked for that, nor the other way round. What the variable was at
+  `createSandbox()` counts for a sandbox as long as it lives, also for the
+  supervisors it starts later, and the supervisor hands each child the recorded
+  value.
 - **A process of another version is left alone.** The first line of `settings` is
   the package version, in every version. A supervisor that finds that of another one
   while a child lives could neither go on with it nor know how. It ends and touches
-  nothing, the host fails with `ERR_VERSION_MISMATCH`, and the members of
+  nothing, `createSandbox()` fails with `ERR_VERSION_MISMATCH`, and the members of
   the other version start one that takes the child over. If the child is dead, any
   version may start.
-- **One lock for all.** Whether a child locks itself (`ISO4_NO_OS_SANDBOX`, §1.2)
-  lies in `settings` with the other values, and the supervisor hands each child
-  the recorded one. A member that names the other is refused. If a later supervisor
-  finds a child but no record that it can read, it ends the child and starts a new
-  one with the OS sandbox on.
+- **When nothing is shared.** If the program says `unclear`, the host cannot
+  verify the directory, or its supervisor belongs to another app, the sandbox
+  gets a directory and a process of its own, without a word: wrongly apart costs
+  memory, wrongly together would hand code to a stranger. The host never connects
+  to a directory that failed its check.
 - **It ends with the last member.** When the last host closes its side, ends or
   is killed, the program removes `ctl.sock`, kills the child, reaps it, removes
   the pool directory with `owner.lock` as the last file and only then closes its
@@ -3634,17 +3655,40 @@ on no turn.
   removes the directory only under `incarnation.lock` and while the number in it
   is its own. If a child could not be ended, all but `ctl.sock` stays, for the
   next one to find it.
-- **The host replaces it when it dies** (`supervisor.ts`): at once, and after a
+- **A host that meets it at its beginning or end** finds a directory whose
+  `ctl.sock` is not there yet or no more. It starts over, after 10 ms, doubling to
+  250 ms, for up to 15 s, longer than a supervisor waits for its first member.
+- **`dispose()` leaves.** For the last member it returns once the process, the
+  supervisor and the directory are gone; for any other at once, and its prepared
+  code goes with its last connection (§11.3). If the supervisor dies meanwhile, the
+  member starts one and leaves again, since only a supervisor knows who else is
+  there. A supervisor counts as alive only if it answers: one that is just dying
+  still takes connections. If `ctl.sock` is missing, one is ending or beginning, or
+  died as it ended: the member waits up to 1 s for the directory to go or the
+  socket to come, then takes it for dead. If the socket comes, a new supervisor
+  answers, which may have no member yet: the leaving one joins it once and
+  leaves again, so that it ends if nobody else is there.
+- **The hosts replace it when it dies** (`supervisor.ts`), every member by itself:
+  one of them gets the directory, the others are told that one runs, and join it.
+  They pass on the app's name, its main process and its settings. It happens
+  at once, and after a
   start that failed in 250 ms, doubling to 30 s. Calls go on meanwhile and the
   next supervisor takes the child over; a new child has to wait for it, and
   after 10 s without one so do runs that need a new isolate (the lease below).
   If the pool directory is gone, because nobody connected in time, the next one
   gets a new directory and starts a new child.
-  If none can be started when the host is done, the host kills the child
-  itself, and only if the process with its pid still has the start time that
-  the child's `process` file names. A host that exits without a
-  supervisor removes the pool directory, and the child ends by its own look at
-  the host's pid.
+  If none can be started when the host of a private backend is done, the host
+  kills the child itself, and only if the process with its pid still has the start
+  time that the child's `process` file names. It does not touch the child or the
+  directory of a shared one: others may use them. A host that exits without a
+  supervisor removes the pool directory if the backend is private or it is the
+  main thread of the app's main process, and the child ends by its own look at
+  that process.
+- **When the main process is gone** its end was the end of the backend. A member in
+  another process looks for it by pid and start time before it starts a
+  supervisor. It then tries no more, and its calls fail with
+  `ERR_CHILD_UNREACHABLE` until `dispose()`, which removes what is left of the
+  directory.
 - **It keeps the child wanted.** It wakes it at the start and after every end,
   and the pool waits as below. While an old process blocks the start it
   looks again every 5 s; without a thread for the child it tries again after

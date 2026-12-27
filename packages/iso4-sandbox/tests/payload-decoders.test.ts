@@ -1065,6 +1065,10 @@ describe('joining the supervisor (protocol.md §9)', () => {
     }
     expect(encodeJoin('app')).toEqual(frame(Buffer.concat([Buffer.alloc(5), app])))
     expect(encodeJoin('app', secret)).toEqual(frame(Buffer.concat([Buffer.from([0, 0, 0, 0, 1]), u32(16), secret, app])))
+    const one = Buffer.from([1])
+    expect(encodeJoin('app', undefined, { warmBudgetBytes: 7, hostReserveBytes: 0, binaryPath: '/x', osSandbox: true })).toEqual(
+      frame(Buffer.concat([one, u64(7n), one, u64(0n), one, str('/x'), one, one, Buffer.alloc(1), app])),
+    )
   })
 
   test('a welcome names the running settings, the main process and the secret', () => {
