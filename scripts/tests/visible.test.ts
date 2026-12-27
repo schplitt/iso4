@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, globSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest'
-import { missingTypes, problems, visibleLists, write } from '../visible.ts'
+import { missingTypes, problems, remark, visibleLists, write } from '../visible.ts'
 
 const REPO = resolve(import.meta.dirname, '../..')
 const SANDBOX = 'packages/iso4-sandbox/__snapshots__/visible.txt'
@@ -42,6 +42,17 @@ function edit(path: string, from: string | RegExp, to: string): void {
   const changed = text.replace(from, to)
   expect(changed, `${path} has no ${from}`).not.toBe(text)
   writeFileSync(join(root, path), changed)
+}
+
+const git = (...args: string[]): string => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+
+// Makes the copy a repository with everything in one commit.
+function commit(): void {
+  mkdirSync(join(root, '.changeset'))
+  cpSync(join(REPO, '.changeset/config.json'), join(root, '.changeset/config.json'))
+  git('init', '--quiet')
+  git('add', '.')
+  git('-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--message', 'base')
 }
 
 // The lines that differ between the lists on disk and the code, without the file name.
@@ -181,11 +192,153 @@ test('moving code changes nothing', () => {
 })
 
 test('an entry point without its types in git is named', () => {
-  const git = (...args: string[]): string => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
-  git('init', '--quiet')
-  git('add', '.')
+  commit()
   expect(missingTypes(root)).toEqual([])
   const gone = ['packages/iso4-sandbox/__snapshots__/tsnapi/utils.snapshot.d.ts', 'packages/iso4-v8-linux-x64-gnu/__snapshots__/tsnapi/index.snapshot.js']
   git('rm', '--quiet', '--cached', ...gone)
   expect(missingTypes(root)).toEqual(gone.map((path) => `${path} is not in git: every entry point needs its types there.`))
+})
+
+const NOTHING = '### Nothing users can notice changed without a changeset\n'
+
+function changeset(...names: string[]): void {
+  writeFileSync(join(root, '.changeset/new.md'), `---\n${names.map((name) => `'${name}': patch`).join('\n')}\n---\n\nfix: x\n`)
+  git('add', '--intent-to-add', '.')
+}
+
+test('a changed list without a changeset gets a remark', () => {
+  commit()
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+  edit(SANDBOX, 'error | ERR_ABORTED | RunErrorCode\n', '')
+  const timeout = line(FETCH, 'limit | SafeFetchOptions.timeoutMs')
+  edit(FETCH, timeout, timeout.replace(/\d+ ms/, '7 ms'))
+  edit('packages/iso4-fetch/__snapshots__/tsnapi/index.snapshot.js', 'export function createSafeFetcher(_) {}\n', '')
+  expect(remark(root, 'HEAD')).toBe(`### Users can notice a change that has no changeset
+
+\`@iso4/fetch\`
+
+\`\`\`diff
+  types: tsnapi/index.snapshot.js
+- ${timeout}
++ ${timeout.replace(/\d+ ms/, '7 ms')}
+\`\`\`
+
+\`@iso4/sandbox\`
+
+\`\`\`diff
+- error | ERR_ABORTED | RunErrorCode
+\`\`\`
+
+Only a remark, the job stays green. \`pnpm changeset\` adds one.
+`)
+  changeset('@iso4/sandbox')
+  expect(remark(root, 'HEAD')).not.toContain('@iso4/sandbox')
+  expect(remark(root, 'HEAD')).toContain('@iso4/fetch')
+  changeset('@iso4/sandbox', '@iso4/fetch')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test('a changeset for the sandbox is enough for the platform packages', () => {
+  commit()
+  edit('packages/iso4-v8-linux-x64-gnu/__snapshots__/visible.txt', '>=24.0.0', '>=26.0.0')
+  expect(remark(root, 'HEAD')).toContain('`@iso4/v8-linux-x64-gnu`')
+  changeset('@iso4/sandbox')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test('a switch between our programs needs no changeset, nor does a new header', () => {
+  commit()
+  edit(SANDBOX, 'argument | server | --cores\n', '')
+  edit(SANDBOX, '# Made by', '# Written by')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test('a changeset that was there before does not count', () => {
+  commit()
+  changeset('@iso4/sandbox')
+  git('-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '--all', '--message', 'old changeset')
+  edit(SANDBOX, 'error | ERR_ABORTED | RunErrorCode\n', '')
+  expect(remark(root, 'HEAD')).toContain('ERR_ABORTED')
+  git('mv', '.changeset/new.md', '.changeset/renamed.md')
+  expect(remark(root, 'HEAD')).toContain('ERR_ABORTED')
+  edit('.changeset/renamed.md', 'fix: x', 'fix: y')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test.each([
+  ['new.md', '"@iso4/sandbox": patch # why'],
+  ['agents.md', '\'@iso4/sandbox\': \'minor\''],
+])('%s with the line %s is a changeset', (file, text) => {
+  commit()
+  edit(SANDBOX, 'error | ERR_ABORTED | RunErrorCode\n', '')
+  writeFileSync(join(root, '.changeset', file), `---\n${text}\n---\n\nfix: x\n`)
+  git('add', '--intent-to-add', '.')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test('a changeset with Windows line ends counts', () => {
+  commit()
+  edit(SANDBOX, 'error | ERR_ABORTED | RunErrorCode\n', '')
+  changeset('@iso4/sandbox')
+  edit('.changeset/new.md', /\n/g, '\r\n')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test('packages are compared by name', () => {
+  commit()
+  renameSync(join(root, 'packages/iso4-fetch'), join(root, 'packages/moved'))
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+  edit('packages/moved/package.json', '"@iso4/fetch"', '"@iso4/new"')
+  expect(remark(root, 'HEAD')).toContain('`@iso4/fetch`\n\n```diff\n  types: tsnapi/index.snapshot.d.ts\n  types: tsnapi/index.snapshot.js\n- entry | .\n')
+  expect(remark(root, 'HEAD')).toContain('`@iso4/new`\n\n```diff\n  types: tsnapi/index.snapshot.d.ts\n  types: tsnapi/index.snapshot.js\n+ entry | .\n')
+  edit('packages/moved/package.json', '"version"', '"private": true, "version"')
+  expect(remark(root, 'HEAD')).not.toContain('@iso4/new')
+})
+
+test.each([
+  ['removed', () => rmSync(join(root, 'packages/iso4-fetch'), { recursive: true })],
+  ['made private', () => edit('packages/iso4-fetch/package.json', '"version"', '"private": true, "version"')],
+])('a package that is %s gets a remark', (_, change) => {
+  commit()
+  change()
+  expect(remark(root, 'HEAD')).toContain('`@iso4/fetch`\n\n```diff\n  types: tsnapi/index.snapshot.d.ts\n  types: tsnapi/index.snapshot.js\n- entry | .\n')
+})
+
+test.each([
+  ['.draft.md', 'patch'],
+  ['README.md', 'patch'],
+  ['AGENTS.md', 'patch'],
+  ['folder/new.md', 'patch'],
+  ['new.md', 'typo'],
+  ['new.md', 'patch#comment'],
+])('%s with the version %s is no changeset', (file, version) => {
+  commit()
+  edit(SANDBOX, 'error | ERR_ABORTED | RunErrorCode\n', '')
+  mkdirSync(join(root, '.changeset/folder'))
+  writeFileSync(join(root, '.changeset', file), `---\n'@iso4/sandbox': ${version}\n---\n\nfix: x\n`)
+  git('add', '--intent-to-add', '--force', '.')
+  expect(remark(root, 'HEAD')).toContain('ERR_ABORTED')
+})
+
+test('a base without lists and snapshots of other tests get no remark', () => {
+  rmSync(join(root, FETCH))
+  commit()
+  writeFileSync(join(root, FETCH), 'entry | .\n')
+  mkdirSync(join(root, 'packages/iso4-fetch/tests/__snapshots__'), { recursive: true })
+  writeFileSync(join(root, 'packages/iso4-fetch/tests/__snapshots__/a.snap'), 'a')
+  git('add', '.')
+  expect(remark(root, 'HEAD')).toBe(NOTHING)
+})
+
+test('types of a nested entry point are compared', () => {
+  commit()
+  mkdirSync(join(root, 'packages/iso4-fetch/__snapshots__/tsnapi/a'))
+  writeFileSync(join(root, 'packages/iso4-fetch/__snapshots__/tsnapi/a/b.snapshot.js'), 'text')
+  expect(remark(root, 'HEAD')).toContain('\n  types: tsnapi/a/b.snapshot.js\n')
+})
+
+test('a file name cannot end the code block', () => {
+  commit()
+  writeFileSync(join(root, 'packages/iso4-fetch/__snapshots__/tsnapi/c\n```\n# d.snapshot.js'), 'text')
+  expect(remark(root, 'HEAD')).toContain('\n  types: tsnapi/c?????? d.snapshot.js\n```\n')
 })
