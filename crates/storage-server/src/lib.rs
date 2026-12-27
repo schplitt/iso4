@@ -12,7 +12,7 @@
 //! A sandbox process may send anything. Each connection has a thread of its
 //! own, and no thread waits for bytes while it holds something another one
 //! needs. For each process there is a limit of open databases and of requests
-//! worked on at once ([`Limits`]). A message is checked against its longest
+//! worked on at once ([`Limits`]), however many names it is attached under. A message is checked against its longest
 //! length before it is read, and a save is never in memory as a whole.
 //!
 //! The disk is shared: a process that saves much makes saves of others slower.
@@ -32,7 +32,7 @@ use iso4_storage_link::message::{Answer, Attach, ControlRequest, MAX_CONTROL, VE
 
 use process::Process;
 
-/// What one sandbox process gets.
+/// What one sandbox process gets, all its names together.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Open databases. One more is refused.
@@ -160,15 +160,16 @@ fn control(shared: &Arc<Shared>, request: ControlRequest) -> Result<Answer, Erro
 
 impl Shared {
     fn attach(self: &Arc<Self>, attach: Attach) -> Result<(), Error> {
-        let process = Arc::new(Process::new(attach, self.limits));
-        let name = process.name().to_owned();
-        {
+        let name = attach.name.clone();
+        let process = {
             let mut processes = self.lock();
             if processes.contains_key(&name) {
                 return Err(LinkError::AlreadyAttached.into());
             }
+            let process = Arc::new(Process::new(attach, self.limits, processes.values()));
             processes.insert(name.clone(), Arc::clone(&process));
-        }
+            process
+        };
         // Not under the lock: another process must not wait for this one.
         let shared = Arc::clone(self);
         let started = process.connect().and_then(|first| {
