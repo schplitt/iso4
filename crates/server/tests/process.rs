@@ -171,9 +171,14 @@ fn a_drained_child_serves_no_new_connection_and_exits_with_the_last_node_one() {
     assert_eq!(answer, [0x0F, 0, 0, 0, 7, 0], "DrainResult, drained");
 
     let mut late = UnixStream::connect(&spawned.socket).unwrap();
-    late.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let mut byte = [0u8; 1];
-    assert_eq!(late.read(&mut byte).unwrap(), 0, "closed before any Hello");
+    // No read timeout: macOS refuses socket options once the peer has closed.
+    let (read_tx, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || read_tx.send(late.read(&mut [0u8; 1])));
+    // Less than the 2 s after which a silent connection is closed anyway.
+    let got = read
+        .recv_timeout(Duration::from_millis(1500))
+        .expect("a drained child closes a new connection at once");
+    assert_eq!(got.unwrap(), 0, "closed before any Hello");
 
     assert!(
         exit_within(&mut spawned.child, Duration::from_millis(300)).is_none(),

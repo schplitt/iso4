@@ -1388,6 +1388,16 @@ mod tests {
         conns: Arc<Connections>,
     ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
         let (host, runtime) = UnixStream::pair().unwrap();
+        (host, serve(runtime, key, conns))
+    }
+
+    /// The runtime half of [`spawn_session_on`], for a test that queues bytes
+    /// before the session starts.
+    fn serve(
+        runtime: UnixStream,
+        key: Option<&str>,
+        conns: Arc<Connections>,
+    ) -> crossbeam_channel::Receiver<()> {
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let child = facts(key);
@@ -1395,7 +1405,7 @@ mod tests {
             handle_client(runtime, engine, child, conns, ONE_PUSH);
             let _ = done_tx.send(());
         });
-        (host, done_rx)
+        done_rx
     }
 
     #[test]
@@ -1418,8 +1428,12 @@ mod tests {
         // real probe is a few bytes, so nothing legitimate comes near 4 KiB.
         let mut probe = iso4_core::wire::probe().to_vec();
         probe.resize(5_000, 0);
-        let (mut host, done) = spawn_session();
+        let (mut host, runtime) = UnixStream::pair().unwrap();
 
+        // Queued whole before the session starts, so its early close cannot
+        // cut the write short. The timeout fails a socket buffer too small.
+        host.set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         ipc::write_ts_to_rust_frame(
             &mut host,
             ipc::TsToRustMessageType::Authenticate,
@@ -1427,6 +1441,7 @@ mod tests {
         )
         .unwrap();
         host.flush().unwrap();
+        let done = serve(runtime, None, Arc::default());
 
         done.recv_timeout(HANDSHAKE_DEADLINE * 20)
             .expect("an oversized first frame was not refused");
@@ -1742,6 +1757,10 @@ mod tests {
         let conns = Arc::new(Connections::default());
         let (mut older, status, older_done) = supervisor_on(&conns, Some(1));
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
+        // Set while the peer is open: macOS refuses socket options once it has closed.
+        older
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let (_unfenced, status, unfenced_done) = supervisor_on(&conns, None);
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
 
@@ -1751,9 +1770,6 @@ mod tests {
         older_done
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the older supervisor's session ends");
-        older
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .unwrap();
         // Only stats pushes may precede the close.
         let err = loop {
             match ipc::read_rust_to_ts_frame(&mut older) {
@@ -4050,9 +4066,8 @@ mod tests {
                 frame.message_type,
                 ipc::RustToTsMessageType::PrecompileResult
             );
-            // One byte more is refused before its payload comes.
+            // One byte more is refused at its length, so nothing follows it.
             host.write_all(&200_001u32.to_be_bytes()).unwrap();
-            host.write_all(&[precompile as u8]).unwrap();
             done.recv_timeout(Duration::from_secs(5))
                 .expect("the session ends");
         }
@@ -4070,10 +4085,8 @@ mod tests {
         assert_eq!(chunk.len() + 1, STREAM_CHUNK_MAX_FRAME as usize);
         send(&mut host, ipc::TsToRustMessageType::StreamChunk, &chunk);
         assert_usable(&mut host, 3);
-        // Nothing longer is.
+        // Nothing longer is: refused at its length, so nothing follows it.
         host.write_all(&(STREAM_CHUNK_MAX_FRAME + 1).to_be_bytes())
-            .unwrap();
-        host.write_all(&[ipc::TsToRustMessageType::Precompile as u8])
             .unwrap();
         done.recv_timeout(Duration::from_secs(5))
             .expect("the session ends");
