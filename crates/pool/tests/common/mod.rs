@@ -47,7 +47,10 @@ pub enum Message {
         retry_ms: u32,
         text: String,
     },
-    Unavailable(String),
+    Unavailable {
+        no_memory: bool,
+        text: String,
+    },
 }
 
 /// Starts the program for `binary` with this process as the host; returns what
@@ -106,7 +109,10 @@ pub fn next(stream: &mut UnixStream) -> Option<Message> {
             retry_ms: u32::from_be_bytes(take(4).try_into().unwrap()),
             text: text(&mut take),
         },
-        3 => Message::Unavailable(text(&mut take)),
+        3 => Message::Unavailable {
+            no_memory: take(1) == [1],
+            text: text(&mut take),
+        },
         other => panic!("message type {other}"),
     };
     assert_eq!(rest, []);

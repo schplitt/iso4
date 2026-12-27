@@ -1154,7 +1154,7 @@ export type SupervisorEvent =
     retryMs: number
     text: string
   }
-  | { type: 'unavailable', text: string }
+  | { type: 'unavailable', noMemory: boolean, text: string }
 
 /**
  * Decode one message of the supervisor.
@@ -1178,7 +1178,7 @@ export function decodeSupervisorEvent(messageType: number, payload: Uint8Array):
     if (exitKind !== 0)
       event.exit = exitKind === 1 ? { code: exitValue, signal: null } : { code: null, signal: exitValue }
   } else if (messageType === 3) {
-    event = { type: 'unavailable', text: reader.readString() }
+    event = { type: 'unavailable', noMemory: reader.readBool(), text: reader.readString() }
   } else {
     throw new PayloadDecodeError(`unknown supervisor message type ${formatByte(messageType)}`)
   }

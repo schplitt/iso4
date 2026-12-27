@@ -80,7 +80,7 @@ export class ProcessKeeper implements Connections {
     if (event.type === 'unavailable') {
       // The process may still run even so.
       if (this.current === undefined)
-        this.changed(undefined, new ProcessUnavailableError(`the V8 process cannot be started: ${event.text}`))
+        this.changed(undefined, new ProcessUnavailableError(`the V8 process cannot be started: ${event.text}`, undefined, event.noMemory))
       return
     }
     // The next supervisor took it over. The id alone does not tell: it starts

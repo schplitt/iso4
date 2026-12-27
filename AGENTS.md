@@ -125,7 +125,8 @@ iso4/                              ← workspace root
         control.rs                 ← the program: `ctl.sock`, one membership per connection, the end
         lib.rs                     ← the export list
         container.rs               ← the container's memory limit and use: its cgroup files (v2, v1), else the machine's total
-        decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
+        decider.rs                 ← the pod memory decider, sans IO: stats in; free room, grants, sheds out
+        memory.rs                  ← the thread that reads the container every tick and what follows from it: each child's ceiling, room for another child
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (key, lock, process, sock, crash)
         pool.rs                    ← `Pool`: one child per key, `wake`, `max_children`, `--cores`, the backoff, blocked keys; the state all threads share
         slot.rs                    ← the thread of one key: adoption or spawn, supervisor handshake, memory grant, idle end, exit; the clean-up of keyless directories
@@ -454,7 +455,9 @@ conversation. Codified in `DESIGN.md` but worth keeping front-of-mind:
   the container's (cgroup, else host total); the Node host is not
   measured, `hostReserveMb` is what it is assumed to use. Do not wire a
   line to container usage (cgroup `memory.current`) — that counts Node
-  twice.
+  twice. This is about the child's own lines: the pool supervisor's line
+  (`crates/pool`, DESIGN.md §17) does use the container's usage, without a
+  host reserve.
 
 ### Common Mistakes to Avoid
 

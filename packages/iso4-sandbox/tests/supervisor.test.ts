@@ -151,23 +151,21 @@ describe('an install that does not work', () => {
     })
   })
 
-  test('no memory left for the sandbox process', async () => {
-    // A supervisor that says so: `Gone` with `noMemory`.
-    const path = join(dir, 'no-memory.mjs')
+  test.each([
+    // id, wasReady, otherVersion, noMemory, exitKind, exitValue, retryMs
+    ['Gone', 2, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
+    ['Unavailable', 3, [1]],
+  ])('no memory left for the sandbox process: %s with `noMemory`', async (name, type, fields) => {
+    const path = join(dir, `no-memory-${name}.mjs`)
     await writeFile(path, `#!${process.execPath}
       import { createServer } from 'node:net'
-      // id, wasReady, otherVersion, noMemory, exitKind, exitValue, retryMs, text
-      const payload = Buffer.alloc(24)
-      payload[7] = 1
-      payload[10] = 1
       const text = Buffer.from('cannot start: no memory')
-      payload.writeUInt32BE(text.length, 20)
-      const gone = Buffer.concat([payload, text])
-      const length = Buffer.alloc(5)
-      length.writeUInt32BE(gone.length + 1)
-      length[4] = 2
+      const fields = Buffer.from(${JSON.stringify(fields)})
+      const head = Buffer.alloc(5)
+      head.writeUInt32BE(1 + fields.length + 4 + text.length)
+      head[4] = ${type}
       createServer((socket) => {
-        socket.write(Buffer.concat([length, gone]))
+        socket.write(Buffer.concat([head, fields, Buffer.from([0, 0, 0, text.length]), text]))
         socket.resume().once('end', () => process.exit(0))
       }).listen(process.argv[process.argv.indexOf('--dir') + 1] + '/ctl.sock', () => {
         process.stdout.end('${VERSION}\\nready\\n')

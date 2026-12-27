@@ -706,6 +706,9 @@ export interface SandboxOptions {
    * into an OOM kill. Runs with `memoryMb: 0` (uncapped) are refused
    * already from the budget mark — their worst case has no arithmetic.
    *
+   * A second such line counts everything in the container, the host too: the
+   * run's `memoryMb` must also fit under 90 % of the container limit.
+   *
    * Must be > 0. To never evict, pass a large number: a budget above the
    * container limit works. Independent of
    * `memoryMb`: the child's RSS is measured, not derived from per-isolate caps.
@@ -728,8 +731,10 @@ export interface SandboxOptions {
    * either capacity line is drawn — the default budget is 80 % of what
    * remains after it, and the runtime's admission line 90 %.
    *
-   * Set it to what the Node host uses at its peak: the runtime measures
-   * only its own process, so Node's memory is never counted anywhere else.
+   * Set it to what the Node host uses at its peak: both lines measure only
+   * the runtime's own process. The line that counts everything in the
+   * container (see `memoryBudgetMb`) counts the host as it is, whatever this
+   * says.
    * Raise it when the host caches heavily (a request-driven cache, parsed
    * specs, a large in-memory index); lower it for a thin host that does
    * little but drive the sandbox. `0` gives the sandbox the whole limit.
@@ -1918,10 +1923,11 @@ export type RunErrorCode =
      * cross 90% of the container limit minus `hostReserveMb` — or the run is uncapped
      * (`memoryMb: 0`) while memory is already at the budget. Or it would
      * join a warm instance already serving runs while memory is at or
-     * above the budget (`memoryBudgetMb`). Under a pool supervisor, a new
-     * isolate is also refused when it would cross the memory ceiling the
-     * supervisor set, or when the supervisor has been silent for longer than
-     * its memory lease. The message names the limit that was hit and
+     * above the budget (`memoryBudgetMb`). A new isolate is also refused when
+     * its `memoryMb` does not fit under 90% of the container limit with
+     * everything in the container counted, the host too, or while that
+     * could not be measured for 10 s. It is also the code while the system or
+     * the container has no memory left to start the sandbox process. The message names the limit that was hit and
      * carries the measured numbers. Nothing ran; retrying after memory
      * frees is safe. Concurrency overload is `ERR_QUEUE_FULL` or
      * `ERR_CAPACITY_CPU`, not this: the capacity limits are separate, and
