@@ -112,7 +112,7 @@ fn a_crash_is_told_and_the_next_process_comes_by_itself() {
         panic!("not gone: {gone:?}");
     };
     assert_eq!((id, was_ready, other_version), (first, true, false));
-    assert_eq!((exit, retry_ms), ((2, libc::SIGKILL), 250));
+    assert_eq!((exit, retry_ms), ((2, libc::SIGKILL), 0));
     let (second, ..) = ready(&mut host);
     assert_eq!(second, first + 1);
     // A member that joins now is told both.

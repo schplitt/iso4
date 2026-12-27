@@ -105,6 +105,20 @@ export async function closeWhenQuiescent(client: RuntimeIpcClient): Promise<void
 }
 
 /**
+ * How long one call waits before it is sent, over all its waits.
+ */
+export interface CallWait {
+  /**
+   * Aborted once the call must give up. The first read starts the wait.
+   */
+  readonly signal: AbortSignal
+  /**
+   * What the call fails with, once it gave up.
+   */
+  readonly error: Error | undefined
+}
+
+/**
  * Where {@link RunPool} gets the connection of an admitted run.
  */
 export interface Connections {
@@ -163,6 +177,13 @@ export class SlotPool {
       this.active++
       next.resolve()
     }
+  }
+
+  /**
+   * The next caller has to queue.
+   */
+  get full(): boolean {
+    return this.active >= this.capacity
   }
 
   /**
@@ -227,13 +248,14 @@ export class SlotPool {
         const at = this.waiters.indexOf(waiter)
         if (at !== -1)
           this.waiters.splice(at, 1)
+        settle()
         reject(new RunAbortedError(reason))
       }
       const onAbort = (): void => dequeue(signal?.reason)
       const onHardAbort = (): void => dequeue(hardAbortSignal?.reason)
       signal?.addEventListener('abort', onAbort, { once: true })
       hardAbortSignal?.addEventListener('abort', onHardAbort, { once: true })
-      const settle = (): void => {
+      function settle(): void {
         signal?.removeEventListener('abort', onAbort)
         hardAbortSignal?.removeEventListener('abort', onHardAbort)
       }
@@ -533,27 +555,45 @@ export class RunPool {
    * @param before
    * what the connection's process still needs before `fn`, if anything. The
    * connection is chosen anew after it: other runs took places meanwhile
+   * @param wait the call's, if its wait has an end; `fn` is past it
    */
   async withClient<T>(
     fn: (client: RuntimeIpcClient, queueWaitMs: number | undefined) => Promise<T>,
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
     before?: (client: RuntimeIpcClient) => Promise<void> | undefined,
+    wait?: CallWait,
   ): Promise<T> {
-    const queueWaitMs = await this.slots.acquire(signal, hardAbortSignal)
+    // Made only for a call that has to wait.
+    let either: AbortSignal | undefined
+    const hardAbortOrGiveUp = (): AbortSignal | undefined => {
+      either ??= wait === undefined || hardAbortSignal === undefined
+        ? wait?.signal ?? hardAbortSignal
+        : AbortSignal.any([hardAbortSignal, wait.signal])
+      return either
+    }
 
     let client: RuntimeIpcClient
+    let queueWaitMs: number | undefined
+    let admitted = false
     try {
+      queueWaitMs = await this.slots.acquire(signal, this.slots.full ? hardAbortOrGiveUp() : hardAbortSignal)
+      admitted = true
       for (;;) {
-        client = this.connections.tryAcquire() ?? await this.connections.openOrWait(signal, hardAbortSignal)
+        client = this.connections.tryAcquire() ?? await this.connections.openOrWait(signal, hardAbortOrGiveUp())
+        // It can give up between the end of a wait and this line.
+        if (wait?.error !== undefined)
+          throw wait.error
         const pending = before?.(client)
         if (pending === undefined)
           break
-        await untilAborted(pending, signal, hardAbortSignal)
+        await untilAborted(pending, signal, hardAbortOrGiveUp())
       }
     } catch (error) {
-      this.slots.release()
-      throw error
+      if (admitted)
+        this.slots.release()
+      const gaveUp = wait?.error !== undefined && error instanceof RunAbortedError && error.reason === wait.error
+      throw gaveUp ? wait.error : error
     }
 
     try {

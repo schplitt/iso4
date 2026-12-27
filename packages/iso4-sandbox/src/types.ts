@@ -2051,8 +2051,10 @@ export type RunErrorCode =
      * stopped reading, or it has no free file handles. While no process can
      * be started runs fail with this at once; iso4 goes on trying every 250 ms
      * to 30 s. Once the main process of the app has ended, it does not: every
-     * later call of a worker that still lives fails with this. The message carries
-     * the cause. Host-detected; telemetry is zero. `started: false` means no
+     * later call of a worker that still lives fails with this.
+     * After repeated crashes the next process waits as long before its
+     * start, and a run that has waited 10 s for it fails with this too. The
+     * message carries the cause. Host-detected; telemetry is zero. `started: false` means no
      * sandbox code ran and the run can be repeated; the next run opens a new
      * connection.
      */

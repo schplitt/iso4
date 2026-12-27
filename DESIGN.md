@@ -1394,12 +1394,13 @@ has left the process. A completed result has no such field.
   no exit was seen within 500 ms (5 s while a dead supervisor is being
   replaced, no wait when the host itself closed a connection that still
   worked). Also: no process can be started; then calls fail at once with the
-  reason in the message, until a try of the supervisor works.
+  reason in the message, until a try of the supervisor works. And a call that
+  repeated crashes kept waiting for the next process for 10 s (§17).
 
 The sandbox outlives its process; `alive` is `true` until `dispose()`. Only
 what was sent to the process fails. A run that still waits in the host, for a
-slot, a connection or the next process, goes to the next one; an abort or a
-`dispose()` ends the wait. A sent run is never repeated, not even one that is
+slot, a connection or the next process, goes to the next one; an abort, a
+`dispose()` or the 10 s above end the wait. A sent run is never repeated, not even one that is
 proven not started: that is the caller's choice. There are two exceptions: a
 prefix that went with the last connection (§11.3), and a process
 that ends on purpose (a drain, §17): its refusal says that it was idle and runs
@@ -3695,6 +3696,16 @@ on no turn.
   250 ms, doubling to 30 s. While the container has no free memory for a child
   it tries again every 250 ms: that is no failure. It says so to the host, and
   apart whether memory is the reason.
+- **A call waits at most 10 s for a process held up by repeated crashes**
+  (`process-keeper.ts`), also in the run queue. The 10 s begin when `run()` or
+  `prefix.call()` first waits while the next process is held up, and are never
+  given anew. If they are over while repeated crashes hold up the next process,
+  the call fails with `ERR_CHILD_UNREACHABLE` and `started: false` and is never
+  sent; if by then the start fails for another reason, such as no memory, with
+  that one. While there is a process, a call in the queue waits for its turn as
+  ever. After a process that ended on purpose, or a first crash, the 10 s end no
+  wait: the next process starts at once. They count again if crashes repeat
+  after that. `prepare()` waits for the next process without this limit.
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
   the top, and of the program `owner.lock`, `app`, `token`, `settings` and `ctl.sock`; one
   directory per child, named by its id, holding the child's `key`, `lock` and `process` files, its `sock` and its `crash` file (the
@@ -3770,12 +3781,15 @@ on no turn.
   process has long ended, and only the first look is logged. Dropping the pool
   tries once more to end such a process, also one found during the drop, then
   leaves it.
-- **A failure makes the next start wait:** 250 ms, doubling to 30 s; a wake
-  before that starts the child when the wait is over. Starts that failed and
-  children that ended after they were ready count apart. A start that works
-  starts the first wait over; a child that was ready for 10 minutes the second.
-  Both start over after 10 minutes without a failure while the key has no
-  child. Failures of at most 1,024 keys without a child
+- **A repeated failure makes the next start wait.** Starts that failed and
+  crashes count apart; a crash is any end after the child was ready but a stop
+  and an idle end, so also one that hung or was ended for the container's
+  memory. The first crash has no wait, the second 250 ms, doubling to 30 s; 10
+  minutes without a crash, with a child or without, start that over. Starts
+  that failed wait from the first one on: 250 ms, doubling to 30 s, until a
+  start works or the key has had no child and no failure for 10 minutes. A wake
+  before the wait is over starts the child when it is. A new supervisor
+  begins without these counts. Failures of at most 1,024 keys without a child
   are remembered; above that the oldest is forgotten.
 - **`max_children` bounds the keys with a child.** It has no default. Above
   it a new key is refused, and no child is ended to make room. A key that

@@ -15,6 +15,7 @@ import type { RunIdCounter, RunProgress } from './client'
 import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
 import { QueueFullError, RunPool } from './pool'
+import type { CallWait } from './pool'
 import { ProcessKeeper } from './process-keeper'
 import type { RuntimeProcess } from './runtime-process'
 import { ProcessUnavailableError, RefusedError } from './supervisor'
@@ -1043,7 +1044,7 @@ class SandboxImpl implements Sandbox {
             exportPath: options.call.export,
             argsBlob: await serializeHostValue(options.call.args ?? [], this.brandKey, streams),
           }
-      return await askAgainIfEnding(this.processes, streams, () => connection, () => this.pool.withClient(async (client, queueWaitMs) => {
+      return await this.processes.withCallWait((wait) => askAgainIfEnding(this.processes, streams, () => connection, () => this.pool.withClient(async (client, queueWaitMs) => {
         connection = client
         // Every global is installed natively by the runtime, so user code
         // always starts at line 1.
@@ -1089,7 +1090,7 @@ class SandboxImpl implements Sandbox {
             return abortedResult(options.hardAbortSignal.reason, progress.started, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, options.hardAbortSignal))
+      }, options.signal, options.hardAbortSignal, undefined, wait)))
     } catch (error) {
       // Failure before or during the exchange: nothing will pump these
       // sources anymore; release them (idempotent with the client's own
@@ -1481,7 +1482,7 @@ implements Prefix<G, M> {
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
       let memory: object | undefined
-      const ask = (): Promise<CallResult> => askAgainIfEnding(this.processes, streams, () => connection, () => {
+      const ask = (wait: CallWait): Promise<CallResult> => askAgainIfEnding(this.processes, streams, () => connection, () => {
         open.sent = false
         return this.pool.withClient(async (client, queueWaitMs) => {
           connection = client
@@ -1540,19 +1541,21 @@ implements Prefix<G, M> {
           return broken === undefined || broken.memory === this.processes.ownerOf(client)?.memory
             ? restorePrefix(this.hold, client, this.processes)
             : Promise.reject(new PrefixAlreadyBrokenError('the prefix is broken', { cause: broken.error }))
-        })
+        }, wait)
       })
-      const result = await ask()
-      // Nothing ran, and the next try prepares the prefix again.
-      if (result.status === 'failed' && !result.started && (result.error.code as string) === 'ERR_PREFIX_UNKNOWN'
-        && !streams.used && await mayHaveForgotten(this.processes, connection!, memory)) {
-        // Its answer counts more than an open connection.
-        const stored = this.hold.stored.get(this.processes.ownerOf(connection!)!)
-        if (stored !== undefined)
-          stored.client = undefined
-        return await ask()
-      }
-      return result
+      return await this.processes.withCallWait(async (wait) => {
+        const result = await ask(wait)
+        // Nothing ran, and the next try prepares the prefix again.
+        if (result.status === 'failed' && !result.started && (result.error.code as string) === 'ERR_PREFIX_UNKNOWN'
+          && !streams.used && await mayHaveForgotten(this.processes, connection!, memory)) {
+          // Its answer counts more than an open connection.
+          const stored = this.hold.stored.get(this.processes.ownerOf(connection!)!)
+          if (stored !== undefined)
+            stored.client = undefined
+          return await ask(wait)
+        }
+        return result
+      })
     } catch (error) {
       streams.releaseAll()
       // Disposed before the send: the same refusal as a call after dispose.

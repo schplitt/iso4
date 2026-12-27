@@ -99,9 +99,9 @@ pub struct ChildGone {
     pub cause: GoneCause,
     pub culprit: Culprit,
     pub crash: CrashFile,
-    /// After a failure, how long a wake must wait for the next child; `None`
-    /// after a stop or an idle end, without memory for it, and for a child that
-    /// was found at the start and not adopted.
+    /// After a failure, how long a wake must wait for the next child: zero after
+    /// a first crash. `None` after a stop or an idle end, without memory for it,
+    /// and for a child that was found at the start and not adopted.
     pub retry_in: Option<Duration>,
 }
 
@@ -638,7 +638,7 @@ impl Keeper {
                     return Some(());
                 }
             }
-            let (id, cause, ready_for, mut running) = match adopted {
+            let (id, cause, was_ready, mut running) = match adopted {
                 Some((earlier, mut running, connected)) => {
                     let id = earlier.id;
                     // Looking at the others may have outlasted the first grant.
@@ -651,19 +651,17 @@ impl Keeper {
                             continue;
                         }
                         // Calls reached it under the earlier supervisor.
-                        Err(Failed::Child(cause) | Failed::Paused(cause)) => {
-                            Ok((cause, Duration::ZERO))
-                        }
+                        Err(Failed::Child(cause) | Failed::Paused(cause)) => Ok(cause),
                         Err(Failed::Own(e)) => Err(e),
                     };
-                    let (cause, ready_for) = match watched {
-                        Ok(over) => over,
+                    let cause = match watched {
+                        Ok(cause) => cause,
                         Err(e) => {
                             self.leave_refused(earlier, running, &e);
                             return Some(());
                         }
                     };
-                    (id, cause, Some(ready_for), Some(running))
+                    (id, cause, true, Some(running))
                 }
                 None => {
                     if self.stopped_within(self.pool.wait_left(&self.key)) {
@@ -706,25 +704,25 @@ impl Keeper {
                     match spawned {
                         Ok((running, Err(e))) => {
                             let cause = GoneCause::Spawn(format!("cannot note its process: {e}"));
-                            (id, cause, None, Some(running))
+                            (id, cause, false, Some(running))
                         }
                         Ok((mut running, Ok(()))) => {
-                            let (cause, ready_for) = match self.handshake(id, &mut running) {
+                            let (cause, was_ready) = match self.handshake(id, &mut running) {
                                 Ok(connected) => match self.watch(id, &mut running, connected) {
-                                    Ok((cause, ready_for)) => (cause, Some(ready_for)),
+                                    Ok(cause) => (cause, true),
                                     Err(e) => {
                                         self.leave_refused(Old::new(id), running, &e);
                                         return Some(());
                                     }
                                 },
-                                Err(cause) => (cause, None),
+                                Err(cause) => (cause, false),
                             };
-                            (id, cause, ready_for, Some(running))
+                            (id, cause, was_ready, Some(running))
                         }
                         Err(e) if e.kind() == io::ErrorKind::OutOfMemory => {
-                            (id, GoneCause::NoMemory(e.to_string()), None, None)
+                            (id, GoneCause::NoMemory(e.to_string()), false, None)
                         }
-                        Err(e) => (id, GoneCause::Spawn(e.to_string()), None, None),
+                        Err(e) => (id, GoneCause::Spawn(e.to_string()), false, None),
                     }
                 }
             };
@@ -745,12 +743,12 @@ impl Keeper {
             };
             let retry_in = match cause {
                 GoneCause::Stopped | GoneCause::Idle => None,
-                _ => Some(self.pool.failed(&self.key, ready_for)),
+                _ => Some(self.pool.failed(&self.key, was_ready)),
             };
             // No call reaches a child before it is ready, and an idle one runs none.
             let culprit = match cause {
                 GoneCause::Stopped | GoneCause::Idle => Culprit::False,
-                _ if ready_for.is_none() => Culprit::False,
+                _ if !was_ready => Culprit::False,
                 _ => Culprit::Unknown,
             };
             let stopped = cause == GoneCause::Stopped;
@@ -836,10 +834,10 @@ impl Keeper {
             CrashFile::Missing => "it has no crash file",
         };
         let line = match retry_in {
-            Some(wait) => {
+            Some(wait) if !wait.is_zero() => {
                 format!("child {id} is gone: {cause}; {left}; no next start for {wait:?}")
             }
-            None => format!("child {id} is gone: {cause}; {left}"),
+            _ => format!("child {id} is gone: {cause}; {left}"),
         };
         self.send(ChildEvent::Gone(ChildGone {
             id,
@@ -1424,14 +1422,14 @@ impl Keeper {
         self.pool.memory.ready(id, process, ender);
     }
 
-    /// Reports the child ready, then returns why it is over and how long it
-    /// was ready; or the error of this side that keeps the pool from it.
+    /// Reports the child ready, then returns why it is over; or the error of
+    /// this side that keeps the pool from it.
     fn watch(
         &self,
         id: ChildId,
         running: &mut Running,
         mut connected: Connected,
-    ) -> io::Result<(GoneCause, Duration)> {
+    ) -> io::Result<GoneCause> {
         let ready = Instant::now();
         let pid = running.pid();
         self.endable(id, running, &connected);
@@ -1505,7 +1503,7 @@ impl Keeper {
                 }
             }
         };
-        let cause = match cause {
+        Ok(match cause {
             GoneCause::Exited(status) if !status.success() => cause,
             GoneCause::Exited(_) | GoneCause::ReapedElsewhere | GoneCause::ConnectionLost
                 if matches!(watch.drain, Drain::Done(_)) =>
@@ -1513,8 +1511,7 @@ impl Keeper {
                 GoneCause::Idle
             }
             cause => cause,
-        };
-        Ok((cause, ready.elapsed()))
+        })
     }
 
     /// Starts the process and notes which one it is; the inner error if that
@@ -2460,8 +2457,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn a_child_is_killed_when_the_container_is_nearly_full_and_the_next_needs_room() {
         let container = Container::new(CEILING);
-        let first_wait = Duration::from_millis(500);
-        let pool = pool_of(&container, "ignores-abort.sh", times(HOUR, first_wait));
+        let pool = pool_of(&container, "ignores-abort.sh", times(HOUR, HOUR));
         pool.wake();
         let (pool, mut stream) = ready_of(pool);
         push_memory(&mut stream, CEILING, 0);
@@ -2475,7 +2471,7 @@ mod tests {
         assert!(quick, "{:?}", since.elapsed());
         assert_killed_when_full(&gone);
         assert_eq!(gone.culprit, Culprit::Unknown);
-        assert_eq!(gone.retry_in, Some(first_wait));
+        assert_eq!(gone.retry_in, Some(Duration::ZERO));
         assert!(!pool.layout.child_dir(FIRST).exists());
         // The event comes first, and a wake before this is noted, not refused.
         wait_until("it still has a child", || !pool.real.has_child(KEY));
@@ -2484,9 +2480,18 @@ mod tests {
         wait_for_room(&pool, true);
         pool.wake();
         let (mut stream, _) = pool.accept_as(SECOND);
-        assert!(since.elapsed() >= first_wait);
         let id = SECOND.to_wire().unwrap();
         say_hello(&mut stream, frame::HelloStatus::Ok, id, "").unwrap();
+        let list = read_grant_then_list(&mut stream).unwrap();
+        answer_list(&mut stream, list).unwrap();
+        let ready = pool.events.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(ready, ChildEvent::Ready { id: SECOND, .. }));
+        // It counts like a crash.
+        push_memory(&mut stream, CEILING, 0);
+        container.uses(FULL);
+        let gone = pool.gone();
+        assert_killed_when_full(&gone);
+        assert_eq!(gone.retry_in, Some(HOUR));
         pool.stop();
     }
 
@@ -2583,7 +2588,7 @@ mod tests {
         assert!(since.elapsed() < EXIT_GRACE / 2, "{:?}", since.elapsed());
         assert_killed_when_full(&gone);
         assert_eq!(gone.culprit, Culprit::Unknown);
-        assert_eq!(gone.retry_in, Some(HOUR));
+        assert_eq!(gone.retry_in, Some(Duration::ZERO));
         pool.stop();
     }
 
@@ -3104,7 +3109,7 @@ mod tests {
 
     #[test]
     fn a_silent_child_is_aborted_and_replaced() {
-        let (pool, mut stream) = ready_pool_of("aborts.sh", Duration::from_millis(1));
+        let (pool, mut stream) = ready_pool_of("aborts.sh", HOUR);
         let since = Instant::now();
         push(&mut stream, &[]).unwrap();
         // Frames that are no stats are no sign of life either.
@@ -3120,7 +3125,7 @@ mod tests {
         assert_eq!(gone.cause, GoneCause::Hung(Hang::Silent));
         assert_eq!(gone.culprit, Culprit::Unknown);
         assert_eq!(gone.crash, CrashFile::Untrusted(b"aborted\n".to_vec()));
-        assert_eq!(gone.retry_in, Some(Duration::from_millis(1)));
+        assert_eq!(gone.retry_in, Some(Duration::ZERO));
         pool.wake();
         let next = ChildId {
             incarnation: 1,
@@ -3741,7 +3746,7 @@ mod tests {
         let gone = pool.gone();
         assert_eq!(gone.cause, GoneCause::ReapedElsewhere);
         assert_eq!(gone.culprit, Culprit::Unknown);
-        assert_eq!(gone.retry_in, Some(HOUR));
+        assert_eq!(gone.retry_in, Some(Duration::ZERO));
         pool.stop();
     }
 
@@ -4248,7 +4253,7 @@ mod tests {
             assert_eq!((id, pid), (fake.id, fake.process.id()), "step {skip}");
             // Nothing counted as a failure: this is the first wait.
             fake.process.kill().unwrap();
-            assert_eq!(pool.gone().retry_in, Some(HOUR), "step {skip}");
+            assert_eq!(pool.gone().retry_in, Some(Duration::ZERO), "step {skip}");
             pool.stop();
         }
     }
@@ -4508,7 +4513,7 @@ mod tests {
         stand_still_later(&path, "watch", "h");
         let gone = pool.gone();
         assert_eq!((gone.id, gone.cause), (fake.id, no_answer()));
-        assert_eq!(gone.retry_in, Some(HOUR));
+        assert_eq!(gone.retry_in, Some(Duration::ZERO));
         assert!(fake.killed());
         pool.stop();
 
@@ -4884,7 +4889,7 @@ mod tests {
             let (pool, fakes) = restart(&[mode], HOUR);
             assert_eq!(pool.adopted().0, fakes[0].id);
             let gone = pool.gone();
-            assert_eq!(gone.retry_in, Some(HOUR));
+            assert_eq!(gone.retry_in, Some(Duration::ZERO));
             pool.stop();
             (gone.cause, fakes)
         };
@@ -5338,7 +5343,7 @@ mod tests {
         std::fs::write(pool.layout.child_dir(FIRST).join("exit"), "").unwrap();
         let gone = pool.gone();
         let exited = GoneCause::Exited(ExitStatus::from_raw(4 << 8));
-        assert_eq!((gone.cause, gone.retry_in), (exited, Some(HOUR)));
+        assert_eq!((gone.cause, gone.retry_in), (exited, Some(Duration::ZERO)));
         drop(stream);
         pool.stop();
     }
@@ -5441,6 +5446,37 @@ mod tests {
 
     fn healthy(n: usize) -> String {
         format!("answers-{n}")
+    }
+
+    #[test]
+    fn a_key_that_keeps_crashing_waits_and_no_other_does() {
+        let dir = TempDir::new("crashing");
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(dir.0.join("fake"), exe.to_str().unwrap()).unwrap();
+        let (tx, events) = channel();
+        let (layout, times) = (Layout::new(&dir.0), times(HOUR, HOUR));
+        let pool =
+            crate::Pool::start_with(layout, script("fake.sh"), LIMITS, tx, times, machine).unwrap();
+        // Ready, then over: the wait after it.
+        let crashes = |of: &str| {
+            pool.wake(of).unwrap();
+            let ready = events.recv_timeout(TIMEOUT).unwrap();
+            assert!(matches!(ready.event, ChildEvent::Ready { .. }), "{ready:?}");
+            let PoolEvent { key, event } = events.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!((ready.key.as_str(), key.as_str()), (of, of));
+            match event {
+                ChildEvent::Gone(gone) => gone.retry_in,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(crashes("exits-1"), Some(Duration::ZERO));
+        assert_eq!(crashes("exits-1"), Some(HOUR));
+        // Served only once the wait is over, so all that follows is of the other.
+        pool.wake("exits-1").unwrap();
+        assert_eq!(crashes("exits-2"), Some(Duration::ZERO));
+        assert_eq!(crashes("exits-2"), Some(HOUR));
+        drop(pool);
+        assert_eq!(events.iter().count(), 0);
     }
 
     #[test]

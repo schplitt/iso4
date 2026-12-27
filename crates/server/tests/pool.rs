@@ -227,7 +227,7 @@ fn a_killed_child_is_replaced_and_a_stop_leaves_nothing_behind() {
             cause: GoneCause::Exited(ExitStatus::from_raw(libc::SIGKILL)),
             culprit: Culprit::Unknown,
             crash: CrashFile::Empty,
-            retry_in: Some(Duration::from_millis(250)),
+            retry_in: Some(Duration::ZERO),
         }
     );
     assert!(!layout.child_dir(first).exists());
@@ -236,9 +236,10 @@ fn a_killed_child_is_replaced_and_a_stop_leaves_nothing_behind() {
 
     let (second, second_pid) = next_ready(&events);
     assert_eq!(second.to_string(), "1.2");
+    let before_crash = Instant::now();
     signal(second_pid, libc::SIGABRT);
     let gone = next_gone(&events);
-    assert_eq!(gone.retry_in, Some(Duration::from_millis(500)));
+    assert_eq!(gone.retry_in, Some(Duration::from_millis(250)));
     let CrashFile::Untrusted(crash) = gone.crash else {
         panic!("no crash line");
     };
@@ -249,6 +250,7 @@ fn a_killed_child_is_replaced_and_a_stop_leaves_nothing_behind() {
     real.wake(KEY).unwrap();
 
     let (third, _) = next_ready(&events);
+    assert!(before_crash.elapsed() >= Duration::from_millis(250));
     let connection = connect(&layout.socket(third), 1);
     drop(real);
     let gone = next_gone(&events);
@@ -321,7 +323,7 @@ fn a_restarted_supervisor_adopts_the_live_child() {
     let gone = next_gone(&events);
     assert_eq!((gone.id, gone.cause), (id, GoneCause::ReapedElsewhere));
     assert_eq!(gone.culprit, Culprit::Unknown);
-    assert_eq!(gone.retry_in, Some(Duration::from_millis(250)));
+    assert_eq!(gone.retry_in, Some(Duration::ZERO));
     assert!(matches!(gone.crash, CrashFile::Untrusted(_)));
     assert_dead(connection);
     assert!(!is_held(&lock));
@@ -464,7 +466,7 @@ fn a_child_that_stops_pushing_is_ended_and_replaced() {
         (gone.id, gone.cause),
         (first, GoneCause::Hung(Hang::Silent))
     );
-    assert_eq!(gone.retry_in, Some(Duration::from_millis(250)));
+    assert_eq!(gone.retry_in, Some(Duration::ZERO));
     // 5 s to SIGABRT, less one push before the stop, and 2 s to SIGKILL.
     assert!(took > Duration::from_millis(6_500), "{took:?}");
     assert!(took < Duration::from_secs(12), "{took:?}");
@@ -1069,6 +1071,48 @@ fn two_keys_run_at_once_in_two_processes_and_a_crash_of_one_leaves_the_other_alo
     assert_ne!(next_child(&events).2, one_pid);
     assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
     drop(connect(&layout.socket(other), 1));
+    drop(pool);
+    assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
+}
+
+#[test]
+fn a_key_that_waits_after_repeated_crashes_does_not_hold_up_the_calls_of_others() {
+    let dir = temp_dir();
+    let layout = Layout::new(&dir.0);
+    // Longer than the test: what follows happens during the wait.
+    let hour = Duration::from_secs(60 * 60);
+    let times = PoolTimes {
+        first_wait: hour,
+        ..PoolTimes::default()
+    };
+    let (pool, events) = start(&layout, LIMITS, times);
+    pool.wake(OTHER_KEY).unwrap();
+    let (_, other, _) = next_child(&events);
+    let mut other_node = connect_serving(OTHER_KEY, &layout.socket(other));
+    for wait in [Duration::ZERO, hour] {
+        pool.wake(KEY).unwrap();
+        let (key, _, pid) = next_child(&events);
+        assert_eq!(key, KEY);
+        signal(pid, libc::SIGKILL);
+        let (key, event) = next(&events);
+        assert_eq!(key, KEY);
+        assert!(matches!(event, ChildEvent::Gone(gone) if gone.retry_in == Some(wait)));
+    }
+    pool.wake(KEY).unwrap();
+    // One that runs serves on, and one without a process gets it.
+    run_of(
+        OTHER_KEY,
+        &mut other_node,
+        "export default 'served'",
+        5_000,
+        30_000,
+    );
+    assert!(result_text(&mut other_node).contains("served"));
+    pool.wake("a third key").unwrap();
+    let (key, third, _) = next_child(&events);
+    assert_eq!(key, "a third key");
+    connect_serving(&key, &layout.socket(third));
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
     drop(pool);
     assert_eq!(entries(&dir.0), ["incarnation", "incarnation.lock"]);
 }
