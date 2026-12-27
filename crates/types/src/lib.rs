@@ -1,7 +1,9 @@
 //! Plain types shared by the engine and its frontends: limits, the prefix
 //! shape (globals, imports, rebinds), calls, bridge records and run
-//! completions. Depends on nothing else in the repository: no V8, no
-//! sockets, no encoding.
+//! completions, and the table of what a child runs. Depends on nothing else in
+//! the repository: no V8, no sockets, no files, no wire encoding.
+
+pub mod activity;
 
 /// Exact byte length of the descriptor token carried in the `Authenticate`
 /// frame (`docs/protocol.md` §5.1). 128 random bits: unguessable, and never

@@ -607,6 +607,7 @@ dependencies = [
  "iso4-core",
  "iso4-types",
  "libc",
+ "sha2",
  "unicode-ident",
  "v8",
 ]

@@ -89,7 +89,8 @@ the child, so on Linux the child locks itself down at startup
   container limit, opens the process RSS meter's `/proc/self/statm` fd and
   reads the core count before the lock, and starts no thread; if `statm`
   does not read, it refuses and the child exits (§13.2.1). The `--node-pid`
-  record is opened before the lock too. `Preloaded::start` then starts V8 and its threads, which
+  record is opened before the lock too, and the activity table (§17) is mapped
+  and its descriptor closed. `Preloaded::start` then starts V8 and its threads, which
   inherit the rules.
 - **seccomp allow list** on all threads, installed just before the accept
   loop: the calls a recording of the test suite shows, with argument checks
@@ -3908,16 +3909,67 @@ on no turn.
   passes its reported cap before it has used that CPU time.
 - **An end is reported once the process is reaped and its directory
   removed:** the cause, the wait before the next start, whether a run is to
-  blame (no for a child that never was ready, was idle or was stopped,
-  otherwise unknown), and the first 1,024 bytes of its `crash` file, or that
+  blame (no for a child that never was ready, was idle or was stopped before it
+  crashed, otherwise unknown), and the first 1,024 bytes of its `crash` file, or that
   it is empty or missing. Those bytes are untrusted: code that escaped the
   sandbox can write to the file. Nothing is decided from them. A process
   that could not be ended is reported as blocking its key, and its directory
-  stays. A directory that cannot be removed is logged and left.
+  stays. A directory that cannot be removed is logged and left. Its
+  key is removed first, so a later supervisor cleans it up without reporting the
+  end again, unless the key could not be removed either.
+- **A child notes what it runs in a table that outlives it**
+  (`crates/types/src/activity.rs`), 64,536 bytes in all: per prefix how
+  many runs it has, each run of one-off code, and for each core thread whose turn it
+  is. The child writes it with plain memory writes, without a lock or a system
+  call, and the pool reads it once the process is gone. On Linux it is a
+  memory file (`memfd`) of a sealed size that both lock in memory, so no turn
+  waits for a disk; the child maps it before its own lock-down and closes the
+  descriptor. Elsewhere it is an owner-only file `activity` in the child's
+  directory, whose writes can wait for a disk. A child without a table (no
+  memory may be locked, say) runs like any other, and that is logged. An
+  adopted child's is out of reach: it ends without one. The system's limit on
+  locked memory (`RLIMIT_MEMLOCK`) bounds how many children of one pool have a
+  table: 128 at 8 MiB.
+- **What the table covers.** A run counts from its admission to its end, so
+  also while it waits, and with its `waitUntil` work; an instance's turns also
+  count while it starts, does idle work or is torn down. Work of V8's
+  helper threads, of the socket threads and of the start is nobody's. There is
+  room for 256 prefixes, 128 one-off runs and 256 core threads; what finds
+  none is counted, and an entry that was half written, that makes no sense or
+  that names nobody any more counts as unavailable. So do all entries and turns
+  of one prefix or one-off run whose entries contradict each other.
+- **A death nobody wanted leaves one crash record** (`crates/pool/src/record.rs`):
+  one line on the supervisor's stderr, `[iso4-pool] crash-record ` and a JSON
+  object of at most 3 KiB with always the same fields:
+  - `time`: when the end was seen, in ms since 1970; `child`: its id;
+  - `reason`: `signal`, `exit`, `unknown` (an adopted child's status),
+    `hang-silent` or `hang-turn` (stuck, above), `container-full`; `exitCode`
+    and `signal`: numbers or null;
+  - `claimedCause`: the cause its crash line names, if it is a known one,
+    else null;
+  - `culprit`: `false` before the child was ready, else `"unknown"`. Never
+    `true`: nothing the host sees proves it;
+  - `activity`: null if there is no table to read, else `programs`, each with
+    `program` (the prefix id, null for one-off code), `version` (the prefix
+    hash, or the first 16 bytes of the SHA-256 of the one-off's source),
+    `running` and `onCpu` (runs and core threads), those on a core first; `more` (what did
+    not fit into the line or the table) and `unavailable`.
+
+  A child that crashes on its way to an idle end still has one, and counts as a
+  crash. So does one that had crashed when the stop came, but its end is still
+  reported as a stop. A child that ends idle, on a stop, as surplus, for its
+  version or after the supervisor gave it up over its connection leaves none, and
+  neither does an old directory in which nothing shows that a child ran: no whole
+  `process` file, no socket and nothing in its crash file. So a child whose
+  supervisor failed while starting it can end without one. The table and the
+  crash line are untrusted like the crash file: they are shown, and nothing is
+  decided from them. Ids are escaped to printable ASCII, so none can start a
+  line. The key is never in a record. A child shares the supervisor's stderr,
+  so code that escaped the sandbox can write a line there that looks like one.
 - **Logging holds nothing up.** One thread writes the log lines. If stderr is
   not read, up to 1,024 lines wait; further ones are dropped, and the next that
-  gets through says how many. Lines still waiting when the process ends are
-  lost.
+  gets through says how many, and how many of them were crash records. Lines
+  still waiting when the process ends are lost.
 - **A child holds a memory ceiling on a lease.** The pool sends each child a
   `Grant` (`docs/protocol.md` §5.15) every tick, but none while the container's
   memory cannot be read (below): a ceiling in bytes, and a lease of 10 s. A run

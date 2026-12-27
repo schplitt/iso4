@@ -14,6 +14,8 @@
     reason = "engine modules compiled in whole; the library build checks them"
 )]
 
+#[path = "src/activity.rs"]
+mod activity;
 #[path = "src/blob.rs"]
 mod blob;
 #[path = "src/cpuclock.rs"]

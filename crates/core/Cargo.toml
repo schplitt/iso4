@@ -46,6 +46,9 @@ ada-url = "4"
 # Unicode XID tables for the host-module export name check (widened to ID in v8/modules.rs).
 unicode-ident = "1"
 
+# The version of one-off code in the activity table (src/activity.rs).
+sha2 = "0.11"
+
 # build.rs compiles the runtime modules to create the startup snapshot, so it
 # needs every dependency they use.
 [build-dependencies]

@@ -10,6 +10,7 @@ mod log;
 mod memory;
 mod peer;
 mod pool;
+mod record;
 mod slot;
 
 pub use app::{App, Caller, HostFacts};

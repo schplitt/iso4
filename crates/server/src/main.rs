@@ -2,6 +2,7 @@
 //!
 //! See DESIGN.md §8 for the crate layout.
 
+mod activity;
 mod crash;
 mod grant;
 mod hardening;
@@ -36,11 +37,15 @@ fn main() {
         node_start,
         child,
         tick,
+        activity,
     } = parse_args();
     let child = Arc::new(child);
 
     // Before V8 starts and before the file lock, which would refuse the crash file.
     crash::install(&socket_path, child.key.as_deref());
+
+    // Before the locks: afterwards nothing shared can be mapped.
+    let activity = activity.and_then(activity::map);
 
     // Opened before the file lock, which hides `/proc/<pid>`.
     let node = node_pid.and_then(|pid| process::open_node(pid, node_start));
@@ -57,6 +62,7 @@ fn main() {
         host_reserve_bytes,
         idle_settle_secs,
         admission: Some(grants.clone()),
+        activity,
         ..EngineOptions::default()
     }) {
         Ok(preloaded) => preloaded,
@@ -165,6 +171,7 @@ struct Args {
     node_start: Option<u64>,
     child: ipc::ChildFacts,
     tick: std::time::Duration,
+    activity: Option<i32>,
 }
 
 fn parse_args() -> Args {
@@ -176,6 +183,7 @@ fn parse_args() -> Args {
     let mut cores: Option<NonZeroUsize> = None;
     let mut max_waiting: Option<NonZeroUsize> = None;
     let mut tick = session::DEFAULT_TICK;
+    let mut activity: Option<i32> = None;
     let mut node_pid: Option<i32> = None;
     let mut node_start: Option<u64> = None;
     let mut key: Option<String> = None;
@@ -271,6 +279,20 @@ fn parse_args() -> Args {
                     _ => {
                         iso4_core::log!(
                             "[iso4-v8] --tick-ms must be an integer of at least 1, got {:?}",
+                            args[i + 1]
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                i += 2;
+            }
+            "--activity-fd" if i + 1 < args.len() => {
+                // The open table in which this process notes what it runs.
+                match args[i + 1].parse::<i32>() {
+                    Ok(n) if n > 2 => activity = Some(n),
+                    _ => {
+                        iso4_core::log!(
+                            "[iso4-v8] --activity-fd must be an open descriptor above 2, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -379,5 +401,6 @@ fn parse_args() -> Args {
         node_start,
         child: ipc::ChildFacts { id, kind, key },
         tick,
+        activity,
     }
 }

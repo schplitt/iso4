@@ -17,6 +17,7 @@ use crate::blob;
 use crate::errors::{codec_error_to_run_error, failure, reason_error, termination_or};
 use crate::link::{Addr, HostLink, Inbound, LinkError, Observer, Outbound};
 use crate::types;
+use crate::types::activity::Owner;
 use crate::types::{HostGlobalDef, ImportBinding};
 #[cfg(test)]
 use crate::v8::bridge::install_prefix_bridge_placeholders;
@@ -406,6 +407,8 @@ pub struct OneoffRun {
     set_aside: bool,
     /// Whose run it is: that of its ticket.
     member: types::MemberId,
+    /// Its code in the activity table, if there is one.
+    pub(super) owner: Option<Owner>,
 }
 
 /// A started one-off between turns. Field order is drop order: what points
@@ -553,6 +556,7 @@ impl OneoffRun {
             announced: false,
             set_aside: false,
             member: NO_MEMBER,
+            owner: None,
         }
     }
 
@@ -567,6 +571,11 @@ impl OneoffRun {
     /// Count the run's cap as starting until its first turn.
     pub fn with_starting(mut self, starting: Option<crate::v8::Starting>) -> Self {
         self.starting = starting;
+        self
+    }
+
+    pub fn with_owner(mut self, owner: Option<Owner>) -> Self {
+        self.owner = owner;
         self
     }
 

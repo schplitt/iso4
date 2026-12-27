@@ -8,7 +8,9 @@ use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
+};
 use std::path::{Path, PathBuf};
 
 use iso4_types::DESCRIPTOR_TOKEN_LEN;
@@ -655,6 +657,23 @@ pub(crate) fn is_locked(dir: &Path) -> io::Result<bool> {
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// Whether this child directory holds what is only there once a child was started.
+pub(crate) fn has_trace(dir: &Path) -> bool {
+    let is_socket = |meta: fs::Metadata| meta.file_type().is_socket();
+    read_process(dir).is_ok() || fs::symlink_metadata(dir.join("sock")).is_ok_and(is_socket)
+}
+
+/// Removes the directory of a child that is gone. The key goes first: if the rest
+/// stays, a later supervisor only cleans it up and reports no end again.
+pub(crate) fn remove_child_dir(dir: &Path) {
+    // Through the open directory: its path could lead to another one by now.
+    if let Ok(open) = open_private(dir) {
+        // SAFETY: plain syscall on an open descriptor with a valid name.
+        unsafe { libc::unlinkat(open.as_raw_fd(), c"key".as_ptr(), 0) };
+    }
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// The process noted in this child directory; an error unless the file is

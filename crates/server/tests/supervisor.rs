@@ -4,13 +4,21 @@
 
 #[path = "../../pool/tests/common/mod.rs"]
 mod common;
+#[path = "common/limited.rs"]
+mod limited;
 
-use common::{frame, join, join_frame, next, read_to_end, start, wait_until, Message, TempDir};
-use iso4_wire::frame as wire;
-use iso4_wire::frame::VERSION;
+use common::{
+    frame, join, join_frame, next, read_to_end, start, start_logging, wait_until, Message, TempDir,
+};
+use iso4_types::activity::{Load, Snapshot, BYTES};
+use iso4_wire::frame::{
+    self as wire, RustToTsMessageType as FromChild, TsToRustMessageType as ToChild, VERSION,
+};
+use std::fs::File;
 use std::io::Write as _;
 use std::net::{Shutdown, TcpListener};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{FileExt as _, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -317,6 +325,511 @@ fn nothing_the_host_has_open_is_inherited() {
                 continue;
             };
             assert_ne!(to, ours);
+        }
+    }
+}
+
+/// A supervisor whose error log is a file, and the host's connection to it.
+struct Logged {
+    host: UnixStream,
+    log: PathBuf,
+    dir: TempDir,
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+const RECORD: &str = "[iso4-pool] crash-record ";
+
+impl Logged {
+    fn new() -> Self {
+        Self::with(Path::new(BINARY))
+    }
+
+    fn with(binary: &Path) -> Self {
+        let dir = TempDir::new();
+        let log = dir.0.with_extension("log");
+        let host = Self::start(&dir.0, &log, binary);
+        Self { host, log, dir }
+    }
+
+    fn start(dir: &Path, log: &Path, binary: &Path) -> UnixStream {
+        let file = File::options().create(true).append(true).open(log).unwrap();
+        let lines = start_logging(&program(), dir, binary, file.into());
+        assert_eq!(lines, [VERSION, "ready"]);
+        join(dir)
+    }
+
+    /// The process that serves now, and a Node connection to it.
+    fn serving(&mut self) -> (u32, Node) {
+        let (_, pid, socket) = ready(&mut self.host);
+        (pid, Node::new(&self.dir.0.join(socket)))
+    }
+
+    /// Calls `wait` of this program and returns its version once the turn is over
+    /// and the run waits for the host, which never answers.
+    fn park(&self, node: &mut Node, id: &str) -> [u8; 16] {
+        let hash = node.call(id, "wait");
+        let parked = Load {
+            running: 1,
+            on_cpu: 0,
+        };
+        wait_until("its turn goes on", || {
+            let now = self.activity();
+            let mut programs = now.programs.iter();
+            let own = programs.find(|p| p.id.as_deref() == Some(id) && p.hash == hash);
+            now.unavailable == 0 && now.more.is_none() && own.is_some_and(|p| p.load == parked)
+        });
+        hash
+    }
+
+    /// The table of the process that serves now, as the supervisor has it open.
+    fn activity(&self) -> Snapshot {
+        let open = std::fs::read_dir(format!("/proc/{}/fd", pid_of(&self.host))).unwrap();
+        let mut open = open.map(|entry| entry.unwrap().path());
+        let is_table = |path: &PathBuf| {
+            std::fs::read_link(path)
+                .is_ok_and(|to| to.to_string_lossy().starts_with("/memfd:iso4-activity"))
+        };
+        let table = File::open(open.find(is_table).unwrap()).unwrap();
+        let mut bytes = vec![0; BYTES];
+        table.read_exact_at(&mut bytes, 0).unwrap();
+        Snapshot::read(&bytes).unwrap()
+    }
+
+    fn records(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(&self.log).unwrap();
+        let records = log.lines().filter_map(|line| line.strip_prefix(RECORD));
+        records.map(str::to_string).collect()
+    }
+
+    /// The record of the process that ends now: the only one, also once the next
+    /// process is there.
+    fn record(&mut self) -> String {
+        let gone = next(&mut self.host).unwrap();
+        assert!(matches!(gone, Message::Gone { .. }), "{gone:?}");
+        loop {
+            match next(&mut self.host).unwrap() {
+                Message::Ready { .. } => break,
+                // The memory of the one that is gone can take a moment to be free.
+                Message::Gone { no_memory, .. } | Message::Unavailable { no_memory, .. } => {
+                    assert!(no_memory);
+                }
+            }
+        }
+        wait_until("no record came", || !self.records().is_empty());
+        let mut records = self.records();
+        assert_eq!(records.len(), 1, "{records:?}");
+        records.remove(0)
+    }
+}
+
+/// A Node connection to a sandbox process.
+struct Node {
+    stream: UnixStream,
+    next_run: u32,
+}
+
+fn text(out: &mut Vec<u8>, value: &str) {
+    out.extend((value.len() as u32).to_be_bytes());
+    out.extend(value.as_bytes());
+}
+
+fn entry(program: &str, version: [u8; 16], on_cpu: u32) -> String {
+    let version: String = version.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{{\"program\":{program},\"version\":\"{version}\",\"running\":1,\"onCpu\":{on_cpu}}}")
+}
+
+/// Both call the host first, which shows that their code runs. Then `spin` never
+/// gives its core thread back, and `wait` does until an answer comes.
+const PROGRAM: &str = "export function spin() { hold(); for (;;); }
+export const wait = () => hold()";
+
+/// The one host function of [`PROGRAM`] in a list of globals.
+fn hold() -> Vec<u8> {
+    let mut globals = 1u32.to_be_bytes().to_vec();
+    // A bridge.
+    globals.push(0);
+    text(&mut globals, "hold");
+    // Enumerable.
+    globals.push(1);
+    globals
+}
+
+/// Limits of a minute, without a heap cap.
+fn long_limits() -> Vec<u8> {
+    let mut limits = vec![0, 0];
+    for limit_ms in [60_000u32, 120_000] {
+        limits.push(1);
+        limits.extend(limit_ms.to_be_bytes());
+    }
+    limits.extend([0; 6]);
+    limits
+}
+
+impl Node {
+    fn new(socket: &Path) -> Self {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(common::TIMEOUT)).unwrap();
+        let auth = wire::encode_authenticate_payload(&wire::AuthenticatePayload {
+            version: VERSION.to_string(),
+            role: wire::PeerRole::Node,
+            incarnation: None,
+            // A null in V8's format 15.
+            probe: vec![0xFF, 0x0F, 0x30],
+            descriptor_token: vec![1; 16],
+            member: Some(iso4_types::MemberId([1; 16])),
+            pinned: false,
+        });
+        wire::write_ts_to_rust_frame(&mut stream, ToChild::Authenticate, &auth).unwrap();
+        let hello = wire::read_rust_to_ts_frame(&mut stream).unwrap();
+        let hello = wire::parse_hello_payload(&hello.payload).unwrap();
+        assert_eq!(hello.status, wire::HelloStatus::Ok, "{}", hello.message);
+        Self {
+            stream,
+            next_run: 0,
+        }
+    }
+
+    /// Prepares this code as `id` and returns its version.
+    fn prepare(&mut self, id: &str, source: &str) -> [u8; 16] {
+        let mut code = Vec::new();
+        text(&mut code, source);
+        code.push(0);
+        // No imports.
+        let shape = [hold(), vec![0; 4]].concat();
+        let hash = wire::prefix_hash(&code, &shape);
+        let mut p = 1u32.to_be_bytes().to_vec();
+        p.extend(hash);
+        text(&mut p, id);
+        // No key, then the code, the default heap lines and the shape.
+        p.push(0);
+        p.extend(code);
+        p.extend([0; 2]);
+        p.extend(shape);
+        wire::write_ts_to_rust_frame(&mut self.stream, ToChild::Precompile, &p).unwrap();
+        let answer = wire::read_rust_to_ts_frame(&mut self.stream).unwrap();
+        assert_eq!(answer.message_type, FromChild::PrecompileResult);
+        hash
+    }
+
+    /// Prepares [`PROGRAM`] as `id`, calls this export and returns the version once
+    /// its code has called the host.
+    fn call(&mut self, id: &str, export: &str) -> [u8; 16] {
+        let hash = self.prepare(id, PROGRAM);
+        let mut p = self.new_run();
+        text(&mut p, id);
+        p.extend(hash);
+        p.extend(&long_limits()[2..]);
+        // No imports.
+        p.extend([hold(), vec![0; 4]].concat());
+        text(&mut p, export);
+        // An empty array in V8's format 15.
+        let args = [0xFF, 0x0F, b'A', 0, b'$', 0, 0];
+        p.extend((args.len() as u32).to_be_bytes());
+        p.extend(args);
+        wire::write_ts_to_rust_frame(&mut self.stream, ToChild::PrefixRun, &p).unwrap();
+        self.expect(FromChild::Started);
+        let called = self.expect(FromChild::BridgeCall);
+        // The run, a call id, a global, and its name.
+        let mut name = vec![0; 2];
+        text(&mut name, "hold");
+        assert_eq!(called[..4], self.next_run.to_be_bytes());
+        assert_eq!(called[8..][..name.len()], name);
+        hash
+    }
+
+    /// Sends a one-off that ends the process, and returns its version. `limits` as
+    /// they are on the wire.
+    fn run(&mut self, code: &str, limits: &[u8]) -> [u8; 16] {
+        let mut p = self.new_run();
+        p.push(0);
+        text(&mut p, code);
+        p.push(0);
+        p.extend(limits);
+        // No globals, imports or call.
+        p.extend([0; 9]);
+        wire::write_ts_to_rust_frame(&mut self.stream, ToChild::Run, &p).unwrap();
+        wire::prefix_hash(code.as_bytes(), &[])
+    }
+
+    fn new_run(&mut self) -> Vec<u8> {
+        self.next_run += 1;
+        self.next_run.to_be_bytes().to_vec()
+    }
+
+    /// The payload of the next frame, which is of this type.
+    fn expect(&mut self, kind: FromChild) -> Vec<u8> {
+        let frame = wire::read_rust_to_ts_frame(&mut self.stream).unwrap();
+        let text = String::from_utf8_lossy(&frame.payload);
+        assert_eq!(frame.message_type, kind, "{text}");
+        frame.payload
+    }
+}
+
+/// Kills a process by this signal while one program has a core and another waits.
+fn assert_killed(sent: i32, reported: i32, claimed: &str) {
+    assert_killed_in(&mut Logged::new(), sent, reported, claimed);
+}
+
+fn assert_killed_in(logged: &mut Logged, sent: i32, reported: i32, claimed: &str) {
+    let (pid, mut node) = logged.serving();
+    let waiting = logged.park(&mut node, "waiting");
+    let spinning = node.call("spinning", "spin");
+    signal(pid, sent);
+    let record = logged.record();
+    let end = format!(
+        "\"child\":\"1.1\",\"reason\":\"signal\",\"exitCode\":null,\"signal\":{reported},\
+         \"claimedCause\":{claimed},\"culprit\":\"unknown\",\"activity\":{{\"programs\":[{},{}],\
+         \"more\":{{\"programs\":0,\"running\":0,\"onCpu\":0}},\"unavailable\":0}}}}",
+        entry("\"spinning\"", spinning, 1),
+        entry("\"waiting\"", waiting, 0),
+    );
+    assert!(record.ends_with(&end), "{record}\n{end}");
+}
+
+/// Makes one harmless system call that the process may not make, on SIGUSR1.
+const DENIED_CALL: &str = r#"
+#include <signal.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static void on_usr1(int signal) { syscall(SYS_getppid); }
+__attribute__((constructor)) static void install(void) {
+  struct sigaction action;
+  memset(&action, 0, sizeof action);
+  action.sa_handler = on_usr1;
+  sigaction(SIGUSR1, &action, 0);
+}
+"#;
+
+/// The real program with [`DENIED_CALL`] loaded: a script, since the supervisor
+/// passes no `LD_PRELOAD` on.
+fn with_denied_call(dir: &Path) -> PathBuf {
+    let (source, library) = (dir.join("denied.c"), dir.join("denied.so"));
+    std::fs::write(&source, DENIED_CALL).unwrap();
+    // Rust links with it too. Bound at load, so the handler resolves nothing.
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-Wl,-z,now", "-o"])
+        .args([&library, &source])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let script = dir.join("iso4-v8");
+    let lines = format!(
+        "#!/bin/sh\nexport LD_PRELOAD='{}'\nexec '{BINARY}' \"$@\"\n",
+        library.display()
+    );
+    std::fs::write(&script, lines).unwrap();
+    std::fs::set_permissions(&script, PermissionsExt::from_mode(0o700)).unwrap();
+    script
+}
+
+#[test]
+fn a_crash_leaves_one_record_that_names_what_ran() {
+    assert_killed(libc::SIGSEGV, libc::SIGSEGV, "\"SIGSEGV\"");
+}
+
+/// Trapped by the process's own filter, unlike a SIGSYS from outside.
+#[test]
+fn a_blocked_system_call_leaves_one_record() {
+    let files = TempDir::new();
+    let mut logged = Logged::with(&with_denied_call(&files.0));
+    assert_killed_in(&mut logged, libc::SIGUSR1, libc::SIGABRT, "\"seccomp\"");
+    let log = std::fs::read_to_string(&logged.log).unwrap();
+    let call = format!("fatal cause=seccomp syscall={} ", libc::SYS_getppid);
+    assert!(log.contains(&call), "{log}");
+}
+
+#[test]
+fn a_kill_from_outside_leaves_one_record() {
+    assert_killed(libc::SIGKILL, libc::SIGKILL, "null");
+}
+
+#[test]
+fn out_of_memory_leaves_one_record_with_the_version_of_the_one_off() {
+    let mut logged = Logged::new();
+    let (_, mut node) = logged.serving();
+    let waiting = logged.park(&mut node, "waiting");
+    // DESIGN.md 4.1 measures this one as still aborting the child.
+    let mut limits = vec![0, 1];
+    limits.extend(128u32.to_be_bytes());
+    limits.extend([0; 8]);
+    let version = node.run("new Array(50 * 1024 * 1024).fill(0)", &limits);
+    let record = logged.record();
+    let death = "\"signal\":5,\"claimedCause\":\"oom-heap\",\"culprit\":\"unknown\"";
+    assert!(record.contains(death), "{record}");
+    let programs = [entry("null", version, 1), entry("\"waiting\"", waiting, 0)];
+    assert!(record.contains(&programs.join(",")), "{record}");
+}
+
+#[test]
+fn a_hang_kill_has_its_own_reason_and_no_culprit() {
+    let mut logged = Logged::new();
+    let (_, mut node) = logged.serving();
+    // One native call V8 cannot interrupt.
+    let code = "const n = 2 ** 20;
+        export default 'a'.repeat(n).indexOf('a'.repeat(200) + 'b' + 'a'.repeat(n / 2));";
+    let mut limits = vec![0, 0, 0, 1];
+    limits.extend(500u32.to_be_bytes());
+    limits.extend([0; 6]);
+    let version = node.run(code, &limits);
+    let record = logged.record();
+    let death = "\"reason\":\"hang-turn\",\"exitCode\":null,\"signal\":null,\
+        \"claimedCause\":\"SIGABRT\",\"culprit\":\"unknown\"";
+    assert!(record.contains(death), "{record}");
+    assert!(record.contains(&entry("null", version, 1)), "{record}");
+}
+
+#[test]
+fn a_process_that_answers_no_more_is_killed_with_a_record() {
+    let mut logged = Logged::new();
+    let (pid, mut node) = logged.serving();
+    let waiting = logged.park(&mut node, "waiting");
+    signal(pid, libc::SIGSTOP);
+    let record = logged.record();
+    let death = "\"reason\":\"hang-silent\",\"exitCode\":null,\"signal\":null,\
+        \"claimedCause\":null,\"culprit\":\"unknown\"";
+    assert!(record.contains(death), "{record}");
+    assert!(
+        record.contains(&entry("\"waiting\"", waiting, 0)),
+        "{record}"
+    );
+}
+
+#[test]
+fn a_kill_for_the_container_has_its_own_reason_and_no_culprit() {
+    let name = "a_kill_for_the_container_has_its_own_reason_and_no_culprit";
+    if limited::under_memory_limit(name, 600 << 20).is_none() {
+        return;
+    }
+    let mut logged = Logged::new();
+    let (_, mut node) = logged.serving();
+    // 4 MB at a time, so that the supervisor sees it coming; no cap of its own.
+    let code = "const held = [];
+        for (;;) {
+          held.push(new Uint8Array(4 << 20).fill(1));
+          await new Promise((done) => setTimeout(done, 20));
+        }";
+    let mut limits = vec![1, 0, 0, 0, 0, 0];
+    limits.extend(&long_limits()[2..]);
+    let version = node.run(code, &limits);
+    let record = logged.record();
+    let death = "\"reason\":\"container-full\",\"exitCode\":null,\"signal\":null,\
+        \"claimedCause\":null,\"culprit\":\"unknown\"";
+    assert!(record.contains(death), "{record}");
+    let known = [0, 1].map(|on_cpu| record.contains(&entry("null", version, on_cpu)));
+    assert!(known.contains(&true), "{record}");
+}
+
+#[test]
+fn several_programs_and_forged_text_leave_the_culprit_unknown() {
+    let mut logged = Logged::new();
+    let (pid, mut node) = logged.serving();
+    let fake = "x\"}]}}\n[iso4-pool] crash-record {\"culprit\":true,\"program\":\"other\"}";
+    let hostile = logged.park(&mut node, fake);
+    let other = logged.park(&mut node, "other");
+    // What code that broke out could write.
+    let line = format!("[iso4-v8] fatal cause=oom-heap phase=warm prefix=\"other\"\n{fake}\n");
+    std::fs::write(logged.dir.0.join("1.1/crash"), line).unwrap();
+    signal(pid, libc::SIGKILL);
+    let record = logged.record();
+    assert!(
+        record.contains("\"signal\":9,\"claimedCause\":\"oom-heap\""),
+        "{record}"
+    );
+    assert!(record.contains("\"culprit\":\"unknown\""), "{record}");
+    let escaped = "\"x\\\"}]}}\\u000a[iso4-pool] crash-record \
+        {\\\"culprit\\\":true,\\\"program\\\":\\\"other\\\"}\"";
+    let programs = [entry("\"other\"", other, 0), entry(escaped, hostile, 0)];
+    assert!(record.contains(&programs.join(",")), "{record}");
+}
+
+#[test]
+fn a_process_taken_over_dies_with_its_programs_unavailable() {
+    let mut logged = Logged::new();
+    let (pid, mut node) = logged.serving();
+    logged.park(&mut node, "waiting");
+    signal(pid_of(&logged.host), libc::SIGKILL);
+    read_to_end(logged.host.try_clone().unwrap());
+    logged.host = Logged::start(&logged.dir.0, &logged.log, Path::new(BINARY));
+    assert_eq!(ready(&mut logged.host).1, pid);
+    signal(pid, libc::SIGKILL);
+    let record = logged.record();
+    let death = "\"reason\":\"unknown\",\"exitCode\":null,\"signal\":null,\
+        \"claimedCause\":null,\"culprit\":\"unknown\",\"activity\":null}";
+    assert!(record.ends_with(death), "{record}");
+}
+
+#[test]
+fn an_end_the_host_wants_leaves_no_record() {
+    let mut logged = Logged::new();
+    let (pid, mut node) = logged.serving();
+    node.call("spinning", "spin");
+    logged.host.shutdown(Shutdown::Write).unwrap();
+    read_to_end(logged.host.try_clone().unwrap());
+    wait_until("the process goes on", || is_gone(pid));
+    let log = std::fs::read_to_string(&logged.log).unwrap();
+    assert!(!log.contains("crash-record"), "{log}");
+}
+
+/// Without `settings` nobody knows whether the process is locked, so the next
+/// supervisor ends it. That is no crash, and the next crash is the first one.
+#[test]
+fn a_process_replaced_for_its_lost_settings_is_no_crash() {
+    let mut logged = Logged::new();
+    let (old, _node) = logged.serving();
+    signal(pid_of(&logged.host), libc::SIGKILL);
+    read_to_end(logged.host.try_clone().unwrap());
+    std::fs::remove_file(logged.dir.0.join("settings")).unwrap();
+    logged.host = Logged::start(&logged.dir.0, &logged.log, Path::new(BINARY));
+    assert!(is_gone(old));
+    let (id, pid, _) = ready(&mut logged.host);
+    assert_eq!(id, 3 << 32 | 1);
+    let log = || std::fs::read_to_string(&logged.log).unwrap();
+    wait_until("its end is not logged", || {
+        log().contains("child 1.1 is gone: stopped;")
+    });
+    assert!(!log().contains("crash-record"), "{}", log());
+
+    signal(pid, libc::SIGKILL);
+    let gone = next(&mut logged.host).unwrap();
+    assert!(
+        matches!(gone, Message::Gone { id: gone, retry_ms: 0, .. } if gone == id),
+        "{gone:?}"
+    );
+    wait_until("no record came", || !logged.records().is_empty());
+    let records = logged.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].contains("\"child\":\"3.1\""), "{records:?}");
+}
+
+/// Written without a disk or a system call, also while memory is short.
+#[test]
+fn both_processes_hold_the_table_in_memory_and_the_child_has_no_descriptor_of_it() {
+    let dir = TempDir::new();
+    let mut host = started(&dir.0);
+    let (_, pid, _) = ready(&mut host);
+    for pid in [pid, pid_of(&host)] {
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/smaps")).unwrap();
+        let (_, table) = maps.split_once("/memfd:iso4-activity").unwrap();
+        let flags = table.lines().find(|line| line.starts_with("VmFlags:"));
+        let is_locked = flags.unwrap().split(' ').any(|flag| flag == "lo");
+        assert!(is_locked, "{flags:?}");
+        for (field, size) in [("Size:", " 64 kB"), ("Rss:", " 64 kB"), ("Swap:", " 0 kB")] {
+            let line = table.lines().find(|line| line.starts_with(field));
+            assert!(line.unwrap().ends_with(size), "{line:?}");
+        }
+    }
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap() {
+        if let Ok(to) = std::fs::read_link(entry.unwrap().path()) {
+            assert!(
+                !to.to_string_lossy().contains("memfd:iso4-activity"),
+                "{to:?}"
+            );
         }
     }
 }
