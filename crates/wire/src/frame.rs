@@ -1285,11 +1285,6 @@ pub fn is_long(used: u64, limit: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn is_long_at_the_limit() { // trial
-        assert!(is_long(5, 5)); // trial
-        assert!(!is_long(4, 5)); // trial
-    } // trial
 
     #[test]
     fn frame_roundtrip_preserves_type_and_payload() {

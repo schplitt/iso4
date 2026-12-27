@@ -162,11 +162,6 @@ pub fn is_full(used: u64, limit: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn is_full_at_the_limit() { // trial
-        assert!(is_full(5, 5)); // trial
-        assert!(!is_full(4, 5)); // trial
-    } // trial
 
     const MB: u64 = 1024 * 1024;
 
