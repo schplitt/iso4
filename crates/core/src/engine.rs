@@ -184,7 +184,7 @@ impl RunHandle {
             mode: types::TerminateMode::Hard,
         } = msg
         {
-            if let Some(ctl) = &*self.ctl.lock().unwrap_or_else(|p| p.into_inner()) {
+            if let Some(ctl) = &self.ctl.lock().unwrap_or_else(|p| p.into_inner()).guard {
                 if ctl.abort_executing(self.token) {
                     crate::log!(
                         "[iso4-v8] hard Terminate for run {} landed mid-turn — terminating",
@@ -201,6 +201,18 @@ impl RunHandle {
                 tx.send(event).ok();
             }
         }
+    }
+
+    /// The run's connection has ended, and the run ends with it: between two
+    /// turns at once, and a turn that goes on computing is aborted.
+    pub fn end(&self) {
+        self.end_soon();
+        self.deliver(Inbound::ConnectionLost { detail: None });
+    }
+
+    fn end_soon(&self) {
+        let mut ctl = self.ctl.lock().unwrap_or_else(|p| p.into_inner());
+        ctl.end_soon(self.token);
     }
 }
 
@@ -642,8 +654,21 @@ impl Engine {
         );
     }
 
-    /// Drop every hold of `member`, as `dispose_prefix` does.
+    /// `member` has a connection now: some of the places for waiting runs are
+    /// kept for it until [`Self::drop_member`].
+    pub fn add_member(&self, member: types::MemberId) {
+        // Loops that cannot start refuse every run, which says so.
+        if let Ok(loops) = self.loops() {
+            loops.join(member);
+        }
+    }
+
+    /// The last connection of `member` ended: drop its share of the places and
+    /// every hold it has, as `dispose_prefix` does.
     pub fn drop_member(&self, member: types::MemberId) {
+        if let Some(loops) = self.loops.get() {
+            loops.leave(member);
+        }
         let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
         for prefix_id in store.ids_of(member) {
             let gone = store.give_up(member, &prefix_id);
@@ -729,7 +754,10 @@ impl Engine {
                 .unwrap_or("-"),
         );
         let run_id = req.run_id;
-        let ticket = self.loops()?.reserve().map_err(Refusal::CapacityCpu)?;
+        let ticket = self
+            .loops()?
+            .reserve(caller.member)
+            .map_err(Refusal::CapacityCpu)?;
         let run_cap_bytes = u64::from(req.heap.hard_memory_mb) * 1024 * 1024;
         let starting = self.warm.reserve_oneoff(run_cap_bytes)?;
 
@@ -889,7 +917,9 @@ impl Engine {
         let loops = self.loops()?;
         // The CPU line first: the job holds this place until its first turn,
         // whether it spawns, joins or reuses; a later refusal drops it.
-        let ticket = std::cell::Cell::new(Some(loops.reserve().map_err(Refusal::CapacityCpu)?));
+        let ticket = std::cell::Cell::new(Some(
+            loops.reserve(caller.member).map_err(Refusal::CapacityCpu)?,
+        ));
         let place = std::cell::Cell::new(None);
         let join = || match ticket.take() {
             Some(ticket) => {
@@ -904,6 +934,7 @@ impl Engine {
             }
             Some(warm::spawn_instance(
                 loops,
+                caller.member,
                 Arc::clone(&prefix_data),
                 prefix_data.heap.hard_memory_mb,
                 caller.brand_key.clone(),
@@ -946,7 +977,8 @@ impl Engine {
         let msgs_tx = match &taken {
             Taken::Pooled(att) => att.sender(),
             Taken::Cold(handle) => handle.sender(),
-        };
+        }
+        .for_member(caller.member);
 
         // The job goes out below on this same channel before the frontend
         // can deliver anything: FIFO puts the job first.
@@ -1780,6 +1812,328 @@ mod tests {
         answer(&next, &next_host);
     }
 
+    type Gate = crossbeam_channel::Sender<()>;
+
+    /// Holds a run at its `Started`, right before its first code.
+    struct GatedLink {
+        link: Arc<dyn HostLink>,
+        begun: crossbeam_channel::Sender<()>,
+        opened: crossbeam_channel::Receiver<()>,
+    }
+
+    impl HostLink for GatedLink {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            if matches!(msg, Outbound::Started) {
+                self.begun.send(()).expect("the test waits for it");
+                // Ends when the gate is dropped.
+                let _ = self.opened.recv();
+            }
+            self.link.send(to, msg)
+        }
+    }
+
+    /// Runs that keep their handles, all on one core.
+    struct Members {
+        engine: Arc<Engine>,
+    }
+
+    impl Members {
+        fn new() -> Self {
+            Self::with_code(
+                "
+                let n = 0;
+                const spin = (rounds) => { for (let i = 0; i < rounds; i++) n = (n + i) | 0 };
+                export async function wait() { return await tool() }
+                export function loop() { tool(); spin(Infinity) }
+                export async function short() { tool(); spin(3e6); await tool() }
+                export async function later() { await tool(); spin(Infinity) }
+                ",
+            )
+        }
+
+        fn with_code(code: &str) -> Self {
+            crate::v8::init_platform();
+            let engine = Arc::new(Engine::with_loops(
+                0,
+                0,
+                sandbox::Loops::start(1, 8).expect("start core loops"),
+            ));
+            engine
+                .prepare(
+                    A,
+                    "p".to_string(),
+                    code.to_string(),
+                    None,
+                    types::HeapLimits::default(),
+                    vec![types::HostGlobalDef::bridge("tool")],
+                    Vec::new(),
+                    [0; 16],
+                )
+                .expect("stored");
+            Self { engine }
+        }
+
+        fn call(&self, run_id: u32, export: &str) -> (RunHandle, Host) {
+            let (caller, host) = new_caller();
+            (self.call_as(&caller, run_id, export), host)
+        }
+
+        fn call_as(&self, caller: &Caller, run_id: u32, export: &str) -> RunHandle {
+            let mut handle = None;
+            self.engine
+                .prefix_run(call_request(run_id, export, 25_000), caller, &mut |h| {
+                    handle = Some(h);
+                })
+                .expect("admitted");
+            handle.expect("registered")
+        }
+
+        /// A call that evaluates the prefix. Returns once the evaluation has
+        /// begun; it goes on once the sender is dropped.
+        fn evaluating(&self, run_id: u32, export: &str) -> (RunHandle, Host, Gate) {
+            let (mut caller, host) = new_caller();
+            let (begun_tx, begun) = crossbeam_channel::bounded(1);
+            let (gate, opened) = crossbeam_channel::bounded(0);
+            caller.link = Arc::new(GatedLink {
+                link: caller.link,
+                begun: begun_tx,
+                opened,
+            });
+            let handle = self.call_as(&caller, run_id, export);
+            begun
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the evaluation begins");
+            (handle, host, gate)
+        }
+
+        fn one_off(&self, code: &str) -> (RunHandle, Host) {
+            let (caller, host) = new_caller();
+            let request = types::RunRequest {
+                run_id: 9,
+                code: code.to_string(),
+                filename: None,
+                heap: types::HeapLimits::default(),
+                limits: types::RunLimits {
+                    cpu_time_ms: 25_000,
+                    ..Default::default()
+                },
+                globals: vec![types::HostGlobalDef::bridge("tool")],
+                imports: Vec::new(),
+                call: None,
+            };
+            let mut handle = None;
+            self.engine
+                .run(request, &caller, &mut |h| handle = Some(h))
+                .expect("admitted");
+            (handle.expect("registered"), host)
+        }
+    }
+
+    fn respond(handle: &RunHandle, call_id: u32) {
+        handle.deliver(Inbound::BridgeResponse {
+            call_id,
+            result: Ok(None),
+        });
+    }
+
+    #[test]
+    fn a_turn_that_computes_ends_soon_after_its_host() {
+        let members = Members::new();
+        let (one_off, one_off_host) = members.one_off("tool(); for (;;) {}");
+        call_id(&one_off_host);
+        one_off.end();
+        assert_eq!(result_code(&one_off_host).as_deref(), Some("ERR_ABORTED"));
+
+        let (other, other_host) = members.call(1, "wait");
+        call_id(&other_host);
+        let (ended, ended_host) = members.call(2, "loop");
+        call_id(&ended_host);
+        assert_eq!(members.engine.stats().warm_busy, 1, "one shared instance");
+        ended.end();
+        assert_eq!(result_code(&ended_host).as_deref(), Some("ERR_ABORTED"));
+        // As when the run had reached its own limit.
+        assert_eq!(
+            result_code(&other_host).as_deref(),
+            Some("ERR_INSTANCE_RESET")
+        );
+        drop(other);
+    }
+
+    #[test]
+    fn a_short_turn_whose_host_ends_costs_nobody_else_a_run() {
+        let members = Members::new();
+        let (other, other_host) = members.call(1, "wait");
+        let other_call = call_id(&other_host);
+        for run_id in 2..12 {
+            let (ended, ended_host) = members.call(run_id, "short");
+            call_id(&ended_host);
+            ended.end();
+            // Its turn may get as far as the next call.
+            while !matches!(recv(&ended_host), Outbound::Result { .. }) {}
+        }
+        respond(&other, other_call);
+        assert_eq!(result_code(&other_host), None);
+    }
+
+    /// An aborted turn would be `ERR_ABORTED`.
+    #[test]
+    fn an_answer_that_comes_as_its_host_ends_starts_no_turn() {
+        let members = Members::new();
+        let (parked, parked_host) = members.call(1, "later");
+        let parked_call = call_id(&parked_host);
+        parked.end_soon();
+        // Its answer starts nothing any more; the end itself concludes it.
+        respond(&parked, parked_call);
+        parked.end();
+        assert_eq!(result_code(&parked_host).as_deref(), Some("ERR_INTERNAL"));
+    }
+
+    /// A timer and an answer that are due while the only core is busy, for work
+    /// in `waitUntil` after the Result. Returns how often that work went on.
+    fn late_turns(export: &str, ends: bool) -> crate::testval::TestValue {
+        let members = Members::with_code(
+            "
+            import { waitUntil } from 'iso4:runtime';
+            let n = 0;
+            export function timer() { waitUntil(new Promise((r) => setTimeout(r, 150)).then(() => { n++ })) }
+            export function reply() { waitUntil(tool().then(() => { n++ })) }
+            export function seen() { return n }
+            ",
+        );
+        let (late, late_host) = members.call(1, export);
+        let mut asked = None;
+        loop {
+            match recv(&late_host) {
+                Outbound::Started => {}
+                Outbound::BridgeCall { call_id, .. } => asked = Some(call_id),
+                Outbound::Result { .. } => break,
+                other => panic!("expected a Result, got {other:?}"),
+            }
+        }
+        let hog = one_off(&members.engine, 2, "tool(); for (;;) {}", 500);
+        call_id(&hog);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if let Some(asked) = asked {
+            respond(&late, asked);
+        }
+        if ends {
+            late.end();
+        }
+        assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
+        loop {
+            match recv(&late_host) {
+                Outbound::RunComplete { .. } => break,
+                Outbound::BridgeCall { .. } => {}
+                other => panic!("expected the end of the run, got {other:?}"),
+            }
+        }
+        let (_seen, seen_host) = members.call(3, "seen");
+        match recv(&seen_host) {
+            Outbound::Result {
+                completion: types::RunCompletion::Success(ok),
+            } => crate::testval::from_blob(&ok.exports),
+            other => panic!("expected a Result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn work_after_the_result_gets_no_turn_once_its_host_is_gone() {
+        for export in ["timer", "reply"] {
+            let (gone, there) = (late_turns(export, true), late_turns(export, false));
+            assert_eq!(format!("{gone:?}"), "Number(0.0)", "{export}");
+            assert_eq!(format!("{there:?}"), "Number(1.0)", "{export}");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_host_ends_before_it_has_an_isolate_does_not_start() {
+        let members = Members::new();
+        type Start = fn(&Members) -> (RunHandle, Host);
+        let starts: [Start; 2] = [
+            |members| members.call(3, "loop"),
+            |members| members.one_off("tool(); for (;;) {}"),
+        ];
+        for start in starts {
+            let hog = one_off(&members.engine, 2, "tool(); for (;;) {}", 200);
+            call_id(&hog);
+            let (waiting, waiting_host) = start(&members);
+            waiting.end_soon();
+            assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
+            // No call of `tool` comes before it.
+            assert_eq!(result_code(&waiting_host).as_deref(), Some("ERR_INTERNAL"));
+        }
+    }
+
+    #[test]
+    fn a_call_whose_host_ends_during_the_first_evaluation_does_not_start() {
+        let members = Members::with_code(
+            "
+            let n = 0;
+            export function first() { if (++n !== 1) throw new Error('another call ran') }
+            ",
+        );
+        let (ended, ended_host, gate) = members.evaluating(1, "first");
+        ended.end();
+        drop(gate);
+        // On the same instance, whose evaluation has gone on.
+        let (_other, other_host) = members.call(2, "first");
+        assert_eq!(result_code(&ended_host).as_deref(), Some("ERR_INTERNAL"));
+        assert_eq!(result_code(&other_host), None);
+        let stats = members.engine.stats();
+        assert_eq!(stats.warm_busy + stats.warm_idle, 1, "the instance stays");
+    }
+
+    /// The error code of a Result, and what the run printed on both streams.
+    fn outcome(host: &Host) -> (Option<String>, [Vec<String>; 2]) {
+        match recv(host) {
+            Outbound::Result {
+                completion: types::RunCompletion::Failure(f),
+            } => (Some(f.error.code), [f.stdout, f.stderr]),
+            Outbound::Result {
+                completion: types::RunCompletion::Success(s),
+            } => (None, [s.stdout, s.stderr]),
+            other => panic!("expected a Result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn what_a_prefix_prints_while_it_loads_reaches_only_the_call_that_loads_it() {
+        let nothing = || [Vec::new(), Vec::new()];
+        let loaded = || ["out", "err"].map(|line| vec![line.to_string()]);
+        for (end, error) in [
+            ("export function f() {}", None),
+            ("throw new Error('x')", Some("ERR_USER_CODE")),
+            ("for (;;) {}", Some("ERR_WARMUP_LIMIT")),
+        ] {
+            // Whose host ends while it loads: nobody's, that of the call that
+            // loads, that of one that waits for it.
+            for ended in [0, 1, 2] {
+                let case = format!("{end}, {ended} ends");
+                let code = format!("console.log('out'); console.error('err'); {end}");
+                let members = Members::with_code(&code);
+                let (loads, loads_host, gate) = members.evaluating(1, "f");
+                let (waits, waits_host) = members.call(2, "f");
+                let (_next, next_host) = members.call(3, "f");
+                assert_eq!(members.engine.stats().warm_busy, 1, "one instance: {case}");
+                match ended {
+                    1 => loads.end(),
+                    2 => waits.end(),
+                    _ => {}
+                }
+                drop(gate);
+                let error = error.map(str::to_string);
+                let first = outcome(&loads_host);
+                if ended == 1 && error.is_none() {
+                    assert_eq!(first, (Some("ERR_INTERNAL".into()), nothing()), "{case}");
+                } else {
+                    assert_eq!(first, (error.clone(), loaded()), "{case}");
+                }
+                assert_eq!(outcome(&waits_host).1, nothing(), "{case}");
+                assert_eq!(outcome(&next_host), (error, nothing()), "{case}");
+            }
+        }
+    }
+
     #[test]
     fn an_aborted_parked_one_off_holds_its_memory_reservation_until_its_teardown() {
         crate::v8::init_platform();
@@ -2482,5 +2836,87 @@ mod tests {
         assert_eq!(call_f(&engine, B, "both", [1; 16]), Ok(2.0));
         assert_eq!(engine.stats().per_prefix, [("both".to_string(), 1, 0)]);
         assert_eq!(engine.list_prefixes().len(), 1);
+    }
+
+    /// A floods two cores with short CPU runs while B sends one call at a time.
+    #[test]
+    fn a_flooding_member_does_not_hold_up_another() {
+        crate::v8::init_platform();
+        const FLOOD: u32 = 400;
+        let engine = Arc::new(Engine::with_loops(
+            0,
+            0,
+            sandbox::Loops::start(2, FLOOD as usize * 2).expect("start core loops"),
+        ));
+        let burn = "export function f() { \
+                    let x = 0; for (let i = 0; i < 3e6; i++) x = (x + i) | 0; return x }";
+        for member in [A, B] {
+            engine.add_member(member);
+            store_for(&engine, member, "p", burn, HEAP, [1; 16]).unwrap();
+        }
+        assert!(call_f(&engine, A, "p", [1; 16]).is_ok());
+
+        let no_args = crate::testval::to_blob(&crate::testval::TestValue::Array(Vec::new()));
+        let send = |caller: &Caller, run_id| {
+            let req = types::PrefixRunRequest {
+                run_id,
+                prefix_id: "p".to_string(),
+                hash: [1; 16],
+                limits: types::RunLimits::default(),
+                globals: Vec::new(),
+                import_rebinds: Vec::new(),
+                call: types::CallSpec {
+                    export_path: "f".to_string(),
+                    args_blob: no_args.clone(),
+                },
+            };
+            engine
+                .prefix_run(req, caller, &mut |_| {})
+                .expect("a place is free");
+        };
+        let (caller, host) = new_caller();
+        let started = std::time::Instant::now();
+        for run_id in 1..=FLOOD {
+            send(&caller, run_id);
+        }
+        let mut a_waits = Vec::new();
+        let a_done = |a_waits: &mut Vec<std::time::Duration>| {
+            a_waits.extend(
+                host.try_iter()
+                    .filter(|(_, msg)| matches!(msg, Outbound::Result { .. }))
+                    .map(|_| started.elapsed()),
+            );
+            a_waits.len()
+        };
+        let (b_caller, b_host) = new_caller();
+        let b_caller = Caller {
+            member: B,
+            ..b_caller
+        };
+        let mut b_waits = Vec::new();
+        for run_id in 1..=10 {
+            let before = a_done(&mut a_waits);
+            let sent = std::time::Instant::now();
+            send(&b_caller, run_id);
+            while !matches!(recv(&b_host), Outbound::Result { .. }) {}
+            b_waits.push((sent.elapsed(), a_done(&mut a_waits) - before));
+        }
+        let left = FLOOD as usize - a_waits.len();
+        while a_waits.len() < FLOOD as usize {
+            a_done(&mut a_waits);
+            assert!(started.elapsed() < std::time::Duration::from_secs(60));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        println!("B (wait, A's runs meanwhile): {b_waits:?}");
+        println!(
+            "A's waits: half within {:?}, all within {:?}",
+            a_waits[a_waits.len() / 2],
+            a_waits[a_waits.len() - 1]
+        );
+        // Without turns B's first call alone would wait for all of A's.
+        assert!(left > FLOOD as usize / 3, "A's queue ran dry: {left} left");
+        for (_, meanwhile) in b_waits {
+            assert!(meanwhile <= 20, "{meanwhile} of A's runs went before B's");
+        }
     }
 }

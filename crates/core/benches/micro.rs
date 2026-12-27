@@ -514,6 +514,8 @@ fn bench_engine(c: &mut Criterion) {
         brand_key: String::new(),
         member,
     };
+    // As the server does for a connected sandbox.
+    engine.add_member(member);
     let next = |host: &crossbeam_channel::Receiver<(Addr, Outbound)>| {
         host.recv_timeout(Duration::from_secs(10))
             .expect("engine bench: no message within 10 s")

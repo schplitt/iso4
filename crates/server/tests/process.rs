@@ -112,6 +112,10 @@ fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
 /// incarnation, a format-15 null probe, a 16-byte token, a
 /// member number. Returns the `Hello` frame body.
 fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
+    authenticate_member(stream, [0xCD; 16])
+}
+
+fn authenticate_member(stream: &mut UnixStream, member: [u8; 16]) -> Vec<u8> {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
     auth.extend_from_slice(VERSION.as_bytes());
@@ -122,7 +126,7 @@ fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     auth.extend_from_slice(&16u32.to_be_bytes());
     auth.extend_from_slice(&[0xAB; 16]);
     auth.push(1);
-    auth.extend_from_slice(&[0xCD; 16]);
+    auth.extend_from_slice(&member);
     stream.write_all(&frame(0x01, &auth)).unwrap();
     let hello = read_frame(stream);
     assert_eq!(hello[..2], [0x05, 0], "Hello, status ok");
@@ -373,6 +377,53 @@ fn max_waiting_caps_the_runs_waiting_for_a_core() {
         }
     }
     panic!("expected a run to be refused at the configured cap");
+}
+
+/// Fills the four places of `stream`'s child and returns the first refusal.
+fn first_refusal(stream: &mut UnixStream) -> String {
+    // The spinner holds the only core for its 5 s CPU limit; the others wait.
+    send_run_id(stream, 1, "for (;;) {}", None);
+    for run_id in 2..=7 {
+        send_run_id(stream, run_id, "export default 1", None);
+    }
+    loop {
+        let body = read_frame(stream);
+        if body[0] == 0x02 {
+            return String::from_utf8_lossy(&body).into_owned();
+        }
+    }
+}
+
+#[test]
+fn places_are_kept_for_the_other_members_while_they_are_connected() {
+    let start = || {
+        let (spawned, mut a) = spawn(&["--cores", "1", "--max-waiting", "4"]);
+        authenticate(&mut a);
+        (spawned, a)
+    };
+    // A supervisor is no member, and neither is a second connection of one.
+    let (spawned, mut a) = start();
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    let mut again = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate(&mut again);
+    let text = first_refusal(&mut a);
+    assert!(text.contains("4 runs already wait for a CPU"), "{text}");
+
+    let (spawned, mut a) = start();
+    let mut b = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_member(&mut b, [0xEF; 16]);
+    let text = first_refusal(&mut a);
+    assert!(text.contains("kept for other sandboxes"), "{text}");
+
+    let (spawned, mut a) = start();
+    let mut b = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_member(&mut b, [0xEF; 16]);
+    b.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut end = Vec::new();
+    b.read_to_end(&mut end).unwrap();
+    let text = first_refusal(&mut a);
+    assert!(text.contains("4 runs already wait for a CPU"), "{text}");
 }
 
 /// A throwaway process standing in for Node; killed and reaped on drop.

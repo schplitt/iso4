@@ -10,7 +10,7 @@ use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 use std::sync::OnceLock;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::v8::isolate::{BudgetAllocState, ReasonCell, TerminationReason, WORK_CHECK};
@@ -20,6 +20,11 @@ use crate::v8::CpuBudget;
 /// growing resizable buffers pass the allocator.
 /// Remove with our own V8 build (Cloudflare external-memory patch).
 const MEMORY_POLL: Duration = Duration::from_millis(10);
+
+/// CPU time a turn may still use once its run's host is gone. An abort in the
+/// middle of a turn resets the runs of others in the instance, so short ones end
+/// by themselves.
+const ENDED_CPU_MS: u32 = 50;
 
 /// What the watchdog enforces while a turn is executing.
 pub(super) struct GuardTarget {
@@ -48,6 +53,9 @@ struct GuardShared {
     /// Written under the target lock, so it serializes with turn exit; a hard
     /// Terminate consults it to choose abandon vs mid-turn kill.
     executing: AtomicU64,
+    /// Runs whose host is gone, until they conclude. Locked under the target
+    /// lock, so a turn that begins just then is seen here or there.
+    ended: Mutex<Vec<u64>>,
     /// Arm generation, bumped under the target lock by every arm and clear.
     /// A watchdog entry fires only when the generation it was pushed under
     /// is still current — deregistration is this bump, nothing is removed
@@ -76,9 +84,33 @@ pub struct GuardCtl {
     shared: Arc<GuardShared>,
 }
 
-/// Where a run's handle finds the guard of the isolate it runs in. Filled
-/// once that isolate exists; a run started again gets another one.
-pub type CtlSlot = Arc<Mutex<Option<GuardCtl>>>;
+/// Where a run's handle finds the guard of the isolate it runs in; a run
+/// started again gets another one.
+pub type CtlSlot = Arc<Mutex<RunCtl>>;
+
+#[derive(Default)]
+pub struct RunCtl {
+    /// Filled once the isolate exists.
+    pub guard: Option<GuardCtl>,
+    ended: bool,
+}
+
+impl RunCtl {
+    pub(super) fn fill(&mut self, guard: GuardCtl, token: u64) {
+        if self.ended {
+            guard.end_soon(token);
+        }
+        self.guard = Some(guard);
+    }
+
+    /// The run's host is gone: whatever turn it is in or still gets is short.
+    pub fn end_soon(&mut self, token: u64) {
+        self.ended = true;
+        if let Some(guard) = &self.guard {
+            guard.end_soon(token);
+        }
+    }
+}
 
 impl GuardCtl {
     /// Terminate execution iff `token`'s turn is executing right now — the
@@ -102,6 +134,33 @@ impl GuardCtl {
             false
         }
     }
+
+    /// The watchdog reads the new cap at its next poll.
+    fn end_soon(&self, token: u64) {
+        let mut target = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
+        self.shared.ended().push(token);
+        if self.shared.executing.load(Ordering::Relaxed) == token {
+            if let Some(t) = &mut *target {
+                t.end_soon();
+            }
+        }
+    }
+}
+
+impl GuardShared {
+    fn ended(&self) -> MutexGuard<'_, Vec<u64>> {
+        self.ended.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl GuardTarget {
+    fn end_soon(&mut self) {
+        let used = u32::try_from(self.budget.elapsed_ms()).unwrap_or(u32::MAX);
+        let cap = used.saturating_add(ENDED_CPU_MS);
+        if self.cpu_cap_ms == 0 || self.cpu_cap_ms > cap {
+            self.cpu_cap_ms = cap;
+        }
+    }
 }
 
 impl InstanceGuard {
@@ -114,6 +173,7 @@ impl InstanceGuard {
             shared: Arc::new(GuardShared {
                 target: Mutex::new(None),
                 executing: AtomicU64::new(0),
+                ended: Mutex::new(Vec::new()),
                 generation: AtomicU64::new(0),
                 handle,
                 reason,
@@ -140,7 +200,7 @@ impl InstanceGuard {
     /// spans that are not a run's turn, e.g. warm-up), and register the
     /// turn's earliest deadline with the watchdog, at the latest the memory
     /// poll.
-    pub(super) fn set_for(&self, t: GuardTarget, token: u64) {
+    pub(super) fn set_for(&self, mut t: GuardTarget, token: u64) {
         // The turn's epoch has not opened yet, so this reads the banked total
         // without touching a thread clock.
         let cpu_ms = (t.cpu_cap_ms > 0).then(|| t.budget.elapsed_ms());
@@ -151,6 +211,9 @@ impl InstanceGuard {
         {
             let mut guard = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
             self.shared.executing.store(token, Ordering::Relaxed);
+            if self.shared.ended().contains(&token) {
+                t.end_soon();
+            }
             generation = self.shared.generation.fetch_add(1, Ordering::Relaxed) + 1;
             *guard = Some(t);
         }
@@ -159,6 +222,16 @@ impl InstanceGuard {
             generation,
             shared: Arc::clone(&self.shared),
         });
+    }
+
+    /// Whether the run's host is gone: then none of its code may start any more.
+    pub(super) fn host_gone(&self, token: u64) -> bool {
+        self.shared.ended().contains(&token)
+    }
+
+    /// Between turns: keep only the ended runs that are still `live`.
+    pub(super) fn retain_ended(&self, live: impl Fn(u64) -> bool) {
+        self.shared.ended().retain(|token| live(*token));
     }
 
     pub(super) fn clear(&self) {
@@ -314,7 +387,13 @@ fn check_deadline(entry: &WatchEntry) -> Option<std::time::Instant> {
     // under the lock that thread needs at every turn boundary.
     let cpu_ms = (t.cpu_cap_ms > 0).then(|| t.budget.elapsed_ms());
     if cpu_ms.is_some_and(|ms| ms >= t.cpu_cap_ms as u64) {
-        s.reason.set(TerminationReason::Cpu); // first writer wins
+        let host_gone = s.ended().contains(&s.executing.load(Ordering::Relaxed));
+        // First writer wins.
+        s.reason.set(if host_gone {
+            TerminationReason::Abort
+        } else {
+            TerminationReason::Cpu
+        });
         s.handle.terminate_execution();
         Some(now + Duration::from_millis(10))
     } else if t.wall_deadline.is_some_and(|d| now >= d) {

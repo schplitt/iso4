@@ -41,6 +41,7 @@ use crate::engine::{Admission, Ask, AskKind, Refusal};
 use crate::policy;
 use crate::prefix::PrefixData;
 use crate::rss;
+use crate::types::MemberId;
 use crate::v8 as sandbox;
 
 /// A live warm instance as the registry sees it: its channel plus the
@@ -140,7 +141,7 @@ impl Drop for InstanceHandle {
     }
 }
 
-/// Put one instance of `prefix` on `loops`. It holds no first-turn place;
+/// Put one instance of `prefix` on `loops`, started for `member`. It holds no first-turn place;
 /// the spawning call carries one. Isolate creation starts on the first
 /// job's turn, under its own budget. That job receives any creation failure.
 ///
@@ -149,13 +150,14 @@ impl Drop for InstanceHandle {
 /// the spawner's key covers every later call routed to this instance.
 pub fn spawn_instance(
     loops: &Arc<sandbox::Loops>,
+    member: MemberId,
     prefix: Arc<PrefixData>,
     hard_memory_mb: u32,
     brand_key: String,
 ) -> InstanceHandle {
     let load = Arc::new(sandbox::InstanceLoad::new());
     let unit_load = Arc::clone(&load);
-    let msgs = loops.warm(move |events| {
+    let msgs = loops.warm(member, move |events| {
         sandbox::WarmBody::new(events, prefix, hard_memory_mb, brand_key, unit_load)
     });
     InstanceHandle {
@@ -1319,6 +1321,7 @@ mod tests {
     fn spawn_test(prefix: Arc<PrefixData>, hard_memory_mb: u32) -> Option<InstanceHandle> {
         Some(spawn_instance(
             &sandbox::core_loops().expect("core loops"),
+            MemberId([1; 16]),
             prefix,
             hard_memory_mb,
             test_brand_key(),
@@ -3683,6 +3686,7 @@ mod tests {
         let ctl = ctl_slot
             .lock()
             .unwrap()
+            .guard
             .clone()
             .expect("dispatch filled the ctl slot");
         let mut killed = false;

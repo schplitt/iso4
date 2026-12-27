@@ -77,7 +77,7 @@ iso4/                              ← workspace root
         v8/                        ← the engine core
           mod.rs                   ← module list and re-exports only; outside code imports `crate::v8::X`, submodules private
           runloop.rs               ← run entry points, run I/O, the turn loop, output assembly
-          cores.rs                 ← the core loops: one thread per core, the shared ready queue, parking and waking one-off runs and warm instances
+          cores.rs                 ← the core loops: one thread per core, the shared ready queue in which members take turns, parking and waking one-off runs and warm instances
           instance.rs              ← a warm instance's turns on the core loops: queue, deadlines, completions, taint sweep
           isolate.rs               ← isolate creation: platform, limits, budgets, warm InstanceCore
           runtable.rs              ← per-run state table, run tokens, attribution, the load meter, the CPED rider

@@ -1774,9 +1774,10 @@ export interface RunError {
   resetCause?: ResetCause
   /**
    * Present only for `ERR_INSTANCE_RESET`: the wire run id of the run whose
-   * interruption reset the instance — an opaque number, but stable across
-   * the victims of one reset, so they can be correlated. `0` when no run
-   * caused it (the instance retired while idle).
+   * interruption reset the instance — an opaque number, but the same for
+   * all victims of one reset in this sandbox, so they can be correlated. `0` when no run
+   * caused it (the instance retired while idle), or a run of another sandbox
+   * that shares the runtime.
    */
   culpritRunId?: number
   /**
@@ -1936,9 +1937,10 @@ export type RunErrorCode =
      */
   | 'ERR_CAPACITY_MEMORY'
     /**
-     * The runtime refused this run because its cores are full: the oldest
-     * waiting turn has waited over 20 ms, or the runtime's cap of fresh runs
-     * waiting for a first turn is taken. The message says which. One-offs and
+     * The runtime refused this run because its cores are full: this sandbox's
+     * oldest waiting turn has waited over 20 ms, the runtime's cap of fresh
+     * runs waiting for a first turn is taken, or the places still free are
+     * kept for other sandboxes that share the runtime. The message says which. One-offs and
      * prefix calls on new or existing instances are all refused. Nothing ran;
      * retrying later is safe.
      */
