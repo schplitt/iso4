@@ -3680,6 +3680,10 @@ the texts are copied out of the sandbox before the first one runs, and one text 
 list many times. If a getter in the list calls another batch, both together never have more
 than these 16 MB outside of the sandbox at one time.
 
+**`exec(sql)`** runs all statements of one text as one save, in one transaction like a batch.
+It gives `undefined`, drops rows, and takes no parameters. The whole text has the limit of the
+SQL of one query, 100,000 bytes.
+
 **The size of a result.** It may take half of the memory the sandbox has left when the
 query starts, 64 MB without a memory limit. Every value is counted before it is made, so
 the run goes on after the error, and a statement that writes has saved nothing. Below

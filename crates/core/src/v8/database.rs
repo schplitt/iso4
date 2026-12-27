@@ -144,6 +144,7 @@ pub(super) fn install_env_db(
     let functions = [
         ("query", v8::Function::builder(query_callback)),
         ("batch", v8::Function::builder(batch_callback)),
+        ("exec", v8::Function::builder(exec_callback)),
         ("transaction", v8::Function::builder(transaction_callback)),
     ];
     for (name, function) in functions {
@@ -193,6 +194,7 @@ impl RunEnd for ReasonCell {
 enum Kind {
     Query,
     Batch,
+    Exec,
 }
 
 /// A statement as customer code gave it.
@@ -522,6 +524,15 @@ fn batch_callback<'s>(
     call(scope, &args, rv, Kind::Batch);
 }
 
+/// `env.db.exec(sql)`.
+fn exec_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    rv: v8::ReturnValue,
+) {
+    call(scope, &args, rv, Kind::Exec);
+}
+
 fn call<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     args: &v8::FunctionCallbackArguments<'s>,
@@ -550,6 +561,7 @@ fn call<'s>(
     let read = match kind {
         Kind::Query => read_query(scope, args, limits).map_err(|why| (None, why)),
         Kind::Batch => read_batch(scope, args, limits, &table.batch_bytes),
+        Kind::Exec => read_exec(scope, args, limits).map_err(|why| (None, why)),
     };
     let statements = match read {
         Ok(statements) => statements,
@@ -662,6 +674,7 @@ fn run_query(
         .collect();
     let work = match (kind, &*statements) {
         (Kind::Query, [statement]) => Work::One(*statement),
+        (Kind::Exec, [text]) => Work::Exec(text.sql),
         _ => Work::Batch(&statements),
     };
     let deadline = table
@@ -704,7 +717,7 @@ fn run_query(
         refused,
         size,
     } = rows;
-    // A query has only one, so its errors name none.
+    // Only a batch is a list, so other errors name none.
     let of = |statement: Option<usize>| statement.filter(|_| kind == Kind::Batch);
     let last = results.len().checked_sub(1);
     let error = match done {
@@ -748,7 +761,7 @@ fn run_query(
             Some(Unfit::NoMemory) => statement_error(scope, ERR_QUERY, NO_MEMORY, None, of(last)),
             Some(Unfit::TooLarge) => {
                 let what = match kind {
-                    Kind::Query => "the result is",
+                    Kind::Query | Kind::Exec => "the result is",
                     Kind::Batch => "the results up to here are",
                 };
                 let message = format!(
@@ -982,6 +995,21 @@ fn read_batch<'s>(
         statements.push(Given { sql, params });
     }
     Ok(statements)
+}
+
+/// The text of an exec, all of it as one statement.
+fn read_exec<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+    limits: QueryLimits,
+) -> Result<Vec<Given<'s>>, Unusable> {
+    if !args.get(1).is_undefined() {
+        let message = "env.db.exec() takes only SQL, without parameters";
+        return Err(Unusable::Wrong(message.into()));
+    }
+    let sql = check_sql(scope, args.get(0), limits)?;
+    let params = Vec::new();
+    Ok(vec![Given { sql, params }])
 }
 
 fn check_sql<'s>(
@@ -1359,6 +1387,7 @@ fn make_result(
     }
     let result = match kind {
         Kind::Query => *objects.first()?,
+        Kind::Exec => v8::undefined(scope).into(),
         Kind::Batch => v8::Array::new_with_elements(scope, &objects).into(),
     };
     Some(QueryResult {
@@ -1593,6 +1622,7 @@ mod tests {
             let statements = match &query.work {
                 Work::One(statement) => std::slice::from_ref(statement),
                 Work::Batch(statements) => statements,
+                Work::Exec(_) => &[],
             };
             for statement in statements {
                 let params = statement.params.iter().map(|param| match param {
@@ -1981,8 +2011,7 @@ mod tests {
              for (const list of [Array(1e6).fill(mb), [new Uint8Array((2 << 20) + 1)], \
                  ['\u{e9}'.repeat((1 << 20) + 1)], Array(65).fill(mb), Array(64).fill(mb)]) \
                out.push(await env.db.query('', list).then(() => 'ok', (e) => e.sqliteCode + ' ' + e.message)); \
-             for (const sql of ['x'.repeat(100_001), '\u{e9}'.repeat(50_001)]) \
-               await env.db.query(sql).catch((e) => out.push(e.sqliteCode + ' ' + e.message)); \
+             await env.db.query('x'.repeat(100_001)).catch((e) => out.push(e.sqliteCode + ' ' + e.message)); \
              return out.join('|')",
             &database,
         );
@@ -1992,7 +2021,6 @@ mod tests {
              |SQLITE_TOOBIG parameter 1: a value can have at most 2 MB\
              |SQLITE_TOOBIG parameter 1: a value can have at most 2 MB\
              |SQLITE_NOMEM the parameters together are larger than 64 MB|ok\
-             |SQLITE_TOOBIG the SQL can have at most 100000 bytes\
              |SQLITE_TOOBIG the SQL can have at most 100000 bytes"
         );
         assert_eq!(database.queries.load(Ordering::SeqCst), 1);
@@ -2046,6 +2074,46 @@ mod tests {
         assert_eq!(database.queries.load(Ordering::SeqCst), 1);
         let one = "return JSON.stringify((await env.db.batch([['x']])).map((r) => r.raw))";
         assert_eq!(text(one, &database), r#"[[[0,"x",0]]]"#);
+    }
+
+    #[test]
+    fn exec_takes_a_text_and_gives_nothing() {
+        let database = stand_in(|query, _| match query.work {
+            Work::Exec("a; b") => Ok(vec![]),
+            Work::Exec(sql) => Err(QueryError::Failed {
+                message: sql.into(),
+                sqlite_code: Some("SQLITE_ERROR"),
+                statement: None,
+            }),
+            _ => panic!("not an exec"),
+        });
+        let out = text(
+            "const out = [await env.db.exec('a; b'), await env.db.exec('a; b', undefined)]; \
+             for (const args of [['x'], [], [1], [['x']], ['x', []], ['x', [1]], ['x'.repeat(100_001)], ['é'.repeat(50_001)]]) \
+               out.push(await env.db.exec(...args).catch((e) => e.message + JSON.stringify(e))); \
+             return out.map(String).join('|')",
+            &database,
+        );
+        let wrong = r#"{"code":"ERR_DB_QUERY"}"#;
+        let sql = format!("the SQL must be a string{wrong}");
+        let more = format!("env.db.exec() takes only SQL, without parameters{wrong}");
+        let failed = r#"x{"code":"ERR_DB_QUERY","sqliteCode":"SQLITE_ERROR"}"#;
+        let long = "the SQL can have at most 100000 bytes\
+            {\"code\":\"ERR_DB_QUERY\",\"sqliteCode\":\"SQLITE_TOOBIG\"}";
+        let expected = [
+            "undefined",
+            "undefined",
+            failed,
+            &sql,
+            &sql,
+            &sql,
+            &more,
+            &more,
+            long,
+            long,
+        ];
+        assert_eq!(out, expected.join("|"));
+        assert_eq!(database.queries.load(Ordering::SeqCst), 3);
     }
 
     #[test]

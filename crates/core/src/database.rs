@@ -42,6 +42,9 @@ pub enum Work<'a> {
     One(Statement<'a>),
     /// Statements that are saved together or not at all.
     Batch(&'a [Statement<'a>]),
+    /// The same for all statements of a text, which take no parameters. It gives
+    /// no rows and no counters.
+    Exec(&'a str),
 }
 
 /// One call of customer code.

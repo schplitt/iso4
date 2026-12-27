@@ -145,8 +145,8 @@ pub fn refusal(source: Source, action: c_int, a: &str, b: &str, database: &str) 
     let callers = source == Source::Statement;
     match action {
         ffi::SQLITE_TRANSACTION | ffi::SQLITE_SAVEPOINT if callers => Some(
-            "BEGIN, COMMIT, ROLLBACK and SAVEPOINT are not allowed: every statement is saved on \
-             its own; use env.db.batch() to save several together"
+            "BEGIN, COMMIT, ROLLBACK and SAVEPOINT are not allowed: use env.db.batch() or \
+             env.db.exec(), which save all their statements together or none"
                 .into(),
         ),
         ffi::SQLITE_ATTACH if callers => {
