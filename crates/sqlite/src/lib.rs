@@ -6,6 +6,7 @@
 
 mod functions;
 mod hooks;
+mod kept;
 mod query;
 mod rules;
 mod stop;
@@ -48,6 +49,7 @@ pub struct Database {
     /// Behind the connection, which uses them until it is dropped.
     hooks: Arc<hooks::Hooks>,
     failure: Arc<OnceLock<vfs::Failure>>,
+    kept: kept::Kept,
 }
 
 impl Database {
@@ -70,6 +72,7 @@ impl Database {
                 hooks: hooks::Hooks::install(&connection),
                 connection,
                 failure,
+                kept: kept::Kept::default(),
             }),
             // The connection is gone, so this is the last reference.
             Err(e) => Err(Arc::into_inner(failure)
@@ -88,7 +91,10 @@ impl Database {
         &self,
         sql: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        let done = sql(&self.connection)?;
+        let done = sql(&self.connection);
+        // It can have changed the schema.
+        self.kept.clear(&self.connection);
+        let done = done?;
         if self.failure.get().is_some() {
             return Err(storage_failed());
         }
@@ -182,5 +188,6 @@ fn configure(connection: Connection) -> rusqlite::Result<Connection> {
     rules::install(&connection);
     functions::install(&connection)?;
     stop::install(&connection);
+    kept::Kept::install(&connection);
     Ok(connection)
 }

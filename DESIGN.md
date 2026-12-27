@@ -3467,6 +3467,13 @@ writes too and may fail until there is room.
   fails there, because SQLite does not run it in a transaction. A deferred foreign key is
   checked at the commit, so its error belongs to no statement.
 
+**Compiled statements are kept** (`kept.rs`), by their text: the 32 used last of each
+database, none above 64 KB. Only those that read tables and change rows. A statement that
+can change the schema ends them all, also if it is taken back, and until the end of its batch
+none is kept or used: SQLite compiles a kept statement again when the schema is another one,
+and its authorizer cannot tell that from SQL that SQLite runs on the way, which may do more.
+They also go once SQLite uses more than half of its memory.
+
 **What a statement may do** (`rules.rs`). All copies of a program share one
 connection, so what would leave something on it is refused, in a query, a batch and an exec alike:
 
