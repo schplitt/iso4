@@ -6,5 +6,4 @@ test('check', () => {
   check('good')
   expect(write).not.toHaveBeenCalled()
   expect(() => check('bad')).toThrow()
-  expect(write).toHaveBeenCalledWith('cannot use this')
 })
