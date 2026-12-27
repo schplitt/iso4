@@ -6,15 +6,12 @@
 import type { ChildProcess } from 'node:child_process'
 import type { Socket } from 'node:net'
 import { spawn } from 'node:child_process'
-import { existsSync, rmSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
 import { createConnection } from 'node:net'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import process from 'node:process'
 import { HandshakeError } from './client'
-import { FrameReader, VERSION, decodeSupervisorEvent } from './ipc'
-import type { SupervisorEvent } from './ipc'
+import { FrameReader, VERSION, decodeJoinAnswer, decodeSupervisorEvent, encodeJoin } from './ipc'
+import type { JoinAnswer, SupervisorEvent } from './ipc'
+import { PoolDir } from './pool-dir'
 
 // The only host environment the program and its process get; `*` matches by prefix.
 const CHILD_ENV = ['TZ', 'LANG', 'RUST_BACKTRACE', 'LC_*', 'ISO4_*']
@@ -23,6 +20,11 @@ const CHILD_ENV = ['TZ', 'LANG', 'RUST_BACKTRACE', 'LC_*', 'ISO4_*']
  * How long the program may take to open its control socket.
  */
 const START_WAIT_MS = 10_000
+
+/**
+ * How long a program that took the connection may take to answer the join.
+ */
+const WELCOME_WAIT_MS = 10_000
 
 /**
  * How long {@link Supervisor.leave} waits for the proof that all is gone.
@@ -46,10 +48,7 @@ export interface SupervisorOptions {
    * The sandbox program it starts.
    */
   binaryPath: string
-  /**
-   * The pool directory, owner-only.
-   */
-  dir: string
+  dir: PoolDir
   warmBudgetBytes: number
   hostReserveBytes: number
 }
@@ -77,9 +76,14 @@ export class ProcessUnavailableError extends Error {
  * @param options
  */
 async function launch(options: SupervisorOptions): Promise<string> {
+  const { dir } = options
   const proc = spawn(options.path, [
     '--dir',
-    options.dir,
+    dir.path,
+    // It starts in the open directory, and the path is only a name.
+    ...dir.byDescriptor ? ['--by-descriptor'] : [],
+    '--app',
+    dir.app,
     '--binary',
     options.binaryPath,
     '--node-pid',
@@ -89,6 +93,7 @@ async function launch(options: SupervisorOptions): Promise<string> {
     '--host-reserve-bytes',
     String(options.hostReserveBytes),
   ], {
+    ...dir.byDescriptor ? { cwd: dir.at('.') } : {},
     // stderr carries the [iso4-pool] and [iso4-v8] lines.
     stdio: ['ignore', 'pipe', 'inherit'],
     env: Object.fromEntries(Object.entries(process.env).filter(([name]) =>
@@ -97,9 +102,11 @@ async function launch(options: SupervisorOptions): Promise<string> {
   const [version, answer] = (await startLines(proc, options.path)).split('\n')
   // It stays this process's child only if this one is process 1.
   proc.unref()
-  if (version !== VERSION && version !== '' && answer !== undefined && answer !== 'ready')
+  // `running`: another one has the directory, and answers in its place.
+  const runs = answer === 'ready' || answer === 'running'
+  if (version !== VERSION && version !== '' && answer !== undefined && !runs)
     throw versionMismatch(version!)
-  if (answer !== 'ready') {
+  if (!runs) {
     throw new ProcessUnavailableError(`the iso4-supervisor program did not start: ${
       answer?.replace(/^error: /, '') || 'it ended without saying why'} (${options.path})`)
   }
@@ -147,11 +154,21 @@ function startLines(proc: ChildProcess, path: string): Promise<string> {
 function openControl(options: SupervisorOptions): Promise<Socket> {
   return new Promise((resolve, reject) => {
     // Half open: `leave()` ends this side and waits for the other.
-    const opening = createConnection({ path: join(options.dir, 'ctl.sock'), allowHalfOpen: true })
+    const opening = createConnection({ path: options.dir.at('ctl.sock'), allowHalfOpen: true })
     opening.once('error', (error) =>
       reject(new ProcessUnavailableError(`cannot connect to the iso4-supervisor program: ${error.message}`, error)))
     opening.once('connect', () => resolve(opening))
   })
+}
+
+type Welcome = Extract<JoinAnswer, { type: 'welcome' }>
+
+/**
+ * What a supervisor says, in order.
+ */
+interface Listener {
+  onWelcome: (welcome: Welcome) => void
+  onEvent: (event: SupervisorEvent) => void
 }
 
 /**
@@ -163,10 +180,23 @@ export class Supervisor {
    * Resolves once the connection has ended and every event was handed over.
    */
   readonly closed: Promise<void>
+  /**
+   * Rejects if the program refuses this host, closes without an answer or
+   * gives none in {@link WELCOME_WAIT_MS}.
+   */
+  private readonly welcomed: Promise<void>
+  private silent = false
   private readonly socket: Socket
 
-  private constructor(socket: Socket, onEvent: (event: SupervisorEvent) => void) {
+  private constructor(socket: Socket, app: string, secret: Uint8Array | undefined, listener: Listener) {
     this.socket = socket
+    const answered = Promise.withResolvers<void>()
+    this.welcomed = answered.promise
+    const timer = setTimeout(() => {
+      this.silent = true
+      answered.reject(new ProcessUnavailableError(`the iso4-supervisor program did not answer within ${WELCOME_WAIT_MS} ms`))
+      socket.destroy()
+    }, WELCOME_WAIT_MS)
     const reader = new FrameReader()
     socket.on('data', (chunk) => reader.push(chunk))
     // Its close follows.
@@ -175,38 +205,53 @@ export class Supervisor {
     socket.once('close', () => reader.close())
     this.closed = (async () => {
       try {
+        const first = await reader.readFrame()
+        clearTimeout(timer)
+        listener.onWelcome(welcomeIn(decodeJoinAnswer(first.messageType, first.payload)))
+        answered.resolve()
         for (;;) {
           const frame = await reader.readFrame()
-          onEvent(decodeSupervisorEvent(frame.messageType, frame.payload))
+          listener.onEvent(decodeSupervisorEvent(frame.messageType, frame.payload))
         }
-      } catch {
+      } catch (error) {
+        clearTimeout(timer)
         // The end, or bytes that are no message: both end the connection.
         socket.destroy()
+        answered.reject(error instanceof HandshakeError || error instanceof ProcessUnavailableError
+          ? error
+          : new ProcessUnavailableError('the iso4-supervisor program ended before it answered', error))
       }
     })()
+    socket.write(encodeJoin(app, secret))
   }
 
   /**
-   * Start the program and connect to it.
+   * Start the program and join it.
    * @param options
-   * @param onEvent what it reports, in order
+   * @param secret the one of an earlier supervisor
+   * @param listener
    */
-  static async start(options: SupervisorOptions, onEvent: (event: SupervisorEvent) => void): Promise<Supervisor> {
+  static async start(options: SupervisorOptions, secret: Uint8Array | undefined, listener: Listener): Promise<Supervisor> {
     for (let again = false; ; again = true) {
       const version = await launch(options)
-      const opening = openControl(options)
-      if (version !== VERSION) {
-        // It runs already, and ends once a connection to it is closed.
-        await opening.then((socket) => new Supervisor(socket, () => {}).leave(), () => {})
-        throw versionMismatch(version)
-      }
+      const other = version !== VERSION
+      let supervisor: Supervisor | undefined
       try {
-        return new Supervisor(await opening, onEvent)
+        const socket = await openControl(options)
+        supervisor = new Supervisor(socket, options.dir.app, secret, other ? { onWelcome: () => {}, onEvent: () => {} } : listener)
+        await supervisor.welcomed
+        if (!other)
+          return supervisor
+        // It runs already, and ends once a connection to it is closed.
+        await supervisor.leave()
       } catch (error) {
         // It died just now and left its process: the next one takes it over.
-        if (again)
+        // One that says nothing still has the directory.
+        if (error instanceof HandshakeError || (!other && (again || supervisor?.silent)))
           throw error
       }
+      if (other)
+        throw versionMismatch(version)
     }
   }
 
@@ -228,13 +273,12 @@ export class Supervisor {
   }
 }
 
-/**
- * Access control on the sockets is the directory they live in: a fresh
- * owner-only (0700) one, so the kernel refuses any other local user at connect
- * time. Same model as workerd, postgres and ssh-agent.
- */
-export async function makePoolDir(): Promise<string> {
-  return mkdtemp(join(tmpdir(), 'iso4-v8-'))
+function welcomeIn(answer: JoinAnswer): Welcome {
+  if (answer.type === 'otherVersion')
+    throw versionMismatch(answer.version)
+  if (answer.type === 'refused')
+    throw new ProcessUnavailableError(`the running iso4-supervisor program has another ${answer.setting}: ${answer.running}`)
+  return answer
 }
 
 /**
@@ -251,18 +295,13 @@ export class Supervision {
   private nextWaitMs = 0
   private failing = false
   private stopped = false
+  private welcome: Welcome | undefined
   private endWait: (() => void) | undefined
   /**
    * The next supervisor would remove it. The process ends by itself: it
    * watches this one.
    */
-  private readonly removeDir = (): void => {
-    try {
-      rmSync(this.options.dir, { recursive: true, force: true })
-    } catch {
-      // Nothing more can be done during an exit.
-    }
-  }
+  private readonly removeDir = (): void => this.options.dir.remove()
 
   /**
    * @param options
@@ -284,13 +323,33 @@ export class Supervision {
   }
 
   /**
-   * Start one and connect to it.
+   * The descriptor token of the pool directory, known once a supervisor has
+   * started. It stays the same when the supervisor is replaced.
+   */
+  get secret(): Uint8Array | undefined {
+    return this.welcome?.secret
+  }
+
+  /**
+   * The pool directory that the supervisor is in now.
+   */
+  get dir(): PoolDir {
+    return this.options.dir
+  }
+
+  /**
+   * Start one and join it.
    */
   async start(): Promise<void> {
-    const supervisor = await Supervisor.start(this.options, (event) => {
-      if (event.type === 'ready')
-        this.nextWaitMs = 0
-      this.onEvent(event)
+    const supervisor = await Supervisor.start(this.options, this.secret, {
+      onWelcome: (welcome) => {
+        this.welcome = welcome
+      },
+      onEvent: (event) => {
+        if (event.type === 'ready')
+          this.nextWaitMs = 0
+        this.onEvent(event)
+      },
     })
     this.supervisor = supervisor
     this.failing = false
@@ -316,8 +375,11 @@ export class Supervision {
       this.nextWaitMs = Math.min(this.nextWaitMs * 2 || RETRY_FIRST_MS, RETRY_MAX_MS)
       try {
         // A supervisor that nobody joined in time ended all and removed it.
-        if (!this.stopped && !existsSync(this.options.dir))
-          this.options = { ...this.options, dir: await makePoolDir() }
+        if (!this.stopped && this.dir.gone) {
+          const old = this.dir
+          this.options = { ...this.options, dir: await PoolDir.create() }
+          old.close()
+        }
         await this.start()
       } catch (error) {
         this.failing = true
@@ -329,10 +391,15 @@ export class Supervision {
   }
 
   /**
-   * End the process, the supervisor and their directory.
+   * End the process, the supervisor and their directory, and close it.
    * @param kill ends the process without a supervisor
    */
   async stop(kill: () => void): Promise<void> {
+    await this.end(kill)
+    this.dir.close()
+  }
+
+  private async end(kill: () => void): Promise<void> {
     this.stopped = true
     this.endWait?.()
     await this.replacing
@@ -341,12 +408,12 @@ export class Supervision {
         await this.start().catch(() => {})
       await this.supervisor?.leave()
       // The supervisor removes it once the process is gone, right before it ends.
-      if (!existsSync(this.options.dir))
+      if (this.dir.gone)
         return
       if (this.supervisor !== undefined)
         break
     }
     kill()
-    await rm(this.options.dir, { recursive: true, force: true }).catch(() => {})
+    this.dir.remove()
   }
 }

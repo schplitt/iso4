@@ -85,7 +85,7 @@ export class ProcessKeeper implements Connections {
     }
     // The next supervisor took it over. The id alone does not tell: it starts
     // again in a new directory.
-    if (event.type === 'ready' && event.pid === old?.pid && event.socketPath === old.socketPath)
+    if (event.type === 'ready' && event.pid === old?.pid && event.socket === old.socket && old.dir === this.supervision.dir)
       return
     this.leaving = undefined
     // A later id is proof that every earlier process is gone.

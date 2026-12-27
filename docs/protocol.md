@@ -1950,40 +1950,131 @@ outright.
 
 ## 9. The supervisor's control socket
 
-`iso4-supervisor` (DESIGN.md §17) keeps the runtime process and tells the host
-about it over a socket of its own, `ctl.sock` in the pool directory. The
-directory is owner-only, and that is the access control, as in §5.1. There is no
-handshake: the program names its version when it starts.
+`iso4-supervisor` (DESIGN.md §17) keeps the runtime process of one app and tells
+the app's sandbox objects about it over a socket of its own, `ctl.sock` in the
+pool directory. The directory is owner-only, and that is the access control, as
+in §5.1.
 
-**The start.** The host creates an empty owner-only directory and starts the
-program with it:
+**The start.** The host starts the program, which takes a directory or finds
+that another one has it:
 
 ```txt
-iso4-supervisor --dir <pool directory> --binary <iso4-v8> --node-pid <pid>
+iso4-supervisor --binary <iso4-v8> --node-pid <pid of the host>
                 --warm-budget-bytes <n> --host-reserve-bytes <n>
+                --dir <pool directory> [--main-pid <pid> --main-start <n>]
+                [--app <name>] [--by-descriptor]
+
+iso4-supervisor --binary … --node-pid … --warm-budget-bytes … --host-reserve-bytes …
+                --shared-in <temporary directory>
+                (--script <process.argv[1]> [--connected] | --no-script | --thread)
+                [--exec-arg <entry of process.execArgv>]…
+                [--by-descriptor]
 ```
 
-It writes two lines to stdout and closes it: its package version, then `ready`
-once `ctl.sock` takes connections, or `error: ` and the reason. The version
+With `--dir` the host names an existing owner-only directory. The host's own
+process is then the main process, whose end ends everything, unless `--main-pid`
+and `--main-start` name another one, from an earlier `Welcome`. With
+`--shared-in` the program works out the app that the host belongs to (DESIGN.md
+§17) and creates or finds that app's directory. `--script` is for the main
+thread, `--connected` says that its process has an open channel to a parent, and
+every other thread passes `--thread`. Node uses only `--dir` so far.
+
+`--app` names the app that a `--dir` belongs to; the program does not start in the
+directory of another one. `--by-descriptor` says that the host reaches everything
+in the directory through its own open descriptor. With `--dir` it then starts the
+program in that directory, and the path is only a name for messages. With
+`--shared-in`, and on Linux, the temporary directory may then be one where others
+can replace entries. A host opens the directory that the start lines name without
+following a link, and uses it only if it belongs to its user and nobody else has a
+right on it.
+
+It writes lines to stdout and closes it. The first is its package version, which
 comes before the arguments are read, so a host of another version learns it too.
+The second is the outcome. Further lines are a name, a space and a value; a host
+ignores names it does not know.
 
-**Host → supervisor** carries no message. An open connection is a membership.
-A host that is done closes its writing side; when the last member is gone, the
-supervisor ends the process, removes the directory and closes. The end of the
-stream is the proof that nothing is left. It comes without that when the
-supervisor itself dies: then the process goes on, and a new supervisor on the
-same directory takes it over.
+| Outcome           | Further Lines              | Meaning                                                                                            |
+| ----------------- | -------------------------- | -------------------------------------------------------------------------------------------------- |
+| `ready`           | `dir <path>`, `app <name>` | This program has the directory, and `ctl.sock` takes connections.                                  |
+| `running`         | `dir <path>`, `app <name>` | Another one has it. Its `ctl.sock` may not be there yet, or no more.                               |
+| `other`           | `version <text>`           | A process of this other version still runs in it, and its supervisor is dead. Nothing was touched. |
+| `unclear`         | `reason <text>`            | Only with `--shared-in`: nothing may be shared.                                                    |
+| `error: <reason>` |                            | It did not start. The exit code is 1, otherwise 0.                                                 |
 
-**Supervisor → host** uses the envelope of §1 with types of its own:
+**Host → supervisor** carries one message, in the envelope of §1 and at most
+8 KiB long: `Join` (`0x01`). It MUST arrive whole within 2 seconds of the
+connect. A connection without that, or with anything else, is closed without an
+answer.
+
+| Field              | Encoding           | Notes                                                                          |
+| ------------------ | ------------------ | ------------------------------------------------------------------------------ |
+| `version`          | `String`           | The host's package version.                                                    |
+| `warmBudgetBytes`  | `Optional<u64>`    | This and the next two only if they were set explicitly.                        |
+| `hostReserveBytes` | `Optional<u64>`    |                                                                                |
+| `binary`           | `Optional<String>` | The sandbox program; compared as a real path.                                  |
+| `osSandbox`        | `Optional<bool>`   | Whether the process must lock itself (DESIGN.md §1.2).                         |
+| `secret`           | `Optional<Bytes>`  | 16 bytes, from an earlier `Welcome`; used if the directory has none.           |
+| `app`              | `Optional<String>` | The name from the start lines or `--app`. Any other one is refused, also none. |
+
+The answer is `Welcome` or `Refused`, and `version` is the frozen front of all
+three messages (§5.1): past it, another version's layout may differ.
+
+After `Welcome` the connection is a membership. A host that is done closes its
+writing side, and the supervisor closes the connection. For the last member it
+first ends the process and removes the directory, so there the end of the stream
+is the proof that nothing is left. A supervisor that follows a dead one may take up
+to 500 ms for that, in which others can still join, and up to 10 s from its start
+as long as the process reports runs in flight (§5.11): their hosts may not be back
+yet. The end of the main process does the same for
+all members. From the moment that this begins nobody is welcomed any more, and a
+connection that still waits ends without an answer. A host whose connection ends
+so, or that cannot connect after `running`, starts over with the program.
+
+A stream also ends when the supervisor itself dies: then the process goes on, and
+a new supervisor on the same directory takes it over. While a process of the old one
+is left, the new one goes by the settings recorded in the directory, not by those it
+was started with. If the directory has no whole secret or no whole record of the
+settings, it ends that process before it writes `ready`, and starts a new one; without
+the record, one with the OS sandbox on. If the process that is left is of another
+version, the program writes `other` and changes nothing: only a supervisor of that
+other version can go on with it.
+
+**Supervisor → host:**
 
 | Byte   | Message       | When                                                                                                                                              |
 | ------ | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `0x01` | `Ready`       | A process takes connections, or a new supervisor has taken it over.                                                                               |
 | `0x02` | `Gone`        | A process is gone: collected, or its pid with its start time does not exist. Also if one could not be started; its `id` then never had a process. |
 | `0x03` | `Unavailable` | None can be started right now; the supervisor goes on trying.                                                                                     |
+| `0x04` | `Welcome`     | First, and once: the host is a member.                                                                                                            |
+| `0x05` | `Refused`     | First and last: the host is none.                                                                                                                 |
 
-A new connection first gets the last `Gone`, if there was one, and what followed
-it. The supervisor starts the next process by itself after every `Gone`, and only
+`Welcome`:
+
+| Field              | Encoding | Notes                                                                                              |
+| ------------------ | -------- | -------------------------------------------------------------------------------------------------- |
+| `version`          | `String` | The supervisor's package version.                                                                  |
+| `warmBudgetBytes`  | `u64`    | This and the next two are the values that count for all members.                                   |
+| `hostReserveBytes` | `u64`    |                                                                                                    |
+| `binary`           | `String` | The real path, resolved once at the first start.                                                   |
+| `mainPid`          | `u32`    | The app's main process.                                                                            |
+| `mainStart`        | `u64`    | Its start time, as `--main-start` takes it.                                                        |
+| `secret`           | `Bytes`  | 16 random bytes, the descriptor token (§5.1) of all members. Kept when the supervisor is replaced. |
+
+`Refused`:
+
+| Field     | Encoding | Notes                                                                                                          |
+| --------- | -------- | -------------------------------------------------------------------------------------------------------------- |
+| `version` | `String` | The supervisor's package version.                                                                              |
+| `setting` | `u8`     | What differs: `0 = version`, `1 = warm budget`, `2 = host reserve`, `3 = binary`, `4 = app`, `5 = OS sandbox`. |
+| `running` | `String` | The value that counts, a number in decimal, for the OS sandbox `on` or `off`.                                  |
+
+A host of another version that meets a supervisor which never had a member ends it
+by asking: that host has just started it.
+
+After `Welcome` a member gets the last `Gone`, if there was one, and what followed
+it. If a process is ready, a `Gone` without `wasReady` and an `Unavailable` from
+before it are left out: they tell of tries that are over. The supervisor starts the next process by itself after every `Gone`, and only
 once the old one is gone. So a message that names a later id also says that every
 earlier process is gone.
 
@@ -1993,7 +2084,10 @@ earlier process is gone.
 | -------- | -------- | ---------------------------------------------------------------------------- |
 | `id`     | `u64`    | The process's `--id`, as in its `Hello`. Never reused in the pool directory. |
 | `pid`    | `u32`    | For people and tests.                                                        |
-| `socket` | `String` | The path to connect to (§5.1).                                               |
+| `socket` | `String` | Where to connect to (§5.1), below the pool directory.                        |
+
+A host MUST NOT follow a `socket` that is absolute or has an empty, `.` or `..`
+part.
 
 `Gone`:
 

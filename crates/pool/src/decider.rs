@@ -8,13 +8,15 @@ use crate::ChildId;
 /// Pushes after which a request is forgotten, whether they showed the drop or not.
 const SHED_FORGOTTEN_PUSHES: u8 = 4;
 
-/// The part of a child's `StatsPush` the decider reads.
+/// The part of a child's `StatsPush` the pool reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildStats {
     /// 0 if the child could not read it: its last known one stays.
     pub rss_bytes: u64,
     /// Bytes held by idle sandboxes the child could evict now.
     pub idle_bytes: u64,
+    /// Its runs in flight. They count for no decision about memory.
+    pub running: u32,
 }
 
 /// One tick's pod facts.
@@ -90,6 +92,7 @@ impl Decider {
             .entry(id)
             .or_insert(Child { stats, shed: None });
         child.stats.idle_bytes = stats.idle_bytes;
+        child.stats.running = stats.running;
         if stats.rss_bytes > 0 {
             child.stats.rss_bytes = stats.rss_bytes;
         }
@@ -115,6 +118,14 @@ impl Decider {
     pub fn rss_bytes(&self) -> u64 {
         let rss = self.children.values().map(|c| c.stats.rss_bytes);
         rss.fold(0, u64::saturating_add)
+    }
+
+    /// The sum of the runs in flight that the children last reported.
+    pub(crate) fn running(&self) -> u64 {
+        self.children
+            .values()
+            .map(|c| u64::from(c.stats.running))
+            .sum()
     }
 
     /// Room a pending shed frees is held back: the pod may already show the drop
@@ -201,6 +212,7 @@ mod tests {
         ChildStats {
             rss_bytes: rss_mb * MB,
             idle_bytes: rss_mb * MB,
+            running: 0,
         }
     }
 
@@ -293,6 +305,7 @@ mod tests {
                     let stats = ChildStats {
                         rss_bytes,
                         idle_bytes,
+                        running: 0,
                     };
                     (id(n), stats)
                 })
@@ -321,6 +334,7 @@ mod tests {
             let stats = ChildStats {
                 rss_bytes: rss * MB,
                 idle_bytes: idle * MB,
+                running: 0,
             };
             d.stats(id(1), stats);
             assert_eq!(d.ask(request).map(|bytes| bytes / MB), target);
@@ -351,6 +365,7 @@ mod tests {
             ChildStats {
                 rss_bytes: 300 * MB,
                 idle_bytes: 10 * MB,
+                running: 0,
             },
         );
         assert_eq!(mb(&both(&mut d, pod(1200, 1000)).sheds), [(1, 10)]);
@@ -446,6 +461,7 @@ mod tests {
             let stats = ChildStats {
                 rss_bytes: rss * MB,
                 idle_bytes: idle * MB,
+                running: 0,
             };
             for _ in 0..SHED_FORGOTTEN_PUSHES {
                 d.stats(id(1), stats);
@@ -512,6 +528,7 @@ mod tests {
         let huge = ChildStats {
             rss_bytes: u64::MAX,
             idle_bytes: u64::MAX,
+            running: 0,
         };
         let mut d = Decider::new();
         d.stats(id(1), huge);

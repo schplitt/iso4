@@ -16,6 +16,8 @@ import * as binary from '../src/binary.js'
 import { createSandbox } from '../src/index.js'
 import type { Sandbox } from '../src/index.js'
 import { VERSION } from '../src/ipc.js'
+import { PoolDir } from '../src/pool-dir.js'
+import { Supervisor } from '../src/supervisor.js'
 import { paused, processOf, socketPathOf, supervisorOf, supervisorPid } from './internals.js'
 
 vi.mock('../src/binary.js', { spy: true })
@@ -116,7 +118,7 @@ describe('an install that does not work', () => {
     })
   })
 
-  test('a program that dies right after its start: the next one takes its process over', async () => {
+  test('a program that dies before anybody joined: the next one ends its process and starts another', async () => {
     const link = join(dir, 'dies-link')
     await symlink(binary.resolveSupervisorBinary(), link)
     // The first start is killed once its process listens, before the host hears `ready`.
@@ -125,7 +127,7 @@ describe('an install that does not work', () => {
       `mkfifo '${link}.out'`,
       `while read -r line; do`,
       `  if [ "$line" = ready ]; then`,
-      `    until [ -e "$2/1.1/sock" ] && [ -s "$2/1.1/process" ]; do sleep 0.02; done`,
+      `    until [ -e "$2/1.1/sock" ] && [ -s "$2/1.1/process" ]; do [ -d "$2" ] || exit; sleep 0.02; done`,
       `    cp "$2/1.1/process" '${link}.process'`,
       `    pkill -9 -f '${link} --dir'`,
       `  fi`,
@@ -135,8 +137,11 @@ describe('an install that does not work', () => {
     ].join('\n'))
     const sandbox = await withSupervisor(path) as Sandbox
     const { pid } = processOf(sandbox)
-    if (!TRACED)
-      expect((await readFile(`${link}.process`)).readUInt32BE(0)).toBe(pid)
+    if (!TRACED) {
+      const before = (await readFile(`${link}.process`)).readUInt32BE(0)
+      expect(before).not.toBe(pid)
+      await isGone(before)
+    }
     expect((await sandbox.run({ code: 'export default 1' })).ok).toBe(true)
     const pool = join(socketPathOf(sandbox), '../..')
     await sandbox.dispose()
@@ -151,6 +156,52 @@ describe('an install that does not work', () => {
     })
   })
 
+  test('a program that takes the connection and never answers', async () => {
+    const pool = await mkdtemp(join(dir, 'silent-'))
+    const asked: Promise<unknown>[] = []
+    const connected = Promise.withResolvers<void>()
+    const closed = Promise.withResolvers<void>()
+    const server = createServer((socket) => {
+      asked.push(new Promise((resolve) => {
+        socket.once('data', resolve)
+      }))
+      socket.once('close', () => closed.resolve())
+      connected.resolve()
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(join(pool, 'ctl.sock'), resolve)
+    })
+    const path = await program('never-answers', `echo ${VERSION}; echo running; echo "dir $2"`)
+    const poolDir = new PoolDir(pool, 'a')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let error: unknown
+      const failed = Supervisor.start(
+        { path, binaryPath: '/x', dir: poolDir, warmBudgetBytes: 1, hostReserveBytes: 0 },
+        undefined,
+        { onWelcome: () => {}, onEvent: () => {} },
+      ).catch((reason) => {
+        error = reason
+      })
+      await connected.promise
+      await asked[0]
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(error).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(1)
+      await failed
+      expect(error).toMatchObject({
+        code: 'ERR_CHILD_UNREACHABLE',
+        message: expect.stringContaining('did not answer within 10000 ms'),
+      })
+      await closed.promise
+      expect(asked).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+      server.close()
+      poolDir.close()
+    }
+  })
+
   test.each([
     // id, wasReady, otherVersion, noMemory, containerFull, exitKind, exitValue, retryMs
     ['Gone', 2, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
@@ -161,14 +212,26 @@ describe('an install that does not work', () => {
       import { createServer } from 'node:net'
       const text = Buffer.from('cannot start: no memory')
       const fields = Buffer.from(${JSON.stringify(fields)})
-      const head = Buffer.alloc(5)
-      head.writeUInt32BE(1 + fields.length + 4 + text.length)
-      head[4] = ${type}
+      const frame = (type, payload) => {
+        const head = Buffer.alloc(5)
+        head.writeUInt32BE(payload.length + 1)
+        head[4] = type
+        return Buffer.concat([head, payload])
+      }
+      const block = (bytes) => {
+        const length = Buffer.alloc(4)
+        length.writeUInt32BE(bytes.length)
+        return Buffer.concat([length, bytes])
+      }
+      // The version, both numbers, the program, the main process, the secret.
+      const welcome = Buffer.concat([
+        block(Buffer.from('${VERSION}')), Buffer.alloc(16), block(Buffer.from('/x')), Buffer.alloc(12), block(Buffer.alloc(16)),
+      ])
       createServer((socket) => {
-        socket.write(Buffer.concat([head, fields, Buffer.from([0, 0, 0, text.length]), text]))
+        socket.write(Buffer.concat([frame(4, welcome), frame(${type}, Buffer.concat([fields, Buffer.from([0, 0, 0, text.length]), text]))]))
         socket.resume().once('end', () => process.exit(0))
       }).listen(process.argv[process.argv.indexOf('--dir') + 1] + '/ctl.sock', () => {
-        process.stdout.end('${VERSION}\\nready\\n')
+        process.stdout.end('${VERSION}\\nready\\ndir /x\\n')
       })
     `)
     await chmod(path, 0o755)
@@ -354,6 +417,9 @@ describe('a supervisor that dies', () => {
     const prefix = await sandbox.prepare({ id: 'p', code: 'export default () => 1' })
     const pool = join(socketPathOf(sandbox), '../..')
     const supervisor = supervisorPid(sandbox)
+    const { supervision } = (sandbox as unknown as { processes: { supervision: { secret: Uint8Array } } }).processes
+    const { secret } = supervision
+    expect(secret).toHaveLength(16)
     await rm(link)
     process.kill(supervisor, 'SIGKILL')
     process.kill(pid, 'SIGKILL')
@@ -365,6 +431,7 @@ describe('a supervisor that dies', () => {
     expect(processOf(sandbox).pid).not.toBe(pid)
     const next = join(socketPathOf(sandbox), '../..')
     expect(next).not.toBe(pool)
+    expect(supervision.secret).toEqual(secret)
     await sandbox.dispose()
     expect(existsSync(next)).toBe(false)
   })
@@ -412,7 +479,8 @@ describe('a host that ends', () => {
       const sandbox = await createSandbox()
       const result = await sandbox.run({ code: 'export default 1' })
       if (!result.ok) throw new Error(result.error.message)
-      const { pid, socketPath } = sandbox.processes.process
+      const { pid, socket, dir } = sandbox.processes.process
+      const socketPath = dir.path + '/' + socket
       console.log(JSON.stringify({ pid, socketPath }))
       await new Promise((resolve) => process.stdin.once('data', resolve))
       process.stdin.destroy()
@@ -449,7 +517,7 @@ describe('a host that ends', () => {
     const { left, closed } = await host(`
       await sandbox.dispose()
       const { existsSync } = await import('node:fs')
-      if (existsSync(sandbox.processes.process.socketPath.slice(0, -'/1.1/sock'.length))) process.exitCode = 9
+      if (existsSync(sandbox.processes.process.dir.path)) process.exitCode = 9
     `)
     expect(await closed).toBe(0)
     await nothingLeft(left)
@@ -477,7 +545,7 @@ describe('a host that ends', () => {
       const { default: cp } = await import('node:child_process')
       setTimeout(() => {
         sandbox.processes.supervision.options.path = '/nowhere'
-        process.kill(Number(cp.execFileSync('pgrep', ['-f', 'iso4-supervisor --dir ' + sandbox.processes.supervision.options.dir])), 'SIGKILL')
+        process.kill(Number(cp.execFileSync('pgrep', ['-f', 'iso4-supervisor --dir ' + sandbox.processes.supervision.dir.path])), 'SIGKILL')
         setTimeout(() => process.exit(0), 300)
       }, 500)
     `)
@@ -493,7 +561,8 @@ describe('a host that ends', () => {
       const { createSandbox } = await import(${JSON.stringify(src)})
       const sandbox = await createSandbox()
       const result = await sandbox.run({ code: 'export default 1' })
-      const { pid, socketPath } = sandbox.processes.process
+      const { pid, socket, dir } = sandbox.processes.process
+      const socketPath = dir.path + '/' + socket
       parentPort.postMessage({ ok: result.ok, pid, socketPath })
       setInterval(() => {}, 1000)
     `, { eval: true, execArgv: ['--import', hooks, '--input-type=module'] })
@@ -530,7 +599,7 @@ describe('a host that ends', () => {
         const result = await sandbox.run({ code: 'export default 1' })
         if (!result.ok) throw new Error(result.error.message)
         await sandbox.dispose()
-        if (existsSync(sandbox.processes.process.socketPath.slice(0, -'/1.1/sock'.length))) throw new Error('the directory is left')
+        if (existsSync(sandbox.processes.process.dir.path)) throw new Error('the directory is left')
       }
       await new Promise((resolve) => setTimeout(resolve, 100))
       console.log(readdirSync('/proc').filter((name) => Number(name) > 0).join())
@@ -538,5 +607,54 @@ describe('a host that ends', () => {
     const out = execFileSync(alone[0]!, [...alone.slice(1), process.execPath, '--import', hooks, '--input-type=module', '--eval', code], { encoding: 'utf8' })
     // Not even a dead one that nobody collected.
     expect(out.trim()).toBe('1')
+  }, 20_000)
+
+  test.runIf(canIsolate && !TRACED)('an app whose main process is process 1: the end of the starting worker with all its children ends nothing', async () => {
+    const pool = await mkdtemp(join(dir, 'worker-'))
+    const parentOf = `
+      const { readFileSync, readdirSync } = require('node:fs')
+      // The state, then the parent; the start time is the 20th.
+      const stat = (pid) => {
+        const line = readFileSync('/proc/' + pid + '/stat', 'latin1')
+        return line.slice(line.lastIndexOf(')') + 2).split(' ')
+      }
+      const childrenOf = (parent) => readdirSync('/proc').filter((name) => {
+        try {
+          return Number(name) > 0 && stat(name)[1] === String(parent)
+        } catch {
+          // One that has just ended.
+          return false
+        }
+      }).map(Number)
+    `
+    const worker = join(dir, 'worker.cjs')
+    await writeFile(worker, `
+      ${parentOf}
+      const { spawnSync } = require('node:child_process')
+      const { stdout } = spawnSync(process.env.PROGRAM, [
+        '--dir', process.env.POOL, '--main-pid', '1', '--main-start', stat(1)[19], '--node-pid', String(process.pid),
+        '--binary', '/nowhere/iso4-v8', '--warm-budget-bytes', '1', '--host-reserve-bytes', '0',
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      process.send({ answer: stdout.split('\\n')[1], started: childrenOf(1).filter((pid) => pid !== process.pid) })
+      setInterval(() => {}, 1000)
+    `)
+    const main = join(dir, 'main.cjs')
+    await writeFile(main, `
+      ${parentOf}
+      const worker = require('node:child_process').fork(process.env.WORKER)
+      worker.once('message', ({ answer, started }) => {
+        for (const pid of [...childrenOf(worker.pid), worker.pid]) process.kill(pid, 'SIGKILL')
+        worker.once('exit', () => setTimeout(() => {
+          const left = started.map((pid) => ({ parent: stat(pid)[1], lives: stat(pid)[0] !== 'Z' }))
+          console.log(JSON.stringify({ pid: process.pid, answer, left }))
+          process.exit()
+        }, 100))
+      })
+    `)
+    const out = execFileSync(alone[0]!, [...alone.slice(1), process.execPath, main], {
+      encoding: 'utf8',
+      env: { ...process.env, PROGRAM: binary.resolveSupervisorBinary(), POOL: pool, WORKER: worker },
+    })
+    expect(JSON.parse(out)).toEqual({ pid: 1, answer: 'ready', left: [{ parent: '1', lives: true }] })
   }, 20_000)
 })

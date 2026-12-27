@@ -3489,7 +3489,8 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 ## 17. Pool supervisor (`iso4-pool`)
 
 `iso4-pool` is a library without V8, and the program `iso4-supervisor` over it,
-which keeps one `iso4-v8` child for one `createSandbox()`. The library holds the
+which keeps one `iso4-v8` child for one app or, as Node uses it so far, for one
+`createSandbox()`. The library holds the
 pool directory helpers, the `Pool` that runs one child per key on demand (across
 a restart of the supervisor) and shares out the container's memory, and the hang
 detector. **The memory of all children together has a limit** where the container
@@ -3506,23 +3507,133 @@ idle time ends a child; the turns let a supervisor tell a stuck child from a
 busy one; the text is for people only. The push has its own thread and waits
 on no turn.
 
-- **The program.** `iso4-supervisor` runs a pool of one child without a key
-  for one host object and tells the host about it over `ctl.sock` in the pool
-  directory (`docs/protocol.md` §9), never the other way round. The host starts
-  it with the environment of a child. It checks that the host is its parent,
-  starts itself anew in a session of its own and lets the first process end, so
-  the host has no child left to collect. A host that is process 1 is where
-  orphans go; there it stays the host's child. It closes every descriptor it
-  inherited but the first three. Its stdout carries two lines, the version and
-  `ready` or the reason, and is closed after them; stderr is the host's.
-- **It ends with the last connection.** When the host closes its side, ends or
-  is killed, the program kills the child, reaps it, removes the pool directory
-  and only then closes its own side. It ends the same way if the host process,
-  known by pid and start time, is gone, or if nobody connects for 10 s after
-  its start. Killed itself, it leaves the child running for the next one on the
-  same directory; so does one that finds a newer one there. It removes the
-  directory only under `incarnation.lock` and while the number in it is its
-  own.
+- **The program.** `iso4-supervisor` runs a pool of one child without a key and
+  tells the sandbox objects of one app about it over `ctl.sock` in the pool
+  directory (`docs/protocol.md` §9). They tell it only who they are, in one
+  message. A host starts it with the environment of a child. It checks that the
+  host is its parent, starts itself anew in a session of its own and lets the
+  first process end, so the host has no child left to collect. A host that is
+  process 1 is where orphans go; there it stays the host's child. If only the main
+  process is process 1 and a worker starts it, it leaves the worker all the same,
+  so that the end of that worker with all its children does not take it along. The
+  price is one dead process under process 1 once the app's sandboxes end. It
+  closes every descriptor it inherited but the first three. Its stdout carries
+  the lines of the start and is closed after them; stderr is the host's.
+- **One program per directory.** It holds the lock of the file `owner.lock` as
+  long as it lives, taken without waiting; a second one says that one runs and
+  ends. A lock on a file that is no longer the one in the directory counts for
+  nothing, since the directory was removed meanwhile. The child has no copy of
+  the lock, so a supervisor that dies leaves it free. The lock comes on top of
+  the incarnations below and replaces nothing of them.
+- **Which app a host belongs to** (`app.rs`) is worked out only when the host asks
+  to share (`--shared-in`), which Node does not do yet. The program reads the
+  command line, the start environment, the start time and the working directory of
+  its parent and the parent's parent itself, and takes from the host only what no
+  other process can see. The rule: sharing too little is allowed, sharing between
+  two apps never.
+  - A process without a main script (`node -e`, stdin) shares nothing.
+  - A process that Node's `cluster` did not start (no `NODE_UNIQUE_ID` in its
+    start environment) is a main process of its own, with all its threads. A
+    thread finds the main script on the command line. If the process
+    has other options than the thread, each must have the form `--name=value`: the
+    value of any other could be taken for the script.
+  - A cluster worker belongs to the process that started it if both have the same
+    main script, or two that lie in one package: the same nearest `package.json`
+    and no `node_modules` in either real path. A process manager is installed in
+    `node_modules`, so its wrapper file does not make its apps one. For a script
+    without its extension, which Node adds, the real path is that of its directory
+    with the name. A program that starts several apps from one file of its own
+    counts as one app. So does a manager started with a relative path and without
+    `PWD` in its environment that then goes into the directory of an app with a file
+    of the same name: start such a manager with its full path. If there is a `PWD`
+    and it leads to another file of that name, nothing is shared. Both processes must also run the same program file, or the
+    parent is a shell or a tool whose command line only looks alike, and the parent
+    must have no `NODE_UNIQUE_ID` in its own start environment, or it is a worker
+    that passed the variable on.
+  - PM2 runs all apps under one process and one script. There `unique_id`, `name`,
+    `namespace` and `pm_exec_path` count too. They are read from `pm2_env` in the
+    worker's start environment, not taken from the host, and all must be there.
+  - Anything else shares nothing: a script that cannot be told from the command
+    line, which a changed `process.title` overwrites, or a main process that is
+    gone.
+- **An app's directory** is `iso4-` and 16 characters of a SHA-256 over the boot
+  id, the pid namespace, the user, the main process's pid and start time and its
+  main script's real path or, under PM2, those four values. The script keeps apart
+  what a manager starts that goes from one app's directory to the next, since a
+  relative one is taken from where the main process is now. An app that changes
+  its own directory after a start with a relative script therefore shares nothing
+  with its workers and threads. If a link to the current release moves while
+  workers are replaced, the new ones get a second backend, and the old one ends
+  with the old workers. It lies in the system's temporary directory, where
+  others may write. So an existing one is used only if it is a directory, not a
+  link, belongs to the user and gives nobody else any right; else nothing is
+  shared, and it is not touched. For the same reason the temporary directory and
+  all above it must belong to root or the user, and be sticky where others may
+  write: then nobody can put another directory in its place later.
+- **Nobody goes by the path twice.** Another user who can move the directory
+  could put one of their own at its path, and a member must never hand its code to
+  a program of another user. So each side opens the directory once, refuses a
+  link, looks at the owner and the rights of what it has opened, and reaches
+  everything through that. The supervisor makes it its working directory and uses
+  relative paths, and so does the child, which gets no descriptor of it. The host
+  uses `/proc/self/fd/<n>/…` and starts every supervisor in it, also one that
+  replaces another. It closes it once nothing can connect any more. To remove it,
+  both take the path it has now, and only if the same directory is there. With a
+  host that goes by a descriptor (`--by-descriptor`) the temporary directory may
+  then be one where others can replace entries; its owner and that of all above it
+  still count. Without `/proc`, on macOS for one, the host goes by the path, and
+  the rule above stays. To be disturbed is accepted: the next member finds another
+  directory at the path and shares nothing, or starts a second backend.
+- **A directory says whose it is.** Another user could also put the directory of
+  another app of the same user there, whose owner and rights are right. So the
+  file `app` holds the app's name, for a directory of `--shared-in` its own name
+  and for a private one a random one. A supervisor takes no directory of another
+  app, and none without a name that already holds something. A member names its app
+  when it joins and is refused by a supervisor of another.
+- **One secret per directory,** the descriptor token (`docs/protocol.md` §5.1),
+  so that every member reads what another one wrote. It lies in the file `token`,
+  owner-only, before the first member is told it, and a later supervisor reads it
+  there. If there is none, that of the first member that knows one is taken, else
+  16 random bytes. For now every sandbox object still has a backend of its own and
+  draws its own descriptor token. It is in no argument, environment or log line. On Linux a
+  locked child cannot open the file (§1.2); it can see that it exists and its
+  size, which is always the same.
+  If a supervisor finds a child but no whole secret, it ends that child before it
+  lets anybody join, and starts a new one: the warm copies in the old one know a
+  secret that new members do not. Its runs are lost, as in a crash. It does so too if
+  the one before died before its first member joined. The secret may then be another
+  one.
+- **The settings are those of the first member.** They lie in the file `settings`,
+  and a later supervisor goes by them as long as a child's directory is left,
+  whoever starts it. `binaryPath` is resolved once, at the first start, so a link
+  that moves changes nothing for a running backend.
+- **A process of another version is left alone.** The first line of `settings` is
+  the package version, in every version. A supervisor that finds that of another one
+  while a child lives could neither go on with it nor know how. It ends and touches
+  nothing, the host fails with `ERR_VERSION_MISMATCH`, and the members of
+  the other version start one that takes the child over. If the child is dead, any
+  version may start.
+- **One lock for all.** Whether a child locks itself (`ISO4_NO_OS_SANDBOX`, §1.2)
+  lies in `settings` with the other values, and the supervisor hands each child
+  the recorded one. A member that names the other is refused. If a later supervisor
+  finds a child but no record that it can read, it ends the child and starts a new
+  one with the OS sandbox on.
+- **It ends with the last member.** When the last host closes its side, ends or
+  is killed, the program removes `ctl.sock`, kills the child, reaps it, removes
+  the pool directory with `owner.lock` as the last file and only then closes its
+  own side. Whoever waits for an answer meanwhile gets none and starts over. It
+  ends the same way if the main process, known by pid and start time, is gone, or
+  if nobody joins for 10 s after its start. The connection of any other member
+  that leaves is closed at once. A shared one that finds a child's directory from an
+  earlier supervisor does not end for want of members in its first 500 ms, unless it
+  had to start a new child: the others may not be back yet, and their runs go on in
+  that child. While the child reports runs in flight it goes on waiting, up to 10 s
+  after its start, for a member that is held up by its own code. So only then the
+  `dispose()` of the last member that is there takes longer. Killed itself, it leaves the child running for
+  the next one on the same directory; so does one that finds a newer one there. It
+  removes the directory only under `incarnation.lock` and while the number in it
+  is its own. If a child could not be ended, all but `ctl.sock` stays, for the
+  next one to find it.
 - **The host replaces it when it dies** (`supervisor.ts`): at once, and after a
   start that failed in 250 ms, doubling to 30 s. Calls go on meanwhile and the
   next supervisor takes the child over; a new child has to wait for it, and
@@ -3541,8 +3652,8 @@ on no turn.
   it tries again every 250 ms: that is no failure. It says so to the host, and
   apart whether memory is the reason.
 - **Directory layout.** `incarnation` (taken under `incarnation.lock`) at
-  the top; one directory per child, named by its id, holding the child's
-  `key`, `lock` and `process` files, its `sock` and its `crash` file (the
+  the top, and of the program `owner.lock`, `app`, `token`, `settings` and `ctl.sock`; one
+  directory per child, named by its id, holding the child's `key`, `lock` and `process` files, its `sock` and its `crash` file (the
   fatal line, `crates/server/src/crash.rs`). The pool directory must be on a
   local file system of the machine, since the pool relies on `flock`. A child
   directory is created owner-only; creating one that already exists fails.
@@ -3647,7 +3758,9 @@ on no turn.
   binary, the memory budget and the host reserve, and the process whose end
   ends the children. That one is known by its pid and its start time
   (`--node-pid`, `--node-start`), so a later process with its pid never keeps
-  a child alive.
+  a child alive. A child with that watch also ends once nobody, no supervisor
+  either, has been connected for 30 s. The directory, now without a process, stays until
+  the next member joins or the main process starts again.
 - **`--cores` is the CPU threads the container may use minus one,** at least
   1, so that one stays for the host. A pool with one child can leave it all of
   them (`all_cores`). On Linux that counts the CPU quota and
@@ -3655,8 +3768,8 @@ on no turn.
   gets one core, so one key can take the only slot. The children share the
   CPU without any other rule between them.
 - **A restart adopts the live children.** A supervisor that is itself killed
-  leaves its children running, and nothing ends them until the next supervisor
-  starts on the same directory. `Pool::start` reads the key files there and
+  leaves its children running, for the next supervisor on the same directory or
+  until nobody has been connected to them for 30 s. `Pool::start` reads the key files there and
   gives each key found a thread, without waiting for any. A key file that
   cannot be read for a reason that may pass fails the start. No child is
   touched then, and the new incarnation is recorded only after every step that

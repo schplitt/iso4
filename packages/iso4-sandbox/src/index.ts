@@ -6,7 +6,6 @@
  */
 
 import { Buffer } from 'node:buffer'
-import { rm } from 'node:fs/promises'
 import { availableParallelism, totalmem } from 'node:os'
 import process from 'node:process'
 import { randomBytes } from 'node:crypto'
@@ -18,7 +17,8 @@ import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedErr
 import { QueueFullError, RunPool } from './pool'
 import { ProcessKeeper } from './process-keeper'
 import type { RuntimeProcess } from './runtime-process'
-import { ProcessUnavailableError, makePoolDir } from './supervisor'
+import { PoolDir } from './pool-dir'
+import { ProcessUnavailableError } from './supervisor'
 import {
   MEMBER_LEN,
   PayloadDecodeError,
@@ -167,7 +167,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     )
   }
 
-  const dir = await makePoolDir()
+  const dir = await PoolDir.create()
 
   // Random per-sandbox descriptor token (docs/protocol.md §5.1): every
   // connection sends it at handshake, and host-type descriptors are stamped
@@ -230,7 +230,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
   try {
     await processes.start()
   } catch (error) {
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    dir.remove()
+    dir.close()
     throw error
   }
   return new SandboxImpl(processes, pool, brandKey, options?.memoryMb)

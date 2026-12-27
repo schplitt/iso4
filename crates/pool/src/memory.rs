@@ -92,8 +92,14 @@ impl Memory {
         let stats = ChildStats {
             rss_bytes: push.rss_bytes,
             idle_bytes: push.idle_bytes,
+            running: push.running,
         };
         self.state().decider.stats(id, stats);
+    }
+
+    /// The sum of the runs the children last reported.
+    pub(crate) fn running(&self) -> u64 {
+        self.state().decider.running()
     }
 
     /// This child's process is gone.

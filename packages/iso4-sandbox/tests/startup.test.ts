@@ -103,10 +103,11 @@ describe('createSandbox startup failures', () => {
     const binaryPath = await fakeRuntime('abandons-socket.mjs', `
       import { createServer } from 'node:net'
       import { writeFileSync } from 'node:fs'
+      import { resolve } from 'node:path'
       ${readsSocketArg}
       const server = createServer(() => {})
       server.listen(socketPath, () => {
-        writeFileSync(${JSON.stringify(pathFile)}, socketPath)
+        writeFileSync(${JSON.stringify(pathFile)}, resolve(socketPath))
         process.exit(0)
       })
     `)

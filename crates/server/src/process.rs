@@ -1,6 +1,14 @@
-//! The watch on the Node host's pid.
+//! The end of this process without being told: the Node host's pid is gone, or
+//! nobody is connected.
 
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// How often both are looked at.
+const LOOK: Duration = Duration::from_secs(1);
+/// Looks in a row without any connection, after which the process ends: 30 s.
+/// Counted, not timed, so a standstill of the machine uses up only one.
+const LOOKS_ALONE: u32 = 30;
 
 /// The Node host's open record. Opened before the file lock, watched after it.
 pub struct Node {
@@ -14,17 +22,65 @@ pub fn open_node(pid: i32, start: Option<u64>) -> Option<Node> {
     open(pid, start).map(|watch| Node { pid, watch })
 }
 
-impl Node {
-    /// Exits this process once the pid is gone, checked once a second.
-    pub fn watch(self) {
-        let Node { pid, watch } = self;
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(1));
-            if watch.is_gone() {
-                exit_gone(pid);
-            }
-        });
+/// The open connections, whoever is at the other end.
+#[derive(Default)]
+pub struct Peers(Mutex<Seen>);
+
+#[derive(Default)]
+struct Seen {
+    open: usize,
+    /// Looks since the start or the end of the last connection.
+    alone: u32,
+}
+
+/// One open connection.
+pub struct Present(Arc<Peers>);
+
+impl Peers {
+    pub fn enter(self: &Arc<Self>) -> Present {
+        self.seen().open += 1;
+        Present(Arc::clone(self))
     }
+
+    /// One look: whether there was nobody for too long.
+    fn is_left(&self) -> bool {
+        let mut seen = self.seen();
+        if seen.open > 0 {
+            return false;
+        }
+        seen.alone += 1;
+        // The first look may come right after the end of the last connection.
+        seen.alone > LOOKS_ALONE
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        let mut seen = self.0.seen();
+        seen.open -= 1;
+        seen.alone = 0;
+    }
+}
+
+/// Exits this process once `node` is gone, or once nobody was connected for
+/// 30 s: no supervisor and no host is left that would end it.
+pub fn watch(node: Option<Node>, peers: Arc<Peers>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(LOOK);
+        if let Some(Node { pid, watch }) = &node {
+            if watch.is_gone() {
+                exit_gone(*pid);
+            }
+        }
+        if peers.is_left() {
+            iso4_core::log!("[iso4-v8] nobody is connected, exiting");
+            std::process::exit(0);
+        }
+    });
 }
 
 fn exit_gone(pid: i32) -> ! {
@@ -188,7 +244,34 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{gone_at_open, parse_start, parse_stat};
+    use super::{gone_at_open, parse_start, parse_stat, Peers, LOOKS_ALONE};
+    use std::sync::Arc;
+
+    /// Looks until the process would end, at most `most` of them.
+    fn looks(peers: &Peers, most: u32) -> Option<u32> {
+        (1..=most).find(|_| peers.is_left())
+    }
+
+    #[test]
+    fn a_process_that_nobody_ever_connected_to_ends() {
+        let peers = Arc::new(Peers::default());
+        assert_eq!(looks(&peers, 100), Some(LOOKS_ALONE + 1));
+    }
+
+    #[test]
+    fn a_process_ends_only_long_after_its_last_connection() {
+        let peers = Arc::new(Peers::default());
+        assert_eq!(looks(&peers, LOOKS_ALONE), None);
+        let (one, other) = (peers.enter(), peers.enter());
+        assert_eq!(looks(&peers, 100), None);
+        drop(one);
+        assert_eq!(looks(&peers, 100), None, "one is left");
+        drop(other);
+        assert_eq!(looks(&peers, LOOKS_ALONE), None);
+        // One that comes and goes between two looks counts too.
+        drop(peers.enter());
+        assert_eq!(looks(&peers, 100), Some(LOOKS_ALONE + 1));
+    }
 
     fn line(comm: &str, state: char) -> String {
         // Fields 4..=21 are filler, then a full line's tail.

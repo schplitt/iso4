@@ -14,8 +14,12 @@ import { Buffer } from 'node:buffer'
 import { describe, expect, test } from 'vitest'
 import {
   PayloadDecodeError,
+  VERSION,
   decodeBridgeCallPayload,
   decodeImportKey,
+  decodeJoinAnswer,
+  decodeSupervisorEvent,
+  encodeJoin,
   encodeImportKey,
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
@@ -1042,5 +1046,70 @@ describe('decodeStatsPayload (protocol.md §5.7)', () => {
     const badU64 = Buffer.from(good)
     badU64.writeBigUInt64BE(2n ** 60n, 3 * 4 + 2 * 8)
     expect(() => decodeStatsPayload(badU64)).toThrow(PayloadDecodeError)
+  })
+})
+
+describe('joining the supervisor (protocol.md §9)', () => {
+  const secret = Buffer.from('0123456789abcdef')
+  const u64 = (n: bigint): Buffer => {
+    const bytes = Buffer.alloc(8)
+    bytes.writeBigUInt64BE(n)
+    return bytes
+  }
+
+  test('a join carries the version, a known secret and the app', () => {
+    const app = Buffer.concat([Buffer.from([1]), str('app')])
+    const frame = (rest: Buffer): Buffer => {
+      const payload = Buffer.concat([str(VERSION), rest])
+      return Buffer.concat([u32(payload.byteLength + 1), Buffer.from([1]), payload])
+    }
+    expect(encodeJoin('app')).toEqual(frame(Buffer.concat([Buffer.alloc(5), app])))
+    expect(encodeJoin('app', secret)).toEqual(frame(Buffer.concat([Buffer.from([0, 0, 0, 0, 1]), u32(16), secret, app])))
+  })
+
+  test('a welcome names the running settings, the main process and the secret', () => {
+    const start = (1n << 60n) + 1n
+    const welcome = (token: Buffer): Buffer => Buffer.concat([
+      str(VERSION),
+      u64(7n),
+      u64(8n),
+      str('/x'),
+      u32(9),
+      u64(start),
+      u32(token.byteLength),
+      token,
+    ])
+    expect(decodeJoinAnswer(4, welcome(secret))).toEqual({
+      type: 'welcome',
+      warmBudgetBytes: 7,
+      hostReserveBytes: 8,
+      binaryPath: '/x',
+      mainPid: 9,
+      mainStart: start,
+      secret: new Uint8Array(secret),
+    })
+    expect(() => decodeJoinAnswer(4, welcome(secret.subarray(1)))).toThrow(PayloadDecodeError)
+    expect(() => decodeJoinAnswer(4, Buffer.concat([welcome(secret), Buffer.alloc(1)]))).toThrow(PayloadDecodeError)
+  })
+
+  test('a refusal names the setting and the running value', () => {
+    const refused = (setting: number): Buffer => Buffer.concat([str(VERSION), Buffer.from([setting]), str('7')])
+    expect([1, 2, 3, 4, 5].map((setting) => decodeJoinAnswer(5, refused(setting)))).toEqual(
+      ['memory budget', 'host reserve', 'sandbox program', 'app', 'OS sandbox'].map((setting) => ({ type: 'refused', setting, running: '7' })),
+    )
+    expect(() => decodeJoinAnswer(5, refused(6))).toThrow(PayloadDecodeError)
+  })
+
+  test('the socket of a process is always below the pool directory', () => {
+    const ready = (socket: string): Buffer => Buffer.concat([u64(7n), u32(9), str(socket)])
+    expect(decodeSupervisorEvent(1, ready('1.1/sock'))).toEqual({ type: 'ready', id: 7n, pid: 9, socket: '1.1/sock' })
+    for (const socket of ['/tmp/x/1.1/sock', '../x/sock', '1.1/../../x', '..', './sock', '1.1//sock', '1.1/', ''])
+      expect(() => decodeSupervisorEvent(1, ready(socket)), socket).toThrow(PayloadDecodeError)
+  })
+
+  test('another version is read whatever follows it, and nothing else is an answer', () => {
+    for (const type of [4, 5])
+      expect(decodeJoinAnswer(type, Buffer.concat([str('0.0.0'), Buffer.from([9])]))).toEqual({ type: 'otherVersion', version: '0.0.0' })
+    expect(() => decodeJoinAnswer(1, str(VERSION))).toThrow(PayloadDecodeError)
   })
 })

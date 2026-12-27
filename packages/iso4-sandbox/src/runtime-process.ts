@@ -6,11 +6,12 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { constants } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import process from 'node:process'
 import type { RuntimeIpcClient } from './client'
 import type { RuntimeStatsPayload, SupervisorEvent } from './ipc'
 import { ConnectionRegistry, closeWhenQuiescent } from './pool'
+import type { PoolDir } from './pool-dir'
 import type { Supervision } from './supervisor'
 
 /**
@@ -27,7 +28,11 @@ const CATCH_UP_WAIT_MS = 5_000
 export class RuntimeProcess {
   readonly id: bigint
   readonly pid: number
-  readonly socketPath: string
+  /**
+   * Its pool directory, and its socket in there.
+   */
+  readonly dir: PoolDir
+  readonly socket: string
   /**
    * What runs share. `stats()` has a connection of its own.
    */
@@ -61,7 +66,8 @@ export class RuntimeProcess {
     this.id = ready.id
     this.supervision = supervision
     this.pid = ready.pid
-    this.socketPath = ready.socketPath
+    this.dir = supervision.dir
+    this.socket = ready.socket
     this.connect = async () => {
       const client = await connect(this)
       // First: a connection that ended by now may have ended before this one began.
@@ -70,6 +76,13 @@ export class RuntimeProcess {
       return client
     }
     this.connections = new ConnectionRegistry(this.connect)
+  }
+
+  /**
+   * For one connection that is opened at once, see {@link PoolDir.at}.
+   */
+  get socketPath(): string {
+    return this.dir.at(this.socket)
   }
 
   /**
@@ -204,7 +217,7 @@ export class RuntimeProcess {
   kill(): void {
     try {
       // `crates/pool/src/layout.rs`: the pid, then the start time.
-      const noted = readFileSync(join(this.socketPath, '../process'))
+      const noted = readFileSync(this.dir.at(join(dirname(this.socket), 'process')))
       if (noted.readUInt32BE(0) === this.pid && startsAt(this.pid, noted.readBigUInt64BE(4)))
         process.kill(this.pid, 'SIGKILL')
     } catch {
