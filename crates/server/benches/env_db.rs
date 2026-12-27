@@ -141,6 +141,17 @@ fn queries(binary: &Path, runs: usize) {
     );
     let many = time_runs(&mut host, "p", &loop_of(20, save), runs.div_ceil(10));
     report("the same, once 5 MB were saved", many, 20);
+
+    let ten = time_runs(&mut host, "p", &loop_of(10, save), runs);
+    report("a call with 10 saves, one after the other", ten, 1);
+    // The other binary can be older.
+    if host.json("p", "return typeof env.db.batch") != r#""function""# {
+        return;
+    }
+    let batch = "await env.db.batch(Array.from({ length: 10 }, (_, i) => \
+        ['UPDATE t SET x = random() WHERE id = ?', [i + 1]])); return 1";
+    let ten = time_runs(&mut host, "p", batch, runs);
+    report("a call with a batch of the same 10", ten, 1);
 }
 
 /// What a program without a database notices while copies of others write, all
