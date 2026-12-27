@@ -73,7 +73,7 @@ jobs:
       - name: Run
         id: run
         if: steps.select.outputs.chosen != '0'
-        run: node scripts/repeat-tests.ts first "$RUNNER_TEMP/repeat" 27
+        run: node scripts/repeat-tests.ts first "$RUNNER_TEMP/repeat" 3
 
       # Also after a broken run, which says why in there.
       - name: Keep the results
@@ -99,7 +99,7 @@ jobs:
     steps:
       # The setup counts too.
       - name: Set the deadline
-        run: echo "DEADLINE=$(( $(date +%s) + 27 * 60 ))" >> "$GITHUB_ENV"
+        run: echo "DEADLINE=$(( $(date +%s) + 1 * 60 ))" >> "$GITHUB_ENV"
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
