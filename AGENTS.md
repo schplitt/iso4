@@ -39,7 +39,7 @@ iso4/                              ← workspace root
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
-  scripts/repeat-tests.ts          ← CI report: runs the test files a PR adds or changes 20 times
+  scripts/repeat-tests.ts          ← CI: runs the test files a PR adds or changes 20 times, red when one fails that does not fail on the base too
   .github/workflows/               ← CI + release
   packages/
     iso4-sandbox/                  ← @iso4/sandbox (the runtime)
