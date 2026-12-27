@@ -19,7 +19,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 
 // The crates it checks, with the seconds one change takes on a standard runner. They only decide the number of jobs.
-export const PARTS: Record<string, number> = { wire: 5, pool: 50, core: 60, server: 30, sqlite: 80, storage: 40 }
+export const PARTS: Record<string, number> = { wire: 5, pool: 200, core: 60, server: 30, sqlite: 80, storage: 40 }
 const MAX_JOBS = 10
 // What one of them can spend on changes, of the 39 minutes the workflow gives it.
 const SECONDS_PER_JOB = 30 * 60
