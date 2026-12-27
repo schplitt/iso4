@@ -227,6 +227,17 @@ describe('buffered frame reader', () => {
     }
   })
 
+  test('close hands out the whole frames left, then the error of the bytes behind them', async () => {
+    const reader = new FrameReader()
+    reader.push(Buffer.concat([
+      encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from('whole')),
+      Buffer.alloc(4), // no frame is 0 bytes long
+    ]))
+    reader.close(new Error('socket closed'))
+    expect(Buffer.from((await reader.readFrame()).payload).toString('utf8')).toBe('whole')
+    await expect(reader.readFrame()).rejects.toThrow(/frame length/)
+  })
+
   test('close settles pending reads even when the buffered prefix is unreadable', async () => {
     // close() drains buffered frames before rejecting. That drain re-reads the
     // same bad prefix and throws; that must not skip the rejection loop and

@@ -1528,7 +1528,7 @@ describe('RuntimeIpcClient messages in pieces', () => {
   }
 
   async function firstPiece(seen: Seen[], runId: number): Promise<void> {
-    await vi.waitFor(() => expect(seen.some((f) => f.type === Piece && f.runId === runId)).toBe(true))
+    await vi.waitFor(() => expect(seen.some((f) => f.type === Piece && f.runId === runId)).toBe(true), 10_000)
   }
 
   const overhead = encodeRunPayload({ runId: 1, code: '' }).byteLength + 1
@@ -1728,7 +1728,11 @@ describe('RuntimeIpcClient messages in pieces', () => {
     expect(mostAnnounced(seen)).toBeLessThanOrEqual(DEFAULT_MAX_FRAME_LENGTH)
   }, 60_000)
 
-  test.each(['lost', 'disposed'])('a prepare() that waits for room fails when the connection is %s', async (how) => {
+  test.each([
+    ['lost', PeerLostError],
+    ['disposed', Error],
+    ['unreadable', ProtocolDesyncError],
+  ])('a prepare() that waits for room fails when the connection is %s', async (how, expected) => {
     const { client, seen, ...rest } = await connect((frame, to) => {
       if (frame.type === Piece)
         to.socket.pause()
@@ -1738,9 +1742,12 @@ describe('RuntimeIpcClient messages in pieces', () => {
     await firstPiece(seen, 1)
     if (how === 'lost')
       rest.socket.destroy()
+    else if (how === 'unreadable')
+      rest.socket.write(Buffer.alloc(4))
     else
       await client.dispose()
-    expect((await settled).map((one) => one.status)).toEqual(['rejected', 'rejected'])
+    for (const one of await settled)
+      expect(one).toMatchObject({ status: 'rejected', reason: expect.any(expected) })
     expect(seen.some((f) => f.type === Precompile)).toBe(false)
     const { outbound, load } = client as unknown as { outbound: { idle: boolean }, load: number }
     expect([outbound.idle, load]).toEqual([true, 0])
@@ -1801,6 +1808,42 @@ describe('RuntimeIpcClient messages in pieces', () => {
     expect(story(seen, 1)).toEqual(['pieces', 'empty piece'])
     expect(client.quiescent).toBe(true)
   })
+
+  test('a hard abort after a soft one dropped the argument sends nothing more', async () => {
+    const { client, seen, socket } = await connect((frame, to) => {
+      if (frame.type === Piece && seen.length === 1)
+        to.socket.pause()
+      if (frame.type === Run)
+        answer(frame.runId, to)
+    })
+    const soft = new AbortController()
+    const hard = new AbortController()
+    const run = client.runRawCode('x'.repeat(16 * MiB), { signal: soft.signal, hardAbortSignal: hard.signal })
+    await firstPiece(seen, 1)
+    soft.abort()
+    await expect(run).rejects.toThrow(RunAbortedError)
+    hard.abort()
+    socket.resume()
+    await client.runRawCode('1')
+    expect(story(seen, 1)).toEqual(['pieces', 'empty piece'])
+  })
+
+  test('a dropped argument gives back all its room: one of 64 MiB still fits', async () => {
+    const { client, seen, socket } = await connect((frame, to) => {
+      if (frame.type === Piece && seen.length === 1)
+        to.socket.pause()
+    })
+    const abort = new AbortController()
+    const run = client.runRawCode('x'.repeat(16 * MiB), { signal: abort.signal })
+    await firstPiece(seen, 1)
+    abort.abort()
+    await expect(run).rejects.toThrow(RunAbortedError)
+    socket.resume()
+    // Its first piece says it got in; the rest ends with the connection.
+    client.runRawCode('x'.repeat(DEFAULT_MAX_FRAME_LENGTH - overhead)).catch(() => {})
+    await firstPiece(seen, 2)
+    expect(seen.find((f) => f.runId === 2)!.left).toBe(DEFAULT_MAX_FRAME_LENGTH)
+  }, 60_000)
 
   test('a run whose signal had already fired drops its large argument', async () => {
     const { client, seen } = await connect((frame, to) => {
@@ -1910,6 +1953,21 @@ describe('RuntimeIpcClient messages in pieces', () => {
     expect(await epilogue).toBeDefined()
     expect(story(seen, 1).at(-1)).toBe('hard terminate')
     expect(client.usable).toBe(true)
+  })
+
+  test('a hard abort another listener kept from the client still ends the background work', async () => {
+    const { client, seen } = await connect((frame, to) => {
+      if (frame.type === Terminate)
+        to.send(RustToTsMessageTypes.RunComplete, runCompletePayload(1))
+    })
+    const hard = new AbortController()
+    hard.signal.addEventListener('abort', (event) => event.stopImmediatePropagation())
+    const run = client.runRawCode('1', { hardAbortSignal: hard.signal })
+    await vi.waitFor(() => expect(seen).toHaveLength(1))
+    hard.abort()
+    fake!.send(RustToTsMessageTypes.Result, backgroundResultPayload(1))
+    expect(await (await run).epilogue).toBeDefined()
+    expect(story(seen, 1)).toEqual(['Run', 'hard terminate'])
   })
 
   test.each(['a Result', 'a RunComplete', 'an abort of the background work'])('%s drops an answer still going out, and a late large one never starts', async (how) => {
@@ -2064,6 +2122,17 @@ describe('RuntimeIpcClient messages in pieces', () => {
     return { socket, end: (error) => held.shift()!(error) }
   }
 
+  test('a request that failed after the write before it got out may have started', async () => {
+    const { client } = await connect()
+    const { end } = holdWrites(client)
+    const progress = [{ started: false }, { started: false }]
+    const runs = Promise.allSettled(progress.map((p) => client.runRawCode('1', { progress: p })))
+    end()
+    end(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+    expect((await runs).map((run) => run.status)).toEqual(['rejected', 'rejected'])
+    expect(progress).toEqual([{ started: true }, { started: true }])
+  })
+
   test('a request still buffered when the socket is destroyed has not started', async () => {
     const { client } = await connect()
     const { socket, end } = holdWrites(client)
@@ -2074,6 +2143,18 @@ describe('RuntimeIpcClient messages in pieces', () => {
     end()
     expect((await runs).map((run) => run.status)).toEqual(['rejected', 'rejected'])
     expect(progress).toEqual([{ started: true }, { started: false }])
+  })
+
+  test('a connection whose socket still holds bytes is not quiescent', async () => {
+    const { client, send } = await connect()
+    const { end } = holdWrites(client)
+    const run = client.runRawCode('1')
+    send(RustToTsMessageTypes.Result, resultPayload(1, 'ok'))
+    await vi.waitFor(() => expect(client.load).toBe(0))
+    expect(client.quiescent).toBe(false)
+    end()
+    await run
+    expect(client.quiescent).toBe(true)
   })
 
   test.each([false, true])('a connection lost in the middle of a result fails the run (code had started: %s)', async (started) => {
@@ -2130,7 +2211,7 @@ describe('RuntimeIpcClient messages in pieces', () => {
 })
 
 describe('RuntimeIpcClient disposePrefix and the calls before it', () => {
-  const { DisposePrefix, Piece, PrefixRun } = TsToRustMessageTypes
+  const { DisposePrefix, Piece, Precompile, PrefixRun } = TsToRustMessageTypes
   const LARGE = 20 * 1024 * 1024
 
   interface Peer {
@@ -2173,6 +2254,8 @@ describe('RuntimeIpcClient disposePrefix and the calls before it', () => {
           seen.push(`${at} ${left === 0 ? 'empty piece' : left === bytes.byteLength - 8 ? 'last piece' : 'piece'}`)
         } else if (messageType === PrefixRun) {
           seen.push(`${at} call`)
+        } else if (messageType === Precompile) {
+          seen.push(`${at} prepare`)
         } else if (messageType === DisposePrefix) {
           seen.push(`${at} dispose`)
           socket.write(encodeRustToTsFrame(RustToTsMessageTypes.DisposePrefixResult, bytes.subarray(0, 4)))
@@ -2261,6 +2344,22 @@ describe('RuntimeIpcClient disposePrefix and the calls before it', () => {
     call(own.client)
     expect(await own.client.disposePrefix('p')).toBe(true)
     expect(seen).toEqual(['0 call', '0 dispose'])
+  })
+
+  test('on its own connection the disposal goes ahead of a prepare() made after it', async () => {
+    const [own] = await connectPeers()
+    call(own.client)
+    const disposed = own.client.disposePrefix('p')
+    // Never answered.
+    own.client.precompile({ id: 'q', code: '1' }).catch(() => {})
+    expect(await disposed).toBe(true)
+    await vi.waitFor(() => expect(seen).toEqual(['0 call', '0 dispose', '0 prepare']))
+  })
+
+  test('a disposal that cannot be sent rejects', async () => {
+    const [own] = await connectPeers();
+    (own.client as unknown as { socket: Socket }).socket.destroy()
+    await expect(own.client.disposePrefix('p')).rejects.toThrow(ConnectionLostError)
   })
 
   test('on its own connection the disposal goes behind the last piece, without its Started', async () => {
