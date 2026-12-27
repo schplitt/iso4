@@ -3605,7 +3605,8 @@ waits looks at that point every 100 ms, so it can also be moved to end a wait.
 **One process against the others.** Each connection has a thread, and none waits
 for a process while it holds something another one needs. A process has at most 64
 stores open. The next open waits up to 100 ms for a place that is just being
-freed and is then refused. 4 of its requests are worked on at once. A message that has begun must arrive within 10 seconds, of a save every
+freed and is then refused. 4 of its requests are worked on at once. A process start
+has these places once, also when it is attached under several names. A message that has begun must arrive within 10 seconds, of a save every
 piece; otherwise the connection ends. A connect to a process has the same limit.
 So a save may arrive as slowly as one piece of 256 KB every 10 seconds. It holds
 its room on disk that long, and another large save of the same store waits for it.

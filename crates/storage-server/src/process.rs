@@ -18,21 +18,43 @@ const PAUSE: Duration = Duration::from_millis(50);
 /// How long an open waits for the end of a connection that was just closed.
 const CLOSING: Duration = Duration::from_millis(100);
 
+/// The places of one process start, shared by all names it is attached under.
 #[derive(Debug)]
-pub struct Process {
-    attach: Attach,
-    limits: Limits,
+struct Share {
     open: Places,
     at_work: Places,
 }
 
+#[derive(Debug)]
+pub struct Process {
+    attach: Attach,
+    limits: Limits,
+    share: Arc<Share>,
+}
+
 impl Process {
-    pub fn new(attach: Attach, limits: Limits) -> Self {
+    /// `attached` are all the others. Nobody may join or leave them before this
+    /// one has: two names of one process would miss each other.
+    pub fn new<'a>(
+        attach: Attach,
+        limits: Limits,
+        mut attached: impl Iterator<Item = &'a Arc<Self>>,
+    ) -> Self {
+        let share = attached
+            .find(|other| other.attach.process == attach.process)
+            .map_or_else(
+                || {
+                    Arc::new(Share {
+                        open: Places::new(limits.open),
+                        at_work: Places::new(limits.at_work),
+                    })
+                },
+                |other| Arc::clone(&other.share),
+            );
         Self {
             attach,
             limits,
-            open: Places::new(limits.open),
-            at_work: Places::new(limits.at_work),
+            share,
         }
     }
 
@@ -47,7 +69,7 @@ impl Process {
     /// A place among the requests that are worked on. Never wait for the
     /// process while holding one.
     pub fn work(&self) -> Place<'_> {
-        self.at_work.take()
+        self.share.at_work.take()
     }
 
     /// Connects to the socket of the process and makes sure it is its own. The
@@ -100,7 +122,7 @@ impl Process {
                 std::thread::sleep(PAUSE);
                 continue;
             };
-            let Some(place) = self.open.take_within(CLOSING) else {
+            let Some(place) = self.share.open.take_within(CLOSING) else {
                 let _ = connection.answer(&Answer::Failed(LinkError::TooManyOpen.into()));
                 continue;
             };
@@ -212,5 +234,38 @@ impl Drop for Place<'_> {
     fn drop(&mut self) {
         *self.0.lock() += 1;
         self.0.freed.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attached(name: &str, process: ProcessStart, others: &[Arc<Process>]) -> Arc<Process> {
+        let attach = Attach {
+            name: name.into(),
+            process,
+            socket: name.into(),
+            workers: Vec::new(),
+        };
+        let limits = Limits {
+            open: 1,
+            ..Limits::default()
+        };
+        Arc::new(Process::new(attach, limits, others.iter()))
+    }
+
+    /// The system can give the number of an ended process to a new one while the
+    /// end of the old one was not noticed yet.
+    #[test]
+    fn a_new_process_with_an_old_number_has_places_of_its_own() {
+        let old = ProcessStart { pid: 7, started: 1 };
+        let new = ProcessStart { pid: 7, started: 2 };
+        let first = attached("first", old, &[]);
+        let _taken = first.share.open.take();
+        let second = attached("second", old, &[Arc::clone(&first)]);
+        assert!(second.share.open.take_within(Duration::ZERO).is_none());
+        let next = attached("next", new, &[Arc::clone(&first), second]);
+        assert!(next.share.open.take_within(Duration::ZERO).is_some());
     }
 }

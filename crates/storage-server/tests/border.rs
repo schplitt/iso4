@@ -34,6 +34,7 @@ fn within(limit: Duration) -> Deadline {
 /// The storage program and where it listens.
 struct Program {
     child: Child,
+    socket: PathBuf,
     control: Control,
 }
 
@@ -56,6 +57,7 @@ impl Program {
         Self {
             child,
             control: Control::new(&socket, soon()),
+            socket,
         }
     }
 
@@ -969,6 +971,136 @@ fn more_open_databases_than_allowed_are_refused() {
     save_page(sessions.last_mut().unwrap(), 7).unwrap();
 }
 
+/// Opens the store as often as it goes, by turns through each of `names`.
+fn open_all(names: &[Raw], worker: WorkerId, store: StoreId) -> Vec<UnixStream> {
+    let mut open = Vec::new();
+    let mut full = 0;
+    for raw in names.iter().cycle() {
+        match raw.open(worker, store, 1) {
+            (stream, Answer::Opened { .. }) => {
+                open.push(stream);
+                full = 0;
+            }
+            (_, Answer::Failed(Error::Link(LinkError::TooManyOpen))) => full += 1,
+            (_, other) => panic!("{other:?}"),
+        }
+        if full == names.len() {
+            break;
+        }
+    }
+    open
+}
+
+#[test]
+fn two_names_of_one_process_share_its_open_databases() {
+    let dirs = Dirs::new("two-names");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let mut names = vec![Raw::bind(&program, &dirs.sockets, "first", &[worker])];
+    let mut open = open_all(&names, worker, store);
+    assert_eq!(open.len(), 64);
+    // A name that comes later finds none left.
+    names.push(Raw::bind(&program, &dirs.sockets, "second", &[worker]));
+    assert_eq!(open_all(&names, worker, store).len(), 0);
+    // What one name gives back, the other can have, once the storage program has
+    // noticed.
+    open.truncate(54);
+    let until = Instant::now() + Duration::from_secs(20);
+    while open.len() < 64 {
+        assert!(Instant::now() < until, "{}", open.len());
+        open.extend(open_all(&names[1..], worker, store));
+    }
+    assert_eq!(open.len(), 64);
+}
+
+#[test]
+fn names_attached_at_the_same_moment_share_the_limits() {
+    let dirs = Dirs::new("same-moment");
+    for round in 0..10 {
+        let program = dirs.start();
+        let (worker, store) = claimed_store(&program);
+        let start = std::sync::Barrier::new(8);
+        let names: Vec<Raw> = std::thread::scope(|scope| {
+            let attaching: Vec<_> = (0..8)
+                .map(|n| {
+                    let control = Control::new(&program.socket, soon());
+                    let (dirs, start) = (&dirs, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        attach_here(&control, dirs, &format!("{round}-{n}"), &[worker])
+                    })
+                })
+                .collect();
+            attaching.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        assert_eq!(open_all(&names, worker, store).len(), 64);
+    }
+}
+
+/// Not a test: a process that opens a store as often as it can, under two names.
+#[test]
+#[ignore = "started by the tests"]
+fn greedy() {
+    let Ok(args) = std::env::var(GREEDY) else {
+        return;
+    };
+    let args: Vec<&str> = args.split('\n').collect();
+    let names: Vec<Raw> = args[..2]
+        .iter()
+        .map(|socket| Raw {
+            listener: UnixListener::bind(socket).unwrap(),
+        })
+        .collect();
+    println!("\nbound");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let open = open_all(&names, args[2].parse().unwrap(), args[3].parse().unwrap());
+    println!("open {}", open.len());
+    std::io::stdin().read_line(&mut line).unwrap();
+}
+
+const GREEDY: &str = "ISO4_STORAGE_GREEDY";
+
+/// Each of them has all places, whatever the one before it left open, and gets
+/// the names of the one before it.
+#[test]
+fn a_process_that_ended_leaves_the_limits_to_the_next() {
+    let dirs = Dirs::new("greedy");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    for round in 0..3 {
+        let sockets = ["a", "b"].map(|name| dirs.sockets.join(format!("{name}{round}")));
+        let [a, b] = sockets.each_ref().map(|socket| socket.display());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["greedy", "--exact", "--ignored", "--nocapture"])
+            .env(GREEDY, format!("{a}\n{b}\n{worker}\n{store}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = ProcessStart::of(child.id()).unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut wait_for = |what: &str| {
+            said.find_map(|line| line.unwrap().strip_prefix(what).map(str::to_owned))
+                .unwrap()
+        };
+        wait_for("bound");
+        for (n, socket) in sockets.iter().enumerate() {
+            // Free as soon as the end of the process before was noticed.
+            let until = Instant::now() + Duration::from_secs(20);
+            while let Err(e) = program.attach(&format!("name{n}"), start, socket, &[worker]) {
+                assert_eq!(link_error::<()>(Err(e)), LinkError::AlreadyAttached);
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        child.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
+        assert_eq!(wait_for("open "), "64");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
 #[test]
 fn a_process_that_never_opens_anything_gets_a_connection_now_and_then() {
     let dirs = Dirs::new("no-open");
@@ -1106,7 +1238,8 @@ fn slow_saves(stall: Duration) -> bool {
     true
 }
 
-/// Every save is held at its flush until five had the time to get there.
+/// Every save is held at its flush until five had the time to get there. They
+/// come from one process under two names.
 #[test]
 fn a_fifth_request_waits_for_one_of_four() {
     static AT_WORK: AtomicU32 = AtomicU32::new(0);
@@ -1114,12 +1247,12 @@ fn a_fifth_request_waits_for_one_of_four() {
     let dirs = Dirs::new("at-work");
     let control = start_here(&dirs, Duration::from_secs(10));
     let worker = control.create_worker().unwrap();
-    let raw = attach_here(&control, &dirs, "raw", &[worker]);
+    let names = ["raw", "again"].map(|name| attach_here(&control, &dirs, name, &[worker]));
     let mut saves: Vec<_> = (0..5)
-        .map(|_| {
+        .map(|n| {
             let store = control.create_store(worker).unwrap();
             control.claim(worker, store).unwrap();
-            (raw.open(worker, store, 1).0, store)
+            (names[n % 2].open(worker, store, 1).0, store)
         })
         .collect();
     let data = dirs.data.0.clone();
