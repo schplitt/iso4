@@ -39,6 +39,7 @@ iso4/                              ← workspace root
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
+  scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool) that no test notices
   .github/workflows/               ← CI + release
   packages/
     iso4-sandbox/                  ← @iso4/sandbox (the runtime)
