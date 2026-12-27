@@ -598,9 +598,15 @@ The sandbox goes on: a new process starts by itself, `sandbox.alive` stays
 `true`, and runs that were still waiting use the new one. Prepared code is sent
 again on its next call and starts fresh, so what it kept in memory is gone.
 iso4 never repeats a run that may have started; `started: false` tells you that you can.
-After several crashes in a row the next process waits a little, up to 30 s, and
-calls wait with it; an `AbortSignal` ends the wait. A process that cannot be
-started at all fails calls at once instead, until a later try works.
+After the first crash the next process starts at once. If crashes repeat it waits
+a little, up to 30 s, and calls wait with it, also those in the queue. A `run()` or
+`prefix.call()` has 10 s from when repeated crashes first hold it up. If they still
+do then, it fails with `ERR_CHILD_UNREACHABLE` and `started: false`, or with
+`ERR_CAPACITY_MEMORY` if by then there is no memory for a process. An
+`AbortSignal`, `prefix.dispose()` or `sandbox.dispose()` ends the wait earlier.
+Other waits, such as the one for a free slot, do not have this limit, and neither
+does `prepare()`. A process that cannot be started at all fails calls at once
+instead, until a later try works.
 
 `createSandbox()`, `prepare()` and `readExports()` throw an `Error` with these
 codes instead, and a run throws when you call `sandbox.dispose()` while it

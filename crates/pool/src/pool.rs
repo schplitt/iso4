@@ -22,8 +22,8 @@ use crate::ContainerMemory;
 
 const BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
-/// A child ready for this long starts the wait after a crash over, and so does
-/// this long without a failure after the last wait.
+/// This long without a crash, the next one counts as the first again. A key
+/// without a child is forgotten this long after the wait of its last failure.
 const QUIET_PERIOD: Duration = Duration::from_secs(10 * 60);
 /// So many keys without a child have their last failure remembered.
 const MAX_FAILURES: usize = 1024;
@@ -73,7 +73,7 @@ pub struct PoolTimes {
     pub idle: Duration,
     /// From the spawn to the `Hello`, or from the connect to the prefix list.
     pub handshake: Duration,
-    /// The wait after the first failure.
+    /// The wait after the first failed start and after the second crash.
     pub first_wait: Duration,
     /// After a look at a blocked key, wakes are refused for this long.
     pub look_again: Duration,
@@ -501,8 +501,17 @@ impl Entry {
         }
     }
 
-    fn failed_lately(&self) -> bool {
-        self.starts.is_running() || self.crashes.is_running()
+    /// Notes a failure; returns the wait before the next start. `first_wait` is
+    /// [`PoolTimes::first_wait`].
+    fn failed(&mut self, was_ready: bool, first_wait: Duration, now: Instant) -> Duration {
+        if was_ready {
+            return self.crashes.wait_after_crash(first_wait, now);
+        }
+        self.starts.wait_after(now).max(self.crashes.left(now))
+    }
+
+    fn failed_lately(&self, now: Instant) -> bool {
+        self.starts.is_running(now) || self.crashes.is_running(now)
     }
 
     fn last_failure(&self) -> Option<Instant> {
@@ -510,8 +519,8 @@ impl Entry {
         at(&self.starts).max(at(&self.crashes))
     }
 
-    fn wait_left(&self) -> Duration {
-        self.starts.left().max(self.crashes.left())
+    fn wait_left(&self, now: Instant) -> Duration {
+        self.starts.left(now).max(self.crashes.left(now))
     }
 }
 
@@ -526,8 +535,9 @@ impl State {
     /// Drops the keys that have no child and did not fail lately, then those
     /// that failed first if there are more than [`MAX_FAILURES`].
     fn forget_old_failures(&mut self) {
+        let now = Instant::now();
         self.keys
-            .retain(|_, entry| entry.phase != Phase::Absent || entry.failed_lately());
+            .retain(|_, entry| entry.phase != Phase::Absent || entry.failed_lately(now));
         let absent = |entry: &Entry| entry.phase == Phase::Absent;
         while self.keys.values().filter(|entry| absent(entry)).count() > MAX_FAILURES {
             let failed = self.keys.iter().filter(|(_, entry)| absent(entry));
@@ -613,7 +623,7 @@ impl Shared {
 
     /// What is left of the wait after the last failure.
     pub(crate) fn wait_left(&self, key: &str) -> Duration {
-        self.with(key, |entry| entry.wait_left())
+        self.with(key, |entry| entry.wait_left(Instant::now()))
     }
 
     /// The child is ready; `started` if a wake started it.
@@ -653,10 +663,10 @@ impl Shared {
     }
 
     /// Notes a failure; returns the wait before the next start.
-    pub(crate) fn failed(&self, key: &str, ready_for: Option<Duration>) -> Duration {
-        self.with(key, |entry| match ready_for {
-            Some(_) => entry.crashes.wait_after(ready_for),
-            None => entry.starts.wait_after(None).max(entry.crashes.left()),
+    pub(crate) fn failed(&self, key: &str, was_ready: bool) -> Duration {
+        let first_wait = self.times.first_wait;
+        self.with(key, |entry| {
+            entry.failed(was_ready, first_wait, Instant::now())
         })
     }
 
@@ -732,27 +742,34 @@ impl Backoff {
         }
     }
 
-    /// The wait after a child that was ready for `ready_for`, if it ever was.
-    fn wait_after(&mut self, ready_for: Option<Duration>) -> Duration {
-        if ready_for.is_some_and(|d| d >= QUIET_PERIOD) {
-            self.next = BACKOFF_FIRST;
-        }
+    fn wait_after(&mut self, now: Instant) -> Duration {
         let wait = self.next;
         self.next = (wait * 2).min(BACKOFF_MAX);
-        self.failed = Some((Instant::now(), wait));
+        self.failed = Some((now, wait));
         wait
     }
 
-    fn left(&self) -> Duration {
+    /// None after the first crash, then as [`Backoff::wait_after`] from `first` on.
+    fn wait_after_crash(&mut self, first: Duration, now: Instant) -> Duration {
+        let since = self.failed.map(|(at, _)| now.saturating_duration_since(at));
+        if since.is_some_and(|since| since < QUIET_PERIOD) {
+            return self.wait_after(now);
+        }
+        self.next = first;
+        self.failed = Some((now, Duration::ZERO));
+        Duration::ZERO
+    }
+
+    fn left(&self, now: Instant) -> Duration {
         self.failed
-            .map(|(at, wait)| wait.saturating_sub(at.elapsed()))
+            .map(|(at, wait)| wait.saturating_sub(now.saturating_duration_since(at)))
             .unwrap_or_default()
     }
 
     /// False once the last failure no longer counts.
-    fn is_running(&self) -> bool {
+    fn is_running(&self, now: Instant) -> bool {
         self.failed
-            .is_some_and(|(at, wait)| at.elapsed() < wait + QUIET_PERIOD)
+            .is_some_and(|(at, wait)| now.saturating_duration_since(at) < wait + QUIET_PERIOD)
     }
 }
 
@@ -760,46 +777,119 @@ impl Backoff {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_wait_doubles_to_its_cap_and_starts_over_after_a_quiet_period() {
-        let mut backoff = Backoff::new(BACKOFF_FIRST);
-        let waits: Vec<u128> = (0..10)
-            .map(|_| backoff.wait_after(None).as_millis())
-            .collect();
-        assert_eq!(
-            waits,
-            [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]
-        );
-        let short = QUIET_PERIOD - Duration::from_millis(1);
-        assert_eq!(backoff.wait_after(Some(short)), BACKOFF_MAX);
-        assert_eq!(backoff.wait_after(Some(QUIET_PERIOD)), BACKOFF_FIRST);
-        assert_eq!(backoff.wait_after(None), BACKOFF_FIRST * 2);
-    }
-
-    #[test]
-    fn a_start_that_works_starts_only_the_wait_of_failed_starts_over() {
-        let dir = crate::layout::tests::TempDir::new("waits");
+    fn shared(name: &str) -> (Shared, crate::layout::tests::TempDir) {
+        let dir = crate::layout::tests::TempDir::new(name);
         let layout = Layout::new(&dir.0);
         let incarnation = layout.next_incarnation().unwrap();
         let limits = PoolLimits { max_children: 1 };
         let (binary, times) = (PathBuf::new(), PoolTimes::default());
         let shared = Shared::new(incarnation, layout, binary, limits, channel().0, times).unwrap();
-        let failed = |ready_for| shared.failed("key", ready_for);
-        let crashed = Some(Duration::ZERO);
+        (shared, dir)
+    }
+
+    /// A key at a time the test sets.
+    struct Timed {
+        entry: Entry,
+        now: Instant,
+    }
+
+    impl Timed {
+        fn new(shared: &Shared) -> Self {
+            Self {
+                entry: shared.new_entry(),
+                now: Instant::now(),
+            }
+        }
+
+        /// The wait in ms after a failure `later` than the last one.
+        fn fails(&mut self, was_ready: bool, later: Duration) -> u128 {
+            self.now += later;
+            let wait = self.entry.failed(was_ready, BACKOFF_FIRST, self.now);
+            assert_eq!(self.entry.wait_left(self.now), wait);
+            wait.as_millis()
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+    /// Longer than any wait.
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn the_first_crash_has_no_wait_and_the_next_ones_double_it_to_its_cap() {
+        let (shared, _dir) = shared("crashes");
+        let mut key = Timed::new(&shared);
+        let waits: Vec<u128> = (0..10).map(|_| key.fails(true, MINUTE)).collect();
         assert_eq!(
-            [None, None, None].map(failed),
-            [1, 2, 4].map(|n| BACKOFF_FIRST * n)
+            waits,
+            [0, 250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]
         );
+        let left = |later| key.entry.wait_left(key.now + later);
+        assert_eq!(left(SECOND), BACKOFF_MAX - SECOND);
+        assert_eq!(left(BACKOFF_MAX), Duration::ZERO);
+    }
+
+    #[test]
+    fn ten_minutes_without_a_crash_start_its_wait_over() {
+        let (shared, _dir) = shared("quiet");
+        let mut key = Timed::new(&shared);
+        let short = QUIET_PERIOD - Duration::from_millis(1);
+        let waits = [SECOND, SECOND, short, QUIET_PERIOD, SECOND];
+        assert_eq!(
+            waits.map(|later| key.fails(true, later)),
+            [0, 250, 500, 0, 250]
+        );
+        // A failed start is no crash: it neither keeps the count nor ends it.
+        key.fails(false, MINUTE);
+        assert_eq!(key.fails(true, MINUTE), 500);
+        key.fails(false, MINUTE);
+        assert_eq!(key.fails(true, QUIET_PERIOD - MINUTE), 0);
+    }
+
+    #[test]
+    fn a_failed_start_waits_from_the_first_time_on() {
+        let (shared, _dir) = shared("starts");
+        let mut key = Timed::new(&shared);
+        let waits: Vec<u128> = (0..9).map(|_| key.fails(false, MINUTE)).collect();
+        assert_eq!(
+            waits,
+            [250, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000]
+        );
+        // Also after a first crash, and what is left of a crash's wait counts.
+        let mut key = Timed::new(&shared);
+        assert_eq!(key.fails(true, SECOND), 0);
+        assert_eq!(key.fails(false, SECOND), 250);
+        let crashes = [SECOND; 4].map(|later| key.fails(true, later));
+        assert_eq!(crashes, [250, 500, 1000, 2000]);
+        assert_eq!(key.fails(false, Duration::from_millis(100)), 1900);
+    }
+
+    #[test]
+    fn a_crash_still_counts_while_its_key_has_no_child() {
+        let (shared, _dir) = shared("absent");
+        assert_eq!(shared.failed("key", true), Duration::ZERO);
+        assert!(!shared.start_again("key"));
+        shared.ready("key", true);
+        assert_eq!(shared.failed("key", true), BACKOFF_FIRST);
+    }
+
+    #[test]
+    fn a_start_that_works_starts_only_the_wait_of_failed_starts_over() {
+        let (shared, _dir) = shared("waits");
+        let failed = |was_ready| shared.failed("key", was_ready);
+        assert_eq!([false; 3].map(failed), [1, 2, 4].map(|n| BACKOFF_FIRST * n));
         shared.ready("key", true);
         assert_eq!(
-            [crashed, crashed].map(failed),
-            [BACKOFF_FIRST, BACKOFF_FIRST * 2]
+            [true; 3].map(failed),
+            [Duration::ZERO, BACKOFF_FIRST, BACKOFF_FIRST * 2]
         );
         // What is left of the wait after the crash still counts.
-        assert!(failed(None) > BACKOFF_FIRST);
+        assert!(failed(false) > BACKOFF_FIRST);
         shared.ready("key", true);
-        assert_eq!(failed(crashed), BACKOFF_FIRST * 4);
+        assert_eq!(failed(true), BACKOFF_FIRST * 4);
         assert!(shared.wait_left("key") > BACKOFF_FIRST * 3);
+        // No other key waits for this one.
+        assert_eq!(shared.wait_left("another key"), Duration::ZERO);
+        assert_eq!(shared.failed("another key", true), Duration::ZERO);
     }
 
     #[test]
@@ -809,18 +899,13 @@ mod tests {
 
     #[test]
     fn the_oldest_failure_is_forgotten_above_the_bound() {
-        let dir = crate::layout::tests::TempDir::new("failures");
-        let layout = Layout::new(&dir.0);
-        let incarnation = layout.next_incarnation().unwrap();
-        let limits = PoolLimits { max_children: 1 };
-        let (binary, times) = (PathBuf::new(), PoolTimes::default());
-        let shared = Shared::new(incarnation, layout, binary, limits, channel().0, times).unwrap();
+        let (shared, _dir) = shared("failures");
         // This one has a child: it is not among them.
         shared.ready("ready", true);
         let start = Instant::now();
         for n in 0..MAX_FAILURES + 2 {
             let key = n.to_string();
-            shared.failed(&key, None);
+            shared.failed(&key, false);
             // Two readings of the clock can be equal.
             let at = start + Duration::from_millis(n as u64);
             shared.with(&key, |entry| {
