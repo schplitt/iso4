@@ -56,6 +56,8 @@ iso4/                              ← workspace root
       tsdown.config.ts
     iso4-fetch/                    ← @iso4/fetch
     iso4-v8-<platform>/            ← native Rust binaries (built in CI, not committed)
+  tests/
+    orm/                           ← private: Drizzle and Kysely on `env.db`, bundled and run in the real sandbox by crates/server/tests/orm.rs
   crates/                          ← Rust workspace (Cargo.toml, rust-toolchain.toml)
     Cargo.toml                     ← members + [profile.release] + [patch.crates-io] v8
     vendor/v8/                     ← gitignored, unpacked by scripts/prepare-v8.ts

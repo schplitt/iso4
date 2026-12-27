@@ -1,0 +1,19 @@
+{
+  "name": "@iso4/orm-tests",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Drizzle and Kysely on env.db, in the real sandbox",
+  "license": "MIT",
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test:run": "tsdown && cargo test --manifest-path ../../crates/Cargo.toml -p iso4-server --test orm -- --ignored --exact query_builders_work_on_env_db"
+  },
+  "devDependencies": {
+    "drizzle-orm": "catalog:",
+    "kysely": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:"
+  }
+}
