@@ -1,0 +1,78 @@
+name: Mutation measurement
+
+# Throwaway, never to be merged: measures how long five changes in each Rust part
+# with V8 take on a standard runner. The deadline is a result and stays green; red
+# tests without a change, a failing tool or a wrong program are red.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-measurement-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: Five changes (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, server]
+    env:
+      # The commit the fixture was made on, whatever main is by now.
+      BASE: c54593e9db830aaa7462e1ade2a4420fd23ae264
+    steps:
+      - name: Note the start
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      # The branch itself, not its merge with main: the measured code is BASE plus the fixture.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the base
+        run: git merge-base --is-ancestor "$BASE" HEAD
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - name: Unpack v8
+        run: node scripts/prepare-v8.ts
+
+      - name: Note the machine
+        run: |
+          rustc -vV
+          cargo mutants --version
+          nproc
+          free -m
+          df -h / "$RUNNER_TEMP"
+
+      # 40 minutes from the start of the job leave room to stop and report inside its 45.
+      - name: Measure
+        env:
+          PART: ${{ matrix.part }}
+        run: node scripts/measure-v8-mutation.ts "$PART" "$BASE" "$RUNNER_TEMP/measurement" "$JOB_START" "$((JOB_START + 40 * 60))"
+
+      - name: Note the disk
+        if: always()
+        run: df -h / "$RUNNER_TEMP"
