@@ -6,6 +6,7 @@
 //! itself. So parameters are read before, promises settle after, and the
 //! arrays and objects of a result are only built in ways that call no setter.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -175,9 +176,117 @@ impl RunEnd for ReasonCell {
     }
 }
 
-/// A run's queries that are not done, in the order of the calls.
+/// A run's queries that are not done.
 #[derive(Default)]
-pub(super) struct Queries(Vec<Waiting>);
+pub(super) struct Queries {
+    /// In the order of the calls, which the line keeps.
+    open: VecDeque<Waiting>,
+    /// How many of `open` the run waits for, once its code has ended.
+    awaited: Option<usize>,
+    /// The same for the end of the run, if that was counted while the result still
+    /// waits.
+    awaited_at_end: Option<usize>,
+}
+
+impl Queries {
+    /// The first one in the line.
+    fn first(&self) -> Option<usize> {
+        self.open.iter().position(|query| query.place.is_some())
+    }
+
+    /// Since when it can go on.
+    fn ready(&self) -> Option<Instant> {
+        self.open.get(self.first()?)?.ready_at
+    }
+
+    /// Takes it out, if it can go on.
+    fn take_ready(&mut self) -> Option<Waiting> {
+        self.ready()?;
+        let at = self.first()?;
+        for awaited in [&mut self.awaited, &mut self.awaited_at_end] {
+            *awaited = awaited.map(|awaited| awaited - usize::from(at < awaited));
+        }
+        self.open.remove(at)
+    }
+
+    /// The run is at a limit or aborted, which ends it in a moment. Until then
+    /// the call stays open, so that this is always how the run ends.
+    fn keep_open(&mut self, asked: Asked) {
+        self.awaited = self.awaited.map(|awaited| awaited + 1);
+        self.open.push_front(Waiting {
+            place: None,
+            ready_at: None,
+            asked,
+        });
+    }
+}
+
+/// Whether the end of the run has to wait: the code has ended, but not all
+/// queries it called until then are done. Those it calls later do not count.
+pub(super) fn end_waits(rs: &RunState) -> bool {
+    let table = rs.table();
+    if table.database.is_none() {
+        return false;
+    }
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    let Some(state) = (unsafe { table.state_ptr(rs.token).as_ref() }) else {
+        return false;
+    };
+    let mut queries = state.queries.borrow_mut();
+    let open = queries.open.len();
+    let waits = *queries.awaited.get_or_insert(open) > 0;
+    if !waits {
+        // Work after the result ends another time.
+        queries.awaited = None;
+    }
+    waits
+}
+
+/// The next [`end_waits`] counts the queries open then.
+pub(super) fn count_again(rs: &RunState) {
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
+        state.queries.borrow_mut().awaited = None;
+    }
+}
+
+/// The queries open now are those the end of the run waits for.
+pub(super) fn count_for_the_end(rs: &RunState) {
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
+        let mut queries = state.queries.borrow_mut();
+        queries.awaited_at_end = Some(queries.open.len());
+    }
+}
+
+/// The result is out: [`end_waits`] goes by [`count_for_the_end`].
+pub(super) fn take_count_for_the_end(rs: &RunState) {
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
+        let mut queries = state.queries.borrow_mut();
+        queries.awaited = queries.awaited_at_end.take();
+    }
+}
+
+/// The time for the work after the result is over, but a body still streams: the
+/// queries in the line leave it. The isolate must be locked.
+pub(super) fn drop_unsent(rs: &RunState) {
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
+        let mut queries = state.queries.borrow_mut();
+        queries.open.clear();
+        queries.awaited = None;
+    }
+}
+
+/// Whether the run only waits for its queries.
+pub(super) fn code_ended(rs: &RunState) -> bool {
+    let table = rs.table();
+    // SAFETY: the pointer is null or valid for the rest of the turn.
+    table.database.is_some()
+        && unsafe { table.state_ptr(rs.token).as_ref() }
+            .is_some_and(|state| state.queries.borrow().awaited.is_some())
+}
 
 /// A query that is not first in the line. Everything customer code gave is kept
 /// in the isolate, so that it counts as its memory.
@@ -204,8 +313,8 @@ pub(super) fn ready_query(rs: &RunState) -> Option<Instant> {
     table.database.as_ref()?;
     // SAFETY: the pointer is null or valid for the rest of the turn.
     let state = unsafe { table.state_ptr(rs.token).as_ref() }?;
-    let queries = state.queries.borrow();
-    queries.0.iter().filter_map(|query| query.ready_at).min()
+    let ready = state.queries.borrow().ready();
+    ready
 }
 
 /// Notes whose turn it has become. Their runs then count as touched, like one
@@ -219,14 +328,11 @@ pub(super) fn note_ready_queries(table: &RunTable) {
         let Some(state) = runs.get(&token) else {
             continue;
         };
-        // The line keeps the order of the calls.
         let mut queries = state.queries.borrow_mut();
-        let next = queries
-            .0
-            .iter_mut()
-            .find(|query| query.place.is_some() && query.ready_at.is_none());
-        if let Some(query) = next {
-            if query.place.as_ref().is_some_and(|place| place.ready()) {
+        let first = queries.first();
+        if let Some(query) = first.and_then(|at| queries.open.get_mut(at)) {
+            let ready = query.place.as_ref().is_some_and(|place| place.ready());
+            if ready && query.ready_at.is_none() {
                 query.ready_at = Some(at);
                 table.timers_touched.borrow_mut().insert(token);
             }
@@ -239,7 +345,7 @@ pub(super) fn note_ready_queries(table: &RunTable) {
 pub(super) fn leave_line(rs: &RunState) {
     // SAFETY: the pointer is null or valid until the next turn.
     if let Some(state) = unsafe { rs.table().state_ptr(rs.token).as_ref() } {
-        for query in &mut state.queries.borrow_mut().0 {
+        for query in &mut state.queries.borrow_mut().open {
             query.place = None;
             query.ready_at = None;
         }
@@ -280,11 +386,7 @@ fn query_on(scope: &mut v8::PinScope, table: &RunTable, token: u64) {
     let Some(copies) = table.copies.borrow().clone() else {
         return;
     };
-    let ready = {
-        let mut queries = state.queries.borrow_mut();
-        let at = queries.0.iter().position(|query| query.ready_at.is_some());
-        at.map(|at| queries.0.remove(at))
-    };
+    let ready = state.queries.borrow_mut().take_ready();
     let Some(Waiting {
         place: Some(place),
         asked,
@@ -377,7 +479,7 @@ fn query_callback<'s>(
         let params: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
         run_query(scope, table, state, place, &copies, &params, asked);
     } else {
-        state.queries.borrow_mut().0.push(Waiting {
+        state.queries.borrow_mut().open.push_back(Waiting {
             place: Some(place),
             ready_at: None,
             asked,
@@ -454,14 +556,8 @@ fn run_query(
             }
             return;
         }
-        // The run is at a limit or aborted, which ends it in a moment. Until
-        // then the call stays open, so that this is always how the run ends.
         Err(QueryError::Failed { .. }) if reason.over() || Instant::now() >= deadline => {
-            state.queries.borrow_mut().0.push(Waiting {
-                place: None,
-                ready_at: None,
-                asked,
-            });
+            state.queries.borrow_mut().keep_open(asked);
             return;
         }
         Err(QueryError::Failed {
@@ -884,6 +980,24 @@ fn to_js<'s>(
                 .into()
         }
     })
+}
+
+/// `bytes` where V8 counts them, out of reach of customer code. `None` without
+/// memory for them.
+pub(super) fn keep_bytes(
+    scope: &mut v8::PinScope,
+    bytes: &[u8],
+) -> Option<v8::Global<v8::Uint8Array>> {
+    let kept = new_bytes(scope, bytes.len(), |to| to.copy_from_slice(bytes))?;
+    Some(v8::Global::new(scope, kept))
+}
+
+/// What [`keep_bytes`] kept.
+pub(super) fn kept_bytes(scope: &v8::PinScope, kept: &v8::Global<v8::Uint8Array>) -> Vec<u8> {
+    let kept = v8::Local::new(scope, kept);
+    let mut bytes = vec![0; kept.byte_length()];
+    kept.copy_contents(&mut bytes);
+    bytes
 }
 
 /// Through the isolate's allocator, so that it counts as its memory.
