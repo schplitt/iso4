@@ -16,7 +16,7 @@ use std::time::Duration;
 use crate::errors::{failure, reason_error, termination_or};
 use crate::link::{Addr, HostLink, Inbound, LinkError, Outbound};
 use crate::prefix::PrefixData;
-use crate::types;
+use crate::types::{self, MemberId};
 use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog, StubSlots};
 use crate::v8::cores::WarmEvents;
 use crate::v8::guard::{GuardTarget, InstanceGuard};
@@ -45,6 +45,7 @@ use crate::v8::{
 /// One suspended run on the instance loop.
 struct LiveRun {
     rs: LiveState,
+    member: MemberId,
     job: Box<CallJob>,
     /// A sweep answered it: none of its JS runs again, and its end message
     /// concludes it without a second answer.
@@ -324,8 +325,41 @@ struct Turn<'a> {
     stub_slots: &'a mut StubSlots,
     guard: &'a InstanceGuard,
     warmup_logs_pending: &'a mut bool,
-    last_culprit_run_id: &'a mut u32,
+    last_culprit: &'a mut (MemberId, u32),
     oom: &'a OomRecord,
+}
+
+/// Every member's deadline heap. An empty one is reused for the next member.
+#[derive(Default)]
+struct Deadlines(Vec<(MemberId, DeadlineHeap)>);
+
+impl Deadlines {
+    fn push(&mut self, member: MemberId, at: std::time::Instant, token: u64) {
+        let heaps = &mut self.0;
+        let i = heaps
+            .iter()
+            .position(|h| h.0 == member)
+            .or_else(|| heaps.iter().position(|h| h.1.is_empty()))
+            .unwrap_or_else(|| {
+                heaps.push((member, DeadlineHeap::new()));
+                heaps.len() - 1
+            });
+        heaps[i].0 = member;
+        heaps[i].1.push(std::cmp::Reverse((at, token)));
+    }
+
+    /// Take the nearest live deadline of `member` out, if it is due by `cutoff`.
+    fn pop_due(
+        &mut self,
+        member: MemberId,
+        live: &[LiveRun],
+        cutoff: std::time::Instant,
+    ) -> Option<(std::time::Instant, u64)> {
+        let (_, heap) = self.0.iter_mut().find(|h| h.0 == member)?;
+        let due = peek_valid_deadline(live, heap).filter(|(at, _)| *at <= cutoff)?;
+        heap.pop();
+        Some(due)
+    }
 }
 
 /// The nearest live deadline, discarding stale heap tops on the way.
@@ -348,17 +382,17 @@ fn peek_valid_deadline(
 
 /// Re-queue deadlines for runs whose timer set changed during the last
 /// turn (see [`RunTable::timers_touched`]), one entry per run.
-fn drain_touched_timers(table: &RunTable, live: &[LiveRun], deadlines: &mut DeadlineHeap) {
+fn drain_touched_timers(table: &RunTable, live: &[LiveRun], deadlines: &mut Deadlines) {
     for token in std::mem::take(&mut *table.timers_touched.borrow_mut()) {
         if let Some(l) = live.iter().find(|l| l.rs.token == token && !l.answered) {
             if let Some(at) = next_deadline(&l.rs) {
-                deadlines.push(std::cmp::Reverse((at, token)));
+                deadlines.push(l.member, at, token);
             }
         }
     }
 }
 
-/// Serve every deadline at or before `cutoff`: due TIMERS fire (a real
+/// Serve every deadline of `member` at or before `cutoff`: due TIMERS fire (a real
 /// turn — guest JS, so taint can arise; `true` = tainted, caller sweeps
 /// and returns), expired BOUNDARIES conclude their runs (no JS). A timer
 /// tying with its run's boundary fires first.
@@ -369,28 +403,31 @@ fn drain_touched_timers(table: &RunTable, live: &[LiveRun], deadlines: &mut Dead
 /// before it has been delivered — a settling frame that reached the demux
 /// in time is never beaten by the deadline just because the loop was busy —
 /// while events arriving after the deadline cannot delay it. The idle path
-/// (empty channel) passes `now`: nothing arrived-but-undelivered exists.
+/// (no message of the member) passes `now`: nothing arrived-but-undelivered
+/// exists. Other members' deadlines wait for a turn of theirs: a message of
+/// theirs that came first may still be waiting.
 #[must_use]
 fn sweep_expired_deadlines(
     t: &mut Turn<'_>,
     live: &mut Vec<LiveRun>,
-    deadlines: &mut DeadlineHeap,
+    deadlines: &mut Deadlines,
+    member: MemberId,
     cutoff: std::time::Instant,
 ) -> bool {
-    while let Some((at, token)) = peek_valid_deadline(live, deadlines) {
-        if at > cutoff {
-            break;
-        }
-        deadlines.pop();
+    while let Some((at, token)) = deadlines.pop_due(member, live, cutoff) {
         let idx = live
             .iter()
             .position(|l| l.rs.token == token)
             .expect("peek_valid_deadline checked liveness");
+        // None of its code may start any more; its end message concludes it.
+        if t.guard.host_gone(token) {
+            continue;
+        }
         // Which deadline surfaced: the run's earliest timer, or its
         // phase boundary.
         if earliest_timer(&live[idx].rs) == Some(at) {
             let mut l = live.swap_remove(idx);
-            note_turn_owner(t, &l.job);
+            note_turn_owner(t, l.member, &l.job);
             // The wait ended at the timer's due instant, not its late fire.
             enter_turn(&mut l.rs, at);
             let outcome = {
@@ -417,7 +454,7 @@ fn sweep_expired_deadlines(
                     } else {
                         leave_turn(&mut l.rs);
                         if let Some(next) = next_deadline(&l.rs) {
-                            deadlines.push(std::cmp::Reverse((next, token)));
+                            deadlines.push(member, next, token);
                         }
                         live.push(l);
                     }
@@ -438,7 +475,7 @@ fn sweep_expired_deadlines(
                 out_idle_deadline(&l.rs).filter(|d| *d <= now && wall.is_none_or(|b| *d <= b))
             {
                 // Stream idle allowance: a real turn (guest cancel cleanup).
-                note_turn_owner(t, &l.job);
+                note_turn_owner(t, l.member, &l.job);
                 enter_turn(&mut l.rs, d);
                 let outcome = {
                     let facts = RunFacts {
@@ -462,7 +499,7 @@ fn sweep_expired_deadlines(
                         } else {
                             leave_turn(&mut l.rs);
                             if let Some(next) = next_deadline(&l.rs) {
-                                deadlines.push(std::cmp::Reverse((next, token)));
+                                deadlines.push(member, next, token);
                             }
                             live.push(l);
                         }
@@ -478,7 +515,7 @@ fn sweep_expired_deadlines(
             // streams.
             if let Some(b) = wall {
                 // Counted grace time reaches its cap exactly here.
-                note_turn_owner(t, &l.job);
+                note_turn_owner(t, l.member, &l.job);
                 enter_turn(&mut l.rs, b);
                 match conclude_grace_wall(&mut l.rs) {
                     Some(output) => {
@@ -487,7 +524,7 @@ fn sweep_expired_deadlines(
                     None => {
                         leave_turn(&mut l.rs);
                         if let Some(next) = next_deadline(&l.rs) {
-                            deadlines.push(std::cmp::Reverse((next, token)));
+                            deadlines.push(member, next, token);
                         }
                         live.push(l);
                     }
@@ -496,13 +533,13 @@ fn sweep_expired_deadlines(
             }
             // Stale entry (activity moved the deadline): requeue.
             if let Some(next) = next_deadline(&l.rs) {
-                deadlines.push(std::cmp::Reverse((next, token)));
+                deadlines.push(member, next, token);
             }
             live.push(l);
             continue;
         }
         // Counted wall reaches its cap exactly at the boundary instant.
-        note_turn_owner(t, &l.job);
+        note_turn_owner(t, l.member, &l.job);
         enter_turn(&mut l.rs, at);
         let result = boundary_deadline(&mut l.rs);
         conclude_run(t.isolate, t.run_table, l, result, false);
@@ -524,11 +561,23 @@ pub struct WarmBody {
     aside: Vec<Aside>,
     /// An isolate was disposed in a turn that kept the body.
     disposed: bool,
+    /// What the last [`Self::look_ahead`] found, one entry per member.
+    wants: Vec<Want>,
+}
+
+/// What a warm instance waits for on behalf of one member.
+pub(super) struct Want {
+    pub(super) member: MemberId,
+    /// When what its next turn serves arrived or fell due.
+    pub(super) ready: Option<std::time::Instant>,
+    /// Its next deadline, not due yet.
+    pub(super) later: Option<std::time::Instant>,
 }
 
 /// A job set aside at [`NotAnnounced::Queued`]: none of its code ran. It
 /// keeps its first-turn place and what arrived for it.
 pub(super) struct Aside {
+    member: MemberId,
     token: u64,
     job: Box<CallJob>,
     held: Vec<RoutedEvent>,
@@ -548,7 +597,9 @@ enum Stage {
 /// A started instance between turns.
 struct Serving {
     live: Vec<LiveRun>,
-    deadlines: DeadlineHeap,
+    deadlines: Deadlines,
+    /// Every member's next deadline after the last turn.
+    due: Vec<(MemberId, std::time::Instant)>,
     retired: bool,
     /// Whether the current idle stretch has had its settle GC.
     settled: bool,
@@ -575,25 +626,89 @@ impl WarmBody {
             stage: Stage::Unstarted,
             aside: Vec::new(),
             disposed: false,
+            wants: Vec::new(),
         }
     }
 
-    /// When the next message arrived; `None` when none waits.
-    pub(super) fn next_at(&self) -> Option<std::time::Instant> {
-        self.events.next_at()
+    /// When the next message of `member` arrived; `None` when none waits.
+    pub(super) fn next_at(&self, member: MemberId) -> Option<std::time::Instant> {
+        self.events.next_at(member)
+    }
+
+    /// After a turn of `member` that parked until `at`: collect in
+    /// [`Self::wants`] what the instance waits for. Returns whether any of it
+    /// is ready for a turn. Without messages a Retire, the `closed` channel
+    /// and the idle settle count for `member`.
+    pub(super) fn look_ahead(
+        &mut self,
+        member: MemberId,
+        at: Option<std::time::Instant>,
+        closed: Option<std::time::Instant>,
+    ) -> bool {
+        let now = std::time::Instant::now();
+        let wants = &mut self.wants;
+        wants.clear();
+        let mut add = |member, at| {
+            let i = wants.iter().position(|w| w.member == member);
+            let i = i.unwrap_or_else(|| {
+                wants.push(Want {
+                    member,
+                    ready: None,
+                    later: None,
+                });
+                wants.len() - 1
+            });
+            let w = &mut wants[i];
+            let slot = if at <= now {
+                &mut w.ready
+            } else {
+                &mut w.later
+            };
+            *slot = Some(slot.map_or(at, |old| old.min(at)));
+        };
+        let mut messages = false;
+        let retire = self.events.each_next(|member, at| {
+            messages = true;
+            add(member, at.min(now));
+        });
+        if !messages {
+            for at in [retire, closed].into_iter().flatten() {
+                add(member, at.min(now));
+            }
+        }
+        let due = match &self.stage {
+            Stage::Serving(serving) => &serving.due[..],
+            _ => &[],
+        };
+        for &(member, at) in due {
+            add(member, at);
+        }
+        if let (true, Some(settle)) = (due.is_empty(), at) {
+            add(member, settle);
+        }
+        self.wants.iter().any(|w| w.ready.is_some())
+    }
+
+    /// See [`Self::look_ahead`].
+    pub(super) fn wants(&self) -> &[Want] {
+        &self.wants
     }
 
     /// No message was taken out of the channel early.
     #[cfg(test)]
     pub(super) fn taken_none(&self) -> bool {
-        self.events.head_is_empty()
+        self.events.taken_none()
     }
 
-    /// The next message for the instance. Those of a job set aside stay with
-    /// it; its end answers it, and [`Inbound::StartedOut`] makes it the next job.
-    fn next_message(&mut self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
+    /// The next message of `member` for the instance. Those of a job set aside
+    /// stay with it; its end answers it, and [`Inbound::StartedOut`] makes it
+    /// the next job.
+    fn next_message(
+        &mut self,
+        member: MemberId,
+    ) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
         loop {
-            let routed = self.events.try_recv()?;
+            let routed = self.events.try_recv(member)?;
             if !matches!(routed.event, RunEvent::Host(_)) {
                 return Ok(routed);
             }
@@ -606,16 +721,18 @@ impl WarmBody {
                 finish_job(&mut a.job, link, unstarted_outcome(queued_failure(error)));
             } else if matches!(routed.event, RunEvent::Host(Inbound::StartedOut)) {
                 let Aside {
+                    member,
                     token,
                     mut job,
                     held,
                 } = self.aside.swap_remove(i);
                 job.announced = true;
-                self.events.put_back(held, routed.at);
+                self.events.put_back(member, held, routed.at);
                 return Ok(RoutedEvent {
                     token,
                     event: RunEvent::Job(job),
                     at: routed.at,
+                    member,
                 });
             } else {
                 self.aside[i].held.push(routed);
@@ -625,26 +742,24 @@ impl WarmBody {
 
     /// Answer every job set aside: its instance is over.
     fn refuse_aside(&mut self) {
-        if self.aside.is_empty() {
-            return;
-        }
-        let (failure, prefix_failed) = match &self.stage {
-            Stage::Failed {
-                failure,
-                prefix_failed,
-            } => (failure.clone(), *prefix_failed),
-            Stage::Serving(serving) => {
-                let core = &serving.core;
-                let error = reset_error(&core.reason, core.last_culprit_run_id);
-                (queued_failure(error), false)
-            }
-            Stage::Unstarted => {
-                let error = RunError::Internal("warm instance ended before the call".to_string());
-                (queued_failure(error), false)
-            }
-        };
         for mut a in self.aside.drain(..) {
-            refuse_job(&mut a.job, failure.clone(), prefix_failed);
+            let (failure, prefix_failed) = match &self.stage {
+                Stage::Failed {
+                    failure,
+                    prefix_failed,
+                } => (failure.clone(), *prefix_failed),
+                Stage::Serving(serving) => {
+                    let core = &serving.core;
+                    let error = reset_error(&core.reason, core.last_culprit, a.member);
+                    (queued_failure(error), false)
+                }
+                Stage::Unstarted => {
+                    let error =
+                        RunError::Internal("warm instance ended before the call".to_string());
+                    (queued_failure(error), false)
+                }
+            };
+            refuse_job(&mut a.job, failure, prefix_failed);
         }
     }
 
@@ -702,19 +817,19 @@ impl WarmBody {
         matches!(self.stage, Stage::Serving(_))
     }
 
-    /// One turn: take one message, or serve a due deadline or the idle
-    /// settle. `Park` carries the next time-based wake.
-    pub(super) fn turn(&mut self) -> Step {
-        let step = self.take_turn();
+    /// One turn for `member`: take one message of it, or serve its due
+    /// deadlines or the idle settle. `Park` carries the next time-based wake.
+    pub(super) fn turn(&mut self, member: MemberId) -> Step {
+        let step = self.take_turn(member);
         if matches!(step, Step::Done) || matches!(self.stage, Stage::Failed { .. }) {
             self.refuse_aside();
         }
         step
     }
 
-    fn take_turn(&mut self) -> Step {
+    fn take_turn(&mut self, member: MemberId) -> Step {
         match &mut self.stage {
-            Stage::Unstarted => self.start(),
+            Stage::Unstarted => self.start(member),
             Stage::Failed {
                 failure,
                 prefix_failed,
@@ -722,7 +837,7 @@ impl WarmBody {
                 // Answer every run that joined this instance the same way
                 // until the registry drops the handle and the channel closes.
                 loop {
-                    match self.events.try_recv() {
+                    match self.events.try_recv_any() {
                         Ok(routed) => {
                             if let RunEvent::Job(mut job) = routed.event {
                                 refuse_job(&mut job, failure.clone(), *prefix_failed);
@@ -737,11 +852,12 @@ impl WarmBody {
                 if serving.live.is_empty() && serving.retired && self.aside.is_empty() {
                     return Step::Done;
                 }
-                let received = self.next_message();
+                let received = self.next_message(member);
                 let Stage::Serving(serving) = &mut self.stage else {
                     unreachable!("matched above");
                 };
                 serving.turn(
+                    member,
                     received,
                     &self.events,
                     &self.prefix,
@@ -754,12 +870,13 @@ impl WarmBody {
 
     /// The first job creates the isolate on this thread, shares it and
     /// starts the job. A creation failure is that call's result.
-    fn start(&mut self) -> Step {
-        let (token, mut first_job, at) = match self.next_message() {
+    fn start(&mut self, member: MemberId) -> Step {
+        let (token, mut first_job, at) = match self.next_message(member) {
             Ok(RoutedEvent {
                 token,
                 event: RunEvent::Job(job),
                 at,
+                ..
             }) => (token, job, at),
             // Evicted before ever serving.
             Ok(RoutedEvent {
@@ -840,6 +957,7 @@ impl WarmBody {
             }
             Some(NotAnnounced::Queued) => {
                 self.aside.push(Aside {
+                    member,
                     token,
                     job: first_job,
                     held: Vec::new(),
@@ -851,8 +969,11 @@ impl WarmBody {
         self.load.clear_starting();
         let core = match created {
             Ok(core) => core,
-            Err((failure, prefix_failed)) => {
+            Err((mut failure, prefix_failed)) => {
                 refuse_job(&mut first_job, failure.clone(), prefix_failed);
+                // The output is the first call's alone, also if its host is gone.
+                failure.stdout.clear();
+                failure.stderr.clear();
                 self.stage = Stage::Failed {
                     failure,
                     prefix_failed,
@@ -862,7 +983,8 @@ impl WarmBody {
         };
         let mut serving = Box::new(Serving {
             live: Vec::new(),
-            deadlines: DeadlineHeap::new(),
+            deadlines: Deadlines::default(),
+            due: Vec::new(),
             retired: false,
             settled: false,
             idle_from: std::time::Instant::now(),
@@ -872,8 +994,10 @@ impl WarmBody {
             token,
             event: RunEvent::Job(first_job),
             at,
+            member,
         };
         let step = serving.turn(
+            member,
             Ok(routed),
             &self.events,
             &self.prefix,
@@ -886,11 +1010,12 @@ impl WarmBody {
 }
 
 impl Serving {
-    /// One turn under the isolate's lock: serve `received`, or a due deadline
-    /// or idle settle when the channel was empty. `Park` carries the next
-    /// time-based wake.
+    /// One turn of `member` under the isolate's lock: serve `received`, or a
+    /// due deadline or idle settle when it had no message. `Park` carries the
+    /// next time-based wake.
     fn turn(
         &mut self,
+        member: MemberId,
         received: Result<RoutedEvent, crossbeam_channel::TryRecvError>,
         events: &WarmEvents,
         prefix: &PrefixData,
@@ -904,11 +1029,11 @@ impl Serving {
         let Serving {
             live,
             deadlines,
+            due,
             retired,
             settled,
             idle_from,
             core,
-            ..
         } = self;
         let (done, next) = {
             let mut locker = core.isolate.lock();
@@ -923,14 +1048,16 @@ impl Serving {
                 stub_slots: &mut core.stub_slots,
                 guard: &core.guard,
                 warmup_logs_pending: &mut core.warmup_logs_pending,
-                last_culprit_run_id: &mut core.last_culprit_run_id,
+                last_culprit: &mut core.last_culprit,
                 oom: &core.oom,
             };
             t.oom.set_run(OomRun::None);
             let done = serve_message(
-                &mut t, live, deadlines, events, prefix, load, received, retired, settled,
+                &mut t, live, deadlines, events, prefix, load, member, received, retired, settled,
                 *idle_from, aside,
             );
+            t.guard
+                .retain_ended(|token| live.iter().any(|l| l.rs.token == token));
             // After the replies: the cache then holds the code the calls compiled.
             // Reading the memory can set the reason after `done` was decided.
             if busy
@@ -948,7 +1075,11 @@ impl Serving {
                     prefix.code_cache.set(Box::from(&cache[..])).ok();
                 }
             }
-            let next = peek_valid_deadline(live, deadlines).map(|(at, _)| at);
+            due.clear();
+            for (member, heap) in &mut deadlines.0 {
+                due.extend(peek_valid_deadline(live, heap).map(|(at, _)| (*member, at)));
+            }
+            let next = due.iter().map(|(_, at)| *at).min();
             // Nothing carries into the next turn, which may run elsewhere.
             t.run_table.current_token.set(0);
             t.oom.set_run(OomRun::None);
@@ -971,21 +1102,21 @@ impl Serving {
     }
 }
 
-/// Serve one message, or what is due when the channel was empty. Returns
+/// Serve one message of `member`, or what is due when it had none. Returns
 /// whether the instance is done: the taint path, or the channel closed.
 ///
 /// Deadlines fire in ARRIVAL order, not processing order (see
-/// [`sweep_expired_deadlines`]): each delivered event first concludes the
-/// deadlines that expired before it arrived, and an empty channel concludes
-/// everything expired as of now. The demux enqueues a run's job before it
-/// can route any of that run's frames, so channel FIFO guarantees a run is
-/// live before its events are delivered: an event whose token is not live
-/// is LATE (its run concluded), never early.
+/// [`sweep_expired_deadlines`]): each delivered event first concludes its
+/// member's deadlines that expired before it arrived, and a turn without a
+/// message concludes the member's expired as of now. The demux enqueues a
+/// run's job before it can route any of that run's frames, so its member's
+/// order guarantees a run is live before its events are delivered: an event
+/// whose token is not live is LATE (its run concluded), never early.
 ///
 /// On the taint path — a turn interrupted mid-JS — the turn owner fails with
 /// its classified error and every other in-flight run fails with
-/// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id. The instance dies with it.
+/// `ERR_INSTANCE_RESET` carrying the cause class and, inside the culprit's
+/// member, its wire run id. The instance dies with it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the turn's state, borrowed piecewise"
@@ -993,10 +1124,11 @@ impl Serving {
 fn serve_message(
     t: &mut Turn<'_>,
     live: &mut Vec<LiveRun>,
-    deadlines: &mut DeadlineHeap,
+    deadlines: &mut Deadlines,
     events: &WarmEvents,
     prefix: &PrefixData,
     load: &InstanceLoad,
+    member: MemberId,
     received: Result<RoutedEvent, crossbeam_channel::TryRecvError>,
     retired: &mut bool,
     settled: &mut bool,
@@ -1006,6 +1138,7 @@ fn serve_message(
     match received {
         Err(crossbeam_channel::TryRecvError::Empty) if live.is_empty() => {
             let due = !*settled
+                && !events.waiting()
                 && idle_settle_after()
                     .is_some_and(|after| idle_from + after <= std::time::Instant::now());
             if !due {
@@ -1018,16 +1151,16 @@ fn serve_message(
             if t.reason.get().is_some() {
                 load.mark_retired();
                 // No run caused it: jobs that raced in name no culprit.
-                *t.last_culprit_run_id = 0;
+                t.last_culprit.1 = 0;
                 taint_sweep(t, live, events);
                 return true;
             }
             load.publish_settled_memory(memory_reading(t.isolate).memory);
         }
         Err(crossbeam_channel::TryRecvError::Empty) => {
-            // The channel is empty, so nothing arrived-but-undelivered can
-            // beat a due deadline.
-            if sweep_expired_deadlines(t, live, deadlines, std::time::Instant::now()) {
+            // No message of the member waits, so nothing arrived-but-undelivered
+            // can beat its due deadlines.
+            if sweep_expired_deadlines(t, live, deadlines, member, std::time::Instant::now()) {
                 taint_sweep(t, live, events);
                 return true;
             }
@@ -1057,19 +1190,22 @@ fn serve_message(
             token,
             event: RunEvent::Job(msg),
             at,
+            ..
         }) => {
             // Deadlines/timers due before this job arrived fire first —
             // overdue work beats admitting new runs.
-            if sweep_expired_deadlines(t, live, deadlines, at)
+            if sweep_expired_deadlines(t, live, deadlines, member, at)
                 || dispatch_job(
                     t,
                     &prefix.globals,
                     &prefix.declared_imports,
                     live,
                     deadlines,
+                    member,
                     msg,
                     |job| {
                         aside.push(Aside {
+                            member,
                             token,
                             job,
                             held: Vec::new(),
@@ -1081,16 +1217,18 @@ fn serve_message(
                 return true;
             }
         }
-        Ok(RoutedEvent { token, event, at }) => {
+        Ok(RoutedEvent {
+            token, event, at, ..
+        }) => {
             // Deadlines that expired BEFORE this event arrived precede
             // it; anything later must not delay it (or be delayed by
             // it).
-            if sweep_expired_deadlines(t, live, deadlines, at) {
+            if sweep_expired_deadlines(t, live, deadlines, member, at) {
                 taint_sweep(t, live, events);
                 return true;
             }
             let Some(idx) = live.iter().position(|l| l.rs.token == token) else {
-                // FIFO + the demux's job-before-frames order make this
+                // Its member's FIFO + the demux's job-before-frames order make this
                 // LATE by construction: the run concluded while the
                 // event sat in the queue. Discard like the demux's own
                 // late-frame rule, but loudly.
@@ -1102,6 +1240,11 @@ fn serve_message(
                 }
                 return false;
             };
+            // What came before the end of its connection is not run any more.
+            let end = matches!(&event, RunEvent::Host(Inbound::ConnectionLost { .. }));
+            if !end && !live[idx].answered && t.guard.host_gone(token) {
+                return false;
+            }
             let mut l = live.swap_remove(idx);
             if l.answered {
                 // Its end message: conclude it without running its JS.
@@ -1119,7 +1262,7 @@ fn serve_message(
                 RunEvent::Host(msg) => LoopEvent::Host(msg),
                 RunEvent::Job(_) | RunEvent::Retire => unreachable!("consumed above"),
             };
-            note_turn_owner(t, &l.job);
+            note_turn_owner(t, l.member, &l.job);
             // The deadline as the heap knows it; a change during this
             // turn (settle → grace, a timer armed/fired/cleared)
             // re-queues below. Captured before the wait is folded.
@@ -1168,7 +1311,7 @@ fn serve_message(
                         let current = next_deadline(&l.rs);
                         if current != queued_deadline {
                             if let Some(at) = current {
-                                deadlines.push(std::cmp::Reverse((at, token)));
+                                deadlines.push(member, at, token);
                             }
                         }
                         live.push(l);
@@ -1189,12 +1332,17 @@ fn serve_message(
 /// the dispatch tainted (mid-JS interruption during the start turn). A job
 /// that suspends is pushed onto `live` with its boundary deadline (if any)
 /// queued on `deadlines`; one whose `Started` has to wait goes to `set_aside`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the turn's state, borrowed piecewise"
+)]
 fn dispatch_job(
     t: &mut Turn<'_>,
     prefix_globals: &[types::HostGlobalDef],
     imports: &[types::ImportBinding],
     live: &mut Vec<LiveRun>,
-    deadlines: &mut DeadlineHeap,
+    deadlines: &mut Deadlines,
+    member: MemberId,
     mut job: Box<CallJob>,
     set_aside: impl FnOnce(Box<CallJob>),
 ) -> bool {
@@ -1214,9 +1362,20 @@ fn dispatch_job(
     // Its wait for a first turn ends here.
     drop(job.place.take());
     if let Some(slot) = &job.ctl_slot {
-        *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(t.guard.ctl());
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        slot.fill(t.guard.ctl(), job.token);
     }
-    note_turn_owner(t, &job);
+    // The first call waits here for the whole evaluation.
+    if t.guard.host_gone(job.token) {
+        // What the prefix printed is this call's, so nobody gets it now.
+        if std::mem::take(t.warmup_logs_pending) {
+            t.run_table.setup_logs.take();
+        }
+        let error = RunError::Internal("the host is gone".to_string());
+        finish_job(&mut job, link, unstarted_outcome(queued_failure(error)));
+        return false;
+    }
+    note_turn_owner(t, member, &job);
 
     // Jobs interleave. The reason cell may only be reset while nothing else
     // is in flight; when runs are live it is guaranteed clear (a set reason
@@ -1353,6 +1512,7 @@ fn dispatch_job(
                     turn_entered: Some(start),
                     finish_memory: None,
                 }),
+                member,
                 job,
                 answered: false,
             };
@@ -1361,6 +1521,7 @@ fn dispatch_job(
         Ok((rs, outcome)) => {
             let l = LiveRun {
                 rs: LiveState(rs),
+                member,
                 job,
                 answered: false,
             };
@@ -1377,7 +1538,7 @@ fn dispatch_job(
                         // entered grace within its start turn, and any
                         // timer the start turn armed.
                         if let Some(at) = next_deadline(&l.rs) {
-                            deadlines.push(std::cmp::Reverse((at, l.rs.token)));
+                            deadlines.push(member, at, l.rs.token);
                         }
                         live.push(l);
                     }
@@ -1391,31 +1552,36 @@ fn dispatch_job(
 }
 
 /// The taint path: every other in-flight run on the instance fails with
-/// `ERR_INSTANCE_RESET` carrying the cause class and the culprit's wire run
-/// id, and queued jobs that never started are failed loudly.
+/// `ERR_INSTANCE_RESET` (see [`reset_error`]), and queued jobs that never started are failed loudly.
 /// The caller returns afterwards; the instance dies with it.
 fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
     // The culprit was concluded by the caller before the sweep, so it is
-    // the one run NOT in `live`; its wire id is in `last_culprit_run_id`.
-    let error = || reset_error(t.reason, *t.last_culprit_run_id);
+    // the one run NOT in `live`; it is in `last_culprit`.
+    let culprit = *t.last_culprit;
+    let error = |victim| reset_error(t.reason, culprit, victim);
     for l in live.drain(..) {
-        let f = l.rs.fail(error());
+        let f = l.rs.fail(error(l.member));
         conclude_run(t.isolate, t.run_table, l, Err(f), true);
     }
     // Jobs already queued but never started: answer them instead of letting
     // their callers hang on a dropped channel. Queued events belong to runs
     // failed above (or concluded earlier) — dropped with the instance.
-    while let Ok(routed) = events.try_recv() {
+    while let Ok(routed) = events.try_recv_any() {
         let RunEvent::Job(mut job) = routed.event else {
             continue;
         };
-        let f = failure(error(), &LogBuffers::default(), std::time::Instant::now());
+        let f = failure(
+            error(routed.member),
+            &LogBuffers::default(),
+            std::time::Instant::now(),
+        );
         refuse_job(&mut job, f, false);
     }
 }
 
-/// What a dying instance answers the runs that did not end it with.
-fn reset_error(reason: &ReasonCell, culprit_run_id: u32) -> RunError {
+/// What a dying instance answers a run of `victim` that did not end it with.
+/// Run ids are unique within one member: the culprit's is 0 for the others.
+fn reset_error(reason: &ReasonCell, culprit: (MemberId, u32), victim: MemberId) -> RunError {
     let cause = match reason.get() {
         Some(TerminationReason::Cpu) => ResetCause::Cpu,
         Some(TerminationReason::Memory) => ResetCause::Memory,
@@ -1425,15 +1591,15 @@ fn reset_error(reason: &ReasonCell, culprit_run_id: u32) -> RunError {
     };
     RunError::InstanceReset {
         cause,
-        culprit_run_id,
+        culprit_run_id: if culprit.0 == victim { culprit.1 } else { 0 },
     }
 }
 
 /// A turn starts for `job`: record it as the sweep culprit and as the run
 /// executing in the isolate.
-fn note_turn_owner(t: &mut Turn<'_>, job: &CallJob) {
+fn note_turn_owner(t: &mut Turn<'_>, member: MemberId, job: &CallJob) {
     let run_id = job.epilogue.map(|e| e.run_id).unwrap_or(0);
-    *t.last_culprit_run_id = run_id;
+    *t.last_culprit = (member, run_id);
     t.oom.set_run(OomRun::Run(run_id));
 }
 
@@ -1484,7 +1650,8 @@ mod tests {
         let now = std::time::Instant::now();
         let mut serving = Serving {
             live: Vec::new(),
-            deadlines: DeadlineHeap::new(),
+            deadlines: Deadlines::default(),
+            due: Vec::new(),
             retired: false,
             settled: false,
             idle_from: now,
@@ -1493,7 +1660,16 @@ mod tests {
         let (_sender, receiver) = crossbeam_channel::unbounded();
         let events = WarmEvents::new(receiver);
         let load = InstanceLoad::new();
-        let mut turn = |event| serving.turn(Ok(event), &events, &prefix, &load, &mut Vec::new());
+        let mut turn = |event: RoutedEvent| {
+            serving.turn(
+                event.member,
+                Ok(event),
+                &events,
+                &prefix,
+                &load,
+                &mut Vec::new(),
+            )
+        };
         let late = || RunEvent::Host(Inbound::ConnectionLost { detail: None });
 
         // A busy turn with no live or concluded call exercises call_concluded.
@@ -1545,6 +1721,7 @@ mod tests {
             token: 0,
             event: late(),
             at: due,
+            member: MemberId([0; 16]),
         });
         assert!(done_rx
             .try_recv()

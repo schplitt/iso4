@@ -373,7 +373,8 @@ struct OpenConn {
 }
 
 /// A connection's entry in [`Connections`], removed when the session ends;
-/// with the last one of a member all its holds on prefixes go.
+/// with the last one of a member all its holds on prefixes go, and its share
+/// of the places for waiting runs.
 struct Registered {
     conns: Arc<Connections>,
     engine: Arc<Engine>,
@@ -453,6 +454,11 @@ impl Connections {
                 socket,
             },
         );
+        // Under the table's lock, as the drop: a leaving connection of the
+        // member cannot undo this.
+        if role == ipc::PeerRole::Node {
+            engine.add_member(member);
+        }
         Ok(Registered {
             conns: Arc::clone(self),
             engine: Arc::clone(engine),
@@ -828,9 +834,7 @@ pub fn handle_client(
                 runs.drain().map(|(_, r)| r).collect()
             };
             for route in routes {
-                route
-                    .handle
-                    .deliver(Inbound::ConnectionLost { detail: None });
+                route.handle.end();
             }
         }
     }

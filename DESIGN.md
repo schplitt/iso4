@@ -1618,7 +1618,14 @@ connection is torn down without one, so the runtime can tell the two apart
 and log only the second. Grace-phase
 (`waitUntil`) runs do not count against the cap — their frames ride an
 existing connection, and counting them would open connections (two runtime
-threads each) for epilogue traffic.
+threads each) for epilogue traffic. When a connection ends, its runs end with
+it: one between two turns at once, and one inside a turn after 50 ms more of CPU
+time, as by a hard abort (§14.7), so that a short turn resets no warm instance
+that others use. Members take turns between turns, never inside one: a turn that
+computes long holds its core for everybody up to its CPU limit. A run whose
+connection ends before its own code has started, also during the first evaluation of
+its prefix, never starts it; the evaluation goes on to its own limit, since it
+belongs to the instance.
 
 ```
 Runtime (TypeScript)
@@ -1683,18 +1690,37 @@ in workerd: any free loop thread takes the next ready one-off or instance,
 locks its isolate (V8's `Locker`) and runs one turn until the run awaits.
 If work is already waiting it goes straight back on the queue; otherwise it
 parks until a host message, a timer, a deadline, an abort or a closed
-connection wakes it. Every waiting turn stands in one line, served by the
-arrival of what it serves: a new run at submit, a reply or abort when it
-came, a timer at its deadline. A long CPU run keeps
+connection wakes it. Every waiting turn stands in the line of its member
+(§11.3), served by the arrival of what it serves: a new run at submit, a
+reply or abort when it came, a timer at its deadline. The members take turns:
+a free thread takes the first turn of the waiting member served least
+recently. A member that was idle is next in turn, but saves up nothing; with one
+member the line is plain arrival order. A turn counts as one however long it
+is: a long CPU run keeps
 its thread until it ends or hits its CPU limit; there is no time-slicing.
+
+A warm instance can hold messages and timers of several members. It stands
+in the line of each member something in it waits for, and leaves them all
+when one of them is served: that turn serves this member alone, its oldest
+message and its deadlines due before that. So a member gets neither more nor
+fewer turns by sharing an instance, and waits behind another member's calls
+on it for at most the turn that is running.
+
 The wait before a run's first turn is in none of the three clocks (§4.1).
 Every fresh run holds a place until its first turn begins: a one-off, and a
 prefix call that spawns, joins or reuses an instance. Runs coming back
-from a wait hold none. The next fresh run is refused with `ERR_CAPACITY_CPU`
-once the cap of places is taken (1,024 by default;
+from a wait hold none. A member's next fresh run is refused with
+`ERR_CAPACITY_CPU` once the cap of places is taken (1,024 by default;
 `EngineOptions::max_waiting`, the child flag `--max-waiting`, set once at
-start), or once the line's oldest entry, of any kind, has waited over
-20 ms. The message says which. Every fresh run meets this CPU line first,
+start), once the places still free are kept for other members, or once its
+own oldest waiting turn, of any kind, has waited over 20 ms; other members'
+old turns do not count. The message says which. Half of the places are split
+evenly among the connected members, at least one each. A member below its
+share gets any free place. Above it, a member gets one only if the places
+free after that cover what the other members have not used of their shares;
+one member alone can take them all. The frontend tells the engine which
+members are connected (`Engine::add_member`, `drop_member`); another caller,
+such as a supervisor's connection, counts while it has something waiting. Every fresh run meets this CPU line first,
 then the memory lines (§13.2.1), then the embedder's own check
 (`EngineOptions::admission`, below); the first that refuses answers. Nothing
 ran; the caller may retry later.
@@ -2643,7 +2669,9 @@ The heap cap is the exception — see below.
 evaluates, so `console.*` written by prefix code is captured. It is delivered
 on the result of the **cold-start call** — the call that paid for the warm-up
 — and the buffers are cleared afterwards, so later calls on that instance see
-only their own output. Previously the prefix re-evaluated per run and its output
+only their own output. If the host of that call is gone by then, the output is
+thrown away and the instance stays. Runs that joined a cold start that fails get
+the failure without the output. Previously the prefix re-evaluated per run and its output
 appeared on every result; the one-off delivery is the closest equivalent.
 `prepare()` evaluates nothing, so no prefix output exists before the first
 cold start. Whether prefix logs should instead be dropped, tagged, or
@@ -2666,7 +2694,8 @@ its continuations never execute again; only a HARD abort's mid-turn kill is
 a forced terminate and taints. Ordinary uncaught exceptions are clean
 completions. When a reset does happen, the interrupted
 run fails with its own classified error and every co-resident run in flight
-fails with `ERR_INSTANCE_RESET` (cause class + culprit run id; the class
+fails with `ERR_INSTANCE_RESET` (cause class + culprit run id, 0 for a run
+of another member, whose ids mean nothing here; the class
 describes the culprit: `cpu`, `memory`, `wall`, `abort`, `internal`, or
 `unsupported` for a dynamic `import()`). The next
 call pays a cold start; never reuse a tainted instance; never evict a
@@ -2744,7 +2773,7 @@ prefix-aware acquire policy uses):
 recently used instance of its prefix that is not running JS: idle, or with
 runs that all wait on I/O. Running JS means in a turn or waiting in the
 line for one. When every instance runs JS and a core is free (more loop
-threads wait than the line holds entries), another instance opens, up to
+threads wait than one-offs and instances stand in line), another instance opens, up to
 one per core. Otherwise the run joins the instance with the fewest runs,
 ties to the most recently used. Spawns are gated by the shedding latch and
 the admission line; joins add no isolate, and a join of a busy instance
@@ -2753,7 +2782,8 @@ two things: dead (tainted/retiring) instances and a heap-cap mismatch — the
 `(soft, hard)` pair, so instances retiring at different points are not
 interchangeable. Every prefix call first takes a first-turn place on the core
 loops (§6.4), before memory is checked, so full cores refuse it with
-`ERR_CAPACITY_CPU`.
+`ERR_CAPACITY_CPU`. The choice does not look at the member: a call that joins
+an instance another member keeps busy is served there in turn (§6.4).
 Admission for a further instance of a recurring prefix uses its *measured*
 mean heap instead of the theoretical cap (seeded with the cap until data
 exists), so small-footprint prefixes scale further under the same line.
@@ -3110,7 +3140,7 @@ microtask checkpoint consumes it silently, which used to leave the run
 parked forever) and terminates the executing JS. That IS a mid-JS
 interruption: the culprit's `Result` is `ERR_ABORTED` and the instance is
 reset — co-residents fail with `ERR_INSTANCE_RESET` (cause `abort`, the
-culprit's run id). A hard abort of a queued or suspended run degrades to
+culprit's run id inside its member). A hard abort of a queued or suspended run degrades to
 the same clean abandon as soft, so firing it is never worse than a soft
 abort. Escalation policy belongs to the caller: fire `signal`, wait as long
 as you like, then fire `hardAbortSignal`.

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::errors::failure;
 use crate::types;
-use crate::types::{HostGlobalDef, ImportBinding};
+use crate::types::{HostGlobalDef, ImportBinding, MemberId};
 use crate::v8::bridge::StubSlots;
 use crate::v8::guard::{GuardTarget, InstanceGuard};
 use crate::v8::modules::{evaluate_prefix_module, host_import_meta_callback};
@@ -926,9 +926,9 @@ pub struct InstanceCore<I = v8::OwnedIsolate> {
     /// `console.log`s) is sitting in the table's `setup_logs` and is
     /// delivered on the cold-start call's result instead of being dropped.
     pub(super) warmup_logs_pending: bool,
-    /// The wire run id of the turn owner this instance processed last: the
-    /// culprit named in an `ERR_INSTANCE_RESET` sweep.
-    pub(super) last_culprit_run_id: u32,
+    /// The member and wire run id of the turn owner this instance processed
+    /// last: the culprit of an `ERR_INSTANCE_RESET` sweep. Run id 0 = no run.
+    pub(super) last_culprit: (MemberId, u32),
     /// The OOM handler's data; declared after `isolate` so it drops after it.
     pub(crate) oom: Box<OomRecord>,
 }
@@ -986,7 +986,7 @@ impl InstanceCore {
             stub_slots,
             guard,
             warmup_logs_pending,
-            last_culprit_run_id,
+            last_culprit,
             oom,
         } = self;
         // Rule for code that runs on a shared isolate: no v8::Weak, no cppgc.
@@ -1016,7 +1016,7 @@ impl InstanceCore {
             stub_slots,
             guard,
             warmup_logs_pending,
-            last_culprit_run_id,
+            last_culprit,
             oom,
         })
     }
@@ -1214,7 +1214,7 @@ pub(super) fn create_instance_core_announced(
                 stub_slots: CoreStubs(StubSlots::new()),
                 guard,
                 warmup_logs_pending: true,
-                last_culprit_run_id: 0,
+                last_culprit: (MemberId([0; 16]), 0),
                 oom,
             })
         }

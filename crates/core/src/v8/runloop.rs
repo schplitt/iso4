@@ -338,7 +338,7 @@ pub(super) fn run_module(
         Ok(loops) => loops,
         Err(e) => return (Err(queued_failure(RunError::Internal(e))), 0),
     };
-    let ticket = match loops.reserve() {
+    let ticket = match loops.reserve(NO_MEMBER) {
         Ok(ticket) => ticket,
         Err(why) => return (Err(queued_failure(RunError::CapacityCpu(why))), 0),
     };
@@ -404,6 +404,8 @@ pub struct OneoffRun {
     announced: bool,
     /// Waits for [`Inbound::StartedOut`], then has its first turn again.
     set_aside: bool,
+    /// Whose run it is: that of its ticket.
+    member: types::MemberId,
 }
 
 /// A started one-off between turns. Field order is drop order: what points
@@ -550,7 +552,16 @@ impl OneoffRun {
             starting: None,
             announced: false,
             set_aside: false,
+            member: NO_MEMBER,
         }
+    }
+
+    pub(super) fn set_member(&mut self, member: types::MemberId) {
+        self.member = member;
+    }
+
+    pub(super) fn member(&self) -> types::MemberId {
+        self.member
     }
 
     /// Count the run's cap as starting until its first turn.
@@ -775,7 +786,8 @@ impl OneoffRun {
         let cancel_handle = isolate.thread_safe_handle();
         let guard = InstanceGuard::new(cancel_handle.clone(), Arc::clone(&reason), &alloc_state);
         if let Some(slot) = &self.ctl {
-            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard.ctl());
+            let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.fill(guard.ctl(), token);
         }
 
         // Rule for code that runs on a shared isolate: no v8::Weak, no cppgc.
@@ -995,6 +1007,15 @@ fn deliver_next(
         }
         leave_turn(rs);
     }
+    if facts.guard.host_gone(rs.token) {
+        // None of its code may start any more, whatever came before the end.
+        enter_turn(rs, std::time::Instant::now());
+        let gone = io::Error::new(io::ErrorKind::BrokenPipe, "connection closed");
+        let event = LoopEvent::SourceClosed(gone);
+        let outcome = handle_loop_event(isolate, context, facts, rs, event);
+        leave_turn(rs);
+        return outcome;
+    }
     let deadline = next_deadline(rs);
     match next_event(held, events, deadline) {
         // Cut the wait at the arrival, before any wait for a core.
@@ -1182,7 +1203,12 @@ pub struct RoutedEvent {
     pub token: u64,
     pub event: RunEvent,
     pub at: std::time::Instant,
+    /// Whose run it is for; the sender sets it.
+    pub member: types::MemberId,
 }
+
+/// Stands in where no member is set yet.
+pub(super) const NO_MEMBER: types::MemberId = types::MemberId([0; 16]);
 
 impl RoutedEvent {
     /// Stamp `event` for `token` with the current time — called at the
@@ -1192,6 +1218,7 @@ impl RoutedEvent {
             token,
             event,
             at: std::time::Instant::now(),
+            member: NO_MEMBER,
         }
     }
 }
@@ -1378,8 +1405,12 @@ impl RunState {
         unsafe { &*self.table.0 }
     }
 
-    /// [`announce_start`] for a one-off in its first turn.
+    /// [`announce_start`] for a one-off in its first turn. Also an error if its
+    /// host is gone by now.
     fn announce_start(&mut self, facts: &RunFacts<'_>) -> Result<(), FailureOutput> {
+        if facts.guard.host_gone(self.token) {
+            return Err(self.fail(RunError::Internal("the host is gone".to_string())));
+        }
         if self.announced {
             return Ok(());
         }

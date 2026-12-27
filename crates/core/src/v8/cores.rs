@@ -1,7 +1,7 @@
 //! The core loops: `cores` threads share one ready queue of one-off runs
-//! and warm instances. A thread takes the next one, locks its isolate, runs
-//! one turn and parks it until an event, a deadline or a closed channel
-//! wakes it.
+//! and warm instances, in which members take turns. A thread takes the next
+//! one, locks its isolate, runs one turn and parks it until an event, a
+//! deadline or a closed channel wakes it.
 #![expect(
     clippy::expect_used,
     reason = "not yet reworked: expect() still stands in for returned errors"
@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use crate::types::MemberId;
 use crate::v8::instance::WarmBody;
-use crate::v8::runloop::{end_error, OneoffRun, RoutedEvent, RunEvent, Step};
+use crate::v8::runloop::{end_error, OneoffRun, RoutedEvent, RunEvent, Step, NO_MEMBER};
 use crate::v8::{CallJob, RunError};
 
 /// Fresh runs (one-offs, new warm instances, calls joining or reusing an
@@ -25,7 +26,8 @@ use crate::v8::{CallJob, RunError};
 /// with `ERR_CAPACITY_CPU`, unless `EngineOptions::max_waiting` sets another.
 pub const MAX_WAITING: usize = 1024;
 
-/// Fresh runs are refused once the line's oldest entry arrived this long ago.
+/// A member's fresh runs are refused once its oldest waiting turn arrived
+/// this long ago.
 pub const FULL_AFTER: Duration = Duration::from_millis(20);
 
 /// A loop thread's turn in progress: when it began, and until when it may run.
@@ -88,22 +90,42 @@ enum Ready {
     Warm(Arc<WarmUnit>),
 }
 
+/// Where a turn stands in its member's line: by arrival, then by sequence.
+type Key = (Instant, u64);
+
 struct State {
-    /// Every waiting turn, served by arrival of what it serves, then by
-    /// sequence; `true` marks a one-off that holds a first-turn place (warm
-    /// jobs hold theirs).
-    line: BTreeMap<(Instant, u64), (Ready, bool)>,
+    /// Every connected member, and any other while something of it waits.
+    members: Vec<Member>,
+    /// One-offs and warm instances in the lines, an instance counted once.
+    ready: usize,
     seq: u64,
-    /// Places held in `line` plus outstanding tickets.
+    /// Turns handed out so far.
+    turns: u64,
+    /// The members' `waiting` together.
     waiting: usize,
     /// Loop threads blocked waiting for work.
     idle: usize,
     parked: HashMap<u64, Parked>,
-    /// Idle warm instances' next deadlines by unit id.
+    /// The next deadline a queued or idle warm instance is not in a line for,
+    /// by unit id: the earliest of its `Stands::later`.
     timed: HashMap<u64, (Instant, Weak<WarmUnit>)>,
     /// Parked deadlines by run token or unit id; an entry is live only while
     /// it equals its run's `Parked::at` or its unit's `timed` entry.
     deadlines: BinaryHeap<Reverse<(Instant, u64)>>,
+}
+
+/// One member's part of the ready queue.
+struct Member {
+    id: MemberId,
+    /// It has a connection. Another member's entry goes once nothing waits.
+    connected: bool,
+    /// Its waiting turns, served by arrival; `true` marks a one-off that holds
+    /// a first-turn place (warm jobs hold theirs).
+    line: BTreeMap<Key, (Ready, bool)>,
+    /// `State::turns` at its last turn, or when it came.
+    served: u64,
+    /// Places held in `line` or by a run set aside, plus outstanding tickets.
+    waiting: usize,
 }
 
 struct Parked {
@@ -114,10 +136,102 @@ struct Parked {
 }
 
 impl State {
-    /// Stand `ready` in the line by the arrival `at` of what it serves.
-    fn push(&mut self, at: Instant, ready: Ready, held: bool) {
+    /// Where `id` is in `members`, added if it is not.
+    fn member(&mut self, id: MemberId) -> usize {
+        if let Some(i) = self.members.iter().position(|m| m.id == id) {
+            return i;
+        }
+        self.members.push(Member {
+            id,
+            connected: false,
+            line: BTreeMap::new(),
+            // Behind whoever waits already, once: no turns come from being new.
+            served: self.turns,
+            waiting: 0,
+        });
+        self.members.len() - 1
+    }
+
+    /// Stand `ready` in the line of `id` by the arrival `at` of what it serves.
+    fn push(&mut self, id: MemberId, at: Instant, ready: Ready, held: bool) -> Key {
         self.seq += 1;
-        self.line.insert((at, self.seq), (ready, held));
+        let key = (at, self.seq);
+        let i = self.member(id);
+        self.members[i].line.insert(key, (ready, held));
+        key
+    }
+
+    /// Take an entry out of its line early.
+    fn remove(&mut self, id: MemberId, key: Key) -> Option<(Ready, bool)> {
+        let i = self.members.iter().position(|m| m.id == id)?;
+        let entry = self.members[i].line.remove(&key);
+        self.forget_if_gone(id);
+        entry
+    }
+
+    /// The next turn and whose it is: the first in the line of the waiting
+    /// member served least recently.
+    fn take_next(&mut self) -> Option<(MemberId, Ready)> {
+        let next = |(i, m): (usize, &Member)| Some((m.served, *m.line.first_key_value()?.0, i));
+        let (_, _, i) = self.members.iter().enumerate().filter_map(next).min()?;
+        self.turns += 1;
+        let member = &mut self.members[i];
+        member.served = self.turns;
+        let id = member.id;
+        let (_, (ready, held)) = member.line.pop_first()?;
+        if held {
+            member.waiting -= 1;
+            self.waiting -= 1;
+        }
+        self.ready -= 1;
+        if let Ready::Warm(unit) = &ready {
+            self.leave_lines(unit, id);
+        }
+        self.forget_if_gone(id);
+        Some((id, ready))
+    }
+
+    /// `unit` was taken for a turn of `id`: it leaves the other lines too.
+    fn leave_lines(&mut self, unit: &WarmUnit, id: MemberId) {
+        let mut stands = unit.stands();
+        for (other, key) in stands.lines.drain(..) {
+            if other != id {
+                self.remove(other, key);
+            }
+        }
+        if !stands.later.is_empty() {
+            stands.later.clear();
+            self.timed.remove(&unit.id);
+        }
+        stands.last = id;
+        debug_assert_eq!(unit.state.load(Ordering::SeqCst), QUEUED);
+        unit.state.store(RUNNING, Ordering::SeqCst);
+    }
+
+    /// Count a first-turn place for `id`.
+    fn take_place(&mut self, id: MemberId) {
+        let i = self.member(id);
+        self.members[i].waiting += 1;
+        self.waiting += 1;
+    }
+
+    /// Give back a first-turn place of `id`.
+    fn free_place(&mut self, id: MemberId) {
+        if let Some(member) = self.members.iter_mut().find(|m| m.id == id) {
+            member.waiting -= 1;
+            self.waiting -= 1;
+        }
+        self.forget_if_gone(id);
+    }
+
+    /// Drop the entry of a member without a connection once nothing waits.
+    fn forget_if_gone(&mut self, id: MemberId) {
+        if let Some(i) = self.members.iter().position(|m| m.id == id) {
+            let m = &self.members[i];
+            if !m.connected && m.waiting == 0 && m.line.is_empty() {
+                self.members.swap_remove(i);
+            }
+        }
     }
 }
 
@@ -126,6 +240,8 @@ impl State {
 pub struct Ticket {
     /// `None` once submitted: the queued run holds the place then.
     loops: Option<Arc<Loops>>,
+    /// Whose place it is.
+    member: MemberId,
 }
 
 impl Ticket {
@@ -133,24 +249,24 @@ impl Ticket {
     /// takes it.
     pub fn submit(mut self, mut run: OneoffRun) {
         let loops = self.loops.take().expect("a ticket is submitted once");
+        run.set_member(self.member);
         run.wake_on(&loops);
         let mut st = loops.lock();
         // Under the lock: a later abort finds the run queued.
         if let Some(error) = run.ending() {
-            st.waiting -= 1;
+            st.free_place(self.member);
             drop(st);
             run.answer(error);
             return;
         }
-        st.push(Instant::now(), Ready::Oneoff(Box::new(run)), true);
-        loops.ready.notify_one();
+        loops.queue(&mut st, Instant::now(), Box::new(run), true);
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         if let Some(loops) = &self.loops {
-            loops.lock().waiting -= 1;
+            loops.lock().free_place(self.member);
         }
     }
 }
@@ -178,9 +294,13 @@ impl Drop for Starting {
 }
 
 impl Loops {
-    /// Put a warm instance on the loops. It holds no first-turn place: each
-    /// job it is sent carries its own.
-    pub fn warm(self: &Arc<Self>, body: impl FnOnce(WarmEvents) -> WarmBody) -> RunEventSender {
+    /// Put a warm instance, started for `member`, on the loops. It holds no
+    /// first-turn place: each job it is sent carries its own.
+    pub fn warm(
+        self: &Arc<Self>,
+        member: MemberId,
+        body: impl FnOnce(WarmEvents) -> WarmBody,
+    ) -> RunEventSender {
         let loops = Arc::clone(self);
         let (tx, rx) = crossbeam_channel::unbounded();
         let events = WarmEvents::new(rx);
@@ -191,10 +311,18 @@ impl Loops {
             body: Mutex::new(Some(body(events))),
             closed: OnceLock::new(),
             sweep: AtomicBool::new(false),
+            starter: member,
+            shared: AtomicBool::new(false),
+            stands: Mutex::new(Stands {
+                lines: Vec::new(),
+                later: Vec::new(),
+                last: member,
+            }),
         });
         RunEventSender {
             tx,
             close: Arc::new(WarmClose(unit)),
+            member,
         }
     }
 }
@@ -250,8 +378,10 @@ impl Loops {
         }
         let loops = Arc::new(Self {
             state: Mutex::new(State {
-                line: BTreeMap::new(),
+                members: Vec::new(),
+                ready: 0,
                 seq: 0,
+                turns: 0,
                 waiting: 0,
                 idle: 0,
                 parked: HashMap::new(),
@@ -305,12 +435,46 @@ impl Loops {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Count one more fresh run waiting for its first turn. `Err` says why
-    /// the cores are full: the line's oldest entry, of any kind, arrived over
-    /// `full_after` ago, or `max_waiting` fresh runs wait.
-    pub fn reserve(self: &Arc<Self>) -> Result<Ticket, String> {
+    /// `member` has a connection now: a share of the places is kept for it.
+    pub fn join(&self, member: MemberId) {
         let mut st = self.lock();
-        if let Some(((oldest, _), _)) = st.line.first_key_value() {
+        let i = st.member(member);
+        st.members[i].connected = true;
+    }
+
+    /// The last connection of `member` ended. What it left waiting still counts.
+    pub fn leave(&self, member: MemberId) {
+        let mut st = self.lock();
+        if let Some(m) = st.members.iter_mut().find(|m| m.id == member) {
+            m.connected = false;
+        }
+        st.forget_if_gone(member);
+    }
+
+    /// Count one more fresh run of `member` waiting for its first turn. `Err`
+    /// says why the cores are full: its oldest waiting turn, of any kind,
+    /// arrived over `full_after` ago, `max_waiting` fresh runs wait, or the
+    /// free places are kept for other members.
+    pub fn reserve(self: &Arc<Self>, member: MemberId) -> Result<Ticket, String> {
+        let mut st = self.lock();
+        let i = st.member(member);
+        if let Err(why) = self.place_for(&st, i) {
+            st.forget_if_gone(member);
+            return Err(why);
+        }
+        st.take_place(member);
+        Ok(Ticket {
+            loops: Some(Arc::clone(self)),
+            member,
+        })
+    }
+
+    /// Whether the member at `i` may take a place. Half of the places are split
+    /// evenly into shares of at least one. Below its share a member needs only
+    /// a free place; above it, the unused shares of the others stay free.
+    fn place_for(&self, st: &State, i: usize) -> Result<(), String> {
+        let member = &st.members[i];
+        if let Some(((oldest, _), _)) = member.line.first_key_value() {
             if oldest.elapsed() > self.full_after {
                 return Err(format!(
                     "the oldest waiting turn has waited over {}ms for a CPU; nothing \
@@ -325,16 +489,33 @@ impl Loops {
                 self.max_waiting
             ));
         }
-        st.waiting += 1;
-        Ok(Ticket {
-            loops: Some(Arc::clone(self)),
-        })
+        let share = (self.max_waiting / (2 * st.members.len())).max(1);
+        if member.waiting < share {
+            return Ok(());
+        }
+        let others = st.members.iter().enumerate().filter(|(o, _)| *o != i);
+        let kept: usize = others.map(|(_, o)| share.saturating_sub(o.waiting)).sum();
+        if self.max_waiting - st.waiting <= kept {
+            return Err(format!(
+                "{} runs of this sandbox already wait for a CPU, and the places still \
+                 free are kept for other sandboxes; nothing ran, retry when load falls",
+                member.waiting
+            ));
+        }
+        Ok(())
     }
 
-    /// A loop thread waits for work that no line entry will take first.
+    /// A loop thread waits for work that nothing in the lines will take first.
     pub fn core_free(&self) -> bool {
         let st = self.lock();
-        st.idle > st.line.len()
+        st.idle > st.ready
+    }
+
+    /// Stand a one-off in its member's line.
+    fn queue(&self, st: &mut State, at: Instant, run: Box<OneoffRun>, held: bool) {
+        st.push(run.member(), at, Ready::Oneoff(run), held);
+        st.ready += 1;
+        self.ready.notify_one();
     }
 
     /// Requeue `token` if it is parked; a run that is queued or in a turn
@@ -349,8 +530,8 @@ impl Loops {
             return;
         }
         if let Some(mut p) = st.parked.remove(&token) {
-            st.push(p.run.arrival(p.at), Ready::Oneoff(p.run), p.held);
-            self.ready.notify_one();
+            let at = p.run.arrival(p.at);
+            self.queue(&mut st, at, p.run, p.held);
         }
     }
 
@@ -365,21 +546,25 @@ impl Loops {
                 let Some(error) = p.run.ending() else {
                     // Grace: the abort is a turn.
                     let mut p = st.parked.remove(&token).expect("found above");
-                    st.push(p.run.arrival(p.at), Ready::Oneoff(p.run), false);
-                    self.ready.notify_one();
+                    let at = p.run.arrival(p.at);
+                    self.queue(st, at, p.run, false);
                     return;
                 };
                 let p = st.parked.remove(&token).expect("found above");
                 if p.held {
-                    st.waiting -= 1;
+                    st.free_place(p.run.member());
                 }
                 (p.run, error)
-            } else if let Some((key, error)) = st.line.iter_mut().find_map(|(key, e)| {
-                oneoff_of(&mut e.0, token).and_then(|run| run.ending().map(|error| (*key, error)))
+            } else if let Some((member, key, error)) = st.members.iter_mut().find_map(|m| {
+                m.line.iter_mut().find_map(|(key, e)| {
+                    let error = oneoff_of(&mut e.0, token)?.ending()?;
+                    Some((m.id, *key, error))
+                })
             }) {
-                let (ready, held) = st.line.remove(&key).expect("found above");
+                let (ready, held) = st.remove(member, key).expect("found above");
+                st.ready -= 1;
                 if held {
-                    st.waiting -= 1;
+                    st.free_place(member);
                 }
                 let Ready::Oneoff(run) = ready else {
                     unreachable!("found as a one-off")
@@ -392,8 +577,8 @@ impl Loops {
         // Outside the lock: the answer goes out on the run's link.
         if run.answer(error) {
             let mut st = self.lock();
-            st.push(run.arrival(None), Ready::Oneoff(run), false);
-            self.ready.notify_one();
+            let at = run.arrival(None);
+            self.queue(&mut st, at, run, false);
         }
     }
 
@@ -410,12 +595,12 @@ impl Loops {
         }
         let held = run.is_set_aside();
         if held {
-            st.waiting += 1;
+            st.take_place(run.member());
         }
         // Under the lock: a send or close after this check finds the run parked.
         if run.has_news() || at.is_some_and(|at| at <= Instant::now()) {
-            st.push(run.arrival(at), Ready::Oneoff(run), held);
-            self.ready.notify_one();
+            let at = run.arrival(at);
+            self.queue(&mut st, at, run, held);
             return;
         }
         let token = run.token();
@@ -449,18 +634,59 @@ impl Loops {
         }
     }
 
-    /// Queue a warm instance that went Queued by the arrival `at` of what
-    /// its next turn serves. Its jobs hold their own places.
-    fn enqueue(&self, st: &mut State, unit: Arc<WarmUnit>, at: Instant) {
-        st.timed.remove(&unit.id);
-        st.push(at, Ready::Warm(unit), false);
-        self.ready.notify_one();
+    /// Stand a warm instance in the line of `member` (`None`: of its last turn)
+    /// by the arrival `at` of what that turn serves. Its jobs hold their own
+    /// places. One in a turn is marked instead: the turn's end stands it.
+    ///
+    /// An instance stands once in the line of each member something in it
+    /// waits for, and leaves them all when one turn takes it.
+    fn stand(&self, st: &mut State, unit: &Arc<WarmUnit>, member: Option<MemberId>, at: Instant) {
+        let was = unit.mark_queued();
+        let mut stands = unit.stands();
+        let member = match was {
+            IDLE => member.unwrap_or(stands.last),
+            QUEUED => match member {
+                Some(member) if !stands.has_line(member) => member,
+                _ => return,
+            },
+            _ => return,
+        };
+        if stands.lines.is_empty() {
+            st.ready += 1;
+            self.ready.notify_one();
+        }
+        let key = st.push(member, at, Ready::Warm(Arc::clone(unit)), false);
+        stands.lines.push((member, key));
+        if !stands.later.is_empty() {
+            stands.later.retain(|(m, _)| *m != member);
+            self.set_timer(st, unit, &stands);
+        }
     }
 
-    /// Queue a unit straight from its turn for another one.
-    fn requeue(&self, st: &mut State, unit: Arc<WarmUnit>, at: Instant) {
-        unit.state.store(QUEUED, Ordering::SeqCst);
-        self.enqueue(st, unit, at);
+    /// Wake `unit` at the first of its `later` deadlines.
+    fn set_timer(&self, st: &mut State, unit: &Arc<WarmUnit>, stands: &Stands) {
+        let Some(at) = stands.later.iter().map(|(_, at)| *at).min() else {
+            st.timed.remove(&unit.id);
+            return;
+        };
+        if st.timed.get(&unit.id).is_none_or(|t| t.0 != at) {
+            st.timed.insert(unit.id, (at, Arc::downgrade(unit)));
+            self.add_deadline(st, at, unit.id);
+        }
+    }
+
+    /// The timer of `unit` came: stand it for every member whose deadline is due.
+    fn stand_due(&self, st: &mut State, unit: &Arc<WarmUnit>, now: Instant) {
+        loop {
+            let mut stands = unit.stands();
+            let Some(i) = stands.later.iter().position(|(_, at)| *at <= now) else {
+                self.set_timer(st, unit, &stands);
+                return;
+            };
+            let (member, at) = stands.later.swap_remove(i);
+            drop(stands);
+            self.stand(st, unit, Some(member), at);
+        }
     }
 
     /// The loop threads in a turn now.
@@ -490,17 +716,14 @@ impl Loops {
     fn serve(self: Arc<Self>, stamp: Arc<Stamp>) {
         STAMP.with(|s| s.set(Arc::clone(&stamp)).ok());
         loop {
-            let ready = {
+            let next = {
                 let mut st = self.lock();
                 loop {
                     if self.stop.load(Ordering::SeqCst) {
                         return;
                     }
-                    if let Some((_, (ready, held))) = st.line.pop_first() {
-                        if held {
-                            st.waiting -= 1;
-                        }
-                        break Some(ready);
+                    if let Some(next) = st.take_next() {
+                        break Some(next);
                     }
                     // Idle with a trim pending: wake when it is due.
                     st = match self.trim_due() {
@@ -523,7 +746,7 @@ impl Loops {
                     st.idle -= 1;
                 }
             };
-            let Some(ready) = ready else {
+            let Some((member, ready)) = next else {
                 self.trim_if_due();
                 continue;
             };
@@ -535,25 +758,23 @@ impl Loops {
                     Step::Park(at) => self.park(run, at),
                     Step::Done => drop(run),
                 },
-                Ready::Warm(unit) => self.warm_turn(unit),
+                Ready::Warm(unit) => self.warm_turn(unit, member),
             }
             *stamp.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.trim_if_due();
         }
     }
 
-    /// One turn of a warm instance, then requeue it, park it Idle with its
-    /// next deadline, or dispose of it.
-    fn warm_turn(&self, unit: Arc<WarmUnit>) {
-        debug_assert_eq!(unit.state.load(Ordering::SeqCst), QUEUED);
-        unit.state.store(RUNNING, Ordering::SeqCst);
+    /// One turn of a warm instance for `member`, then stand it in line again,
+    /// park it Idle with its next deadline, or dispose of it.
+    fn warm_turn(&self, unit: Arc<WarmUnit>, member: MemberId) {
         let mut slot = unit.body.lock().unwrap_or_else(|p| p.into_inner());
         let body = slot.as_mut().expect("a queued unit has its body");
         // A send that found the body in use left its sweep to this turn.
         if unit.sweep.swap(false, Ordering::SeqCst) {
             body.sweep_ended();
         }
-        let step = body.turn();
+        let step = body.turn(member);
         // A send that found the body in this turn left its sweep: answer
         // now, before a Done drops the jobs it ends.
         if unit.sweep.swap(false, Ordering::SeqCst) {
@@ -583,39 +804,44 @@ impl Loops {
             }
             Step::Park(at) => at,
         };
-        // The earliest of its next message, its close and its due deadline.
-        let next = |body: &WarmBody| {
-            let now = Instant::now();
-            [
-                body.next_at(),
-                unit.closed.get().copied(),
-                at.filter(|&at| at <= now),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-        };
-        let arrival = next(body);
+        let closed = || unit.closed.get().copied();
+        let mut ready = body.look_ahead(member, at, closed());
         // Under `slot` (one loop thread per body): the turn may have locked
         // the state too, never the other way round.
         let mut st = self.lock();
-        if let Some(arrival) = arrival {
-            self.requeue(&mut st, Arc::clone(&unit), arrival);
-            return;
-        }
-        // A send or close since the peek left NEWS.
-        if unit
+        if ready {
+            // From here on a member's send finds it Queued and stands it itself.
+            let was = unit.state.swap(QUEUED, Ordering::SeqCst);
+            if was == NEWS && unit.shared.load(Ordering::SeqCst) {
+                body.look_ahead(member, at, closed());
+            }
+        } else if unit
             .state
             .compare_exchange(RUNNING, IDLE, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            let arrival = next(body).unwrap_or_else(Instant::now);
-            self.requeue(&mut st, Arc::clone(&unit), arrival);
-            return;
+            // A send or close since the look left NEWS.
+            unit.state.store(QUEUED, Ordering::SeqCst);
+            ready = body.look_ahead(member, at, closed());
+            if !ready {
+                self.stand(&mut st, &unit, Some(member), Instant::now());
+            }
         }
-        if let Some(at) = at {
-            st.timed.insert(unit.id, (at, Arc::downgrade(&unit)));
-            self.add_deadline(&mut st, at, unit.id);
+        for want in body.wants() {
+            if let Some(at) = want.ready {
+                self.stand(&mut st, &unit, Some(want.member), at);
+            }
+        }
+        let mut stands = unit.stands();
+        for want in body.wants() {
+            if let (None, Some(at)) = (want.ready, want.later) {
+                if !stands.has_line(want.member) {
+                    stands.later.push((want.member, at));
+                }
+            }
+        }
+        if !stands.later.is_empty() {
+            self.set_timer(&mut st, &unit, &stands);
         }
     }
 
@@ -665,14 +891,13 @@ impl Loops {
                 st.deadlines.pop();
                 if st.parked.get(&key).is_some_and(|p| p.at == Some(at)) {
                     let mut p = st.parked.remove(&key).expect("checked above");
-                    st.push(p.run.arrival(p.at), Ready::Oneoff(p.run), false);
-                    self.ready.notify_one();
+                    let at = p.run.arrival(p.at);
+                    self.queue(&mut st, at, p.run, false);
                 } else if st.timed.get(&key).is_some_and(|w| w.0 == at) {
                     let (_, unit) = st.timed.remove(&key).expect("checked above");
                     if let Some(unit) = unit.upgrade() {
-                        if unit.mark_queued() {
-                            self.enqueue(&mut st, unit, at);
-                        } else {
+                        self.stand_due(&mut st, &unit, now);
+                        if unit.state.load(Ordering::SeqCst) != QUEUED {
                             not_queued.push(unit);
                         }
                     }
@@ -816,43 +1041,86 @@ struct WarmUnit {
     /// A Terminate or a lost connection came: a job it ends may still wait
     /// in the channel.
     sweep: AtomicBool,
+    /// The member it was started for.
+    starter: MemberId,
+    /// Another member than `starter` sends to it, or did.
+    shared: AtomicBool,
+    /// Locked last, under `Loops::state` or alone; changed only under both.
+    stands: Mutex<Stands>,
+}
+
+/// Where a warm instance waits in the lines.
+struct Stands {
+    /// Its entries, one per member; empty unless it is Queued.
+    lines: Vec<(MemberId, Key)>,
+    /// The next deadline of each member it is in no line for.
+    later: Vec<(MemberId, Instant)>,
+    /// Whose turn it had last. Its Retire, close and idle settle go there.
+    last: MemberId,
+}
+
+impl Stands {
+    fn has_line(&self, member: MemberId) -> bool {
+        self.lines.iter().any(|(m, _)| *m == member)
+    }
 }
 
 impl WarmUnit {
-    /// Idle → Queued; a unit in a turn is marked to take another.
-    fn mark_queued(&self) -> bool {
+    fn stands(&self) -> MutexGuard<'_, Stands> {
+        self.stands.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Idle → Queued, under the loops' lock; a unit in a turn is marked to
+    /// take another. Returns the state before.
+    fn mark_queued(&self) -> u8 {
         let mut s = self.state.load(Ordering::SeqCst);
         loop {
             let next = match s {
                 IDLE => QUEUED,
                 RUNNING => NEWS,
-                _ => return false,
+                _ => return s,
             };
             match self
                 .state
                 .compare_exchange(s, next, Ordering::SeqCst, Ordering::SeqCst)
             {
-                Ok(_) => return next == QUEUED,
+                Ok(was) => return was,
                 Err(now) => s = now,
             }
         }
     }
 
-    /// The waker's message, or the close, arrived at `at` at the head of an
-    /// empty channel.
-    fn wake(self: &Arc<Self>, at: Instant) {
-        if self.mark_queued() {
-            // An earlier sender may have lost the wake to this one: queue by the head.
-            let at = match self.body.try_lock() {
-                Ok(slot) => slot
-                    .as_ref()
-                    .and_then(WarmBody::next_at)
-                    .map_or(at, |head| head.min(at)),
-                Err(_) => at,
+    /// A message of `member`, or a Retire or the close (`None`), arrived at `at`.
+    fn wake(self: &Arc<Self>, member: Option<MemberId>, at: Instant) {
+        let mut s = self.state.load(Ordering::SeqCst);
+        loop {
+            s = match s {
+                IDLE => break,
+                RUNNING => match self.state.compare_exchange(
+                    RUNNING,
+                    NEWS,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return,
+                    Err(now) => now,
+                },
+                // It may stand for other members only.
+                QUEUED if self.shared.load(Ordering::SeqCst) => match member {
+                    Some(member) if !self.stands().has_line(member) => break,
+                    _ => return,
+                },
+                _ => return,
             };
-            let mut st = self.loops.lock();
-            self.loops.enqueue(&mut st, Arc::clone(self), at);
         }
+        // An earlier sender may have lost the wake to this one: queue by the head.
+        let head = member.and_then(|member| {
+            let slot = self.body.try_lock().ok()?;
+            slot.as_ref()?.next_at(member)
+        });
+        let at = head.map_or(at, |head| head.min(at));
+        let mut st = self.loops.lock();
+        self.loops.stand(&mut st, self, member, at);
     }
 }
 
@@ -862,27 +1130,43 @@ struct WarmClose(Arc<WarmUnit>);
 impl Drop for WarmClose {
     fn drop(&mut self) {
         let at = *self.0.closed.get_or_init(Instant::now);
-        self.0.wake(at);
+        self.0.wake(None, at);
     }
 }
 
 /// A warm instance's one ordered channel: jobs, all of its runs' events and
-/// the registry's Retire, so per-run ordering is channel FIFO. A send wakes
-/// the instance, and so does dropping the last clone.
+/// the registry's Retire. Each member's messages are served in channel order,
+/// and so are each run's. A send wakes the instance, and so does dropping the
+/// last clone.
 #[derive(Clone)]
 pub struct RunEventSender {
     // Before `close`: the channel is disconnected when the last wake fires.
     tx: crossbeam_channel::Sender<RoutedEvent>,
     close: Arc<WarmClose>,
+    /// Whose messages it sends.
+    member: MemberId,
 }
 
 impl RunEventSender {
+    /// This sender for messages of `member`.
+    pub fn for_member(mut self, member: MemberId) -> Self {
+        let unit = &self.close.0;
+        if member != unit.starter {
+            // Before its first send, which may find the instance queued.
+            unit.shared.store(true, Ordering::SeqCst);
+        }
+        self.member = member;
+        self
+    }
+
     /// `Err` gives the event back once the instance is gone.
     pub fn send(
         &self,
-        event: RoutedEvent,
+        mut event: RoutedEvent,
     ) -> Result<(), crossbeam_channel::SendError<RoutedEvent>> {
+        event.member = self.member;
         let at = event.at;
+        let member = (!matches!(event.event, RunEvent::Retire)).then_some(self.member);
         let ends = end_error(&event.event).is_some();
         self.tx.send(event)?;
         let unit = &self.close.0;
@@ -897,7 +1181,7 @@ impl RunEventSender {
                 }
             }
         }
-        unit.wake(at);
+        unit.wake(member, at);
         Ok(())
     }
 
@@ -932,63 +1216,154 @@ impl RunEventSender {
 /// A warm instance's end of its channel.
 pub struct WarmEvents {
     rx: crossbeam_channel::Receiver<RoutedEvent>,
-    /// Messages taken early, in order: to queue the unit's next turn by
-    /// arrival, or by a sweep.
-    head: RefCell<VecDeque<RoutedEvent>>,
+    taken: RefCell<Taken>,
+}
+
+/// Messages taken out of the channel, not served yet.
+struct Taken {
+    /// Each member's, in order. An empty queue is reused for the next member.
+    queues: Vec<(MemberId, VecDeque<RoutedEvent>)>,
+    /// Served once no message waits, so after everything sent before it.
+    retire: Option<RoutedEvent>,
+}
+
+impl Taken {
+    fn queue(&mut self, member: MemberId) -> &mut VecDeque<RoutedEvent> {
+        let queues = &mut self.queues;
+        let i = queues
+            .iter()
+            .position(|q| q.0 == member)
+            .or_else(|| queues.iter().position(|q| q.1.is_empty()))
+            .unwrap_or_else(|| {
+                queues.push((member, VecDeque::new()));
+                queues.len() - 1
+            });
+        queues[i].0 = member;
+        &mut queues[i].1
+    }
+
+    fn file(&mut self, routed: RoutedEvent) {
+        if matches!(routed.event, RunEvent::Retire) {
+            self.retire.get_or_insert(routed);
+        } else {
+            self.queue(routed.member).push_back(routed);
+        }
+    }
+
+    fn pop(&mut self, member: MemberId) -> Option<RoutedEvent> {
+        let queue = self.queues.iter_mut().find(|q| q.0 == member)?;
+        queue.1.pop_front()
+    }
+
+    /// The members with a message, each with its queue's.
+    fn waiting(&self) -> impl Iterator<Item = (MemberId, &RoutedEvent)> {
+        self.queues
+            .iter()
+            .filter_map(|(member, queue)| Some((*member, queue.front()?)))
+    }
 }
 
 impl WarmEvents {
     pub(super) fn new(rx: crossbeam_channel::Receiver<RoutedEvent>) -> Self {
         Self {
             rx,
-            head: RefCell::new(VecDeque::new()),
+            taken: RefCell::new(Taken {
+                queues: Vec::new(),
+                retire: None,
+            }),
         }
+    }
+
+    /// Everything sent so far, sorted by member.
+    fn take_all(&self) -> std::cell::RefMut<'_, Taken> {
+        let mut taken = self.taken.borrow_mut();
+        for routed in self.rx.try_iter() {
+            taken.file(routed);
+        }
+        taken
     }
 
     /// No message was taken out early.
     #[cfg(test)]
-    pub(super) fn head_is_empty(&self) -> bool {
-        self.head.borrow().is_empty()
+    pub(super) fn taken_none(&self) -> bool {
+        let taken = self.taken.borrow();
+        taken.retire.is_none() && taken.waiting().next().is_none()
     }
 
-    pub(super) fn try_recv(&self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
-        match self.head.borrow_mut().pop_front() {
-            Some(routed) => Ok(routed),
-            None => self.rx.try_recv(),
+    /// The next message of `member`; a Retire or the closed channel once no
+    /// member has one. `Empty` while only others have.
+    pub(super) fn try_recv(
+        &self,
+        member: MemberId,
+    ) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
+        let mut taken = self.taken.borrow_mut();
+        loop {
+            if let Some(routed) = taken.pop(member) {
+                return Ok(routed);
+            }
+            match self.rx.try_recv() {
+                Ok(routed) => taken.file(routed),
+                Err(_) if taken.waiting().next().is_some() => {
+                    return Err(crossbeam_channel::TryRecvError::Empty)
+                }
+                Err(e) => return taken.retire.take().ok_or(e),
+            }
         }
     }
 
-    /// When the next message arrived; `None` when none waits.
-    pub(super) fn next_at(&self) -> Option<Instant> {
-        let mut head = self.head.borrow_mut();
-        if head.is_empty() {
-            head.extend(self.rx.try_recv().ok());
-        }
-        head.front().map(|r| r.at)
+    /// A message taken out of the channel waits, whoever's it is.
+    pub(super) fn waiting(&self) -> bool {
+        self.taken.borrow().waiting().next().is_some()
     }
 
-    /// Hand back messages kept for a job set aside, which starts now: they
-    /// come next, as if they had arrived at `at`.
-    pub(super) fn put_back(&self, held: Vec<RoutedEvent>, at: Instant) {
-        let mut head = self.head.borrow_mut();
+    /// The next message, whoever's it is: for an instance that serves no more.
+    pub(super) fn try_recv_any(&self) -> Result<RoutedEvent, crossbeam_channel::TryRecvError> {
+        let member = self.take_all().waiting().next().map(|(member, _)| member);
+        self.try_recv(member.unwrap_or(NO_MEMBER))
+    }
+
+    /// When the next message of `member` arrived; `None` when none waits.
+    pub(super) fn next_at(&self, member: MemberId) -> Option<Instant> {
+        let taken = self.take_all();
+        let next = taken.waiting().find(|(m, _)| *m == member);
+        next.map(|(_, routed)| routed.at)
+    }
+
+    /// Tell `each` when every member's next message arrived. Returns when a
+    /// Retire did, if no message waits.
+    pub(super) fn each_next(&self, mut each: impl FnMut(MemberId, Instant)) -> Option<Instant> {
+        let taken = self.take_all();
+        let mut none = true;
+        for (member, routed) in taken.waiting() {
+            each(member, routed.at);
+            none = false;
+        }
+        taken.retire.as_ref().filter(|_| none).map(|r| r.at)
+    }
+
+    /// Hand back messages kept for a job of `member` set aside, which starts
+    /// now: they come next, as if they had arrived at `at`.
+    pub(super) fn put_back(&self, member: MemberId, held: Vec<RoutedEvent>, at: Instant) {
+        let mut taken = self.taken.borrow_mut();
+        let queue = taken.queue(member);
         for mut routed in held.into_iter().rev() {
             routed.at = routed.at.max(at);
-            head.push_front(routed);
+            queue.push_front(routed);
         }
     }
 
     /// The Terminate or lost connection waiting for `token`, taken out with
     /// all its other messages.
     pub(super) fn take_end(&self, token: u64) -> Option<RunError> {
-        let mut head = self.head.borrow_mut();
-        head.extend(self.rx.try_iter());
         let of_token = |r: &RoutedEvent| r.token == token && matches!(r.event, RunEvent::Host(_));
-        let error = head
-            .iter()
-            .filter(|r| of_token(r))
-            .find_map(|r| end_error(&r.event))?;
-        head.retain(|r| !of_token(r));
-        Some(error)
+        self.take_all().queues.iter_mut().find_map(|(_, queue)| {
+            let error = queue
+                .iter()
+                .filter(|r| of_token(r))
+                .find_map(|r| end_error(&r.event))?;
+            queue.retain(|r| !of_token(r));
+            Some(error)
+        })
     }
 
     /// For each Terminate or lost connection waiting for a run `live` accepts:
@@ -998,12 +1373,11 @@ impl WarmEvents {
         &self,
         live: impl Fn(u64) -> bool,
     ) -> Vec<(u64, RunError, Instant, Option<Instant>)> {
-        let mut head = self.head.borrow_mut();
-        head.extend(self.rx.try_iter());
+        let mut taken = self.take_all();
         let mut ended = Vec::new();
         let mut tokens = HashSet::new();
         let mut firsts = HashMap::new();
-        for routed in head.iter() {
+        for routed in taken.queues.iter().flat_map(|q| &q.1) {
             match end_error(&routed.event) {
                 Some(error) => {
                     if !tokens.contains(&routed.token) && live(routed.token) {
@@ -1019,16 +1393,18 @@ impl WarmEvents {
         }
         if !ended.is_empty() {
             let mut reached = HashSet::new();
-            head.retain(|routed| {
-                if !tokens.contains(&routed.token) || reached.contains(&routed.token) {
-                    return true;
-                }
-                let end = end_error(&routed.event).is_some();
-                if end {
-                    reached.insert(routed.token);
-                }
-                end
-            });
+            for (_, queue) in &mut taken.queues {
+                queue.retain(|routed| {
+                    if !tokens.contains(&routed.token) || reached.contains(&routed.token) {
+                        return true;
+                    }
+                    let end = end_error(&routed.event).is_some();
+                    if end {
+                        reached.insert(routed.token);
+                    }
+                    end
+                });
+            }
         }
         ended
     }
@@ -1036,11 +1412,10 @@ impl WarmEvents {
     /// Take out every waiting job a later Terminate or lost connection
     /// ends, with that message and its error.
     pub(super) fn take_ended(&self) -> Vec<(Box<CallJob>, RunError)> {
-        let mut head = self.head.borrow_mut();
-        head.extend(self.rx.try_iter());
+        let mut taken = self.take_all();
         let mut queued = HashSet::new();
         let mut ended = HashMap::new();
-        for routed in head.iter() {
+        for routed in taken.queues.iter().flat_map(|q| &q.1) {
             if matches!(routed.event, RunEvent::Job(_)) {
                 queued.insert(routed.token);
             } else if queued.contains(&routed.token) {
@@ -1053,18 +1428,20 @@ impl WarmEvents {
             return Vec::new();
         }
         let mut jobs = Vec::new();
-        let mut kept = VecDeque::with_capacity(head.len());
-        for routed in head.drain(..) {
-            match routed.event {
-                RunEvent::Job(job) if ended.contains_key(&routed.token) => {
-                    jobs.push((job, routed.token));
+        for (_, queue) in &mut taken.queues {
+            let mut kept = VecDeque::with_capacity(queue.len());
+            for routed in queue.drain(..) {
+                match routed.event {
+                    RunEvent::Job(job) if ended.contains_key(&routed.token) => {
+                        jobs.push((job, routed.token));
+                    }
+                    // The job's other messages go with it.
+                    RunEvent::Host(_) if ended.contains_key(&routed.token) => {}
+                    event => kept.push_back(RoutedEvent { event, ..routed }),
                 }
-                // The job's other messages go with it.
-                RunEvent::Host(_) if ended.contains_key(&routed.token) => {}
-                event => kept.push_back(RoutedEvent { event, ..routed }),
             }
+            *queue = kept;
         }
-        *head = kept;
         jobs.into_iter()
             .map(|(job, token)| (job, ended.remove(&token).expect("collected above")))
             .collect()
@@ -1194,6 +1571,9 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(30);
 
+    const A: MemberId = MemberId([0xa; 16]);
+    const B: MemberId = MemberId([0xb; 16]);
+
     fn loops(threads: usize, max_waiting: usize) -> Arc<Loops> {
         init_platform();
         Loops::start(threads, max_waiting).expect("start core loops")
@@ -1215,7 +1595,17 @@ mod tests {
         limits: Limits,
         io: RunIo,
     ) -> crossbeam_channel::Receiver<Ended> {
-        let ticket = loops.reserve().expect("room for one more run");
+        submit_for(loops, A, code, limits, io)
+    }
+
+    fn submit_for(
+        loops: &Arc<Loops>,
+        member: MemberId,
+        code: &str,
+        limits: Limits,
+        io: RunIo,
+    ) -> crossbeam_channel::Receiver<Ended> {
+        let ticket = loops.reserve(member).expect("room for one more run");
         let globals = match io {
             RunIo::None => Vec::new(),
             _ => vec![HostGlobalDef::bridge("myTool")],
@@ -1550,13 +1940,13 @@ mod tests {
         let loops = loops(1, 1);
         let hog = start_hog(&loops, 400);
         let (queued, host) = submit_io(&loops, "export default 1", limits(5_000));
-        assert!(loops.reserve().is_err(), "the queued run holds the place");
+        assert!(loops.reserve(A).is_err(), "the queued run holds the place");
         host.send(Inbound::Terminate {
             mode: TerminateMode::Hard,
         });
         let (result, _, at) = queued.recv_timeout(WAIT).unwrap();
         assert!(matches!(result.unwrap_err().error, RunError::Aborted));
-        let freed = loops.reserve().is_ok();
+        let freed = loops.reserve(A).is_ok();
         let hog_end = expect_cpu_kill(&hog);
         assert!(at < hog_end, "the abort waited for a core");
         assert!(freed, "the place was not freed");
@@ -1569,16 +1959,16 @@ mod tests {
         let first = submit(&loops, "export default 1", limits(5_000), RunIo::None);
         let second = submit(&loops, "export default 2", limits(5_000), RunIo::None);
         let refusal = loops
-            .reserve()
+            .reserve(A)
             .err()
             .expect("a third waiting run is refused");
         assert!(refusal.contains("2 runs already wait"), "{refusal}");
         expect_cpu_kill(&hog);
         ok(first.recv_timeout(WAIT).unwrap());
         ok(second.recv_timeout(WAIT).unwrap());
-        let ticket = loops.reserve().expect("room again once the runs started");
+        let ticket = loops.reserve(A).expect("room again once the runs started");
         drop(ticket);
-        assert!(loops.reserve().is_ok());
+        assert!(loops.reserve(A).is_ok());
     }
 
     #[test]
@@ -1589,12 +1979,12 @@ mod tests {
         let hog = start_hog(&loops, 2_000);
         let queued = submit(&loops, "export default 1", limits(5_000), RunIo::None);
         std::thread::sleep(FULL_AFTER + Duration::from_millis(20));
-        let refusal = loops.reserve().err().expect("the line is full");
+        let refusal = loops.reserve(A).err().expect("the line is full");
         assert!(refusal.contains("oldest waiting turn"), "{refusal}");
         assert!(refusal.contains("20ms"), "{refusal}");
         expect_cpu_kill(&hog);
         ok(queued.recv_timeout(WAIT).unwrap());
-        assert!(loops.reserve().is_ok(), "an empty line takes fresh runs");
+        assert!(loops.reserve(A).is_ok(), "an empty line takes fresh runs");
     }
 
     #[test]
@@ -1656,16 +2046,16 @@ mod tests {
     fn a_new_warm_instance_holds_no_place() {
         let loops = Loops::start(1, 1).expect("start core loops");
         let _instance = spawn_warm(&loops, "export default 1".to_string(), 0);
-        assert!(loops.reserve().is_ok(), "its jobs carry the places");
+        assert!(loops.reserve(A).is_ok(), "its jobs carry the places");
     }
 
     #[test]
     fn a_dropped_ticket_frees_its_place() {
         let loops = loops(1, 1);
-        let ticket = loops.reserve().expect("room");
-        assert!(loops.reserve().is_err());
+        let ticket = loops.reserve(A).expect("room");
+        assert!(loops.reserve(A).is_err());
         drop(ticket);
-        assert!(loops.reserve().is_ok());
+        assert!(loops.reserve(A).is_ok());
     }
 
     #[test]
@@ -1826,7 +2216,7 @@ mod tests {
         });
         let key =
             crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
-        spawn_instance(loops, prefix, hard_memory_mb, key)
+        spawn_instance(loops, A, prefix, hard_memory_mb, key)
     }
 
     /// The outcome, the loop thread that concluded the run, and when.
@@ -1835,6 +2225,18 @@ mod tests {
     /// Send a job calling `export(args)` as `run_id`, its `tool` calls going
     /// out on `link`. Returns the run's token and its end.
     fn warm_call(
+        handle: &InstanceHandle,
+        run_id: u32,
+        export: &str,
+        args: Vec<WireValue>,
+        link: &Arc<dyn HostLink>,
+        limits: Limits,
+    ) -> (u64, crossbeam_channel::Receiver<WarmEnded>) {
+        warm_call_for(A, handle, run_id, export, args, link, limits)
+    }
+
+    fn warm_call_for(
+        member: MemberId,
         handle: &InstanceHandle,
         run_id: u32,
         export: &str,
@@ -1871,6 +2273,7 @@ mod tests {
         };
         handle
             .sender()
+            .for_member(member)
             .send(RoutedEvent::new(token, RunEvent::Job(Box::new(job))))
             .expect("the instance takes the job");
         (token, rx)
@@ -2443,7 +2846,7 @@ mod tests {
         Arc<AtomicBool>,
     ) {
         let (io, host) = test_io();
-        let ticket = loops.reserve().expect("room for one more run");
+        let ticket = loops.reserve(A).expect("room for one more run");
         let (tx, rx) = crossbeam_channel::unbounded();
         let freed = Arc::new(AtomicBool::new(false));
         let on_freed = Arc::clone(&freed);
@@ -3306,7 +3709,7 @@ mod tests {
         let (_events, receiver) = oneoff_channel();
         let (tx, rx) = crossbeam_channel::bounded(1);
         loops
-            .reserve()
+            .reserve(A)
             .expect("room for one more run")
             .submit(OneoffRun::new(
                 code.to_string(),
@@ -3356,5 +3759,417 @@ mod tests {
             oneoff_log("export default g", vec![string], &[]),
             ["started 0"]
         );
+    }
+
+    // ── Members take turns ──────────────────────────────────────────────────
+
+    /// When each ended, in the order given.
+    fn end_times(runs: &[crossbeam_channel::Receiver<Ended>]) -> Vec<Instant> {
+        let end = |run: &crossbeam_channel::Receiver<Ended>| {
+            let ended = run.recv_timeout(WAIT).expect("the run ends");
+            let at = ended.2;
+            ok(ended);
+            at
+        };
+        runs.iter().map(end).collect()
+    }
+
+    fn quick(loops: &Arc<Loops>, member: MemberId) -> crossbeam_channel::Receiver<Ended> {
+        submit_for(
+            loops,
+            member,
+            "export default 1",
+            limits(5_000),
+            RunIo::None,
+        )
+    }
+
+    fn quick_call(
+        member: MemberId,
+        handle: &InstanceHandle,
+        run_id: u32,
+        link: &Arc<dyn HostLink>,
+    ) -> crossbeam_channel::Receiver<WarmEnded> {
+        warm_call_for(
+            member,
+            handle,
+            run_id,
+            "one",
+            Vec::new(),
+            link,
+            limits(5_000),
+        )
+        .1
+    }
+
+    fn warm_end_times(calls: &[crossbeam_channel::Receiver<WarmEnded>]) -> Vec<Instant> {
+        let end = |call: &crossbeam_channel::Receiver<WarmEnded>| {
+            let ended = call.recv_timeout(WAIT).expect("the call ends");
+            warm_value(&ended);
+            ended.2
+        };
+        calls.iter().map(end).collect()
+    }
+
+    /// Loops of one thread with A and B connected.
+    fn loops_of_two() -> Arc<Loops> {
+        let loops = loops(1, MAX_WAITING);
+        loops.join(A);
+        loops.join(B);
+        loops
+    }
+
+    /// No place is counted and no member without a connection is left.
+    fn assert_all_places_free(loops: &Loops) {
+        let st = loops.lock();
+        assert_eq!((st.waiting, st.ready), (0, 0));
+        assert!(st.members.iter().all(|m| m.connected && m.waiting == 0));
+    }
+
+    #[test]
+    fn two_members_take_turns_in_the_line() {
+        let loops = loops_of_two();
+        let hog = start_hog(&loops, 400);
+        let a: Vec<_> = (0..6).map(|_| quick(&loops, A)).collect();
+        let b: Vec<_> = (0..3).map(|_| quick(&loops, B)).collect();
+        expect_cpu_kill(&hog);
+        let (a, b) = (end_times(&a), end_times(&b));
+        // The hog was A's turn; B, idle until now, gets one turn at a time.
+        assert!(a.is_sorted() && b.is_sorted(), "a member's own order");
+        for i in 0..3 {
+            assert!(b[i] < a[i], "B's turn {i} came after A's");
+            assert!(a[i] < b.get(i + 1).copied().unwrap_or(a[i + 1]));
+        }
+        assert_all_places_free(&loops);
+    }
+
+    #[test]
+    fn a_flood_on_one_instance_does_not_hold_up_another_members_call() {
+        let loops = loops_of_two();
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, _host) = channel_link();
+        let hog = start_hog(&loops, 1_000);
+        // A's own backlog stands before its calls on the instance.
+        let oneoffs: Vec<_> = (0..20).map(|_| quick(&loops, A)).collect();
+        let a: Vec<_> = (1..=40)
+            .map(|id| quick_call(A, &handle, id, &link))
+            .collect();
+        let b: Vec<_> = (1..=3)
+            .map(|id| quick_call(B, &handle, id, &link))
+            .collect();
+        expect_cpu_kill(&hog);
+        let (oneoffs, a, b) = (end_times(&oneoffs), warm_end_times(&a), warm_end_times(&b));
+        assert!(oneoffs.is_sorted() && a.is_sorted() && b.is_sorted());
+        assert!(oneoffs[19] < a[0], "A's turns lost their arrival order");
+        for i in 0..3 {
+            assert!(b[i] < oneoffs[i], "B's call {i} waited for more of A's");
+            assert!(oneoffs[i] < *b.get(i + 1).unwrap_or(&a[0]));
+        }
+    }
+
+    #[test]
+    fn a_reply_does_not_wait_behind_another_members_flood() {
+        let loops = loops_of_two();
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, host) = channel_link();
+        let (token, waiting) =
+            warm_call_for(B, &handle, 1, "wait", Vec::new(), &link, limits(5_000));
+        let call_id = loop {
+            if let (_, Outbound::BridgeCall { call_id, .. }) = host.recv_timeout(WAIT).unwrap() {
+                break call_id;
+            }
+        };
+        let hog = start_hog(&loops, 600);
+        let a: Vec<_> = (2..=40)
+            .map(|id| quick_call(A, &handle, id, &link))
+            .collect();
+        handle
+            .sender()
+            .for_member(B)
+            .send(RoutedEvent::new(
+                token,
+                RunEvent::Host(bridge_resp_ok(call_id, &WireValue::Number(9.0))),
+            ))
+            .expect("the instance takes the reply");
+        expect_cpu_kill(&hog);
+        let ended = waiting.recv_timeout(WAIT).expect("the waiting call ends");
+        assert_eq!(warm_value(&ended), 9.0);
+        assert!(ended.2 < warm_end_times(&a)[1], "B's reply waited for A");
+    }
+
+    // The instance stands only in A's line, behind A's backlog, when B's timer comes.
+    #[test]
+    fn a_timer_does_not_wait_behind_another_members_flood() {
+        let loops = loops_of_two();
+        let code = "export async function nap() { await new Promise(r => setTimeout(r, 200)); \
+                    return 1 }\nexport function one() { return 1 }";
+        let handle = spawn_warm(&loops, code.to_string(), 0);
+        let (link, _host) = channel_link();
+        let (_, first) = warm_call(&handle, 1, "one", Vec::new(), &link, limits(5_000));
+        first.recv_timeout(WAIT).expect("the first call ends");
+        let (_, nap) = warm_call_for(B, &handle, 1, "nap", Vec::new(), &link, limits(5_000));
+        let hog = start_hog(&loops, 800);
+        let oneoffs: Vec<_> = (0..20).map(|_| quick(&loops, A)).collect();
+        let call = quick_call(A, &handle, 2, &link);
+        expect_cpu_kill(&hog);
+        let ended = nap.recv_timeout(WAIT).expect("the timer fires");
+        assert_eq!(warm_value(&ended), 1.0);
+        assert!(ended.2 < end_times(&oneoffs)[1], "B's timer waited for A");
+        warm_end_times(&[call]);
+    }
+
+    // B's turn comes first and its call arrived after A's deadline, but A's
+    // reply arrived before it.
+    #[test]
+    fn another_members_turn_does_not_end_a_run_whose_reply_came_in_time() {
+        let loops = loops_of_two();
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, host) = channel_link();
+        let mut l = limits(5_000);
+        l.wall_time_ms = 250;
+        let (token, waiting) = warm_call(&handle, 1, "wait", Vec::new(), &link, l);
+        let call_id = loop {
+            if let (_, Outbound::BridgeCall { call_id, .. }) = host.recv_timeout(WAIT).unwrap() {
+                break call_id;
+            }
+        };
+        let hog = start_hog(&loops, 700);
+        reply(&handle, token, call_id);
+        std::thread::sleep(Duration::from_millis(300));
+        let b = quick_call(B, &handle, 1, &link);
+        expect_cpu_kill(&hog);
+        let ended = waiting.recv_timeout(WAIT).expect("the waiting call ends");
+        assert_eq!(warm_value(&ended), 9.0);
+        assert!(warm_end_times(&[b])[0] < ended.2, "B's turn came second");
+    }
+
+    #[test]
+    fn runs_of_two_members_interleave_on_one_instance_and_keep_their_order() {
+        let loops = loops(3, MAX_WAITING);
+        let handle = spawn_warm(&loops, hop_code(1), 0);
+        let (link, host) = channel_link();
+        let of = |tag: u32| if tag.is_multiple_of(2) { A } else { B };
+        let mut tokens = HashMap::new();
+        let mut runs = Vec::new();
+        for tag in 1..=16u32 {
+            let args = vec![WireValue::Number(f64::from(tag))];
+            let (token, done) =
+                warm_call_for(of(tag), &handle, tag, "work", args, &link, limits(5_000));
+            tokens.insert(tag, token);
+            runs.push((tag, done));
+        }
+        let mut ended = 0;
+        while ended < runs.len() {
+            match host.recv_timeout(WAIT).expect("the instance sends") {
+                (Addr::Run(tag), Outbound::BridgeCall { call_id, .. }) => {
+                    let reply = bridge_resp_ok(call_id, &WireValue::Number(f64::from(tag)));
+                    handle
+                        .sender()
+                        .for_member(of(tag))
+                        .send(RoutedEvent::new(tokens[&tag], RunEvent::Host(reply)))
+                        .expect("the instance takes the reply");
+                }
+                (_, Outbound::Result { .. }) => ended += 1,
+                _ => {}
+            }
+        }
+        for (tag, done) in runs {
+            let ended = done.recv_timeout(WAIT).expect("the run ends");
+            assert_eq!(warm_value(&ended), f64::from(1000 + tag * 10 + 6));
+        }
+    }
+
+    #[test]
+    fn an_instance_channel_is_read_member_by_member() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let events = WarmEvents::new(rx);
+        let host = || RunEvent::Host(Inbound::StartedOut);
+        let end = || RunEvent::Host(Inbound::ConnectionLost { detail: None });
+        let send = |member, token, event| {
+            let routed = RoutedEvent {
+                member,
+                ..RoutedEvent::new(token, event)
+            };
+            tx.send(routed).expect("the channel is open");
+        };
+        let token = |member| events.try_recv(member).map(|r| r.token);
+        let empty = Err(crossbeam_channel::TryRecvError::Empty);
+        send(A, 1, host());
+        send(A, 2, host());
+        send(A, 0, RunEvent::Retire);
+        send(B, 11, host());
+        send(A, 3, end());
+        send(B, 12, end());
+        assert_eq!(token(B), Ok(11));
+        assert_eq!(token(A), Ok(1));
+        // Put back, a job's held messages come before its member's others.
+        events.put_back(A, vec![RoutedEvent::new(5, host())], Instant::now());
+        assert_eq!([token(A), token(A)], [Ok(5), Ok(2)]);
+        // An end is found in any member's queue, and the others keep theirs.
+        assert!(events.take_end(12).is_some());
+        assert_eq!(token(B), empty, "only A's message waits");
+        assert_eq!(token(A), Ok(3));
+        // The Retire waited for every message, also those sent after it.
+        assert!(matches!(
+            events.try_recv(B).map(|r| r.event),
+            Ok(RunEvent::Retire)
+        ));
+        assert_eq!(token(A), empty);
+        drop(tx);
+        let closed = Err(crossbeam_channel::TryRecvError::Disconnected);
+        assert_eq!(token(A), closed);
+    }
+
+    #[test]
+    fn a_member_is_refused_by_its_own_old_turns_only() {
+        init_platform();
+        let loops = Loops::start_with(1, MAX_WAITING, FULL_AFTER).expect("start core loops");
+        let handle = spawn_warm(&loops, WAITS_FOR_TOOL.to_string(), 0);
+        let (link, _host) = channel_link();
+        // Both use the instance, so A's call on it is in reach of B's.
+        warm_end_times(&[quick_call(B, &handle, 1, &link)]);
+        let hog = start_hog(&loops, 2_000);
+        let call = quick_call(A, &handle, 1, &link);
+        std::thread::sleep(FULL_AFTER + Duration::from_millis(20));
+        let refusal = loops.reserve(A).err().expect("A's turn waited too long");
+        assert!(refusal.contains("oldest waiting turn"), "{refusal}");
+        assert!(loops.reserve(B).is_ok(), "B has no old turn");
+        let own = quick_call(B, &handle, 2, &link);
+        std::thread::sleep(FULL_AFTER + Duration::from_millis(20));
+        assert!(loops.reserve(B).is_err(), "now B has one too");
+        expect_cpu_kill(&hog);
+        warm_end_times(&[call, own]);
+    }
+
+    #[test]
+    fn a_share_of_the_places_is_kept_for_every_member() {
+        let loops = loops(1, 8);
+        let take = |member, n: usize| -> Vec<Ticket> {
+            (0..n)
+                .map(|i| match loops.reserve(member) {
+                    Ok(ticket) => ticket,
+                    Err(why) => panic!("place {i}: {why}"),
+                })
+                .collect()
+        };
+        let refusal = |member| loops.reserve(member).err().expect("refused");
+        // Alone, a member takes them all.
+        loops.join(A);
+        let all = take(A, 8);
+        assert!(refusal(A).contains("8 runs already wait"));
+        drop(all);
+
+        // Of two members each keeps 8 / 4 = 2.
+        loops.join(B);
+        let mut a = take(A, 6);
+        let why = refusal(A);
+        assert!(why.contains("6 runs of this sandbox already wait"), "{why}");
+        assert!(why.contains("kept for other sandboxes"), "{why}");
+        let b = take(B, 2);
+        assert!(refusal(B).contains("8 runs already wait"));
+        // B uses its share, so nothing is kept for it any more.
+        a.pop();
+        a.extend(take(A, 1));
+        drop((a, b));
+
+        // What B leaves is free for A again.
+        loops.leave(B);
+        let all = take(A, 8);
+        drop(all);
+
+        // One that never connected counts while something of it waits.
+        let other = take(B, 1);
+        let a = take(A, 6);
+        assert!(refusal(A).contains("kept for other sandboxes"));
+        drop((other, a));
+        assert_eq!(take(A, 8).len(), 8);
+
+        // With more members than places each share is one.
+        for n in 0..20 {
+            loops.join(MemberId([n; 16]));
+        }
+        let first = take(A, 1);
+        assert!(refusal(A).contains("kept for other sandboxes"));
+        let rest: Vec<_> = (0..7).flat_map(|n| take(MemberId([n; 16]), 1)).collect();
+        assert!(refusal(MemberId([8; 16])).contains("8 runs already wait"));
+        drop((first, rest));
+        for n in 0..20 {
+            loops.leave(MemberId([n; 16]));
+        }
+        assert_all_places_free(&loops);
+    }
+
+    #[test]
+    fn places_go_back_to_their_member_however_a_run_ends() {
+        let loops = loops(1, 8);
+        for member in [A, B] {
+            loops.join(member);
+        }
+        let waiting = |member| {
+            let st = loops.lock();
+            let m = st.members.iter().find(|m| m.id == member);
+            m.map_or(0, |m| m.waiting)
+        };
+        let hog = start_hog(&loops, 600);
+        for end in [
+            Inbound::Terminate {
+                mode: TerminateMode::Soft,
+            },
+            Inbound::ConnectionLost { detail: None },
+        ] {
+            let (io, host) = test_io();
+            let queued = submit_for(&loops, B, "export default 1", limits(5_000), io);
+            assert_eq!((waiting(A), waiting(B)), (0, 1));
+            host.send(end);
+            assert!(queued.recv_timeout(WAIT).expect("answered").0.is_err());
+            assert_eq!((waiting(A), waiting(B)), (0, 0));
+        }
+        let queued = quick(&loops, B);
+        // The member's connection is gone while its run still waits.
+        loops.leave(B);
+        assert_eq!(waiting(B), 1);
+        expect_cpu_kill(&hog);
+        end_times(&[queued]);
+        assert_all_places_free(&loops);
+        assert_eq!(loops.lock().members.len(), 1, "only A is left");
+    }
+
+    #[test]
+    fn a_reset_names_the_culprit_only_inside_its_member() {
+        let loops = loops(1, MAX_WAITING);
+        let code = format!("{WAITS_FOR_TOOL}\nexport function spin() {{ for (;;) {{}} }}");
+        let handle = spawn_warm(&loops, code, 0);
+        let (link, _host) = channel_link();
+        let wait = |member, run_id| {
+            warm_call_for(
+                member,
+                &handle,
+                run_id,
+                "wait",
+                Vec::new(),
+                &link,
+                limits(5_000),
+            )
+            .1
+        };
+        let victims = [wait(A, 1), wait(B, 7)];
+        let (_, culprit) = warm_call(&handle, 7, "spin", Vec::new(), &link, limits(200));
+        // Queued behind the spinning turn, never started.
+        let queued = [
+            quick_call(A, &handle, 8, &link),
+            quick_call(B, &handle, 8, &link),
+        ];
+        let ended = culprit.recv_timeout(WAIT).expect("the culprit ends");
+        assert!(matches!(warm_error(&ended), RunError::CpuTimeout));
+        for calls in [victims, queued] {
+            let named = calls.map(|call| {
+                let ended = call.recv_timeout(WAIT).expect("the victim ends");
+                match warm_error(&ended) {
+                    RunError::InstanceReset { culprit_run_id, .. } => *culprit_run_id,
+                    other => panic!("expected a reset, got {other:?}"),
+                }
+            });
+            assert_eq!(named, [7, 0]);
+        }
     }
 }
