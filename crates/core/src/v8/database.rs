@@ -591,8 +591,8 @@ fn run_query(
         return;
     };
     let sql = sql.to_rust_string_lossy(scope);
-    let params: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
-    let params: Vec<SqlValue<'_>> = params.iter().map(Copied::borrow).collect();
+    let copied: Vec<Copied> = params.iter().map(|param| param.copy(scope)).collect();
+    let params: Vec<SqlValue<'_>> = copied.iter().map(Copied::borrow).collect();
     let deadline = table
         .wait_deadline
         .get()
@@ -621,6 +621,10 @@ fn run_query(
         },
     };
     let done = place.query(&query, &mut rows);
+    // Settling the promise can run customer code that calls the next one.
+    drop(params);
+    drop(copied);
+    drop(sql);
     let saving = done.as_ref().is_ok_and(|ran| ran.saving);
     let place = saving.then_some(place);
     // From here on the database is free, or a save closes it for everybody, and
