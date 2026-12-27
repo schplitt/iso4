@@ -1,0 +1,12 @@
+# Makes this folder an install of its own, so the main lockfile stays free of
+# these tools. The install rules are those of the main workspace.
+minimumReleaseAge: 4320
+
+trustPolicy: no-downgrade
+
+ignoreScripts: true
+
+catalog:
+  '@stryker-mutator/core': 10.2.0
+  '@stryker-mutator/typescript-checker': 10.2.0
+  '@stryker-mutator/vitest-runner': 10.2.0
