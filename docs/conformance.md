@@ -260,16 +260,17 @@ runs; uncaught, that is `ERR_HOST_BRIDGE`. Exports may still carry holes.
 
 Internal for now: no option of `@iso4/sandbox` gives code a database, and without one there is no
 `env.db`. Code prepared with a database finds it in the prefix's functions; while the prefix
-evaluates, `query` and `batch` are refused with `ERR_PREFIX_BRIDGE_CALL`.
+evaluates, `query`, `batch` and `exec` are refused with `ERR_PREFIX_BRIDGE_CALL`.
 
 | API                         |     | Notes                                                                                                        |
 | --------------------------- | --- | ------------------------------------------------------------------------------------------------------------ |
 | `env.db.query(sql, params)` | ✅  | One statement. Gives `{ columns, raw, rows, meta }`                                                          |
 | `env.db.batch(statements)`  | ✅  | A list of `[sql, params]` as one save, all or nothing. Gives a list of results. A second argument is refused |
+| `env.db.exec(sql)`          | ✅  | Several statements in one text, all or nothing. No parameters and no rows; gives `undefined`                 |
 | `env.db.transaction()`      | 🔴  | Always rejects with `ERR_DB_TRANSACTION_UNSUPPORTED`                                                         |
 | prepared statements         | ❌  | The runtime keeps compiled statements itself                                                                 |
 
-Deviations from plain SQLite, the same in both calls:
+Deviations from plain SQLite, the same in all three calls:
 
 - Refused with `ERR_DB_BLOCKED`: `BEGIN`, `COMMIT`, `ROLLBACK` and savepoints, `ATTACH`,
   `VACUUM INTO`, temporary tables, `changes()` and `total_changes()`, names that begin with

@@ -1,4 +1,4 @@
-//! `env.db.batch` from customer code down to the files, see `database.rs`.
+//! `env.db.batch` and `env.db.exec` from customer code down to the files, see `database.rs`.
 
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
@@ -455,6 +455,60 @@ fn a_batch_with_an_unknown_outcome_is_there_as_a_whole_or_not() {
         let count = "return (await env.db.query('SELECT count(*) FROM t')).raw[0][0]";
         assert_eq!(host.json("p", count), rows, "{fault:?}");
     }
+}
+
+#[test]
+fn exec_runs_a_text_or_nothing_of_it() {
+    let storage = Storage::start();
+    let id = storage.create();
+    let sandbox = Sandbox::start(None);
+    sandbox.attach(&storage, &[id]);
+    let mut host = sandbox.connect();
+    host.program("p", Some(id));
+    let out = host.json(
+        "p",
+        "const good = ['CREATE TABLE a (x UNIQUE)', 'CREATE INDEX a_x ON a (x)', \
+           \"INSERT INTO a VALUES ('x;y') RETURNING x\"]; \
+         const rows = async (sql) => (await env.db.query(sql)).raw; \
+         const out = []; \
+         for (const bad of ['SELEC', 'INSERT INTO a VALUES (1), (1)', 'ROLLBACK', 'SELECT changes()', \
+             \"VACUUM INTO ''\", 'ATTACH 0 AS b', 'CREATE TEMP TABLE b (x)', 'CREATE TABLE _iso4_b (x)', \
+             'SELECT ?']) \
+           for (const at of [0, 1, 3]) { \
+             const list = good.slice(); list.splice(at, 0, bad); \
+             const e = await env.db.exec(list.join(';\\n')).catch((e) => e); \
+             out.push({ ERR_DB_QUERY: 'q', ERR_DB_BLOCKED: 'b' }[e.code]); \
+             if ((await rows('SELECT count(*) FROM sqlite_schema'))[0][0] !== 0) out.push([bad, at]); \
+           } \
+         const done = await env.db.exec(good.join(';') + '; -- end'); \
+         return [out.join(''), typeof done, await rows('SELECT x FROM a')]",
+    );
+    assert_eq!(
+        out,
+        r#"["qqqqqqbbbbbbbbbbbbbbbbbbqqq","undefined",[["x;y"]]]"#
+    );
+    // Its limits, its place in the line and the end of the run are those of a query.
+    let forever = "try { await env.db.exec(`INSERT INTO a VALUES (2); WITH RECURSIVE c(x) AS \
+        (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT x FROM c`) } catch { return 'caught' }";
+    let limit = Times {
+        wall: Some(300),
+        ..Times::default()
+    };
+    let limited = host.start("p", forever, limit);
+    assert!(host.finish(limited).contains("ERR_WALL_TIMEOUT"));
+    let holder = host.start("p", forever, HOLDER);
+    wait_until_held(&mut host, "p");
+    let run = host.start(
+        "p",
+        "env.db.exec('INSERT INTO a VALUES (3); INSERT INTO a VALUES (4)'); return 'over'",
+        Times::default(),
+    );
+    wait_until_held(&mut host, "p");
+    host.abort(holder);
+    assert!(host.finish(holder).contains("ERR_ABORTED"));
+    assert_eq!(json_in(&host.finish(run)), r#""over""#);
+    let there = "return (await env.db.query('SELECT x FROM a')).raw.join()";
+    assert_eq!(host.json("p", there), r#""x;y,3,4""#);
 }
 
 /// Settling a promise runs a getter for `then`, which can call the next batch

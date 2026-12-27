@@ -333,6 +333,7 @@ impl Stored {
         let statements = match &query.work {
             Work::One(statement) => std::slice::from_ref(statement),
             Work::Batch(statements) => statements,
+            Work::Exec(_) => &[],
         };
         let params: Vec<Vec<ValueRef<'_>>> = statements
             .iter()
@@ -365,6 +366,13 @@ impl Stored {
                         .collect();
                     database.batch_unsaved(&run, &statements, &mut output)
                 }
+                Work::Exec(sql) => database
+                    .exec_unsaved(&run, sql)
+                    .map(|()| Vec::new())
+                    .map_err(|error| BatchError {
+                        statement: None,
+                        error,
+                    }),
             }
         };
         // Whatever SQLite says, this connection is of no more use. Without it,

@@ -3303,7 +3303,8 @@ mod tests {
         })
     }
 
-    /// A run of `f` with [`Late`], for tests of its end.
+    /// A run of `f` with [`Late`], for tests of its end. `query()` is each of the
+    /// three calls in turn.
     struct LateRun {
         database: Arc<Late>,
         run: SessionRun,
@@ -3316,7 +3317,9 @@ mod tests {
             sandbox::init_platform();
             let code = format!(
                 "const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); \
-                 const query = () => env.db.query(''); \
+                 const calls = [() => env.db.query(''), () => env.db.batch([['']]), \
+                   () => env.db.exec('')]; let next = 0; \
+                 const query = () => calls[next++ % 3](); \
                  export function f() {{ {body} }}"
             );
             let database = Arc::new(Late::default());
@@ -3604,9 +3607,9 @@ mod tests {
     fn a_result_that_waits_counts_as_memory() {
         sandbox::init_platform();
         let code = "const big = new Uint8Array(12 << 20); \
-                    export function large() { env.db.query(''); return big } \
+                    export function large() { env.db.batch([['']]); return big } \
                     export function thrown() { \
-                      env.db.query(''); throw Object.assign(Error('own'), { big }) } \
+                      env.db.exec(''); throw Object.assign(Error('own'), { big }) } \
                     export function alone() { return big } \
                     export function small() { env.db.query(''); return big.length }";
         for (name, fits) in [
