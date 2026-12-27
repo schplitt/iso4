@@ -1,10 +1,12 @@
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
-import type { Result, Selection } from '../repeat-tests.js'
-import { describeSelection, hasCpuLimit, limitFor, readCpuStat, readCutRustOutput, readCutVitestOutput, readRustOutput, readVitestReport, report, selectTests, testLines } from '../repeat-tests.js'
+import { dirname, join, resolve } from 'node:path'
+import process from 'node:process'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
+import type { First, Part, Result, Selection, Told, Unit, Verdict } from '../repeat-tests.js'
+import { costOf, deal, describeSelection, hasCpuLimit, judge, limitFor, readCpuStat, readRustResult, readVitestResult, resultOf, rustUnit, selectTests, testLines, turnsLeft, vitestUnit, withResult } from '../repeat-tests.js'
 
 describe('selectTests on real git commits', () => {
   let repo: string
@@ -275,91 +277,335 @@ describe('testLines', () => {
   })
 })
 
-describe('results', () => {
-  test('reads the last summary of a Rust test program', () => {
-    const inner = 'test result: ok. 9 passed; 0 failed; 0 ignored;'
-    expect(readRustOutput(`test a ... FAILED\n\nfailures:\n\n---- a stdout ----\n${inner}\n    indented\n\n\nfailures:\n    m::a\n    m::b\n\ntest result: FAILED. 3 passed; 2 failed; 1 ignored; 0 measured\n`, 'u'))
-      .toEqual({ tests: 5, failed: ['u > m::a', 'u > m::b'], empty: [] })
-    expect(readRustOutput('running 1 test\n', 'u')).toEqual({ tests: 0, failed: [], empty: [] })
-    expect(readRustOutput('test a ... FAILED\n', 'u').failed).toEqual(['u > a'])
-    expect(readRustOutput('test result: ok. 0 passed; 0 failed; 1 ignored;', 'u').empty).toEqual(['u'])
+const ROOT = resolve(import.meta.dirname, '../..')
+function rounds(unit: string, failedIn: number[] = [], count = 20): Result[] {
+  return Array.from({ length: count }, (_, i) => ({ unit, round: i + 1, code: 0, seconds: 1, failed: failedIn.includes(i + 1) ? ['t'] : [], ran: { [unit]: ['a', 'b'] } }))
+}
+const selectionOf = (...targets: string[]): Selection => ({ chosen: Object.fromEntries(targets.map((t) => [t, [t]])), unmatched: [], removed: [] })
+const firstOf = (results: Result[], more: Partial<First> = {}): First => ({ started: 0, selection: selectionOf('u'), units: { u: ['u'] }, parts: [], results, slowness: [], ...more })
+const verdict = (results: Result[], more?: Partial<First>): Verdict => judge(firstOf(results, more), [], ['success', 'skipped'])
+const partOf = (results: Result[], broken?: string): Part => ({ results, slowness: [], ...broken === undefined ? {} : { broken } })
+
+// The path to a result file only works on Linux, where the job runs.
+describe.skipIf(!existsSync('/proc/self/task'))('real programs', () => {
+  let dir: string
+  let turn = 0
+  const runOf = async (unit: Unit, round: number, env: Record<string, string> = {}): Promise<Result> => {
+    const path = join(dir, `turn-${++turn}.result`)
+    const { command, args, cwd, env: own } = withResult(unit, path)
+    const [status] = await once(spawn(command, args, { cwd, env: { ...process.env, ...own, ...env }, stdio: 'ignore' }), 'exit') as [number | null]
+    return resultOf(unit.name, round, { code: status, seconds: 1 }, () => existsSync(path) ? unit.read(readFileSync(path, 'utf8')) : { failed: [] })
+  }
+  // The verdict on 20 rounds of a program, here with another one beside it that is fine.
+  const verdictOn = (unit: Unit, results: Result[]): Verdict =>
+    verdict([...results, ...rounds('v')], { selection: selectionOf(...unit.targets, 'v'), units: { [unit.name]: unit.targets, v: ['v'] } })
+
+  describe('Rust', () => {
+    let program: string
+    beforeAll(() => {
+      dir = mkdtempSync(join(tmpdir(), 'iso4-repeat-test-'))
+      program = join(dir, 'planted')
+      writeFileSync(`${program}.rs`, `
+fn mode(name: &str) -> bool { std::env::var("PLANTED").is_ok_and(|m| m.split(' ').any(|m| m == name)) }
+#[test] fn a_first() {
+    if mode("summary") { std::process::Command::new("echo").arg("\\ntest result: ok. 5 passed; 0 failed; 0 ignored;").status().unwrap(); }
+    if mode("lines") { println!("ok d_last\\nfailed a_first"); eprintln!("test d_last ... FAILED"); }
+}
+#[test] fn b_second() { assert!(!mode("fail")); }
+#[test] #[ignore = "a reason, with b_second"] fn c_ignored() {}
+#[test] #[should_panic(expected = "yes")] fn c_panics() { panic!("yes") }
+#[test] fn c_starts_itself() {
+    if mode("again") && std::env::var("CHILD").is_err() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        std::process::exit(child.args(std::env::args().skip(1)).env("CHILD", "1").status().unwrap().code().unwrap());
+    }
+}
+#[test] fn d_last() {
+    if mode("exit") { std::process::exit(0) }
+    if mode("killed") { std::process::Command::new("kill").args(["-9", &std::process::id().to_string()]).status().unwrap(); }
+}
+`)
+      // `crates` names the toolchain.
+      execFileSync('rustc', ['--edition=2024', '--test', '-o', program, `${program}.rs`], { cwd: join(ROOT, 'crates') })
+    }, 120_000)
+    afterAll(() => rmSync(dir, { recursive: true }))
+    const unit = (): Unit => rustUnit('r', 'crates/r/src', dir, program, (...args) => execFileSync(program, args, { encoding: 'utf8' }))
+    const twenty = async (env: (round: number) => string): Promise<Verdict> => {
+      const own = unit()
+      const results: Result[] = []
+      for (let round = 1; round <= 20; round++)
+        results.push(await runOf(own, round, { PLANTED: env(round), RUST_TEST_THREADS: round % 2 ? '4' : '1' }))
+      return verdictOn(own, results)
+    }
+
+    test('that are fine are green, whatever they print', async () => {
+      expect(await runOf(unit(), 1)).toEqual({ unit: 'r', round: 1, code: 0, seconds: 1, failed: [], ran: { 'crates/r/src': ['a_first', 'b_second', 'c_panics', 'c_starts_itself', 'd_last'] } })
+      expect(await twenty(() => 'lines summary')).toMatchObject({ red: false, reasons: ['no failure in 20 rounds'] })
+    })
+    test.each([
+      ['a failure', 'fail', 'r > b_second'],
+      ['a failure, the summary of another program and an early end', 'summary fail exit', 'r > '],
+      ['the summary of another program and an early end', 'summary exit', 'r: ended with exit code 0 and without a complete result'],
+      ['an early end', 'exit', 'r: ended with exit code 0 and without a complete result'],
+      ['a signal', 'killed', 'r: ended with '],
+      ['a copy of itself with the same arguments that passes', 'again', 'r: ended with '],
+    ])('are red with %s, in every round and in one', async (_, mode, name) => {
+      for (const env of [() => mode, (round: number) => round === 13 ? mode : '']) {
+        const { red, text } = await twenty(env)
+        expect(red).toBe(true)
+        // Several tests run at once, so an early end can come before the failure.
+        expect(text).toContain(mode.includes('fail exit') ? 'r' : name)
+      }
+    })
+    test('that do not list their tests cannot be built', () => {
+      expect(() => rustUnit('r', 'r', dir, 'true', () => 'Benchmarking\n')).toThrow('r does not list its tests: Benchmarking')
+    })
   })
 
-  test('reads a Vitest report, also of files that did not load, hold no test or were left out', () => {
-    const json = JSON.stringify({ testResults: [
-      { name: '/r/a.test.ts', status: 'failed', message: '', assertionResults: [{ status: 'passed', ancestorTitles: [], title: 'x' }, { status: 'failed', ancestorTitles: ['y'], title: 'z' }, { status: 'skipped', ancestorTitles: [], title: 's' }] },
-      { name: '/r/b.test.ts', status: 'failed', message: 'Cannot find module', assertionResults: [] },
-      { name: '/r/c.test.ts', status: 'failed', message: 'No test suite found in file /r/c.test.ts', assertionResults: [] },
-    ] })
-    expect(readVitestReport(json, '/r', ['a.test.ts', 'd.test.ts']))
-      .toEqual({ tests: 2, failed: ['a.test.ts > y > z', 'b.test.ts: the file itself'], empty: ['d.test.ts', 'c.test.ts'] })
+  describe('Vitest', () => {
+    let file: string
+    // Below `scripts/tests`, so that Vitest finds it like any other.
+    beforeEach(() => {
+      dir = mkdtempSync(join(ROOT, 'scripts/tests/repeat-test-'))
+      file = join(dir, 'a.test.ts').slice(ROOT.length + 1)
+    })
+    afterEach(() => rmSync(dir, { recursive: true }))
+    const write = (body: string, path = file): void =>
+      writeFileSync(join(ROOT, path), `import { readFileSync } from 'node:fs'\nimport { spawnSync } from 'node:child_process'\nimport process from 'node:process'\nimport { afterAll, afterEach, aroundEach, beforeAll, beforeEach, describe, expect, test } from 'vitest'\n${body}`)
+    const unit = (...more: string[]): Unit => {
+      const own = vitestUnit('.', [file])
+      return { ...own, args: [...own.args, ...more] }
+    }
+    // Real runs with the mode off and on, and the verdicts on 20 rounds with one such round and with only such rounds.
+    const both = async (more: string[] = []): Promise<{ off: Result, on: Result, one: Verdict, all: Verdict }> => {
+      const own = unit(...more)
+      const [off, on] = await Promise.all([runOf(own, 1), runOf(own, 2, { PLANTED: 'on' })])
+      const all = (pick: (round: number) => Result): Verdict => verdictOn(own, Array.from({ length: 20 }, (_, i) => ({ ...pick(i + 1), round: i + 1 })))
+      return { off, on, one: all((round) => round === 13 ? on : off), all: all(() => on) }
+    }
+    const ON = 'const on = process.env.PLANTED === \'on\'\n'
+    const FINE = 'test(\'fine\', () => {})\n'
+
+    test.each([
+      ['a test', 'test(\'x\', () => { expect(on).toBe(false) })', [' > x']],
+      ['a suite before its tests', 'describe(\'d\', () => {\n  beforeAll(() => { if (on) throw new Error(\'early\') })\n  test(\'x\', () => {})\n})', [' > d: an error in the suite, outside of its tests']],
+      ['a suite after its tests', 'describe(\'d\', () => {\n  afterAll(() => { if (on) throw new Error(\'late\') })\n  test(\'x\', () => {})\n})', [' > d: an error in the suite, outside of its tests']],
+      ['a file after its tests, with the text for a file without a test', 'afterAll(() => { if (on) throw new Error(\'No test suite found for x\') })', [': the file itself']],
+      ['a file while it loads, with the very text for a file without a test', 'if (on) throw new Error(\'No test suite found in file \' + import.meta.filename)', [': Vitest found no test in it', ': the file itself']],
+      ['nothing in particular', 'test(\'x\', () => { if (on) void Promise.reject(new Error(\'loose\')) })', ['an error outside of its tests']],
+      ['a test that passes when it is tried again', 'let n = 0\ntest(\'x\', { retry: 1 }, () => { if (on) expect(n++).toBe(1) })', [' > x: it failed in a try that does not count']],
+      ['a test that leaves itself out when it is tried again', 'let n = 0\ntest(\'x\', { retry: 1 }, ({ skip }) => { if (n++) skip(); if (on) expect(1).toBe(2) })', [' > x: it failed in a try that does not count']],
+      ['a test that leaves itself out when it is repeated', 'let n = 0\ntest(\'x\', { repeats: 1, retry: { count: 1, condition: /never/ } }, ({ skip }) => { if (n++) skip(); if (on) expect(1).toBe(2) })', [' > x: it failed in a try that does not count']],
+      ['a test that then leaves itself out', 'test(\'x\', ({ skip }) => { if (on) expect.soft(1).toBe(2); skip() })', [' > x: it failed in a try that does not count']],
+      ['a test in a suite that then leaves itself out', 'describe(\'d\', () => { test(\'x\', ({ skip }) => { if (on) expect.soft(1).toBe(2); skip() }) })', [' > d > x: it failed in a try that does not count']],
+      ['a test that a hook then leaves out', 'afterEach(({ skip }) => skip())\ntest(\'x\', () => { if (on) expect(1).toBe(2) })', [' > x: it failed in a try that does not count']],
+      ['a hook after a test that left itself out', 'afterEach(({ task }) => { if (on && task.name === \'x\') throw new Error(\'late\') })\ntest(\'x\', ({ skip }) => skip())', [' > x: it failed in a try that does not count']],
+      ['a fixture after a test that left itself out', 'const own = test.extend<{ thing: string }>({ thing: async ({}, use) => { await use(\'a\'); if (on) throw new Error(\'late\') } })\nown(\'x\', ({ skip, thing }) => skip(thing))', [' > x: it failed in a try that does not count']],
+      ['a test that should fail and does not', 'if (on) test.fails(\'x\', { retry: 1 }, () => {})', [' > x']],
+      ['a hook around a test that leaves itself out when it is tried again', 'let n = 0\naroundEach(async (run, { skip, task }) => { if (!on || task.name !== \'x\') return run(); if (n++) skip(); throw new Error(\'early\') })\ntest(\'x\', { retry: 1 }, () => {})', [' > x: it failed in a try that does not count']],
+      ['a hook around a test that leaves itself out', 'aroundEach(async (run, { skip, task }) => { if (!on || task.name !== \'x\') return run(); try { skip() } finally { throw new Error(\'late\') } })\ntest(\'x\', () => {})', [' > x: it failed in a try that does not count']],
+      // Vitest marks this one as failed before it marks it as skipped, so it looks the same as the one above.
+      ['a hook around a test, where a skip counts as one,', 'aroundEach(async (run, { skip, task }) => { if (!on || task.name !== \'x\') return run(); skip() })\ntest(\'x\', () => {})', [' > x: it failed in a try that does not count']],
+      ['a test without a message before a hook leaves it out', 'afterEach(({ skip }) => skip())\ntest(\'x\', async () => { if (on) await Promise.any([]) })', [' > x: it failed in a try that does not count']],
+      ['the preparation of a test that should fail', 'if (on) describe(\'d\', () => { beforeEach(() => { throw new Error(\'early\') }); test.fails(\'x\', () => {}) })', [' > d > x: it should fail, but Vitest does not say whether it did so for the right reason']],
+      ['the clean-up of a test that should fail', 'if (on) describe(\'d\', () => { afterEach(() => { throw new Error(\'late\') }); test.fails(\'x\', () => { throw new Error(\'expected\') }) })', [' > d > x: it should fail, but Vitest does not say whether it did so for the right reason']],
+    ])('an error in %s is red', async (_, body, names) => {
+      write(`${ON}${FINE}${body}`)
+      const { off, on, one, all } = await both()
+      expect(off).toMatchObject({ code: 0, failed: [] })
+      expect(on.code).toBe(1)
+      expect(on.failed.map((f) => f.replace(`${file}: an`, 'an')).sort()).toEqual(names.map((n) => n.startsWith('an ') ? n : `${file}${n}`).sort())
+      expect([one.red, all.red]).toEqual([true, true])
+    }, 60_000)
+
+    // What a new version of Vitest could do: not call the runner, not all of it, or keep the result somewhere else.
+    test.each([
+      ['is not there', 'TestRunner', '`repeat-runner.ts` did not check it'],
+      ['is not told that a test begins', 'class extends RepeatRunner { onBeforeRunTask() {} }', ' > fine: nobody watched how it ended'],
+      ['does not see the result', 'class extends RepeatRunner {\n  async onBeforeRunTask(test) { await super.onBeforeRunTask(test); Object.defineProperty(test, \'result\', { value: undefined, writable: true, enumerable: true }) }\n}', ' > fine: nobody watched how it ended'],
+      ['sees a failed result that is replaced as a whole', 'class extends RepeatRunner {\n  onAfterRetryTask(test) { test.result = { ...test.result, state: \'fail\' }; test.result = { ...test.result, state: \'pass\' } }\n}', ' > fine: it failed in a try that does not count'],
+    ])('it is red when the runner %s', async (_, runner, name) => {
+      write(FINE)
+      writeFileSync(join(dir, 'runner.mjs'), `import { TestRunner } from 'vitest'\nimport RepeatRunner from '${ROOT}/scripts/repeat-runner.ts'\nexport default ${runner}\nvoid [TestRunner, RepeatRunner]\n`)
+      writeFileSync(join(dir, 'reporter.mjs'), `export default class {\n  onInit(vitest) { for (const { config } of vitest.projects) config.runner = '${dir}/runner.mjs' }\n}\n`)
+      const { on, all } = await both([`--reporter=${dir}/reporter.mjs`])
+      expect(on.failed.join('\n')).toContain(name)
+      expect(all.red).toBe(true)
+    }, 60_000)
+
+    // No process fails here, but the rounds are not the same.
+    test.each([
+      ['a test that skips itself', 'test(\'x\', ({ skip }) => { if (on) skip() })'],
+      ['a test that is not always there', 'if (on) test(\'x\', () => {})'],
+      ['tests whose titles read the same when they are joined', 'const x = (title: string) => test(title, () => {})\nif (on) describe(\'p\', () => x(\'q > 0\'))\nelse describe(\'p > q\', () => x(\'0\'))'],
+      ['two tests with one title at the same place of which only one is there', 'if (on) test(\'x\', () => {})\nelse test(\'x\', () => {})'],
+      ['tests with one title that take turns', 'for (const skip of [on, !on]) test.skipIf(skip)(\'x\', () => {})'],
+    ])('%s is red when it changes between the rounds', async (_, body) => {
+      write(`${ON}${FINE}${body}`)
+      const { off, on, one } = await both()
+      expect([off.failed, on.failed]).toEqual([[], []])
+      expect(one).toMatchObject({ red: true, reasons: ['not the same tests in every round'] })
+    }, 60_000)
+
+    test('projects that take turns with a test are red', async () => {
+      write('test.skipIf(process.env.PROJECT !== (process.env.PLANTED ?? \'off\'))(\'x\', () => {})')
+      const project = (name: string): string => `{ root: '${ROOT}', test: { name: '${name}', env: { PROJECT: '${name}' }, include: ['${file}'] } }`
+      writeFileSync(join(dir, 'vitest.config.ts'), `export default { root: '${ROOT}', test: { projects: [${project('on')}, ${project('off')}] } }\n`)
+      const { off, on, one } = await both([`--config=${dir}/vitest.config.ts`])
+      expect([off.failed, on.failed]).toEqual([[], []])
+      expect(one).toMatchObject({ red: true, reasons: ['not the same tests in every round'] })
+    }, 60_000)
+
+    test.each([
+      ['a file without a test', '', '{}', ': Vitest found no test in it'],
+      ['an empty suite', 'describe(\'d\', () => {})', '{}', ': Vitest found no test in it'],
+      ['a file that the configuration leaves out', FINE, '{ exclude: [\'**/a.test.ts\'] }', ': Vitest found no test in it'],
+      ['a configuration with hooks that run at the same time', FINE, '{ sequence: { hooks: \'parallel\' } }', ''],
+      ['a configuration with a runner of its own', FINE, '{ runner: \'vitest/runners\' }', ''],
+      ['a setup of all files that throws', FINE, '{ globalSetup: [\'./setup.ts\'] }', ''],
+    ])('%s is red', async (_, body, config, name) => {
+      write(body)
+      writeFileSync(join(dir, 'setup.ts'), 'export default () => { throw new Error(\'planted\') }\n')
+      writeFileSync(join(dir, 'vitest.config.ts'), `export default { root: '${ROOT}', test: ${config.replace('./setup.ts', `${dir}/setup.ts`)} }\n`)
+      const { on, all } = await both([`--config=${dir}/vitest.config.ts`])
+      expect(on.failed.join('\n')).toContain(`${file}${name}`)
+      expect(all.red).toBe(true)
+    }, 60_000)
+
+    test('tests of a file that nobody chose do not count, but their failures do', async () => {
+      write(`${ON}test.skip('x', () => {})`)
+      // Vitest takes every path that contains the one it is given.
+      write(`${ON}test('other', () => { expect(on).toBe(false) })`, `${file}x`)
+      const { off, on } = await both()
+      expect(off).toMatchObject({ code: 0, failed: [], ran: { [file]: [] } })
+      expect(on.failed).toEqual([`${file}x > other`])
+      expect(verdict(Array.from({ length: 20 }, (_, i) => ({ ...off, round: i + 1 })), { selection: selectionOf(file), units: { [file]: [file] } })).toMatchObject({ red: true, reasons: ['broken: the chosen files ran no test'] })
+    }, 60_000)
+
+    test('a Vitest that a test or the configuration starts cannot write the result', async () => {
+      write(`${ON}test('x', () => {
+  expect(process.env.REPEAT_RESULT).toBeUndefined()
+  if (on) process.exitCode = spawnSync(process.execPath, process.argv.slice(1)).status
+})`)
+      expect((await both()).off).toMatchObject({ code: 0, failed: [] })
+      // It starts itself again before there is a reporter, and ends as that one does.
+      writeFileSync(join(dir, 'vitest.config.ts'), `import { spawnSync } from 'node:child_process'
+if (process.env.PLANTED === 'on' && !process.env.CHILD)
+  process.exit(spawnSync(process.execPath, process.argv.slice(1), { env: { ...process.env, CHILD: '1' } }).status)
+export default { root: '${ROOT}' }
+`)
+      write(FINE)
+      const { off, on, all } = await both([`--config=${dir}/vitest.config.ts`])
+      expect(off).toMatchObject({ code: 0, failed: [] })
+      expect(on.ran).toBeUndefined()
+      expect(all.red).toBe(true)
+    }, 60_000)
+
+    test('skipped, open, repeated and shuffled tests that stay the same are green', async () => {
+      write('test(\'a\', () => {})\ntest(\'a\', () => {})\ntest.skip(\'s\', () => {})\ntest.todo(\'t\')\ntest(\'r\', { repeats: 1 }, () => {})\ntest(\'k\', ({ skip }) => skip())\ntest.each([1, 2])(\'e%i\', () => {})\ndescribe(\'d\', () => { test(\'a\', () => {}) })')
+      const { off, on, one } = await both(['--sequence.shuffle'])
+      expect(Object.values(off.ran!).flat()).toHaveLength(6)
+      expect([off.failed, on.failed, one.reasons]).toEqual([[], [], ['no failure in 20 rounds']])
+      write('test.skip(\'s\', () => {})')
+      expect((await both()).all).toMatchObject({ red: false, reasons: ['no failure in 20 rounds, but 1 ran no test'] })
+    }, 60_000)
+
+    test('what failed is known when it is stopped while another test still runs', async () => {
+      // Vitest can hold back what happened until something else happens at least 100 ms later.
+      write(`test('old', () => { expect(1).toBe(2) })
+test.fails('should fail', () => {})
+const pause = () => new Promise((done) => setTimeout(done, 300))
+test('pause', pause)
+test('slow', { timeout: 60_000 }, async () => { await pause(); return new Promise(() => {}) })`)
+      const path = join(dir, 'result')
+      const { command, args, cwd } = withResult(unit(), path)
+      const child = spawn(command, args, { cwd, stdio: 'ignore' })
+      const told = (): Told => unit().read(existsSync(path) ? readFileSync(path, 'utf8') : '')
+      try {
+        await vi.waitFor(() => expect(told()).toEqual({ failed: [`${file} > old`, `${file} > should fail`] }), 50_000)
+      } finally {
+        child.kill('SIGKILL')
+        await once(child, 'exit')
+      }
+      expect(resultOf(file, 1, { code: null, seconds: 1, stopped: 'job' }, told)).toEqual({ unit: file, round: 1, code: null, seconds: 1, stopped: 'job', failed: [`${file} > old`, `${file} > should fail`] })
+    }, 60_000)
+  })
+})
+
+describe('a result', () => {
+  const rust = (text: string): Told => readRustResult(text, 'u', 'crates/u/src', ['m::a', 'm::b', 'c'], ['c'])
+  const end = (more: object = {}, tests: object[] = [{ titles: ['x'], place: '2:1', state: 'passed' }]): string => `${JSON.stringify({ reason: 'passed', files: [{ file: '/r/a.test.ts', project: '', tests }], ...more })}\n`
+  const vitest = (text: string): Told => readVitestResult(text, 'u', '/r', ['a.test.ts'])
+
+  test('of Rust is only complete with one right line for each test', () => {
+    expect(rust('ignored: why m::a, c\nok m::b\nok m::a\n')).toEqual({ failed: [], open: [], ran: { 'crates/u/src': ['m::a', 'm::b'] } })
+    expect(rust('ignored c\nfailed m::b\nok m::a\n')).toMatchObject({ failed: ['u > m::b'], ran: { 'crates/u/src': ['m::a'] } })
+    for (const text of ['', 'ok m::a\nok m::b\n', 'ok m::a\nok m::b\nignored c', 'ok m::a\nok m::b\nok c\n', 'ok m::a\nok m::a\nok m::b\nignored c\n', 'ok m::a\nok m::b\nignored c\nok d\n', 'ok m::a\nignored m::b\nignored c\n', 'ok m::a\nfine m::b\nignored c\n', 'ok m::a\nok  m::b\nignored c\n', 'ok m::a\nok m::b\nignored c\n\n', 'ok m::a\nok m::b\nignored c\nok', 'ignored: one\nok m::a\nok m::b\nok c\n', 'ok m::a\nok m::b\nignoredly c\n'])
+      expect([text, rust(text).ran]).toEqual([text, undefined])
+    expect(rust('ok m::a\nfailed m::b')).toMatchObject({ failed: [], open: ['m::b', 'c'] })
   })
 
-  test('reads the failures a stopped process had printed, and where it hangs', () => {
-    const running = (name: string): string => `test ${name} has been running for over 60 seconds\n`
-    expect(readCutRustOutput(`test m::a ... FAILED\n${running('m::b')}${running('m::c')}test m::b ... ok\n`, 'u'))
-      .toEqual(['u > m::a', 'u > m::c: did not end'])
-    // The name is the one of the JSON report above.
-    expect(readCutVitestOutput(' \u001B[31m×\u001B[39m tests/a.test.ts > y > z 12ms\n', 'packages/one')).toEqual(['packages/one/tests/a.test.ts > y > z'])
-    expect(readCutVitestOutput(' × my case.test.ts > y 12ms\n', '.')).toEqual(['my case.test.ts > y'])
-    expect(readCutVitestOutput(' × a.test.ts > y > /a/../b\n', '.')).toEqual(['a.test.ts > y > /a/../b'])
+  test('of Vitest is only complete with its last line at the end', () => {
+    expect(vitest(end())).toEqual({ failed: [], ran: { 'a.test.ts': ['x (2:1) ["",1,["x"]]'] } })
+    expect(vitest(`["/r/a.test.ts"," > x"]\n["/r/a.test.ts"," > x"]\n["",": loose"]\n${end()}`).failed).toEqual(['a.test.ts > x', 'u: loose'])
+    for (const text of ['', end().trimEnd(), `${end()}["","late"]\n`, `${end()}x`, `{}\n${end()}`, end() + end(), '["/r/a.test.ts"," > x"]\n'])
+      expect([text, vitest(text).ran]).toEqual([text, undefined])
+    for (const text of ['x\n', '{}\n', 'null\n'])
+      expect(resultOf('u', 1, { code: 0, seconds: 1 }, () => vitest(text)).failed).not.toEqual([])
+    expect(vitest(end({ reason: 'interrupted' })).failed).toEqual(['u: Vitest ended as interrupted'])
+    expect(vitest(end({}, [{ titles: ['d', 'x'], place: '2:1', state: 'pending' }])).failed).toEqual(['a.test.ts > d > x'])
+    expect(vitest(end({ files: [] })).failed).toEqual(['a.test.ts: Vitest found no test in it'])
   })
 
-  const rounds = (unit: string, failedIn: number[], count = 20): Result[] =>
-    Array.from({ length: count }, (_, i) => ({ unit, round: i + 1, seconds: 1, tests: 3, failed: failedIn.includes(i + 1) ? ['t'] : [], empty: [], cut: false, hung: false }))
-
-  test('lists every round a test failed in', () => {
-    const { heading, text } = report(['u'], rounds('u', [2, 7, 20]))
-    expect(heading).toBe('Repeated tests: 1 failed at least once')
-    expect(text).toContain('t: round 2 (slow), 7, 20\n')
-    expect(text).not.toContain('Not run')
+  // Every way a process can end, with everything its file can say.
+  const files: [string, () => Told, boolean][] = [
+    ['a complete file of Rust', () => rust('ok m::a\nok m::b\nignored c\n'), true],
+    ['a complete file of Vitest', () => vitest(end()), true],
+    ['a failure of Rust', () => rust('failed m::a\nok m::b\nignored c\n'), false],
+    ['a failure of Vitest', () => vitest(`["/r/a.test.ts"," > x"]\n${end()}`), false],
+    ['a cut file of Rust', () => rust('ok m::a\nok m'), false],
+    ['a cut file of Vitest', () => vitest(end().slice(0, -5)), false],
+    ['an empty file of Rust', () => rust(''), false],
+    ['an empty file of Vitest', () => vitest(''), false],
+    ['no file', () => ({ failed: [] }), false],
+    ['a file that cannot be read', () => ({ failed: [], ran: { u: [readFileSync('/gone', 'utf8')] } }), false],
+    ['the file of the other kind', () => vitest('ok m::a\nok m::b\nignored c\n'), false],
+    ['the file of another program', () => rust('ok other\n'), false],
+    ['more than it may say', () => ({ failed: [], ran: { u: ['a', 'b'] }, code: 0, unit: 'v', round: 1 }), true],
+  ]
+  const ends = [0, 1, 2, 101, 127, 134, 137, 139, null].flatMap((code) => ([undefined, 'job', 'limit'] as const).map((stopped) => ({ code, seconds: 1, ...stopped ? { stopped } : {} })))
+  test.each(files)('is good only after exit code 0 and with a complete file: %s', (_, read, fine) => {
+    const other = resultOf('u', 7, { code: 0, seconds: 1 }, read)
+    for (const ended of ends) {
+      const good = fine && ended.code === 0 && !('stopped' in ended)
+      const result = resultOf('u', 7, ended, read)
+      expect([ended, result.failed.length > 0 || 'stopped' in ended]).toEqual([ended, !good])
+      expect([ended, verdict(rounds('u').map((r) => ({ ...result, round: r.round }))).red]).toEqual([ended, !good])
+      expect([ended, verdict(rounds('u').map((r) => r.round === 7 ? result : { ...r, ran: other.ran ?? r.ran! })).red]).toEqual([ended, !good])
+      // A good result for the same round does not help.
+      expect(verdict([...rounds('u').map((r) => ({ ...r, ran: other.ran ?? r.ran! })), result]).red).toBe(true)
+    }
   })
 
-  test('names what did not get its turn', () => {
-    const cut: Result = { unit: 'u', round: 18, seconds: 9, tests: 0, failed: [], empty: [], cut: true, hung: false }
-    const { heading, text } = report(['u', 'v'], [...rounds('u', [], 17), cut])
-    expect(heading).toBe('Repeated tests: no failure in the rounds that ran')
-    expect(text).toContain('u: round 18, 19, 20\nv: all rounds')
-    expect(report(['u'], [{ ...cut, round: 1 }]).heading).toContain('nothing was measured')
-  })
-
-  test('lists the failure of a process that was stopped, and what ran no test beside others', () => {
-    const cut: Result = { unit: 'u', round: 1, seconds: 9, tests: 0, failed: ['t'], empty: [], cut: true, hung: false }
-    expect(report(['u'], [cut]).heading).toBe('Repeated tests: 1 failed at least once')
-    const none = rounds('v', []).map((r) => ({ ...r, tests: 0, empty: ['v'] }))
-    const { heading, text } = report(['u', 'v'], [...rounds('u', []), ...none])
-    expect(heading).toBe('Repeated tests: no failure, but 1 of the chosen ran no test')
-    expect(text).toContain('**Ran no test**, although a changed file led to it:\n\n```text\nv\n```')
-  })
-
-  test('a Vitest test that fails in a finished round and in one that was stopped counts once', () => {
-    const json = JSON.stringify({ testResults: [{ name: '/r/p/a.test.ts', status: 'failed', message: '', assertionResults: [{ status: 'failed', ancestorTitles: ['y'], title: '/a/../b' }] }] })
-    const [first] = rounds('u', [], 1)
-    const cut = { ...first!, round: 2, tests: 0, failed: readCutVitestOutput(' × a.test.ts > y > /a/../b 3ms\n', 'p'), cut: true }
-    expect(report(['u'], [{ ...first!, ...readVitestReport(json, '/r', ['p/a.test.ts']) }, cut]).text).toContain('```text\np/a.test.ts > y > /a/../b: round 1, 2 (slow)\n```')
+  test('names how the process ended', () => {
+    const failed = (ended: Partial<Result>, told: Told = { failed: [], ran: {} }): string[] => resultOf('u', 3, { code: 0, seconds: 90, ...ended }, () => ({ ...told, failed: [...told.failed] })).failed
+    expect(failed({})).toEqual([])
+    expect(failed({ code: 139 })).toEqual(['u: ended with signal 11'])
+    expect(failed({ code: null })).toEqual(['u: ended with a signal'])
+    expect(failed({ code: 1 })).toEqual(['u: ended with exit code 1'])
+    expect(failed({ code: 1 }, { failed: ['t'] })).toEqual(['t'])
+    expect(failed({}, { failed: [] })).toEqual(['u: ended with exit code 0 and without a complete result'])
+    expect(failed({ stopped: 'limit' }, { failed: ['t'], open: ['a', 'b', 'c', 'd'] })).toEqual(['t', 'u: stopped after 1.5 minutes, 4 tests had not ended, such as a, b, c'])
+    // When the time of the job is up, a test that still runs did nothing wrong.
+    expect(failed({ code: null, stopped: 'job' }, { failed: ['t'], open: ['a'] })).toEqual(['t'])
   })
 
   test('a limit follows the first normal round that ended', () => {
     const [round] = rounds('u', [], 1)
-    const took = (n: number, seconds: number, hung = false): Result => ({ ...round!, round: n, seconds, hung })
+    const took = (n: number, seconds: number, other: Partial<Result> = {}): Result => ({ ...round!, round: n, seconds, ...other })
     expect([limitFor([], false), limitFor([took(1, 10)], true), limitFor([took(1, 10)], false)]).toEqual([600, 480, 180])
     expect([limitFor([took(1, 100)], true), limitFor([took(1, 100), took(2, 230)], false)]).toEqual([1500, 500])
-    expect([limitFor([took(1, 600, true)], true), limitFor([took(1, 600, true), took(2, 90)], false)]).toEqual([480, 180])
-    expect(limitFor([took(1, 600, true), took(3, 100)], false)).toBe(500)
-  })
-
-  test('names a program that took too long, and the limits', () => {
-    const results = rounds('u', []).map((r) => r.round === 2 ? { ...r, tests: 0, seconds: 480, failed: ['u > a: did not end'], hung: true } : r)
-    const { heading, text } = report(['u'], results)
-    expect(heading).toBe('Repeated tests: 1 failed at least once')
-    expect(text).toContain('u > a: did not end: round 2 (slow)\n')
-    expect(text).toContain('The rest of its tests did not run in that round:\n\n```text\nu: round 2 (slow), after 480 s\n')
-    expect(text).toContain('after 3 minutes or 5 times its first normal round that ended, whichever is longer, in the slow round after 8 minutes or 15 times')
-    expect(text).not.toContain('Not run to the end')
-  })
-
-  test('is broken when the chosen files ran no test', () => {
-    expect(() => report(['u'], rounds('u', []).map((r) => ({ ...r, tests: 0 })))).toThrow('ran no test')
+    expect([limitFor([took(1, 600, { stopped: 'limit' })], true), limitFor([took(1, 9, { stopped: 'job' }), took(2, 90)], false)]).toEqual([Infinity, 600])
   })
 
   test('shows the throttling counters and refuses another limit', () => {
@@ -372,5 +618,164 @@ describe('results', () => {
     for (const early of ['', '/group\n', `/group\n${stat}`])
       expect(hasCpuLimit(early)).toBe(false)
     expect(() => readCpuStat(`/group\nmax 100000\n${stat}`)).toThrow('instead of "50000 100000"')
+  })
+})
+
+describe('turns and parts', () => {
+  test('what was stopped has no second turn, and a program that passed its limit has none left', () => {
+    const cut: Result = { ...rounds('u', [], 1)[0]!, round: 19, stopped: 'job' }
+    const hung: Result = { ...rounds('v', [], 1)[0]!, round: 4, stopped: 'limit' }
+    expect(turnsLeft(['u', 'v'], [...rounds('u', [], 18), cut, hung])).toEqual([{ unit: 'u', round: 20 }])
+  })
+
+  test('a turn costs what its program needed, more in the slow round, and without a round the most', () => {
+    const results = rounds('u', [], 1).map((r) => ({ ...r, seconds: 10 }))
+    expect([3, 2].map((round) => costOf({ unit: 'u', round }, results))).toEqual([12, 96])
+    expect(costOf({ unit: 'v', round: 3 }, results)).toBe(600)
+  })
+
+  test('deals every turn once, to as few jobs as end in time', () => {
+    const results = ['u', 'v'].flatMap((unit) => rounds(unit, [], 2).map((r) => ({ ...r, seconds: 50 })))
+    const turns = turnsLeft(['u', 'v'], results)
+    const jobs = deal(turns, results, 1000)
+    // 36 turns of 60 seconds.
+    expect(jobs).toHaveLength(3)
+    expect(jobs.map((j) => j.length)).toEqual([12, 12, 12])
+    const order = (list: { unit: string, round: number }[]): string[] => list.map(({ unit, round }) => `${unit}${round}`).sort()
+    expect(order(jobs.flat())).toEqual(order(turns))
+    expect(deal(turns, results, 1e6)).toHaveLength(1)
+    // Never more than twelve, though they may not end then.
+    expect(deal(turns, results, 1)).toHaveLength(12)
+    expect(deal(turns.slice(0, 2), results, 1)).toHaveLength(2)
+    expect(deal([], results, 1)).toEqual([])
+  })
+})
+
+describe('judge', () => {
+  const planned = { parts: [[{ unit: 'u', round: 19 }], [{ unit: 'u', round: 20 }]] }
+  const last = rounds('u', [], 1)[0]!
+
+  test('all done is green', () => {
+    expect(verdict(rounds('u'))).toMatchObject({ red: false, reasons: ['no failure in 20 rounds'] })
+    const [one, two] = [19, 20].map((round) => partOf([{ ...last, round }]))
+    expect(judge(firstOf(rounds('u', [], 18), planned), [one, two], ['success', 'success'])).toMatchObject({ red: false, reasons: ['no failure in 20 rounds'] })
+  })
+
+  test('no tests is green and says so', () => {
+    expect(verdict([], { selection: selectionOf(), units: {} })).toMatchObject({ red: false, reasons: ['no new or changed tests found'] })
+  })
+
+  test('a result that is not good is red also when nothing names a reason', () => {
+    const one = (more: Partial<Result>): Result[] => rounds('u').map((r) => r.round === 20 ? { ...r, ...more } : r)
+    const { ran: _, ...without } = last
+    for (const results of [one({ code: 1 }), one({ code: null }), [...rounds('u', [], 19), { ...without, round: 20 }], [...rounds('u'), last]])
+      expect(verdict(results)).toMatchObject({ red: true, reasons: ['broken: not every program ended every round well'] })
+    expect(verdict(rounds('u'), { selection: selectionOf('u', 'w') })).toMatchObject({ red: true, reasons: ['broken: not every program ended every round well'] })
+  })
+
+  test('time up is red and names what did not get its turn', () => {
+    const cut: Result = { unit: 'u', round: 18, code: null, seconds: 1, stopped: 'job', failed: [] }
+    const { red, reasons, text } = verdict([...rounds('u', [], 17), cut, ...rounds('w', [], 19)], { units: { u: ['u'], v: [], w: [] } })
+    expect([red, reasons]).toEqual([true, ['incomplete: 0 of 20 rounds']])
+    expect(text).toContain('u: round 18, 19, 20\nv: all rounds\nw: round 20\n')
+    expect(verdict([...rounds('u', [], 17), cut]).reasons).toEqual(['incomplete: 17 of 20 rounds'])
+    // Before the build ended.
+    expect(verdict([], { units: {} })).toMatchObject({ red: true, reasons: ['incomplete: 0 of 20 rounds'], text: expect.stringContaining('u: all rounds') as string })
+  })
+
+  test('a round that was cut off never counts, and what failed in it is named', () => {
+    const cut: Result = { unit: 'u', round: 19, code: null, seconds: 1, stopped: 'job', failed: ['t'] }
+    const parts = [19, 20].map((round) => partOf([{ ...last, round }]))
+    const { red, reasons, text } = judge(firstOf([...rounds('u', [], 18), cut], planned), parts, ['success', 'success'])
+    expect([red, reasons]).toEqual([true, ['1 failed at least once', 'incomplete: 19 of 20 rounds']])
+    expect(text).toContain('t: round 19\n')
+    expect(judge(firstOf([...rounds('u', [], 18), { ...cut, failed: [] }], planned), parts, ['success', 'success']).red).toBe(true)
+  })
+
+  test('a missing part is red, also the first', () => {
+    expect(judge(firstOf(rounds('u', [], 18), planned), [partOf([{ ...last, round: 19 }]), undefined], ['success', 'failure'])).toMatchObject({ red: true, reasons: ['missing: part 2 of 2 left no result', 'incomplete: 19 of 20 rounds'] })
+    expect(judge(undefined, [], ['cancelled', 'skipped'])).toMatchObject({ red: true, reasons: ['missing: the first job left no result'] })
+  })
+
+  test('a broken part is red and says why, also when only GitHub knows', () => {
+    expect(judge(firstOf(rounds('u', [], 18), planned), [partOf([], 'no build'), partOf([])], ['success', 'failure'])).toMatchObject({ red: true, reasons: ['broken: no build', 'incomplete: 18 of 20 rounds'] })
+    for (const jobs of [['failure', 'skipped'], ['cancelled', 'skipped'], ['skipped', 'skipped'], ['success', 'failure'], ['success', ''], []])
+      expect(judge(firstOf(rounds('u')), [], jobs)).toMatchObject({ red: true, reasons: ['broken: a job before this one did not succeed, its log says why'] })
+  })
+
+  test('a failure in one round is red and lists every round', () => {
+    const { red, reasons, text } = verdict(rounds('u', [2, 7, 20]))
+    expect([red, reasons]).toEqual([true, ['1 failed at least once']])
+    expect(text).toContain('t: round 2 (slow), 7, 20\n')
+    expect(text).not.toContain('Not run')
+  })
+
+  test('rounds that another job did not get to count as incomplete beside a hang', () => {
+    const [cut, hung] = (['job', 'limit'] as const).map((stopped) => ({ ...resultOf('u', 17, { code: null, seconds: 180, stopped }, () => ({ failed: [] })) }))
+    const plan = { parts: [[17, 18], [19, 20]].map((own) => own.map((round) => ({ unit: 'u', round }))) }
+    const reasons = (one: Result[], two: Result[]): string[] => judge(firstOf(rounds('u', [], 16), plan), [partOf(one), partOf(two)], ['success', 'success']).reasons
+    // The hang left out round 18, but not what the other job had.
+    expect(reasons([hung!], rounds('u').slice(18))).toEqual(['1 failed at least once'])
+    expect(reasons([hung!], [])).toEqual(['1 failed at least once', 'incomplete: 18 of 20 rounds'])
+    expect(reasons([hung!], [{ ...cut!, round: 19 }])).toEqual(['1 failed at least once', 'incomplete: 18 of 20 rounds'])
+  })
+
+  test('a test that is missing in one of two files with the same names is named with its file', () => {
+    const results = rounds('p').map((r) => ({ ...r, ran: { 'a.test.ts': r.round === 20 ? [] : ['x'], 'b.test.ts': ['x'] } }))
+    expect(verdict(results, { selection: selectionOf('a.test.ts', 'b.test.ts'), units: { p: ['a.test.ts', 'b.test.ts'] } })).toMatchObject({ red: true, reasons: ['not the same tests in every round'], text: expect.stringContaining('p > a.test.ts > x: not in round 20\n') as string })
+  })
+
+  test('a program that passed its limit is a failure, not incomplete, and names the rounds that did not run', () => {
+    const hung = resultOf('u', 18, { code: null, seconds: 180, stopped: 'limit' }, () => ({ failed: [] }))
+    const { red, reasons, text } = verdict([...rounds('u', [], 17), hung])
+    expect([red, reasons]).toEqual([true, ['1 failed at least once']])
+    expect(text).toContain('u: stopped after 3 minutes: round 18\n')
+    expect(text).toContain('u: round 19, 20\n')
+  })
+
+  test('tests that did not pass in every round are red and named', () => {
+    const { red, reasons, text } = verdict(rounds('u').map((r) => r.round === 2 ? { ...r, ran: { u: ['a'] } } : r))
+    expect([red, reasons]).toEqual([true, ['not the same tests in every round']])
+    expect(text).toContain('u > b: not in round 2 (slow)\n')
+  })
+
+  test('names what ran no test beside others, and is red when nothing ran', () => {
+    const none = rounds('v').map((r) => ({ ...r, ran: { v: [] } }))
+    const { red, reasons, text } = verdict([...rounds('u'), ...none], { selection: selectionOf('u', 'v'), units: { u: ['u'], v: ['v'] } })
+    expect([red, reasons]).toEqual([false, ['no failure in 20 rounds, but 1 ran no test']])
+    expect(text).toContain('**Ran no test**, although a changed file led to it:\n\n```text\nv\n```')
+    // Two programs of one crate.
+    const two = [...rounds('v (lib)').map((r) => ({ ...r, ran: { v: ['x'] } })), ...none.map((r) => ({ ...r, unit: 'v (main)' }))]
+    expect(verdict(two, { selection: selectionOf('v'), units: { 'v (lib)': ['v'], 'v (main)': ['v'] } })).toMatchObject({ red: false, text: expect.stringContaining('led to it:\n\n```text\nv (main)\n```') as string })
+    expect(verdict(none, { selection: selectionOf('v'), units: { v: ['v'] } })).toMatchObject({ red: true, reasons: ['broken: the chosen files ran no test'] })
+  })
+})
+
+describe('the jobs', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'iso4-repeat-test-'))
+  })
+  afterEach(() => rmSync(dir, { recursive: true }))
+  const run = (...args: string[]): { status: number | null, stdout: string } =>
+    spawnSync(process.execPath, [resolve(import.meta.dirname, '../repeat-tests.ts'), ...args], { encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: '' } })
+  const keep = (first: First): void => writeFileSync(join(dir, 'first.json'), JSON.stringify(first))
+
+  test.each<[string, Partial<Result>, number, string]>([
+    ['a failure', { failed: ['t'] }, 1, 'Repeated tests: 1 failed at least once'],
+    ['a round that did not end', { stopped: 'job' }, 1, 'Repeated tests: incomplete: 19 of 20 rounds'],
+    ['nothing wrong', {}, 0, 'Repeated tests: no failure in 20 rounds'],
+  ])('the summary after %s', (_, more, code, heading) => {
+    keep(firstOf([...rounds('u', [], 19), { ...rounds('u')[19]!, ...more }]))
+    const { status, stdout } = run('summary', dir, 'success skipped')
+    expect(status).toBe(code)
+    expect(stdout).toContain(`### ${heading}\n`)
+    expect(stdout.includes('::error::')).toBe(code === 1)
+  })
+
+  test('a part without the program of its turn is red', () => {
+    keep(firstOf(rounds('u', [], 19), { units: { u: ['scripts/tests/repeat-tests.test.ts'] }, parts: [[{ unit: 'u', round: 20 }]] }))
+    expect(run('part', dir, '1', `${Math.ceil(Date.now() / 1000) + 60}`)).toMatchObject({ status: 1, stdout: expect.stringContaining('::error::broken: this job did not build u') as string })
+    expect(run('summary', dir, 'success failure')).toMatchObject({ status: 1, stdout: expect.stringContaining('### Repeated tests: broken: this job did not build u, incomplete: 19 of 20 rounds') as string })
   })
 })
