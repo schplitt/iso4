@@ -1,0 +1,12 @@
+{
+  "name": "iso4-mutation-tools",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@stryker-mutator/core": "catalog:",
+    "@stryker-mutator/typescript-checker": "catalog:",
+    "@stryker-mutator/vitest-runner": "catalog:",
+    "typescript": "link:../../node_modules/typescript",
+    "vitest": "link:../../node_modules/vitest"
+  }
+}
