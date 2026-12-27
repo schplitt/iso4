@@ -294,3 +294,4 @@ alike. See DESIGN.md §16.
 ## License
 
 [MIT](./LICENSE) © schplitt
+
