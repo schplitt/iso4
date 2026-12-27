@@ -60,6 +60,36 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
+  # Builds and tests on the platform the darwin-arm64 package ships for.
+  macos:
+    name: Build & Test (macOS)
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of stable branch, 2026-11-15 (no release tags exist)
+        with:
+          toolchain: stable
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build:dev
+
+      - name: Test
+        run: pnpm test:run
+
   # Advisories, licenses, sources and bans for the Rust workspace (crates/deny.toml).
   deny:
     name: Rust dependencies
