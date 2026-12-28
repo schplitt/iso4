@@ -4,6 +4,9 @@
 
 mod crash;
 mod hardening;
+#[cfg(test)]
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
 mod oom;
 mod outbox;
 mod process;

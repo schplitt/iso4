@@ -67,6 +67,7 @@ iso4/                              ← workspace root
     Cargo.toml                     ← members + [profile.release] + [patch.crates-io] v8
     vendor/v8/                     ← gitignored, unpacked by scripts/prepare-v8.ts
     patches/                       ← patches applied to the vendored v8 crate
+    lost_panics.rs                 ← included by every test program: a panic no test took ends it with 101
     types/                         ← iso4-types (lib): plain shared types, no V8, no sockets
       src/lib.rs                   ← limits, prefix shape, calls, bridge records, error payloads
     core/                          ← iso4-core (lib): the engine
@@ -257,6 +258,7 @@ Toolchain:
 ## Testing
 
 - Tests live in `packages/<pkg>/tests/`, named `*.test.ts`.
+- Every Rust test program (a crate's `lib.rs` or `main.rs`, each `tests/*.rs`) includes `crates/lost_panics.rs`, copied from a sibling: a panic in a thread turns the run red even when nobody joins it. A new one without it fails `scripts/tests/lost-panics.test.ts`; a test that expects a thread to panic takes the panic with `lost_panics::panic_of(handle)`.
 - Use `pnpm test:run` (single shot, no watch) in any automated path.
 - Use `pnpm test` only for interactive development.
 - Import from `../src` (relative) inside a package's tests.

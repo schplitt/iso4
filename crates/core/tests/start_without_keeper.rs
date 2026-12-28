@@ -3,6 +3,8 @@
 
 #[cfg(target_os = "linux")]
 mod common;
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
 
 use iso4_core::{Engine, EngineOptions};
 

@@ -19,7 +19,7 @@
     "build": "pnpm build:native && pnpm -r --filter=\"./packages/*\" build",
     "build:dev": "pnpm build:native:dev && pnpm -r --filter=\"./packages/*\" build",
     "test": "pnpm -r --filter=\"./packages/*\" test",
-    "test:run": "pnpm test:native && pnpm visible check && vitest run scripts/tests/visible.test.ts && pnpm -r --filter=\"./packages/*\" test:run",
+    "test:run": "pnpm test:native && pnpm visible check && vitest run scripts/tests/visible.test.ts scripts/tests/lost-panics.test.ts && pnpm -r --filter=\"./packages/*\" test:run",
     "lint": "eslint",
     "lint:fix": "eslint --fix",
     "visible": "node scripts/visible.ts",

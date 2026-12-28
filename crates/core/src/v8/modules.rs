@@ -1519,8 +1519,12 @@ mod tests {
             out.bridge_calls[0].outcome,
             types::BridgeCallOutcome::Blocked
         );
-        // The responder thread never got a frame; drop it by closing our end.
-        drop(h);
+        // No frame came, so the responder's `recv` panics.
+        let payload = crate::lost_panics::panic_of(h);
+        assert_eq!(
+            payload.downcast_ref(),
+            Some(&"the run sends a message".to_string())
+        );
     }
 
     #[test]
