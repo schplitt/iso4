@@ -3,6 +3,10 @@
 //! completions. Depends on nothing else in the repository: no V8, no
 //! sockets, no encoding.
 
+#[cfg(test)]
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
+
 /// Exact byte length of the descriptor token carried in the `Authenticate`
 /// frame (`docs/protocol.md` §5.1). 128 random bits: unguessable, and never
 /// surfaced to guest JS (descriptors are replaced wholesale before a value

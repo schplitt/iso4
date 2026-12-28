@@ -11,8 +11,8 @@
 // - a test that is skipped in every round, beside others in its file that ran,
 // - that a loop makes only one of several tests with the same title in each round, and not always the same one,
 // - an error that a test hides: this job sees what Vitest and the Rust test program report. An error that a test does not
-//   wait for, catches itself or throws while the process is ending stays unseen, such as the panic of a Rust thread when
-//   the test does not look at how it ended. The known cases of Vitest are in `repeat-runner.ts`.
+//   wait for, catches itself or throws while the process is ending can stay unseen. The known cases are in
+//   `repeat-runner.ts` for Vitest and in `crates/lost_panics.rs` for a panic in a Rust thread.
 //
 // node scripts/repeat-tests.ts select <base commit> <head commit> <new directory>
 // node scripts/repeat-tests.ts first <that directory> <minutes since select>

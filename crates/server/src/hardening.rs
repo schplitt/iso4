@@ -609,6 +609,12 @@ mod tests {
     #[test]
     fn a_sandboxed_child_reads_no_files_and_keeps_its_threads() {
         if let Ok(mode) = std::env::var(CHILD) {
+            // This child ends with `_exit`, which skips the check of `lost_panics`.
+            std::panic::set_hook(Box::new(|info| {
+                let _ = writeln!(std::io::stderr(), "{info}");
+                // SAFETY: ends the process; nothing after this runs.
+                unsafe { libc::_exit(101) }
+            }));
             let dir = std::path::PathBuf::from(std::env::var_os(DIR).expect("dir"));
             let socket = dir.join("s.sock");
             let socket_path = socket.to_str().expect("utf-8 path");

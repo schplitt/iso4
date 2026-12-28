@@ -3,6 +3,8 @@
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 mod common;
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
 use common::VERSION;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -14,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Kills the child and removes its directory however the test ends.
+/// Kills the child and removes its directory however the test ends, then looks
+/// for a panic in the stderr no test read.
 struct Spawned {
     child: Child,
     dir: PathBuf,
@@ -26,6 +29,9 @@ impl Drop for Spawned {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
+        if self.child.stderr.is_some() && !std::thread::panicking() {
+            read_stderr(&mut self.child);
+        }
     }
 }
 
@@ -74,11 +80,19 @@ fn spawn_in(dir: PathBuf, extra: &[&str]) -> (Spawned, UnixStream) {
 }
 
 fn run_to_exit(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_iso4-v8"))
+    let out = Command::new(env!("CARGO_BIN_EXE_iso4-v8"))
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .unwrap()
+        .unwrap();
+    assert_no_panic(&String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+/// The program is another process, so `lost_panics` does not see its panics.
+fn assert_no_panic(stderr: &str) {
+    let panicked = |line: &str| line.starts_with("thread '") && line.contains(") panicked at ");
+    assert!(!stderr.lines().any(panicked), "{stderr}");
 }
 
 /// Polls until the child exits; `None` if it is still up after `within`.
@@ -160,6 +174,7 @@ fn read_stderr(child: &mut Child) -> String {
         .unwrap()
         .read_to_string(&mut text)
         .unwrap();
+    assert_no_panic(&text);
     text
 }
 
@@ -228,6 +243,22 @@ fn hello_reports_the_id_kind_and_key_flags() {
         assert_eq!(hello[12..16], 1u32.to_be_bytes(), "{kind}");
         assert_eq!(hello[16], b'k', "{kind}");
     }
+}
+
+#[test]
+fn a_connection_ends_without_a_panic() {
+    let (mut spawned, mut stream) = spawn(&[]);
+    authenticate(&mut stream);
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    // The child closes its side at the very end of the connection's thread.
+    stream.read_to_end(&mut Vec::new()).unwrap();
+    spawned.child.kill().unwrap();
+    spawned.child.wait().unwrap();
+    let stderr = read_stderr(&mut spawned.child);
+    assert!(
+        stderr.contains("connection closed without close frame"),
+        "{stderr}"
+    );
 }
 
 #[test]

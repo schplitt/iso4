@@ -2,6 +2,9 @@
 //! keys on x86_64 PKU hosts): warm turns hop the loop threads without a fault,
 //! and loops started from a thread made before V8 are refused there.
 
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
+
 use std::io::Write;
 use std::sync::atomic::AtomicU32;
 use std::sync::{mpsc, Arc};

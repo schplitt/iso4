@@ -13,6 +13,9 @@ mod errors;
 mod link;
 #[doc(hidden)]
 pub mod log;
+#[cfg(test)]
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
 mod native;
 mod policy;
 mod prefix;

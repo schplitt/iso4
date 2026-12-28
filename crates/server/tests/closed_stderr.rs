@@ -2,6 +2,8 @@
 //! prints its capacity line before the sandbox line.
 
 mod common;
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
 use common::VERSION;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;

@@ -1,6 +1,9 @@
 //! A lazy V8 start already ran without the options, so `start` refuses
 //! rather than skipping them (its own test binary, so its own process).
 
+#[path = "../../lost_panics.rs"]
+mod lost_panics;
+
 use iso4_core::{Engine, EngineOptions, StartError};
 
 #[test]
