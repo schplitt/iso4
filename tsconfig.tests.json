@@ -1,0 +1,8 @@
+{
+  // Type information for the lint rules on the test files; `pnpm typecheck` does not read it.
+  "extends": "./packages/iso4-sandbox/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["./packages/iso4-sandbox/node_modules/@types"]
+  },
+  "include": ["./packages/*/tests/**/*", "./scripts/tests/**/*"]
+}

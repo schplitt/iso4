@@ -38,6 +38,7 @@ iso4/                              ← workspace root
   package.json                     ← workspace root (private)
   pnpm-workspace.yaml              ← packages glob + catalog
   eslint.config.js                 ← @schplitt/eslint-config
+  tsconfig.tests.json              ← types for the lint rule that finds forgotten promises in tests; only eslint reads it
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
   scripts/repeat-tests.ts          ← CI: runs the test files a PR adds or changes 20 times, red when one fails or not every round ended; its head names what it misses
   scripts/repeat-reporter.ts       ← its Vitest reporter
