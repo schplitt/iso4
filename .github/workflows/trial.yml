@@ -1,0 +1,11 @@
+name: Trial
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  limit:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          own=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)
+          cat /proc/self/cgroup; cat "$own/memory.max"
