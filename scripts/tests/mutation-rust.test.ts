@@ -1,12 +1,12 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import process from 'node:process'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
-import type { AddedLines, Change, JobResult, Mutant, Plan } from '../mutation-rust.js'
-import { deal, dependents, DIFF_ARGS, joinJobs, messageTexts, parseDiff, PARTS, RUNNER, selectLines, splitByDiff, testLines } from '../mutation-rust.js'
+import type { AddedLines, Change, JobResult, Mutant, Plan, Program } from '../mutation-rust.js'
+import { deal, dependents, DIFF_ARGS, joinJobs, judge, messageTexts, parseDiff, PARTS, readMemory, RUNNER, selectLines, splitByDiff, testLines } from '../mutation-rust.js'
 
 const added = (lines: number[], moved: number[] = []): AddedLines => ({ lines, moved: new Set(moved) })
 
@@ -408,13 +408,13 @@ describe('joinJobs', () => {
   const plan: Plan = { text: 'the selection', jobs: 2, others: { pool: ['iso4-server'] }, changes }
   const one: JobResult = { results: { 'pool/caught': 'CaughtMutant', 'pool/broken': 'Unviable' }, stopped: false }
   const two: JobResult = { results: { 'pool/missed': 'MissedMutant', 'pool/slow': 'Timeout' }, stopped: false }
-  const rows = (...counts: number[]): string => ['noticed by a test', 'not noticed', 'not run', 'does not build', 'out of time'].map((r, i) => `| ${r} | ${counts[i]} |`).join('\n')
+  const rows = (...counts: number[]): string => ['noticed by a test', 'not noticed', 'not run', 'does not build', 'out of time', 'out of memory'].map((r, i) => `| ${r} | ${counts[i]} |`).join('\n')
 
   test('joins complete parts and never counts out of time as noticed', () => {
     const { text, broken } = joinJobs(plan, [one, two])
     expect(broken).toBe(false)
     expect(text).toMatch(/^### Rust: complete, changes no test notices\n\nthe selection\n/)
-    expect(text).toContain(rows(1, 1, 0, 1, 1))
+    expect(text).toContain(rows(1, 1, 0, 1, 1, 0))
     expect(text).toContain('**not noticed**\n\n```text\ncrates/pool/missed\n```')
     expect(text).toContain('**out of time**\n\n```text\ncrates/pool/slow\n```')
     expect(text).not.toContain('crates/pool/caught')
@@ -422,17 +422,31 @@ describe('joinJobs', () => {
     expect(text).not.toMatch(/incomplete|message text/i)
   })
 
+  test('lists out of memory apart and never counts it as noticed', () => {
+    const { text, broken } = joinJobs(plan, [{ ...one, results: { ...one.results, 'pool/caught': 'OutOfMemory' } }, two])
+    expect(broken).toBe(false)
+    expect(text).toMatch(/^### Rust: complete, changes no test notices\n\nthe selection\n/)
+    expect(text).toContain(rows(0, 1, 0, 1, 1, 1))
+    expect(text).toContain('**out of memory**\n\n```text\ncrates/pool/caught\n```')
+  })
+
   test('a part whose time was up: incomplete in the first line, not broken', () => {
     const { text, broken } = joinJobs(plan, [one, { results: { 'pool/missed': 'MissedMutant' }, stopped: true }])
     expect(broken).toBe(false)
-    expect(text).toMatch(/^### Rust: incomplete: 3 of 4 tried\n\nIncomplete does not count as passed\./)
-    expect(text).toContain(rows(1, 1, 1, 1, 0))
+    expect(text).toMatch(/^### Rust: incomplete: 3 of 4 tried\n\nIncomplete does not count as passed\..*\n\n- Part 2 of 2: the time was up after 1 of 2 changes\.\n\nthe selection\n/)
+    expect(text).toContain(rows(1, 1, 1, 1, 0, 0))
     expect(text).toContain('**not run**\n\n```text\ncrates/pool/slow\n```')
+  })
+
+  test('says when the time was up in a run without any change', () => {
+    const { text, broken } = joinJobs(plan, [one, { results: {}, stopped: true, unchanged: true }])
+    expect(broken).toBe(false)
+    expect(text).toContain('\n- Part 2 of 2: the time was up after 0 of 2 changes, in a run of the tests without any change.\n')
   })
 
   test('says why when no change had a result', () => {
     const none: JobResult = { results: {}, stopped: true }
-    expect(joinJobs(plan, [none, none]).text).toMatch(/^### Rust: incomplete: 0 of 4 tried\n\nIncomplete does not count as passed\. Nothing was measured, because the time was up before any change had a result\.\n\nthe selection\n/)
+    expect(joinJobs(plan, [none, none]).text).toMatch(/^### Rust: incomplete: 0 of 4 tried\n\nIncomplete does not count as passed\. Nothing was measured, because the time was up before any change had a result\.\n\n- Part 1 of 2: the time was up after 0 of 2 changes\.\n- Part 2 of 2: the time was up after 0 of 2 changes\.\n\nthe selection\n/)
     expect(joinJobs(plan, [none, undefined]).text).toMatch(/^### Rust: incomplete: 0 of 4 tried, broken\n\nIncomplete does not count as passed\.\n\n- Part 2 of 2 is missing\./)
   })
 
@@ -459,9 +473,9 @@ describe('joinJobs', () => {
     const never = { name: 'pool/text never', part: 'pool', message: true, shard: '0/1', job: 1 }
     const { text } = joinJobs({ ...plan, changes: [...changes, ...texts, never] }, [withTexts(one), withTexts(two)])
     const [main, messages] = text.split('##### Changes only to message text')
-    expect(main).toContain(rows(1, 1, 0, 1, 1))
+    expect(main).toContain(rows(1, 1, 0, 1, 1, 0))
     expect(main).not.toContain('crates/pool/text')
-    expect(messages).toContain(rows(1, 1, 1, 1, 1))
+    expect(messages).toContain(rows(1, 1, 1, 1, 1, 0))
     for (const [result, name] of [['noticed by a test', 'caught'], ['not noticed', 'missed'], ['not run', 'never'], ['does not build', 'broken'], ['out of time', 'slow']])
       expect(messages).toContain(`**${result}**\n\n\`\`\`text\ncrates/pool/text ${name}\n\`\`\``)
   })
@@ -571,12 +585,18 @@ describe('how a test program is started', () => {
   let dir: string
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'iso4-mutation-test-'))
+    mkdirSync(join(dir, 'groups'))
   })
   afterEach(() => rmSync(dir, { recursive: true }))
 
-  function start(program: string, crate = 'iso4-server', skip = 'sh'): ReturnType<typeof spawnSync> & { stdout: string } {
+  // Plain files stand in for the kernel's.
+  const memory = (): Record<string, string> => ({ MEMORY_GROUP: join(dir, 'groups'), MEMORY_CAP: '1000', UNCHANGED_RAN: join(dir, 'ran') })
+  const groups = (): string[] => readdirSync(join(dir, 'groups')).sort()
+  const end = (name: string): string[] => ['passed', 'failed', 'other'].filter((e) => existsSync(join(dir, 'groups', name, e)))
+
+  function start(program: string, crate = 'iso4-server', skip = 'sh', env = {}): ReturnType<typeof spawnSync> & { stdout: string } {
     writeFileSync(join(dir, 'tests'), `#!/bin/sh\n${program}\n`, { mode: 0o755 })
-    return spawnSync('sh', ['-c', RUNNER, skip, join(dir, 'tests'), '--quiet'], { encoding: 'utf8', env: { ...process.env, CARGO_PKG_NAME: crate } }) as ReturnType<typeof start>
+    return spawnSync('sh', ['-c', RUNNER, skip, join(dir, 'tests'), '--quiet'], { encoding: 'utf8', env: { ...process.env, CARGO_PKG_NAME: crate, ...memory(), ...env } }) as ReturnType<typeof start>
   }
   const ends = (pid: string): boolean => spawnSync('sh', ['-c', `for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 ${pid} 2>/dev/null || exit 0; case "$(ps -o stat= -p ${pid})" in Z*) exit 0;; esac; sleep 0.1; done; exit 1`]).status === 0
 
@@ -596,19 +616,173 @@ describe('how a test program is started', () => {
     expect(ends(stdout.trim())).toBe(true)
   })
 
-  test('a stop because the time is up reaches the tests', async () => {
-    writeFileSync(join(dir, 'tests'), '#!/bin/sh\ntrap "" TERM\necho $$\nwhile :; do sleep 0.1; done\n', { mode: 0o755 })
-    const child = spawn('sh', ['-c', RUNNER, 'sh', join(dir, 'tests')], { env: { ...process.env, CARGO_PKG_NAME: 'iso4-pool' } })
+  test.each([0, 101])('the program runs in a capped group of its own, which says how it ended with %i', (code) => {
+    const { status, stdout } = start(`cd '${dir}/groups/unchanged-0'; cat memory.max memory.swap.max memory.oom.group cgroup.procs; ls -d passed failed cgroup.kill 2>/dev/null; exit ${code}`)
+    expect({ status, stdout }).toEqual({ status: code, stdout: '1000\n0\n1\n0\n' })
+    expect(end('unchanged-0')).toEqual([code === 0 ? 'passed' : 'failed'])
+    // Ends what the program left behind, wherever it moved.
+    expect(readFileSync(join(dir, 'groups/unchanged-0/cgroup.kill'), 'utf8')).toBe('1\n')
+  })
+
+  test('the groups count up and say whether the change was made', () => {
+    start('exit 0')
+    start('exit 0')
+    writeFileSync(join(dir, 'ran'), '')
+    start('exit 0')
+    start('exit 101')
+    expect(groups()).toEqual(['change-0', 'change-1', 'unchanged-0', 'unchanged-1'])
+  })
+
+  test.each([
+    ['made', (): void => rmSync(join(dir, 'groups'), { recursive: true })],
+    ['entered', (): void => {
+      // Only this `mkdir` leaves something in the way of the file the program enters by.
+      mkdirSync(join(dir, 'bin'))
+      writeFileSync(join(dir, 'bin/mkdir'), '#!/bin/sh\n/bin/mkdir -p "$1/cgroup.procs"\n', { mode: 0o755 })
+    }],
+  ])('without a group that can be %s the tests do not run and cargo-mutants ends', async (_, prepare) => {
+    prepare()
+    const mutants = spawn('sleep', ['30'])
+    const { status, stdout } = start('echo ran', 'iso4-pool', 'sh', { MUTANTS: String(mutants.pid), PATH: `${join(dir, 'bin')}${delimiter}${process.env['PATH']}` })
+    expect({ status, stdout }).toEqual({ status: 1, stdout: '' })
+    expect((await once(mutants, 'exit'))[1]).toBe('SIGKILL')
+  })
+
+  test('a stop because the time is up reaches the tests, which did not end by themselves', async () => {
+    writeFileSync(join(dir, 'tests'), `#!/bin/sh\ntrap "" TERM\necho $$\nwhile :; do sleep 0.1; done\n`, { mode: 0o755 })
+    const child = spawn('sh', ['-c', RUNNER, 'sh', join(dir, 'tests')], { env: { ...process.env, CARGO_PKG_NAME: 'iso4-pool', ...memory() } })
     const pid = String((await once(child.stdout, 'data'))[0]).trim()
     child.kill('SIGTERM')
     expect((await once(child, 'exit'))[0]).toBe(143)
     expect(ends(pid)).toBe(true)
+    expect(groups()).toEqual(['unchanged-0'])
+    expect(end('unchanged-0')).toEqual(['other'])
+  })
+
+  test.each(['exit 126', 'exit 127', 'kill -HUP $$', 'kill -KILL $$', 'kill -TERM $$'])('a program that ends with %s is not a failed test', (how) => {
+    expect(start(how).status).toBeGreaterThan(125)
+    expect(end('unchanged-0')).toEqual(['other'])
+  })
+
+  test.each(['ABRT', 'SEGV'])('a program that crashes with %s is a failed test', (signal) => {
+    start(`kill -${signal} $$`)
+    expect(end('unchanged-0')).toEqual(['failed'])
+  })
+
+  test('a test that failed just before the stop is not forgotten', async () => {
+    // Its end is there before the shell, which stands still, can look.
+    writeFileSync(join(dir, 'tests'), '#!/bin/sh\nkill -STOP $(ps -o ppid= -p $$)\nexit 101\n', { mode: 0o755 })
+    const child = spawn('sh', ['-c', RUNNER, 'sh', join(dir, 'tests')], { env: { ...process.env, CARGO_PKG_NAME: 'iso4-pool', ...memory() } })
+    const ended = spawnSync('sh', ['-c', `for i in $(seq 100); do case "$(ps -o stat= --ppid ${child.pid})" in Z*) exit 0;; esac; sleep 0.05; done; exit 1`])
+    expect(ended.status).toBe(0)
+    child.kill('SIGTERM')
+    child.kill('SIGCONT')
+    expect((await once(child, 'exit'))[0]).toBe(143)
+    // Ubuntu's sh knows it, bash sometimes forgot.
+    expect(end('unchanged-0')).not.toContain('other')
+  })
+
+  test('when the shell around the tests dies, nothing says how they ended', () => {
+    expect(start('kill -KILL $(ps -o ppid= -p $$)').signal).toBe('SIGKILL')
+    expect(end('unchanged-0')).toEqual([])
+  })
+})
+
+describe('the memory of the tests', () => {
+  let dir: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'iso4-mutation-test-'))
+    writeFileSync(join(dir, 'cgroup.events'), 'populated 0\nfrozen 0\n')
+  })
+  afterEach(() => rmSync(dir, { recursive: true }))
+
+  function program(name: string, files: Record<string, string>): void {
+    mkdirSync(join(dir, name))
+    Object.entries(files).forEach(([file, text]) => writeFileSync(join(dir, name, file), text))
+  }
+  const events = (kills: number): string => `low 0\nhigh 0\nmax 9\noom 5\noom_kill ${kills}\noom_group_kill 1\n`
+
+  test('ends what is left, and reads how each program ended', async () => {
+    program('change-0', { 'memory.events': events(0), 'passed': '' })
+    program('change-1', { 'memory.events': events(0), 'failed': '' })
+    program('change-2', { 'memory.events': events(3), 'other': '' })
+    program('unchanged-0', { 'memory.events': events(0), 'passed': '' })
+    expect(await readMemory(dir)).toEqual({ unchanged: [{ killed: false, end: 'passed' }], change: [{ killed: false, end: 'passed' }, { killed: false, end: 'failed' }, { killed: true, end: 'other' }] })
+    expect(['cgroup.freeze', 'cgroup.kill'].map((file) => readFileSync(join(dir, file), 'utf8'))).toEqual(['1', '1'])
+  })
+
+  test.each([['no file', {}], ['an empty file', { 'memory.events': '' }], ['a file without the kills', { 'memory.events': 'oom_group_kill 1\n' }]])('%s is missing, not zero', async (_, files) => {
+    program('change-0', { ...files, passed: '' })
+    expect((await readMemory(dir))!.change).toEqual([{ end: 'passed' }])
+  })
+
+  test('waits for the shell around a program, and says when it does not come', async () => {
+    program('change-0', { 'memory.events': events(0) })
+    setTimeout(() => mkdirSync(join(dir, 'change-0/failed')), 300)
+    expect((await readMemory(dir))!.change).toEqual([{ killed: false, end: 'failed' }])
+    program('change-1', { 'memory.events': events(0) })
+    expect((await readMemory(dir))!.change).toEqual([{ killed: false, end: 'failed' }, { killed: false }])
+  }, 10_000)
+
+  test('ends what is left also when it cannot be frozen', async () => {
+    mkdirSync(join(dir, 'cgroup.freeze'))
+    await expect(readMemory(dir)).rejects.toThrow('EISDIR')
+    expect(readFileSync(join(dir, 'cgroup.kill'), 'utf8')).toBe('1')
+  })
+
+  test.each(['populated 1\nfrozen 1\n', ''])('is not read when the programs do not end', async (text) => {
+    writeFileSync(join(dir, 'cgroup.events'), text)
+    expect(await readMemory(dir)).toBeUndefined()
+  }, 10_000)
+})
+
+describe('judge', () => {
+  const passed: Program = { killed: false, end: 'passed' }
+  const failed: Program = { killed: false, end: 'failed' }
+  const capped: Program = { killed: true, end: 'other' }
+  // Its time was up, or something outside ended it.
+  const stopped: Program = { killed: false, end: 'other' }
+  const lost: Program = { killed: false }
+
+  test.each<[string, string, Program, string]>([
+    ['passed', 'MissedMutant', passed, 'MissedMutant'],
+    ['failed', 'CaughtMutant', failed, 'CaughtMutant'],
+    ['hit the cap', 'CaughtMutant', capped, 'OutOfMemory'],
+    ['passed although the kernel ended something in them', 'MissedMutant', { ...capped, end: 'passed' }, 'OutOfMemory'],
+    ['ran out of time', 'Timeout', stopped, 'Timeout'],
+    ['something outside ended', 'CaughtMutant', stopped, 'unread'],
+    ['ran out of time just when they had passed', 'Timeout', passed, 'Timeout'],
+    ['ran out of time just when they had failed', 'Timeout', failed, 'Timeout'],
+    ['hit the cap and ran out of time', 'Timeout', capped, 'OutOfMemory'],
+    ['lost the shell around them', 'CaughtMutant', lost, 'unread'],
+    ['lost the shell around them after they had passed', 'CaughtMutant', passed, 'unread'],
+    ['count as passed without saying so', 'MissedMutant', lost, 'unread'],
+    ['count as passed although they failed', 'MissedMutant', failed, 'unread'],
+  ])('tests that %s', (_, summary, last, result) => {
+    expect(judge(summary, true, [last])).toBe(result)
+    expect(judge(summary, true, [passed, last])).toBe(result)
+    // Without the numbers there is never a result, only a kill that is known stays one.
+    const unread = { ...last.end ? { end: last.end } : {} }
+    expect(judge(summary, true, [unread])).toBe('unread')
+    expect(judge(summary, true, [{ end: 'passed' }, last])).toBe(last.killed ? 'OutOfMemory' : 'unread')
+    expect(judge(summary, true, [])).toBe('unread')
+    expect(judge(summary, true, undefined)).toBe('unread')
+  })
+
+  test.each(['Unviable', 'Timeout'])('a build that ends with %s needs no numbers', (summary) => {
+    expect(judge(summary, false, [])).toBe(summary)
+    expect(judge(summary, false, undefined)).toBe(summary)
+  })
+
+  test.each(['CaughtMutant', 'MissedMutant'])('%s without tests that ran is no result', (summary) => {
+    expect(judge(summary, false, [failed])).toBe('unread')
   })
 })
 
 // Several wait for real seconds, which takes longer on a busy machine.
 describe('plan, run and join', { timeout: 20_000 }, () => {
   let dir: string
+  let group: string
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'iso4-mutation-test-'))
     mkdirSync(join(dir, 'scripts'))
@@ -621,6 +795,7 @@ describe('plan, run and join', { timeout: 20_000 }, () => {
     mkdirSync(join(dir, '.cargo'))
     writeFileSync(join(dir, '.cargo/config.toml'), '')
     mkdirSync(join(dir, 'work'))
+    group = join(dir, 'groups')
   })
   afterEach(() => rmSync(dir, { recursive: true }))
 
@@ -637,7 +812,7 @@ describe('plan, run and join', { timeout: 20_000 }, () => {
     writeFileSync(join(dir, 'summary.md'), '')
     writeFileSync(join(dir, 'output'), '')
     const { status } = spawnSync(process.execPath, [join(dir, 'scripts/mutation-rust.ts'), args[0]!, join(dir, 'work'), ...args.slice(1)], {
-      env: { ...process.env, PATH: `${dir}${delimiter}${process.env['PATH']}`, GITHUB_STEP_SUMMARY: join(dir, 'summary.md'), GITHUB_OUTPUT: join(dir, 'output') },
+      env: { ...process.env, PATH: `${dir}${delimiter}${process.env['PATH']}`, GITHUB_STEP_SUMMARY: join(dir, 'summary.md'), GITHUB_OUTPUT: join(dir, 'output'), MEMORY_GROUP: group },
     })
     return { status, summary: readFileSync(join(dir, 'summary.md'), 'utf8'), output: readFileSync(join(dir, 'output'), 'utf8') }
   }
@@ -693,31 +868,51 @@ describe('plan, run and join', { timeout: 20_000 }, () => {
   })
 
   const NAMES = ['pool/src/a.rs:1:1: replace < with <= in <T as U>::a', 'pool/src/a.rs:2:1: b', 'pool/src/a.rs:3:1: c']
+  // What the kernel says about one test program: nothing at all with `read: false`. With `shell: false` its shell died.
+  interface Fake { kills?: number, read?: boolean, shell?: boolean }
   // Runs the first of two jobs. The fake cargo-mutants gives each change the result listed for the tests of its own
   // crate or, with `--cargo-arg=--package`, for those of the others, and does `then` instead for the change `at`.
-  function runWith({ own, others = [], at = -1, then = '', minutes = 1, users = ['iso4-server'] }: { own: string[], others?: string[], at?: number, then?: string, minutes?: number, users?: string[] }): { status: number | null, started: string[][], result: JobResult } {
+  // `memory` has the test programs of the unchanged code, and then those with the change that was tried.
+  function runWith({ own, others = [], at = -1, then = '', minutes = 1, users = ['iso4-server'], memory = [[{}], [{}]], first = '', capped = 'groups', build = false }: { own: string[], others?: string[], at?: number, then?: string, minutes?: number, users?: string[], memory?: [Fake[], Fake[]], first?: string, capped?: string, build?: boolean }): { status: number | null, started: string[][], result: JobResult } {
+    group = capped && join(dir, capped)
+    rmSync(join(dir, 'groups'), { recursive: true, force: true })
+    mkdirSync(join(dir, 'groups'))
+    rmSync(join(dir, 'work/crates'), { recursive: true, force: true })
     const changes = NAMES.map((name, i) => ({ name, part: 'pool', message: false, shard: `${i}/9`, job: 1 }))
     writeFileSync(join(dir, 'work/plan.json'), JSON.stringify({ text: '', jobs: 2, others: { pool: users }, changes: [...changes, { ...changes[0]!, name: 'pool/other', job: 2 }] } satisfies Plan))
     writeFileSync(join(dir, 'fake.mjs'), `
       import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
-      const { names, own, others, at } = ${JSON.stringify({ names: NAMES, own, others, at })}
+      const { names, own, others, at, build, memory } = ${JSON.stringify({ names: NAMES, own, others, at, build, memory })}
       const args = process.argv.slice(2)
       appendFileSync('${dir}/started', JSON.stringify([process.cwd(), ...args]) + '\\n')
       const value = (name) => args[args.indexOf(name) + 1]
       const i = Number(value('--shard').split('/')[0])
       if (i === at) process.exit(99)
       const summary = (args.some((a) => a.startsWith('--cargo-arg=--package=')) ? others : own)[i]
-      const outcomes = [{ scenario: { Mutant: { name: names[i] } }, summary, phase_results: [] }]
+      const outcomes = [{ scenario: { Mutant: { name: names[i] } }, summary, phase_results: build || summary === 'Unviable' ? [] : [{ phase: 'Test', duration: 60.6 }] }]
+      const programs = (run, list) => list.forEach(({ kills = 0, read = true, shell = true }, n) => {
+        const program = process.env.MEMORY_GROUP + '/' + run + '-' + n
+        mkdirSync(program)
+        if (read) writeFileSync(program + '/memory.events', 'oom_kill ' + kills)
+        const last = run === 'change' && n === list.length - 1
+        if (shell) mkdirSync(program + (!last || summary === 'MissedMutant' ? '/passed' : summary === 'CaughtMutant' ? '/failed' : '/other'))
+      })
+      if (!args.includes('--baseline')) programs('unchanged', memory[0])
+      if (summary !== 'Unviable') programs('change', memory[1])
       if (!args.includes('--baseline')) outcomes.unshift({ scenario: 'Baseline', summary: 'Success', phase_results: [{ phase: 'Build', duration: 70 }, { phase: 'Test', duration: 30.2 }] })
       mkdirSync(value('--output') + '/mutants.out')
       writeFileSync(value('--output') + '/mutants.out/outcomes.json', JSON.stringify({ outcomes }))
       process.exit({ MissedMutant: 2, Timeout: 3 }[summary] ?? 0)
     `)
-    const { status } = script(`'${process.execPath}' '${dir}/fake.mjs' "$@"; code=$?; [ $code = 99 ] || exit $code\n${then}`, 'run', '1', String(Date.now() / 1000 + minutes * 60))
+    const { status } = script(`echo 'populated 0' > "$MEMORY_GROUP/cgroup.events"; ${first}'${process.execPath}' '${dir}/fake.mjs' "$@"; code=$?; [ $code = 99 ] || exit $code\n${then}`, 'run', '1', String(Date.now() / 1000 + minutes * 60))
     const started = existsSync(join(dir, 'started')) ? readFileSync(join(dir, 'started'), 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]) : []
     return { status, started, result: JSON.parse(readFileSync(join(dir, 'work/job-1.json'), 'utf8')) as JobResult }
   }
   const results = (...summaries: string[]): JobResult['results'] => Object.fromEntries(summaries.map((s, i) => [NAMES[i], s]))
+
+  const unread = (n: number): string => `${n} changes count as not run, because it could not be read how their tests ended or whether they ran out of memory`
+  // What the runner leaves of a test program that ended by itself, or that the kernel ended.
+  const leave = (program: string, kills: number, end = 'other'): string => `mkdir -p "$MEMORY_GROUP/${program}/${end}"; echo 'oom_kill ${kills}' > "$MEMORY_GROUP/${program}/memory.events"; `
 
   test('the other suites only run for what the own tests do not notice', () => {
     const { status, started, result } = runWith({ own: ['CaughtMutant', 'MissedMutant', 'Unviable'], others: ['', 'CaughtMutant', ''] })
@@ -751,6 +946,86 @@ describe('plan, run and join', { timeout: 20_000 }, () => {
     expect(runWith({ own: [first, 'CaughtMutant', 'CaughtMutant'], others: [second] }).result.results[NAMES[0]!]).toBe(whole)
   })
 
+  test('out of memory is final, no other tests run after it', () => {
+    const { started, result } = runWith({ own: ['CaughtMutant', 'MissedMutant', 'Timeout'], memory: [[{}], [{}, { kills: 3 }]] })
+    expect(started).toHaveLength(3)
+    expect(result).toEqual({ results: results('OutOfMemory', 'OutOfMemory', 'OutOfMemory'), stopped: false })
+  })
+
+  test('out of memory in the tests of the others counts too', () => {
+    // The fake finds this program of the others there and adds its own.
+    const others = `case "$*" in *--cargo-arg=--package=*) ${leave('change-1', 1)}:;; esac; `
+    const { result } = runWith({ own: ['MissedMutant', 'CaughtMutant', 'CaughtMutant'], others: ['CaughtMutant'], first: others })
+    expect(result.results).toEqual(results('OutOfMemory', 'CaughtMutant', 'CaughtMutant'))
+  })
+
+  test('a build out of time needs nothing about tests', () => {
+    const { result } = runWith({ own: ['Timeout', 'Timeout', 'Timeout'], users: [], build: true, memory: [[{}], []] })
+    expect(result).toEqual({ results: results('Timeout', 'Timeout', 'Timeout'), stopped: false })
+  })
+
+  test('waits for programs that are still ending, and has no result when they do not', () => {
+    const late = (after: number): JobResult => {
+      const first = `case "$*" in *"--shard 0/9"*) echo 'populated 1' > "$MEMORY_GROUP/cgroup.events"; (sleep ${after}; echo 'populated 0' > "$MEMORY_GROUP/cgroup.events") > /dev/null 2>&1 & ;; esac; `
+      return runWith({ own: ['CaughtMutant', 'CaughtMutant', 'CaughtMutant'], users: [], memory: [[{}], [{ kills: 1 }]], first }).result
+    }
+    expect(late(1).results).toEqual(results('OutOfMemory', 'OutOfMemory', 'OutOfMemory'))
+    // The next change runs the tests on the unchanged code again.
+    expect(late(7)).toEqual({ results: { [NAMES[1]!]: 'OutOfMemory', [NAMES[2]!]: 'OutOfMemory' }, stopped: false, broken: unread(1) })
+  })
+
+  test.each([
+    ['of which nothing can be read', [{ read: false }]],
+    ['of which one cannot be read', [{}, { read: false }]],
+    ['that left no group', []],
+    ['that lost their shell', [{ shell: false }]],
+  ])('tests %s give no result: red, and the next changes are still tried', (_, change) => {
+    const { status, started, result } = runWith({ own: ['CaughtMutant', 'MissedMutant', 'Unviable'], memory: [[{}], change] })
+    expect(status).toBe(1)
+    expect(started).toHaveLength(3)
+    expect(result).toEqual({ results: { [NAMES[2]!]: 'Unviable' }, stopped: false, broken: unread(2) })
+  })
+
+  test('memory that cannot even be asked for is no result, and the part goes on', () => {
+    // A directory is in the way of the file that stops the group.
+    const { status, started, result } = runWith({ own: ['CaughtMutant', 'CaughtMutant', 'CaughtMutant'], first: 'mkdir "$MEMORY_GROUP/cgroup.freeze"; ' })
+    expect({ status, tried: started.length }).toEqual({ status: 1, tried: 3 })
+    expect(result).toEqual({ results: {}, stopped: false, broken: unread(3) })
+  })
+
+  test('a change without a result stays red when the time is up later', () => {
+    const { status, result } = runWith({ own: ['CaughtMutant'], at: 1, then: 'exec sleep 20', minutes: 0.06, memory: [[{}], [{ read: false }]] })
+    expect(status).toBe(1)
+    expect(result).toEqual({ results: {}, stopped: true, broken: unread(1) })
+  })
+
+  test('does nothing without a group to cap the memory in', () => {
+    const { status, started, result } = runWith({ own: [], capped: '' })
+    expect({ status, started }).toEqual({ status: 1, started: [] })
+    expect(result.broken).toBe('the memory of the tests cannot be capped, because MEMORY_GROUP was not set up')
+    // Also when the time is up already.
+    expect(runWith({ own: [], capped: '', minutes: 0 }).result.broken).toBe(result.broken)
+  })
+
+  test.each<[string, Fake[]]>([['no tests that ran', []], ['tests that cannot be read', [{}, { read: false }]]])('is red when the unchanged code has %s, and tries it again with the next change', (_, unchanged) => {
+    const { status, started, result } = runWith({ own: ['CaughtMutant', 'CaughtMutant', 'CaughtMutant'], memory: [unchanged, [{}]] })
+    expect(status).toBe(1)
+    expect(started.map((args) => args.includes('--baseline'))).toEqual([false, false, false])
+    expect(result).toEqual({ results: {}, stopped: false, broken: unread(3) })
+  })
+
+  test('is red and says why when the group cannot be used', () => {
+    const { status, result } = runWith({ own: [], capped: 'missing' })
+    expect(status).toBe(1)
+    expect(result).toMatchObject({ results: {}, broken: expect.stringMatching(/^ENOENT: .*mkdir '.*\/missing\/0'$/) as string })
+  })
+
+  test('is red when the kernel ended something of the unchanged code although its tests pass', () => {
+    const { status, result } = runWith({ own: ['CaughtMutant'], memory: [[{ kills: 1 }], [{}]] })
+    expect(status).toBe(1)
+    expect(result).toEqual({ results: {}, stopped: false, broken: 'the tests need more than 8192 MB without any change' })
+  })
+
   test('without other suites the own tests decide', () => {
     const { started, result } = runWith({ own: ['MissedMutant', 'CaughtMutant', 'CaughtMutant'], users: [] })
     expect(started).toHaveLength(3)
@@ -762,43 +1037,72 @@ describe('plan, run and join', { timeout: 20_000 }, () => {
     ['and says so', onStop(interrupted)],
     ['and says so in color', onStop(`printf '\\033[31mERROR\\033[0m interrupted\\nError: interrupted\\n' >&2; exit 1`)],
   ])('time up, which stops cargo-mutants %s: green, the change it was at has no result', (_, then) => {
-    const { status, started, result } = runWith({ own: ['CaughtMutant', 'CaughtMutant'], at: 1, then, minutes: 0.04 })
+    const { status, started, result } = runWith({ own: ['CaughtMutant', 'CaughtMutant'], at: 1, then, minutes: 0.06 })
     expect(status).toBe(0)
     expect(result).toEqual({ results: results('CaughtMutant'), stopped: true })
     expect(started).toHaveLength(2)
+    expect(readFileSync(join(dir, 'groups/1/cgroup.kill'), 'utf8')).toBe('1')
   })
 
   test('time up while the other suites run: the change has no result', () => {
     // The own tests of the second change do not notice it. The fake one does `then` for both of its runs, so it answers the first itself.
-    const answer = `case "$*" in *--cargo-arg=--package=*) exec sleep 20;; esac; mkdir -p '${dir}/work/out/mutants.out'; printf '%s' '${JSON.stringify({ outcomes: [{ scenario: { Mutant: { name: NAMES[1] } }, summary: 'MissedMutant' }] })}' > '${dir}/work/out/mutants.out/outcomes.json'; exit 2`
-    const { status, result } = runWith({ own: ['CaughtMutant'], at: 1, then: answer, minutes: 0.04 })
+    const answer = `case "$*" in *--cargo-arg=--package=*) exec sleep 20;; esac; ${leave('change-0', 0, 'passed')}mkdir -p '${dir}/work/out/mutants.out'; printf '%s' '${JSON.stringify({ outcomes: [{ scenario: { Mutant: { name: NAMES[1] } }, summary: 'MissedMutant', phase_results: [{ phase: 'Test', duration: 1 }] }] })}' > '${dir}/work/out/mutants.out/outcomes.json'; exit 2`
+    const { status, result } = runWith({ own: ['CaughtMutant'], at: 1, then: answer, minutes: 0.06 })
     expect(status).toBe(0)
-    expect(result).toEqual({ results: results('CaughtMutant'), stopped: true })
+    expect(result).toEqual({ results: results('CaughtMutant'), stopped: true, unchanged: true })
+  })
+
+  test('time up in the run without any change: green, and says so', () => {
+    const { status, result } = runWith({ own: [], at: 0, then: `${leave('unchanged-0', 0)}exec sleep 20`, minutes: 0.06 })
+    expect({ status, result }).toEqual({ status: 0, result: { results: {}, stopped: true, unchanged: true } })
+    // They had passed when cargo-mutants wrote this.
+    const passed = runWith({ own: [], at: 0, then: `${leave('unchanged-0', 0, 'passed')}mkdir '${dir}/work/out/mutants.out'; echo '{}' > '${dir}/work/out/mutants.out/outcomes.json'; exec sleep 20`, minutes: 0.06 })
+    expect(passed.result).toEqual({ results: {}, stopped: true })
+  })
+
+  test.each([
+    ['the kernel ended the tests of the unchanged code', leave('unchanged-0', 1), { results: {}, stopped: true, broken: 'the tests need more than 8192 MB without any change' }, 1],
+    ['the tests of the unchanged code failed', leave('unchanged-0', 0, 'failed'), { results: {}, stopped: true, broken: 'the tests fail without any change' }, 1],
+    ['the kernel ended the tests of the change', leave('unchanged-0', 0, 'passed') + leave('change-0', 1), { results: { [NAMES[0]!]: 'OutOfMemory' }, stopped: true }, 0],
+    ['the shell around the tests of the unchanged code was lost', `${leave('unchanged-0', 0)}rmdir "$MEMORY_GROUP/unchanged-0/other"; `, { results: {}, stopped: true, unchanged: true, broken: unread(1) }, 1],
+    ['tests of the unchanged code ended that cannot be read', 'mkdir -p "$MEMORY_GROUP/unchanged-0/other"; ', { results: {}, stopped: true, unchanged: true, broken: unread(1) }, 1],
+    ['the kernel ended the tests of the change, but those before cannot be read', `mkdir -p "$MEMORY_GROUP/unchanged-0/other"; ${leave('change-0', 1)}`, { results: {}, stopped: true, broken: unread(1) }, 1],
+    ['tests of the change ended that cannot be read', `${leave('unchanged-0', 0, 'passed')}mkdir -p "$MEMORY_GROUP/change-0/other"; `, { results: {}, stopped: true, broken: unread(1) }, 1],
+  ])('time up just after %s: that is not lost', (_, before, result, code) => {
+    expect(runWith({ own: [], at: 0, then: before + onStop(interrupted), minutes: 0.06 })).toMatchObject({ status: code, result })
   })
 
   // `exec` keeps the ignored signal and leaves no second process behind.
   test('killed because it does not stop: green', () => {
-    const { status, result } = runWith({ own: ['CaughtMutant'], at: 1, then: 'trap "" TERM; exec sleep 45', minutes: 0.04 })
+    const { status, result } = runWith({ own: ['CaughtMutant'], at: 1, then: 'trap "" TERM; exec sleep 45', minutes: 0.06 })
     expect(status).toBe(0)
     expect(result).toEqual({ results: results('CaughtMutant'), stopped: true })
   })
 
   test.each([
     ['red tests on the unchanged code', { then: 'exit 4' }, 'the tests fail without any change'],
-    ['red tests on the unchanged code just when the time was up', { then: onStop('exit 4'), minutes: 0.04 }, 'the tests fail without any change'],
+    ['tests that hit the cap on the unchanged code', { then: `${leave('unchanged-0', 1)}exit 4` }, 'the tests need more than 8192 MB without any change'],
+    ['red tests on the unchanged code just when the time was up', { then: onStop('exit 4'), minutes: 0.06 }, 'the tests fail without any change'],
     ['a broken tool', { then: 'exit 1' }, 'cargo-mutants failed with exit code 1'],
     ['a tool that says it was interrupted before the time was up', { then: interrupted }, 'cargo-mutants failed with exit code 1'],
-    ['a tool that breaks while it is stopped', { then: onStop('echo ERROR interrupted >&2; echo Error: write outcomes.json >&2; exit 1'), minutes: 0.04 }, 'cargo-mutants failed with exit code 1'],
-    ['a tool with another error after the interruption', { then: onStop(`${log('ERROR interrupted', 'Error: interrupted', 'Error: write outcomes.json')}exit 1`), minutes: 0.04 }, 'cargo-mutants failed with exit code 1'],
-    ['a tool in which another worker failed', { then: onStop(`${log('ERROR interrupted', 'ERROR Worker thread failed: write outcomes.json', 'Error: interrupted')}exit 1`), minutes: 0.04 }, 'cargo-mutants failed with exit code 1'],
-    ['a tool that logs an internal error of its own, in color', { then: onStop(`printf '\\033[31mERROR\\033[0m scenario execution internal error \\033[3merr\\033[0m=disk full phase=Test\\nError: interrupted\\n' >&2; exit 1`), minutes: 0.04 }, 'cargo-mutants failed with exit code 1'],
-    ['a tool that crashes while it is stopped', { then: onStop('exit 70'), minutes: 0.04 }, 'cargo-mutants failed with exit code 70'],
-    ['a tool killed by something else', { then: 'kill -KILL $$' }, 'cargo-mutants failed with signal SIGKILL'],
+    ['a tool that breaks while it is stopped', { then: onStop('echo ERROR interrupted >&2; echo Error: write outcomes.json >&2; exit 1'), minutes: 0.06 }, 'cargo-mutants failed with exit code 1'],
+    ['a tool with another error after the interruption', { then: onStop(`${log('ERROR interrupted', 'Error: interrupted', 'Error: write outcomes.json')}exit 1`), minutes: 0.06 }, 'cargo-mutants failed with exit code 1'],
+    ['a tool in which another worker failed', { then: onStop(`${log('ERROR interrupted', 'ERROR Worker thread failed: write outcomes.json', 'Error: interrupted')}exit 1`), minutes: 0.06 }, 'cargo-mutants failed with exit code 1'],
+    ['a tool that logs an internal error of its own, in color', { then: onStop(`printf '\\033[31mERROR\\033[0m scenario execution internal error \\033[3merr\\033[0m=disk full phase=Test\\nError: interrupted\\n' >&2; exit 1`), minutes: 0.06 }, 'cargo-mutants failed with exit code 1'],
+    ['a tool that crashes while it is stopped', { then: onStop('exit 70'), minutes: 0.06 }, 'cargo-mutants failed with exit code 70'],
+    ['a tool killed by something else', { then: 'kill -KILL $$' }, 'cargo-mutants failed with signal SIGKILL, as it does when a test program cannot get its memory cap'],
     ['a change without a result', { then: `mkdir '${'DIR'}/work/out/mutants.out'; echo '{"outcomes": []}' > '${'DIR'}/work/out/mutants.out/outcomes.json'; exit 0` }, `cargo-mutants gave no result for ${NAMES[1]}`],
   ])('is red after %s, says why and keeps the earlier results', (_, options, why) => {
     const { status, result } = runWith({ own: ['CaughtMutant'], at: 1, ...options, then: options.then.replaceAll('DIR', dir) })
     expect(status).toBe(1)
     expect(result).toEqual({ results: results('CaughtMutant'), stopped: false, broken: why })
+    expect(readFileSync(join(dir, 'groups/1/cgroup.kill'), 'utf8')).toBe('1')
+  })
+
+  test('a cap that was hit stays when cargo-mutants breaks right after', () => {
+    const { status, result } = runWith({ own: [], at: 0, then: `${leave('unchanged-0', 0, 'passed')}${leave('change-0', 1)}exit 70` })
+    expect(status).toBe(1)
+    expect(result).toEqual({ results: results('OutOfMemory'), stopped: false, broken: 'cargo-mutants failed with exit code 70' })
   })
 
   test.each([
