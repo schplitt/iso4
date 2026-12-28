@@ -852,7 +852,6 @@ fn start_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     fn run_frame(message_type: ipc::TsToRustMessageType, payload: Vec<u8>) -> ipc::TsToRustFrame {
         ipc::TypedFrame {
@@ -903,6 +902,23 @@ mod tests {
         })
     }
 
+    /// The probe a host sends. The first one starts V8, and only
+    /// `init_platform` starts it for every test thread.
+    fn host_probe() -> Vec<u8> {
+        iso4_core::testing::init_platform();
+        iso4_core::wire::probe().to_vec()
+    }
+
+    /// Both ends of a connection whose `Authenticate` already waits in the
+    /// socket: a session's handshake clock runs from its start, and building
+    /// the message may start V8 first.
+    fn greeted_pair(payload: &[u8]) -> (UnixStream, UnixStream) {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Authenticate, payload)
+            .unwrap();
+        (host, runtime)
+    }
+
     /// Drive `handle_client` over a socket pair with the given Authenticate
     /// payload and return the first frame it writes back (if any).
     fn handshake(payload: Vec<u8>) -> Option<ipc::RustToTsFrame> {
@@ -911,14 +927,11 @@ mod tests {
 
     /// [`handshake`] against a child with the given flags.
     fn handshake_as(payload: Vec<u8>, child: Arc<ipc::ChildFacts>) -> Option<ipc::RustToTsFrame> {
-        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let (mut host, runtime) = greeted_pair(&payload);
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let server =
             std::thread::spawn(move || handle_client(runtime, engine, child, Arc::default()));
 
-        ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Authenticate, &payload)
-            .unwrap();
-        host.flush().unwrap();
         let frame = ipc::read_rust_to_ts_frame(&mut host).ok();
         drop(host);
         server.join().unwrap();
@@ -930,20 +943,17 @@ mod tests {
     /// thread finishes — so a session that never ends fails the test instead of
     /// hanging the suite.
     fn spawn_session() -> (UnixStream, crossbeam_channel::Receiver<()>) {
-        spawn_keyed_session(None)
+        let (host, runtime) = UnixStream::pair().unwrap();
+        (host, serve(runtime, None, Arc::default()))
     }
 
-    /// [`spawn_session`] for a child started with `--key <key>`.
-    fn spawn_keyed_session(key: Option<&str>) -> (UnixStream, crossbeam_channel::Receiver<()>) {
-        spawn_session_on(key, Arc::default())
-    }
-
-    /// [`spawn_keyed_session`] sharing `conns` with other sessions of one child.
-    fn spawn_session_on(
+    /// The runtime half of [`spawn_session`], for a child started with `--key`
+    /// when `key` is set, sharing `conns` with other sessions of that child.
+    fn serve(
+        runtime: UnixStream,
         key: Option<&str>,
         conns: Arc<Connections>,
-    ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
-        let (host, runtime) = UnixStream::pair().unwrap();
+    ) -> crossbeam_channel::Receiver<()> {
         let engine = Arc::new(iso4_core::testing::engine(0, 0));
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let child = facts(key);
@@ -951,7 +961,7 @@ mod tests {
             handle_client(runtime, engine, child, conns);
             let _ = done_tx.send(());
         });
-        (host, done_rx)
+        done_rx
     }
 
     #[test]
@@ -972,17 +982,10 @@ mod tests {
         // refused purely for its size, which is what the pre-handshake ceiling
         // is for: how much an unproven peer can make the runtime buffer. A
         // real probe is a few bytes, so nothing legitimate comes near 4 KiB.
-        let mut probe = iso4_core::wire::probe().to_vec();
+        let mut probe = host_probe();
         probe.resize(5_000, 0);
-        let (mut host, done) = spawn_session();
-
-        ipc::write_ts_to_rust_frame(
-            &mut host,
-            ipc::TsToRustMessageType::Authenticate,
-            &authenticate(probe),
-        )
-        .unwrap();
-        host.flush().unwrap();
+        let (mut host, runtime) = greeted_pair(&authenticate(probe));
+        let done = serve(runtime, None, Arc::default());
 
         done.recv_timeout(HANDSHAKE_DEADLINE * 20)
             .expect("an oversized first frame was not refused");
@@ -1061,8 +1064,7 @@ mod tests {
 
     #[test]
     fn valid_handshake_is_acknowledged_with_the_runtime_probe() {
-        let frame = handshake(authenticate(iso4_core::wire::probe().to_vec()))
-            .expect("expected a Hello frame");
+        let frame = handshake(authenticate(host_probe())).expect("expected a Hello frame");
         assert_eq!(frame.message_type, ipc::RustToTsMessageType::Hello);
         let (status, probe, message) = parse_hello(&frame.payload);
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
@@ -1075,7 +1077,7 @@ mod tests {
     /// even though it relabels its own writes to 15.
     #[test]
     fn a_format_16_probe_is_accepted() {
-        let mut probe = iso4_core::wire::probe().to_vec();
+        let mut probe = host_probe();
         probe[1] = 0x10;
         let frame = handshake(authenticate(probe)).expect("expected a Hello frame");
         let (status, _, message) = parse_hello(&frame.payload);
@@ -1088,8 +1090,7 @@ mod tests {
     /// read it.
     #[test]
     fn the_hello_probe_advertises_write_format_15() {
-        let frame = handshake(authenticate(iso4_core::wire::probe().to_vec()))
-            .expect("expected a Hello frame");
+        let frame = handshake(authenticate(host_probe())).expect("expected a Hello frame");
         let (status, probe, _) = parse_hello(&frame.payload);
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
         assert_eq!(probe[0], iso4_core::wire::V8_BLOB_HEADER_TAG);
@@ -1120,12 +1121,7 @@ mod tests {
 
     #[test]
     fn version_mismatch_is_refused_loudly() {
-        let payload = authenticate_full(
-            "9.9.9",
-            ipc::PeerRole::Node,
-            None,
-            iso4_core::wire::probe().to_vec(),
-        );
+        let payload = authenticate_full("9.9.9", ipc::PeerRole::Node, None, host_probe());
         let frame = handshake(payload).expect("expected a Hello frame");
         let (status, _, message) = parse_hello(&frame.payload);
         assert_eq!(status, ipc::HelloStatus::VersionMismatch as u8);
@@ -1160,12 +1156,7 @@ mod tests {
 
     #[test]
     fn a_supervisor_still_gets_the_version_check() {
-        let payload = authenticate_full(
-            "9.9.9",
-            ipc::PeerRole::Supervisor,
-            Some(1),
-            iso4_core::wire::probe().to_vec(),
-        );
+        let payload = authenticate_full("9.9.9", ipc::PeerRole::Supervisor, Some(1), host_probe());
         let frame = handshake(payload).expect("expected a Hello frame");
         let (status, _, message) = parse_hello(&frame.payload);
         assert_eq!(status, ipc::HelloStatus::VersionMismatch as u8);
@@ -1183,7 +1174,7 @@ mod tests {
 
     #[test]
     fn an_unknown_role_closes_without_a_hello() {
-        let mut payload = authenticate(iso4_core::wire::probe().to_vec());
+        let mut payload = authenticate(host_probe());
         payload[4 + ipc::VERSION.len()] = 2;
         assert!(handshake(payload).is_none());
     }
@@ -1195,11 +1186,8 @@ mod tests {
             kind: ipc::ChildKind::Oneoff,
             key: Some("tenant-a".to_string()),
         });
-        let frame = handshake_as(
-            authenticate(iso4_core::wire::probe().to_vec()),
-            Arc::clone(&child),
-        )
-        .expect("expected a Hello frame");
+        let frame = handshake_as(authenticate(host_probe()), Arc::clone(&child))
+            .expect("expected a Hello frame");
         let (status, got, _) = split_hello(&frame.payload);
         assert_eq!(status, ipc::HelloStatus::Ok as u8);
         assert_eq!(got, *child);
@@ -1211,8 +1199,7 @@ mod tests {
 
     #[test]
     fn hello_reports_no_kind_and_no_key_when_absent() {
-        let frame = handshake(authenticate(iso4_core::wire::probe().to_vec()))
-            .expect("expected a Hello frame");
+        let frame = handshake(authenticate(host_probe())).expect("expected a Hello frame");
         let (_, got, _) = split_hello(&frame.payload);
         assert_eq!(got, *facts(None));
     }
@@ -1225,12 +1212,7 @@ mod tests {
             key: Some("k".to_string()),
         });
         let wrong_probe = authenticate(vec![0x01, 0x02]);
-        let wrong_version = authenticate_full(
-            "9.9.9",
-            ipc::PeerRole::Node,
-            None,
-            iso4_core::wire::probe().to_vec(),
-        );
+        let wrong_version = authenticate_full("9.9.9", ipc::PeerRole::Node, None, host_probe());
         for (payload, want) in [
             (wrong_probe, ipc::HelloStatus::V8FormatMismatch),
             (wrong_version, ipc::HelloStatus::VersionMismatch),
@@ -1250,18 +1232,13 @@ mod tests {
         conns: &Arc<Connections>,
         incarnation: Option<u64>,
     ) -> (UnixStream, u8, crossbeam_channel::Receiver<()>) {
-        let (mut host, done) = spawn_session_on(None, Arc::clone(conns));
-        ipc::write_ts_to_rust_frame(
-            &mut host,
-            ipc::TsToRustMessageType::Authenticate,
-            &authenticate_full(
-                ipc::VERSION,
-                ipc::PeerRole::Supervisor,
-                incarnation,
-                iso4_core::wire::probe().to_vec(),
-            ),
-        )
-        .unwrap();
+        let (mut host, runtime) = greeted_pair(&authenticate_full(
+            ipc::VERSION,
+            ipc::PeerRole::Supervisor,
+            incarnation,
+            host_probe(),
+        ));
+        let done = serve(runtime, None, Arc::clone(conns));
         let frame = ipc::read_rust_to_ts_frame(&mut host).expect("expected a Hello frame");
         (host, frame.payload[0], done)
     }
@@ -1461,7 +1438,7 @@ mod tests {
         threads: usize,
         max_waiting: usize,
     ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
-        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let (mut host, runtime) = greeted_pair(&authenticate_as(ipc::PeerRole::Node, host_probe()));
         let engine = Arc::new(iso4_core::testing::engine_on_cores(
             0,
             0,
@@ -1473,12 +1450,6 @@ mod tests {
             handle_client(runtime, engine, facts(None), Arc::default());
             let _ = done_tx.send(());
         });
-        ipc::write_ts_to_rust_frame(
-            &mut host,
-            ipc::TsToRustMessageType::Authenticate,
-            &authenticate_as(ipc::PeerRole::Node, iso4_core::wire::probe().to_vec()),
-        )
-        .unwrap();
         let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
         assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
         (host, done_rx)
@@ -1514,13 +1485,8 @@ mod tests {
         role: ipc::PeerRole,
         key: Option<&str>,
     ) -> (UnixStream, crossbeam_channel::Receiver<()>) {
-        let (mut host, done) = spawn_keyed_session(key);
-        ipc::write_ts_to_rust_frame(
-            &mut host,
-            ipc::TsToRustMessageType::Authenticate,
-            &authenticate_as(role, iso4_core::wire::probe().to_vec()),
-        )
-        .unwrap();
+        let (mut host, runtime) = greeted_pair(&authenticate_as(role, host_probe()));
+        let done = serve(runtime, key, Arc::default());
         let hello = ipc::read_rust_to_ts_frame(&mut host).expect("a Hello frame");
         assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
         (host, done)
@@ -2357,7 +2323,7 @@ mod tests {
             version: ipc::VERSION.to_string(),
             role: ipc::PeerRole::Node,
             incarnation: None,
-            probe: iso4_core::wire::probe().to_vec(),
+            probe: host_probe(),
             descriptor_token: vec![0xab; 8],
         });
         assert!(
