@@ -307,7 +307,8 @@ export function selectTests(root: string, base: string, head: string): Selection
 
 // What the result file of one process says: the failures, and for each of its targets which tests passed.
 // `ran` is missing when the file is not complete, `open` are tests that are known and did not end.
-export interface Told { failed: string[], ran?: Record<string, string[]>, failedTests?: number, open?: string[] }
+// `places` holds for each test that passed or failed what stays the same when tests above it are missing.
+export interface Told { failed: string[], ran?: Record<string, string[]>, failedTests?: number, places?: Record<string, Record<string, string>>, open?: string[] }
 
 // One process: a Rust test program, or Vitest with the chosen files of one package.
 export interface Result extends Omit<Told, 'open'> {
@@ -345,7 +346,7 @@ export function readRustResult(text: string, unit: string, target: string, names
     // An ignored test has its reason in front of its name.
     clear &&= known && (ignored.includes(name) ? /^ignored(?:: .*)? \S+$/.test(line) : [`ok ${name}`, `failed ${name}`].includes(line))
   }
-  return { failed, open: [...open], ...clear && open.size === 0 ? { ran: { [target]: passed.sort() }, failedTests: failed.length } : {} }
+  return { failed, open: [...open], ...clear && open.size === 0 ? { ran: { [target]: passed.sort() }, failedTests: failed.length, places: { [target]: Object.fromEntries(names.filter((name) => !ignored.includes(name)).map((name) => [name, name])) } } : {} }
 }
 
 // The file of `repeat-reporter.ts`. `files` are the chosen ones.
@@ -360,17 +361,20 @@ export function readVitestResult(text: string, unit: string, root: string, files
     return { failed: [...new Set(failed)] }
   for (const { file, tests } of end.files)
     failed.push(...tests.filter((t) => !['passed', 'skipped'].includes(t.state)).map((t) => [nameOf(file), ...t.titles].join(' > ')))
+  // The position tells tests with the same titles at the same place apart.
+  const idOf = (project: string, { titles, place }: { titles: string[], place: string }, i: number): string => `${titles.join(' > ')} (${place}) ${JSON.stringify([project, i + 1, titles])}`
+  const places: Record<string, Record<string, string>> = {}
   const ran = Object.fromEntries(files.map((file) => {
     const own = end.files.filter((f) => f.file === `${root}/${file}`)
     if (own.length === 0 || own.some((f) => f.tests.length === 0))
       failed.push(`${file}: Vitest found no test in it`)
-    // The position tells tests with the same titles at the same place apart.
-    return [file, own.flatMap(({ project, tests }) => tests.flatMap((t, i) => t.state === 'passed' ? [`${t.titles.join(' > ')} (${t.place}) ${JSON.stringify([project, i + 1, t.titles])}`] : [])).sort()]
+    places[file] = Object.fromEntries(own.flatMap(({ project, tests }) => tests.flatMap((t, i) => t.state === 'skipped' ? [] : [[idOf(project, t, i), JSON.stringify([project, t.place, t.titles])]])))
+    return [file, own.flatMap(({ project, tests }) => tests.flatMap((t, i) => t.state === 'passed' ? [idOf(project, t, i)] : [])).sort()]
   }))
   if (end.reason !== 'passed' && failed.length === 0)
     failed.push(`${unit}: Vitest ended as ${end.reason}`)
   const failedTests = files.flatMap((file) => end.files.filter((f) => f.file === `${root}/${file}`)).flatMap((f) => f.tests).filter((t) => !['passed', 'skipped'].includes(t.state)).length
-  return { failed: [...new Set(failed)], ran, failedTests }
+  return { failed: [...new Set(failed)], ran, failedTests, places }
 }
 
 const inMinutes = (seconds: number): string => `${+(seconds / 60).toFixed(1)} minutes`
@@ -404,7 +408,7 @@ export function resultOf(unit: string, round: number, ended: Pick<Result, 'code'
   } catch (error) {
     told.failed.push(`${unit}: its result file cannot be read: ${(error as Error).message}`)
   }
-  const { failed, ran, failedTests, open = [] } = told
+  const { failed, ran, failedTests, places, open = [] } = told
   if (stopped === 'limit')
     failed.push(`${unit}: stopped after ${inMinutes(seconds)}${open.length > 0 ? `, ${open.length} tests had not ended, such as ${open.slice(0, 3).join(', ')}` : ''}`)
   // The shell in the cgroup turns a signal into an exit code above 128.
@@ -412,7 +416,7 @@ export function resultOf(unit: string, round: number, ended: Pick<Result, 'code'
     failed.push(`${unit}: ended with ${code === null ? 'a signal' : `signal ${code - 128}`}`)
   else if (!stopped && failed.length === 0 && (code !== 0 || !ran))
     failed.push(`${unit}: ended with exit code ${code}${ran ? '' : ' and without a complete result'}`)
-  return { unit, round, code, seconds, failed, ...stopped ? { stopped } : {}, ...ran ? { ran } : {}, ...failedTests === undefined ? {} : { failedTests } }
+  return { unit, round, code, seconds, failed, ...stopped ? { stopped } : {}, ...ran ? { ran } : {}, ...failedTests === undefined ? {} : { failedTests }, ...places ? { places } : {} }
 }
 
 // ---- Turns and parts -----------------------------------------------------
@@ -532,11 +536,14 @@ export function judge(first: First | undefined, parts: (Part | undefined)[], job
   list('**Not run to the end**, because the time was up, the program was stopped in another round, or its job ended before it could tell:', left.map(({ unit, rounds }) => `${unit}: ${rounds.length === ROUNDS ? 'all rounds' : `round ${rounds.map(roundName).join(', ')}`}`))
 
   // Only for the two lists below, not for the verdict: here a round with a failure counts too, if its result is complete.
-  // A test that failed is already in the list of failures.
+  // A test that failed is already in the list of failures. Its name can also be that of a test that was skipped or missing, so a
+  // test on the same line must have run. Tests that a loop makes on one line stay mixed up.
   const told = units.flatMap((unit) => {
     const own = results.filter((r) => r.unit === unit && r.ran)
     return [...new Set(own.flatMap((r) => Object.keys(r.ran!)))].map((target) => {
-      const failedIn = (r: Result, id: string): boolean => r.failed.some((name) => [unit, target].some((of) => {
+      const placeOf = Object.fromEntries(own.flatMap((r) => Object.entries(r.places?.[target] ?? {})))
+      const placesIn = new Map(own.map((r) => [r, new Set(Object.values(r.places?.[target] ?? {}))]))
+      const failedIn = (r: Result, id: string): boolean => placesIn.get(r)!.has(placeOf[id]!) && r.failed.some((name) => [unit, target].some((of) => {
         const test = `${of} > ${id}`
         return test.startsWith(name) && /^(?: \(\w+:\w+\) \[.*)?$/s.test(test.slice(name.length))
       }))
