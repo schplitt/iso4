@@ -307,7 +307,7 @@ export function selectTests(root: string, base: string, head: string): Selection
 
 // What the result file of one process says: the failures, and for each of its targets which tests passed.
 // `ran` is missing when the file is not complete, `open` are tests that are known and did not end.
-export interface Told { failed: string[], ran?: Record<string, string[]>, open?: string[] }
+export interface Told { failed: string[], ran?: Record<string, string[]>, failedTests?: number, open?: string[] }
 
 // One process: a Rust test program, or Vitest with the chosen files of one package.
 export interface Result extends Omit<Told, 'open'> {
@@ -345,7 +345,7 @@ export function readRustResult(text: string, unit: string, target: string, names
     // An ignored test has its reason in front of its name.
     clear &&= known && (ignored.includes(name) ? /^ignored(?:: .*)? \S+$/.test(line) : [`ok ${name}`, `failed ${name}`].includes(line))
   }
-  return { failed, open: [...open], ...clear && open.size === 0 ? { ran: { [target]: passed.sort() } } : {} }
+  return { failed, open: [...open], ...clear && open.size === 0 ? { ran: { [target]: passed.sort() }, failedTests: failed.length } : {} }
 }
 
 // The file of `repeat-reporter.ts`. `files` are the chosen ones.
@@ -369,7 +369,8 @@ export function readVitestResult(text: string, unit: string, root: string, files
   }))
   if (end.reason !== 'passed' && failed.length === 0)
     failed.push(`${unit}: Vitest ended as ${end.reason}`)
-  return { failed: [...new Set(failed)], ran }
+  const failedTests = files.flatMap((file) => end.files.filter((f) => f.file === `${root}/${file}`)).flatMap((f) => f.tests).filter((t) => !['passed', 'skipped'].includes(t.state)).length
+  return { failed: [...new Set(failed)], ran, failedTests }
 }
 
 const inMinutes = (seconds: number): string => `${+(seconds / 60).toFixed(1)} minutes`
@@ -403,7 +404,7 @@ export function resultOf(unit: string, round: number, ended: Pick<Result, 'code'
   } catch (error) {
     told.failed.push(`${unit}: its result file cannot be read: ${(error as Error).message}`)
   }
-  const { failed, ran, open = [] } = told
+  const { failed, ran, failedTests, open = [] } = told
   if (stopped === 'limit')
     failed.push(`${unit}: stopped after ${inMinutes(seconds)}${open.length > 0 ? `, ${open.length} tests had not ended, such as ${open.slice(0, 3).join(', ')}` : ''}`)
   // The shell in the cgroup turns a signal into an exit code above 128.
@@ -411,7 +412,7 @@ export function resultOf(unit: string, round: number, ended: Pick<Result, 'code'
     failed.push(`${unit}: ended with ${code === null ? 'a signal' : `signal ${code - 128}`}`)
   else if (!stopped && failed.length === 0 && (code !== 0 || !ran))
     failed.push(`${unit}: ended with exit code ${code}${ran ? '' : ' and without a complete result'}`)
-  return { unit, round, code, seconds, failed, ...stopped ? { stopped } : {}, ...ran ? { ran } : {} }
+  return { unit, round, code, seconds, failed, ...stopped ? { stopped } : {}, ...ran ? { ran } : {}, ...failedTests === undefined ? {} : { failedTests } }
 }
 
 // ---- Turns and parts -----------------------------------------------------
@@ -585,8 +586,11 @@ export function judge(first: First | undefined, parts: (Part | undefined)[], job
       const own = ended.filter((r) => r.unit === unit)
       const usual = own.filter((r) => r.round !== SLOW_ROUND)
       const slow = own.find((r) => r.round === SLOW_ROUND)
+      // A round without a complete result does not tell how many there are. Known gap: a test that fails in one try and then
+      // skips itself is not counted.
+      const counts = own.filter((r) => r.ran).map((r) => Object.values(r.ran!).flat().length + (r.failedTests ?? 0))
       const mean = usual.reduce((sum, r) => sum + r.seconds, 0) / usual.length
-      lines.push(`| ${unit} | ${own.length} | ${Math.max(0, ...own.map((r) => Object.values(r.ran ?? {}).flat().length))} | ${usual.length > 0 ? mean.toFixed(1) : '-'} | ${slow ? slow.seconds.toFixed(1) : '-'} |`)
+      lines.push(`| ${unit} | ${own.length} | ${counts.length > 0 ? Math.max(...counts) : '-'} | ${usual.length > 0 ? mean.toFixed(1) : '-'} | ${slow ? slow.seconds.toFixed(1) : '-'} |`)
     }
     const minutes = (limit: typeof LIMIT): string => `${limit.seconds / 60} minutes or ${limit.times} times its first normal round that ended, whichever is longer`
     lines.push('', `A program is stopped after ${minutes(LIMIT)}, in the slow round after ${minutes(SLOW_LIMIT)}, and after ${FIRST_LIMIT / 60} minutes when no normal round ended before, but then in the slow round only when the time of the job is up.`)

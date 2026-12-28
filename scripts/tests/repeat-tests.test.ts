@@ -339,7 +339,7 @@ fn mode(name: &str) -> bool { std::env::var("PLANTED").is_ok_and(|m| m.split(' '
     }
 
     test('that are fine are green, whatever they print', async () => {
-      expect(await runOf(unit(), 1)).toEqual({ unit: 'r', round: 1, code: 0, seconds: 1, failed: [], ran: { 'crates/r/src': ['a_first', 'b_second', 'c_panics', 'c_starts_itself', 'd_last'] } })
+      expect(await runOf(unit(), 1)).toEqual({ unit: 'r', round: 1, code: 0, seconds: 1, failed: [], ran: { 'crates/r/src': ['a_first', 'b_second', 'c_panics', 'c_starts_itself', 'd_last'] }, failedTests: 0 })
       expect(await twenty(() => 'lines summary')).toMatchObject({ red: false, reasons: ['no failure in 20 rounds'] })
     })
     test.each([
@@ -572,15 +572,17 @@ describe('a result', () => {
   const vitest = (text: string): Told => readVitestResult(text, 'u', '/r', ['a.test.ts'])
 
   test('of Rust is only complete with one right line for each test', () => {
-    expect(rust('ignored: why m::a, c\nok m::b\nok m::a\n')).toEqual({ failed: [], open: [], ran: { 'crates/u/src': ['m::a', 'm::b'] } })
-    expect(rust('ignored c\nfailed m::b\nok m::a\n')).toMatchObject({ failed: ['u > m::b'], ran: { 'crates/u/src': ['m::a'] } })
+    expect(rust('ignored: why m::a, c\nok m::b\nok m::a\n')).toEqual({ failed: [], open: [], ran: { 'crates/u/src': ['m::a', 'm::b'] }, failedTests: 0 })
+    expect(rust('ignored c\nfailed m::b\nok m::a\n')).toMatchObject({ failed: ['u > m::b'], ran: { 'crates/u/src': ['m::a'] }, failedTests: 1 })
     for (const text of ['', 'ok m::a\nok m::b\n', 'ok m::a\nok m::b\nignored c', 'ok m::a\nok m::b\nok c\n', 'ok m::a\nok m::a\nok m::b\nignored c\n', 'ok m::a\nok m::b\nignored c\nok d\n', 'ok m::a\nignored m::b\nignored c\n', 'ok m::a\nfine m::b\nignored c\n', 'ok m::a\nok  m::b\nignored c\n', 'ok m::a\nok m::b\nignored c\n\n', 'ok m::a\nok m::b\nignored c\nok', 'ignored: one\nok m::a\nok m::b\nok c\n', 'ok m::a\nok m::b\nignoredly c\n'])
       expect([text, rust(text).ran]).toEqual([text, undefined])
     expect(rust('ok m::a\nfailed m::b')).toMatchObject({ failed: [], open: ['m::b', 'c'] })
   })
 
   test('of Vitest is only complete with its last line at the end', () => {
-    expect(vitest(end())).toEqual({ failed: [], ran: { 'a.test.ts': ['x (2:1) ["",1,["x"]]'] } })
+    expect(vitest(end())).toEqual({ failed: [], ran: { 'a.test.ts': ['x (2:1) ["",1,["x"]]'] }, failedTests: 0 })
+    // One that never ended counts too, and each of two with one title.
+    expect(vitest(end({}, ['passed', 'failed', 'failed', 'pending', 'skipped'].map((state) => ({ titles: ['x'], place: '2:1', state }))))).toMatchObject({ failed: ['a.test.ts > x'], failedTests: 3 })
     expect(vitest(`["/r/a.test.ts"," > x"]\n["/r/a.test.ts"," > x"]\n["",": loose"]\n${end()}`).failed).toEqual(['a.test.ts > x', 'u: loose'])
     for (const text of ['', end().trimEnd(), `${end()}["","late"]\n`, `${end()}x`, `{}\n${end()}`, end() + end(), '["/r/a.test.ts"," > x"]\n'])
       expect([text, vitest(text).ran]).toEqual([text, undefined])
@@ -715,6 +717,16 @@ describe('judge', () => {
     expect(verdict([...rounds('u', [], 17), cut]).reasons).toEqual(['incomplete: 17 of 20 rounds'])
     // Before the build ended.
     expect(verdict([], { units: {} })).toMatchObject({ red: true, reasons: ['incomplete: 0 of 20 rounds'], text: expect.stringContaining('u: all rounds') as string })
+  })
+
+  test('tests per round counts the failed ones, and only in rounds with a complete result', () => {
+    const row = (results: Result[]): string => /^\| u \| .*$/m.exec(verdict(results).text)![0]
+    expect(row(rounds('u'))).toContain('| u | 20 | 2 |')
+    expect(row(rounds('u').map((r) => ({ ...r, failed: ['u > c'], ran: { u: [] }, failedTests: 1 })))).toContain('| u | 20 | 1 |')
+    expect(row(rounds('u').map((r) => r.round === 3 ? { ...r, failed: ['u > c'], failedTests: 1 } : r))).toContain('| u | 20 | 3 |')
+    const cut = rounds('u').map(({ ran: _, ...r }) => ({ ...r, code: 1, failed: ['u > a'] }))
+    expect(row(cut)).toContain('| u | 20 | - |')
+    expect(row([...cut.slice(0, 19), rounds('u')[19]!])).toContain('| u | 20 | 2 |')
   })
 
   test('a round that was cut off never counts, and what failed in it is named', () => {
