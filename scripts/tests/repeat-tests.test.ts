@@ -284,6 +284,8 @@ function rounds(unit: string, failedIn: number[] = [], count = 20): Result[] {
 const selectionOf = (...targets: string[]): Selection => ({ chosen: Object.fromEntries(targets.map((t) => [t, [t]])), unmatched: [], removed: [] })
 const firstOf = (results: Result[], more: Partial<First> = {}): First => ({ started: 0, selection: selectionOf('u'), units: { u: ['u'] }, parts: [], results, slowness: [], ...more })
 const verdict = (results: Result[], more?: Partial<First>): Verdict => judge(firstOf(results, more), [], ['success', 'skipped'])
+// A Rust test has nothing but its name.
+const placesOf = (...tests: string[]): Record<string, string> => Object.fromEntries(tests.map((test) => [test, test]))
 const partOf = (results: Result[], broken?: string): Part => ({ started: 0, results, slowness: [], ...broken === undefined ? {} : { broken } })
 
 // The path to a result file only works on Linux, where the job runs.
@@ -339,7 +341,7 @@ fn mode(name: &str) -> bool { std::env::var("PLANTED").is_ok_and(|m| m.split(' '
     }
 
     test('that are fine are green, whatever they print', async () => {
-      expect(await runOf(unit(), 1)).toEqual({ unit: 'r', round: 1, code: 0, seconds: 1, failed: [], ran: { 'crates/r/src': ['a_first', 'b_second', 'c_panics', 'c_starts_itself', 'd_last'] }, failedTests: 0 })
+      expect(await runOf(unit(), 1)).toEqual({ unit: 'r', round: 1, code: 0, seconds: 1, failed: [], ran: { 'crates/r/src': ['a_first', 'b_second', 'c_panics', 'c_starts_itself', 'd_last'] }, failedTests: 0, places: { 'crates/r/src': placesOf('a_first', 'b_second', 'c_panics', 'c_starts_itself', 'd_last') } })
       expect(await twenty(() => 'lines summary')).toMatchObject({ red: false, reasons: ['no failure in 20 rounds'] })
     })
     test.each([
@@ -572,17 +574,17 @@ describe('a result', () => {
   const vitest = (text: string): Told => readVitestResult(text, 'u', '/r', ['a.test.ts'])
 
   test('of Rust is only complete with one right line for each test', () => {
-    expect(rust('ignored: why m::a, c\nok m::b\nok m::a\n')).toEqual({ failed: [], open: [], ran: { 'crates/u/src': ['m::a', 'm::b'] }, failedTests: 0 })
-    expect(rust('ignored c\nfailed m::b\nok m::a\n')).toMatchObject({ failed: ['u > m::b'], ran: { 'crates/u/src': ['m::a'] }, failedTests: 1 })
+    expect(rust('ignored: why m::a, c\nok m::b\nok m::a\n')).toEqual({ failed: [], open: [], ran: { 'crates/u/src': ['m::a', 'm::b'] }, failedTests: 0, places: { 'crates/u/src': placesOf('m::a', 'm::b') } })
+    expect(rust('ignored c\nfailed m::b\nok m::a\n')).toMatchObject({ failed: ['u > m::b'], ran: { 'crates/u/src': ['m::a'] }, failedTests: 1, places: { 'crates/u/src': placesOf('m::a', 'm::b') } })
     for (const text of ['', 'ok m::a\nok m::b\n', 'ok m::a\nok m::b\nignored c', 'ok m::a\nok m::b\nok c\n', 'ok m::a\nok m::a\nok m::b\nignored c\n', 'ok m::a\nok m::b\nignored c\nok d\n', 'ok m::a\nignored m::b\nignored c\n', 'ok m::a\nfine m::b\nignored c\n', 'ok m::a\nok  m::b\nignored c\n', 'ok m::a\nok m::b\nignored c\n\n', 'ok m::a\nok m::b\nignored c\nok', 'ignored: one\nok m::a\nok m::b\nok c\n', 'ok m::a\nok m::b\nignoredly c\n'])
       expect([text, rust(text).ran]).toEqual([text, undefined])
     expect(rust('ok m::a\nfailed m::b')).toMatchObject({ failed: [], open: ['m::b', 'c'] })
   })
 
   test('of Vitest is only complete with its last line at the end', () => {
-    expect(vitest(end())).toEqual({ failed: [], ran: { 'a.test.ts': ['x (2:1) ["",1,["x"]]'] }, failedTests: 0 })
+    expect(vitest(end())).toEqual({ failed: [], ran: { 'a.test.ts': ['x (2:1) ["",1,["x"]]'] }, failedTests: 0, places: { 'a.test.ts': { 'x (2:1) ["",1,["x"]]': '["","2:1",["x"]]' } } })
     // One that never ended counts too, and each of two with one title.
-    expect(vitest(end({}, ['passed', 'failed', 'failed', 'pending', 'skipped'].map((state) => ({ titles: ['x'], place: '2:1', state }))))).toMatchObject({ failed: ['a.test.ts > x'], failedTests: 3 })
+    expect(vitest(end({}, ['passed', 'failed', 'failed', 'pending', 'skipped'].map((state) => ({ titles: ['x'], place: '2:1', state }))))).toMatchObject({ failed: ['a.test.ts > x'], failedTests: 3, places: { 'a.test.ts': Object.fromEntries([1, 2, 3, 4].map((position) => [`x (2:1) ["",${position},["x"]]`, '["","2:1",["x"]]'])) } })
     expect(vitest(`["/r/a.test.ts"," > x"]\n["/r/a.test.ts"," > x"]\n["",": loose"]\n${end()}`).failed).toEqual(['a.test.ts > x', 'u: loose'])
     for (const text of ['', end().trimEnd(), `${end()}["","late"]\n`, `${end()}x`, `{}\n${end()}`, end() + end(), '["/r/a.test.ts"," > x"]\n'])
       expect([text, vitest(text).ran]).toEqual([text, undefined])
@@ -774,7 +776,8 @@ describe('judge', () => {
   describe('beside a test that fails', () => {
     // A program with two files. `a` says what passed in the first one, `b` in which rounds the test of the second one fails.
     const told = (a: (round: number) => string[], b: (round: number) => boolean, inB = 'b.test.ts > y'): string => {
-      const results = rounds('p').map((r) => ({ ...r, failed: b(r.round) ? [inB] : [], ran: { 'a.test.ts': a(r.round), 'b.test.ts': b(r.round) ? [] : ['y (1:1) ["",1,["y"]]'] } }))
+      const y = 'y (1:1) ["",1,["y"]]'
+      const results = rounds('p').map((r) => ({ ...r, failed: b(r.round) ? [inB] : [], ran: { 'a.test.ts': a(r.round), 'b.test.ts': b(r.round) ? [] : [y] }, places: { 'a.test.ts': placesOf(...a(r.round)), 'b.test.ts': placesOf(y) } }))
       const { red, text } = verdict(results, { selection: selectionOf('a.test.ts', 'b.test.ts'), units: { p: ['a.test.ts', 'b.test.ts'] } })
       expect(red).toBe(true)
       return text
@@ -808,13 +811,66 @@ describe('judge', () => {
       expect(text).not.toContain('p > b.test.ts')
     })
 
+    // Random files with a fixed seed. Their tests, one on each line and some with the same title, pass, fail, skip themselves or
+    // are not there.
+    test('the list names every test that passed once in the rounds in which it was skipped or missing, never where it failed, and not where it passed beside a failed one with its title', () => {
+      let seed = 1
+      const pick = <T>(from: T[]): T => {
+        seed = seed * 48271 % 2147483647
+        return from[seed % from.length]!
+      }
+      let hidden = 0
+      let moved = 0
+      for (let n = 0; n < 200; n++) {
+        const titles = [1, 2, 3, 4].map(() => pick(['x', 'y']))
+        const files = Array.from({ length: 20 }, () => titles.map((title, line) => ({ titles: [title], place: `${line}:1`, state: pick(['passed', 'passed', 'passed', 'failed', 'skipped', 'missing']) })))
+        const { text } = verdict(files.map((tests, i) => resultOf('a.test.ts', i + 1, { code: 1, seconds: 1 }, () => readVitestResult(
+          `${JSON.stringify({ reason: 'failed', files: [{ file: '/r/a.test.ts', project: '', tests: tests.filter((t) => t.state !== 'missing') }] })}\n`,
+          'a.test.ts',
+          '/r',
+          ['a.test.ts'],
+        ))), { selection: selectionOf('a.test.ts'), units: { 'a.test.ts': ['a.test.ts'] } })
+        const named = [...text.matchAll(/^a\.test\.ts > \w \((\d):1\) .*: not in round (.*)$/gm)].map(([, line, list]) => ({ line: Number(line), rounds: list!.split(', ').map((r) => Number.parseInt(r)) }))
+        for (const [line] of titles.entries()) {
+          const inState = (...states: string[]): number[] => files.flatMap((tests, i) => states.includes(tests[line]!.state) ? [i + 1] : [])
+          const own = named.filter((l) => l.line === line).flatMap((l) => l.rounds)
+          const out = inState('skipped', 'missing')
+          expect([n, line, out.filter((round) => !own.includes(round))]).toEqual([n, line, []])
+          expect([n, line, inState('failed').filter((round) => own.includes(round))]).toEqual([n, line, []])
+          const besideFailed = (round: number): boolean => files[round - 1]!.some((t, other) => other !== line && t.state === 'failed' && t.titles[0] === titles[line])
+          expect([n, line, inState('passed').filter((round) => besideFailed(round) && own.includes(round))]).toEqual([n, line, []])
+          hidden += out.filter(besideFailed).length
+          moved += inState('failed').filter((round) => files[round - 1]!.slice(0, line).some((t) => t.state === 'missing')).length
+        }
+      }
+      // Both cases are among them.
+      expect([hidden > 100, moved > 100]).toEqual([true, true])
+    })
+
+    test('titles that look like an id do not mix up tests', () => {
+      const told = (...titles: string[][]): string => {
+        const all = titles.map((own, line) => ({ titles: own, place: `${line + 1}:1`, state: 'passed' }))
+        // In round 3 the first test is missing, so the others move up, and the last one fails.
+        return verdict(Array.from({ length: 20 }, (_, i) => i === 2 ? [...all.slice(1, -1), { ...all.at(-1)!, state: 'failed' }] : all).map((tests, i) => resultOf('a.test.ts', i + 1, { code: 1, seconds: 1 }, () => readVitestResult(
+          `${JSON.stringify({ reason: 'failed', files: [{ file: '/r/a.test.ts', project: '', tests }] })}\n`,
+          'a.test.ts',
+          '/r',
+          ['a.test.ts'],
+        ))), { selection: selectionOf('a.test.ts'), units: { 'a.test.ts': ['a.test.ts'] } }).text
+      }
+      for (const text of [told(['z'], ['a [', ',5,[b,1]'], ['a [', ',5,[b,1]']), told(['z'], ['x'], ['x (2:1) ["",2,["x"]]'])]) {
+        expect(text).toContain('a.test.ts > z (1:1) ["",1,["z"]]: not in round 3\n')
+        expect(text).not.toMatch(/ \((?:2|3):1\) .*: not in round 3$/m)
+      }
+    })
+
     test('a failure only stands for the test with exactly its name', () => {
       expect(told(() => [x], (round) => round === 3, 'b.test.ts > y (1')).toContain('p > b.test.ts > y (1:1) ["",1,["y"]]: not in round 3\n')
       expect(told(() => [x], (round) => round === 3, 'b.test.ts')).toContain('p > b.test.ts > y (1:1) ["",1,["y"]]: not in round 3\n')
     })
 
     test('a Rust test that fails is not named again', () => {
-      const own = rounds('v (lib)').map((r) => ({ ...r, failed: r.round === 3 ? ['v (lib) > m::a'] : [], ran: { v: r.round === 3 ? [] : ['m::a', ...r.round === 4 ? [] : ['m::b']] } }))
+      const own = rounds('v (lib)').map((r) => ({ ...r, failed: r.round === 3 ? ['v (lib) > m::a'] : [], ran: { v: r.round === 3 ? [] : ['m::a', ...r.round === 4 ? [] : ['m::b']] }, places: { v: placesOf('m::a', ...[3, 4].includes(r.round) ? [] : ['m::b']) } }))
       const { text } = verdict(own, { selection: selectionOf('v'), units: { 'v (lib)': ['v'] } })
       expect(text).not.toContain('v (lib) > v > m::a')
       expect(text).toContain('v (lib) > v > m::b: not in round 3, 4\n')
