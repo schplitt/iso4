@@ -2,8 +2,8 @@ name: Repeated tests
 
 # Runs the test files a PR adds or changes 20 times, one round with little CPU and
 # small socket buffers. The last job is red when a test failed in any round
-# and when not every round of every test ended. A test inside crates/*/src that a PR
-# only turns on is not noticed, nor a Rust test file with a path of its own in Cargo.toml.
+# and when not every round of every test ended. A change inside crates/<name>/src runs all
+# tests in there. What it does not notice is at the top of scripts/repeat-tests.ts.
 
 on:
   pull_request:

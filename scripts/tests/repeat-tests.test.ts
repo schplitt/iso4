@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import type { First, Part, Result, Selection, Told, Unit, Verdict } from '../repeat-tests.js'
-import { costOf, deal, describeSelection, hasCpuLimit, judge, limitFor, readCpuStat, readRustResult, readVitestResult, resultOf, rustUnit, selectTests, testLines, turnsLeft, vitestUnit, withResult } from '../repeat-tests.js'
+import { cargoArgs, costOf, deal, describeSelection, foundNothing, hasCpuLimit, judge, limitFor, programsIn, readCpuStat, readRustResult, readVitestResult, resultOf, rustUnit, selectTests, turnsLeft, vitestUnit, withResult } from '../repeat-tests.js'
 
 describe('selectTests on real git commits', () => {
   let repo: string
@@ -26,30 +26,6 @@ describe('selectTests on real git commits', () => {
   }
   const select = (base = 'main'): Selection => selectTests(repo, base, 'HEAD')
 
-  const RUST = `
-pub fn product() -> u32 {
-    1
-}
-
-#[cfg(test)]
-const LIMIT: u32 = 1;
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn first() {
-        assert_eq!(super::product(), 1);
-    }
-
-    #[test]
-    fn second() {
-        let text = r#"
-}
-"#;
-        assert!(!text.is_empty());
-    }
-}
-`
   const tsTest = (body: string): string => `import { test } from 'vitest'\n${body}\n`
 
   beforeEach(() => {
@@ -66,7 +42,8 @@ mod tests {
       'packages/one/tests/unused.ts': 'export {}\n',
       'crates/one/Cargo.toml': '[package]\n',
       'crates/one/src/lib.rs': `pub mod part;\n#[cfg(test)]\nmod support;\n`,
-      'crates/one/src/part.rs': RUST,
+      'crates/one/src/part.rs': 'pub fn product() -> u32 {\n    1\n}\n',
+      'crates/one/src/table.bin': '1\n',
       'crates/one/src/support.rs': 'pub fn help() {}\n',
       'crates/one/testdata/table.txt': '1\n',
       'crates/one/tests/whole.rs': 'mod common;\n#[test]\nfn whole() {}\n',
@@ -89,6 +66,7 @@ mod tests {
         'packages/one/tests/new.test.ts': ['packages/one/tests/new.test.ts'],
         'scripts/tests/tool.test.ts': ['scripts/tests/tool.test.ts'],
       },
+      direct: ['crates/one/tests/new.rs', 'packages/one/tests/new.test.ts', 'scripts/tests/tool.test.ts'],
       unmatched: [],
       removed: [],
     })
@@ -100,23 +78,73 @@ mod tests {
   })
 
   test.each([
-    ['a body', RUST.replace('product(), 1', 'product(), 2 - 1')],
-    ['a body after a brace inside a string', RUST.replace('!text.is_empty()', 'text.len() > 1')],
-    ['a value only tests have', RUST.replace('LIMIT: u32 = 1', 'LIMIT: u32 = 3')],
-    ['a removed line of a body', RUST.replace('        assert_eq!(super::product(), 1);\n', '')],
-  ])('a test inside src: %s', (_, changed) => {
-    commit({ 'crates/one/src/part.rs': changed })
-    expect(select().chosen).toEqual({ 'crates/one/src': ['crates/one/src/part.rs'] })
+    ['product code', { 'crates/one/src/part.rs': 'pub fn product() -> u32 {\n    2 - 1\n}\n' }],
+    ['a new file', { 'crates/one/src/deep/new.rs': 'fn a() {}\n' }],
+    ['a file that is not Rust', { 'crates/one/src/table.bin': '2\n' }],
+    ['a file without an ending', { 'crates/one/src/LICENSE': 'text\n' }],
+    ['a text', { 'crates/one/src/README.md': 'text\n' }],
+    ['a deleted file', { 'crates/one/src/part.rs': null }],
+  ] as [string, Record<string, string | null>][])('any change inside src chooses all tests in there: %s', (_, files) => {
+    commit(files)
+    expect(select()).toEqual({ chosen: { 'crates/one/src': Object.keys(files) }, direct: [], unmatched: [], removed: [] })
+    expect(foundNothing(select())).toBe(false)
   })
 
-  test('product code alone chooses nothing', () => {
+  test('a file that moves out of a crate chooses the crate it left and the one it came to', () => {
+    commit({ 'crates/two/Cargo.toml': '[package]\n', 'crates/two/src/lib.rs': 'fn a() {}\n' })
+    git('checkout', '-qb', 'next')
+    git('mv', 'crates/one/src/part.rs', 'crates/two/src/part.rs')
+    git('commit', '-qm', 'move')
+    expect(Object.keys(select('pr').chosen).sort()).toEqual(['crates/one/src', 'crates/two/src'])
+  })
+
+  test('a file that moves from src to tests chooses both', () => {
+    commit({ 'crates/one/src/whole.rs': '#[test]\nfn moved() {}\n' })
+    git('checkout', '-qb', 'next')
+    git('mv', 'crates/one/src/whole.rs', 'crates/one/tests/moved.rs')
+    git('commit', '-qm', 'move')
+    expect(select('pr')).toEqual({ chosen: { 'crates/one/src': ['crates/one/src/whole.rs'], 'crates/one/tests/moved.rs': ['crates/one/tests/moved.rs'] }, direct: ['crates/one/tests/moved.rs'], unmatched: [], removed: [] })
+  })
+
+  test('a deleted crate leaves nothing to repeat, nor does a src that is no crate', () => {
+    commit({ 'crates/gone/Cargo.toml': '[package]\n', 'crates/gone/README.md': 'text\n', 'crates/gone/src/lib.rs': 'fn a() {}\n' })
+    git('checkout', '-qb', 'next')
+    commit({ 'crates/gone/Cargo.toml': null, 'crates/gone/src/lib.rs': null })
+    expect(select('pr')).toEqual({ chosen: {}, direct: [], unmatched: [], removed: ['crates/gone/src/lib.rs'] })
+    git('checkout', '-qb', 'last')
+    commit({ 'crates/none/src/a.cc': 'int a;\n' })
+    expect(select('next')).toEqual({ chosen: {}, direct: [], unmatched: [], removed: [] })
+  })
+
+  test('test data that moves out of src and that nothing uses is named', () => {
+    commit({ 'crates/one/src/rows.txt': '1\n2\n3\n' })
+    git('checkout', '-qb', 'next')
+    mkdirSync(join(repo, 'packages/one/tests/data'))
+    git('mv', 'crates/one/src/rows.txt', 'packages/one/tests/data/rows.txt')
+    git('commit', '-qm', 'move')
+    expect(select('pr')).toEqual({ chosen: { 'crates/one/src': ['crates/one/src/rows.txt'] }, direct: [], unmatched: ['packages/one/tests/data/rows.txt'], removed: [] })
+  })
+
+  test('test data inside src also chooses the files in tests that use it', () => {
+    commit({ 'crates/one/src/testdata/rows.txt': '1\n', 'crates/one/tests/rows.rs': '#[test]\nfn rows() { include_str!("../src/testdata/rows.txt"); }\n' })
+    git('checkout', '-qb', 'next')
+    commit({ 'crates/one/src/testdata/rows.txt': '2\n' })
+    expect(Object.keys(select('pr').chosen).sort()).toEqual(['crates/one/src', 'crates/one/tests/rows.rs'])
+    git('checkout', '-qb', 'last')
+    commit({ 'crates/one/src/tests/data/unused.txt': '1\n' })
+    expect(select('next')).toEqual({ chosen: { 'crates/one/src': ['crates/one/src/tests/data/unused.txt'] }, direct: [], unmatched: ['crates/one/src/tests/data/unused.txt'], removed: [] })
+  })
+
+  test('product code outside of a crate\'s src chooses nothing', () => {
     commit({
-      'crates/one/src/part.rs': RUST.replace('    1\n', '    2 - 1\n'),
       'packages/one/src/index.ts': 'export const a = 2\n',
+      'crates/one/Cargo.toml': '[package]\nname = "one"\n',
+      'crates/one/build.rs': 'fn main() {}\n',
+      'crates/src/notes.rs': 'text\n',
       'README.md': 'text\n',
       'crates/one/tests/README.md': 'text\n',
     })
-    expect(select()).toEqual({ chosen: {}, unmatched: [], removed: [] })
+    expect(select()).toEqual({ chosen: {}, direct: [], unmatched: [], removed: [] })
   })
 
   test('a changed helper chooses all files that use it, also through another helper', () => {
@@ -163,7 +191,7 @@ mod tests {
     expect(select().chosen).toEqual({ 'crates/one/tests/alone.rs': ['crates/one/testdata/other.sh'] })
   })
 
-  test('code behind test-support chooses the tests of all crates that turn it on', () => {
+  test('a change in a crate with the feature test-support chooses the tests of all crates that name it', () => {
     commit({
       'crates/one/Cargo.toml': '[features]\ntest-support = []\n',
       'crates/two/Cargo.toml': 'one = { features = ["test-support"] }\n',
@@ -171,26 +199,29 @@ mod tests {
       'crates/two/tests/two.rs': '#[test]\nfn two() {}\n',
       'crates/three/Cargo.toml': '[package]\n',
       'crates/three/src/lib.rs': '\n',
-      'crates/one/src/lib.rs': '#[cfg(any(test, feature = "test-support"))]\npub mod testing;\n',
-      'crates/one/src/testing.rs': '#[path = "values.rs"]\npub mod renamed;\n',
-      'crates/one/src/values.rs': 'pub fn value() {}\n',
     })
     git('checkout', '-qb', 'next')
-    commit({ 'crates/one/src/values.rs': 'pub fn value() -> u32 { 1 }\n' })
+    commit({ 'crates/one/src/part.rs': 'pub fn value() -> u32 { 1 }\n' })
     expect(Object.keys(select('pr').chosen).sort()).toEqual(['crates/one/src', 'crates/one/tests/alone.rs', 'crates/one/tests/whole.rs', 'crates/two/src', 'crates/two/tests/two.rs'])
-  })
-
-  test.each([
-    ['below an inline module', '#[cfg(test)]\nmod specs {\n    mod inner;\n}\n', 'specs/inner.rs'],
-    ['with a path of its own', '#[cfg(test)]\n#[path = "suite.rs"]\nmod renamed;\n', 'suite.rs'],
-    ['with a bracket in its file name', '#[cfg(test)]\n#[path = "case(.rs"]\nmod renamed;\n', 'case(.rs'],
-    ['below an inline module, beside a product module of the same name', 'mod inner;\n#[cfg(test)]\nmod specs {\n    mod inner;\n}\n', 'specs/inner.rs'],
-    ['with a path of its own, beside a product module with that file name', '#[path = "other/suite.rs"]\nmod product;\n#[cfg(test)]\n#[path = "suite.rs"]\nmod renamed;\n', 'suite.rs'],
-  ])('a test-only module %s chooses the tests inside src', (_, lib, file) => {
-    commit({ 'crates/one/src/lib.rs': lib, [`crates/one/src/${file}`]: 'fn help() {}\n' })
-    git('checkout', '-qb', 'next')
-    commit({ [`crates/one/src/${file}`]: 'fn help() -> u32 { 1 }\n' })
-    expect(select('pr').chosen).toEqual({ 'crates/one/src': [`crates/one/src/${file}`] })
+    git('checkout', '-qb', 'last')
+    commit({ 'crates/two/src/main.rs': 'fn main() { }\n' })
+    expect(Object.keys(select('next').chosen)).toEqual(['crates/two/src'])
+    commit({ 'crates/two/Cargo.toml': 'one = { features = [\n  "a",\n  \'test-support\',\n] }\n' })
+    commit({ 'crates/two/src/main.rs': 'fn main() {  }\n' })
+    expect(Object.keys(select('HEAD~1').chosen)).toEqual(['crates/two/src'])
+    // The other ways to write the same.
+    for (const [i, toml] of ['[features]\n  "test-support" = []\n', 'features = { \'test-support\' = [] }\n', '[dependencies.test-support]\noptional = true\n', '[features]\n"test\\u002dsupport" = []\n', '[features]\n# default-features = [\ntest-support = []\n'].entries()) {
+      commit({ 'crates/one/Cargo.toml': toml })
+      git('checkout', '-qb', `toml${i}`)
+      commit({ 'crates/one/src/part.rs': `pub fn value() -> u32 { ${i} + 2 }\n` })
+      expect(Object.keys(select('HEAD~1').chosen)).toContain('crates/two/tests/two.rs')
+    }
+    commit({ 'crates/two/Cargo.toml': 'one = { features = ["test\\u002dsupport"] }\n' })
+    commit({ 'crates/one/src/part.rs': 'pub fn value() -> u32 { 9 }\n' })
+    expect(Object.keys(select('HEAD~1').chosen)).toContain('crates/two/tests/two.rs')
+    // Also when nothing is left in `src`.
+    commit({ 'crates/one/src/lib.rs': null, 'crates/one/src/part.rs': null, 'crates/one/src/support.rs': null, 'crates/one/src/table.bin': null })
+    expect(Object.keys(select('HEAD~1').chosen)).toEqual(expect.arrayContaining(['crates/one/src', 'crates/two/tests/two.rs']))
   })
 
   test('a helper directly in tests chooses its users, and itself only with a test of its own', () => {
@@ -202,25 +233,9 @@ mod tests {
     expect(Object.keys(select('pr').chosen).sort()).toEqual(['crates/one/tests/flat.rs', 'crates/one/tests/other.rs', 'crates/one/tests/user.rs'])
   })
 
-  test('a file that lost one of two tests outside a test module is repeated', () => {
-    const [first, second] = ['#[test]\nfn first() {\n    a();\n}\n', '#[test]\nfn second() {\n    b();\n}\n']
-    commit({ 'crates/one/src/part.rs': `fn product() {}\n\n${first}\n${second}` })
-    git('checkout', '-qb', 'next')
-    commit({ 'crates/one/src/part.rs': `fn product() {}\n\n${second}` })
-    expect(select('pr')).toEqual({ chosen: { 'crates/one/src': ['crates/one/src/part.rs'] }, unmatched: [], removed: [] })
-  })
-
-  test('a deleted test leaves nothing to repeat, but a file that lost one is repeated', () => {
-    commit({
-      'packages/one/tests/a.test.ts': null,
-      'crates/one/tests/alone.rs': null,
-      'crates/one/src/part.rs': RUST.slice(0, RUST.indexOf('#[cfg(test)]\nmod tests')),
-    })
-    expect(select()).toEqual({
-      chosen: {},
-      unmatched: [],
-      removed: ['crates/one/src/part.rs: tests inside it', 'crates/one/tests/alone.rs', 'packages/one/tests/a.test.ts'],
-    })
+  test('a deleted test file leaves nothing to repeat', () => {
+    commit({ 'packages/one/tests/a.test.ts': null, 'crates/one/tests/alone.rs': null })
+    expect(select()).toEqual({ chosen: {}, direct: [], unmatched: [], removed: ['crates/one/tests/alone.rs', 'packages/one/tests/a.test.ts'] })
     git('checkout', '-qb', 'next')
     commit({ 'crates/one/tests/whole.rs': 'mod common;\n' })
     expect(select('pr').chosen).toEqual({ 'crates/one/tests/whole.rs': ['crates/one/tests/whole.rs'] })
@@ -229,9 +244,10 @@ mod tests {
   test('a renamed file is chosen under its new name', () => {
     git('mv', 'packages/one/tests/a.test.ts', 'packages/one/tests/z.test.ts')
     git('mv', 'crates/one/src/part.rs', 'crates/one/src/piece.rs')
-    commit({ 'crates/one/src/lib.rs': 'pub mod piece;\n#[cfg(test)]\nmod support;\n' })
+    git('commit', '-qm', 'move')
     expect(select()).toEqual({
-      chosen: { 'crates/one/src': ['crates/one/src/piece.rs'], 'packages/one/tests/z.test.ts': ['packages/one/tests/z.test.ts'] },
+      chosen: { 'crates/one/src': ['crates/one/src/part.rs', 'crates/one/src/piece.rs'], 'packages/one/tests/z.test.ts': ['packages/one/tests/z.test.ts'] },
+      direct: ['packages/one/tests/z.test.ts'],
       unmatched: [],
       removed: [],
     })
@@ -250,38 +266,54 @@ mod tests {
   test('a changed test file that leads to no test is named', () => {
     commit({ 'packages/one/tests/unused.ts': 'export const a = 1\n' })
     const selection = select()
-    expect(selection).toEqual({ chosen: {}, unmatched: ['packages/one/tests/unused.ts'], removed: [] })
+    expect(selection).toEqual({ chosen: {}, direct: [], unmatched: ['packages/one/tests/unused.ts'], removed: [] })
+    expect(foundNothing(selection)).toBe(true)
+    commit({ 'crates/one/src/part.rs': 'fn a() {}\n' })
+    expect([Object.keys(select().chosen), foundNothing(select())]).toEqual([['crates/one/src'], true])
+    commit({ 'packages/one/tests/a.test.ts': tsTest('test(\'a\', () => { void 1 })') })
+    expect(foundNothing(select())).toBe(false)
+    // Tests inside src count when a helper from elsewhere leads to them.
+    git('checkout', '-q', 'main')
+    git('checkout', '-qb', 'data')
+    commit({ 'crates/one/src/lib.rs': 'const A: &str = include_str!("../testdata/rows.txt");\n', 'crates/one/testdata/rows.txt': '1\n' })
+    git('checkout', '-qb', 'data-next')
+    commit({ 'crates/one/testdata/rows.txt': '2\n', 'packages/one/tests/unused.ts': 'export const a = 2\n' })
+    expect(select('data')).toEqual({ chosen: { 'crates/one/src': ['crates/one/testdata/rows.txt'] }, direct: ['crates/one/src'], unmatched: ['packages/one/tests/unused.ts'], removed: [] })
+    expect(foundNothing(select('data'))).toBe(false)
     expect(describeSelection(selection)).toContain('Changed, but no test found that uses it:\n\n```text\npackages/one/tests/unused.ts\n```')
   })
 })
 
-describe('testLines', () => {
-  const kinds = (attribute: string, item = 'fn a() {}'): unknown[] => [...testLines(`${attribute}\n${item}\nfn product() {}`)]
-  test.each([
-    ['#[test]', 'test'],
-    ['#[tokio::test(flavor = "multi_thread")]', 'test'],
-    ['#[cfg(test)]', 'test'],
-    ['#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]', 'test'],
-    ['#[cfg(all(test, not(miri)))]', 'test'],
-    ['#[cfg(any(test, feature = "test-support"))]', 'support'],
-  ])('%s only exists in tests', (attribute, kind) => {
-    expect(kinds(attribute)).toEqual([[1, kind], [2, kind]])
-  })
-  test.each(['#[cfg(not(test))]', '#[cfg(not(any(test, feature = "test-support")))]', '#[cfg(any(test, target_os = "linux"))]', '#[cfg(unix)]', '#[cfg_attr(test, inline)]', '#[derive(Debug)]'])('%s is product code', (attribute) => {
-    expect(kinds(attribute)).toEqual([])
-  })
-  test('an item with generics, a field and a statement end where they end', () => {
-    expect(kinds('#[cfg(test)]', 'fn a<T, U>(\n) {\n}')).toHaveLength(4)
-    expect(kinds('#[cfg(test)]', 'field: u32,')).toHaveLength(2)
-    expect(kinds('#[cfg(test)]', 'let a: Map<u32, u32> =\n    b;')).toHaveLength(3)
-  })
-})
-
 const ROOT = resolve(import.meta.dirname, '../..')
+
+test('cargo builds every test program of a src, whatever its path', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'iso4-repeat-test-'))
+  try {
+    const crate = (name: string, manifest: string, files: string[]): string[] => {
+      for (const file of files) {
+        mkdirSync(dirname(join(dir, name, file)), { recursive: true })
+        writeFileSync(join(dir, name, file), '#[test] fn a() {}\nfn main() {}\n')
+      }
+      writeFileSync(join(dir, name, 'Cargo.toml'), `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2024"\n[workspace]\n[features]\noff = []\n${manifest}`)
+      // `crates` names the toolchain.
+      const output = execFileSync('cargo', cargoArgs(join(dir, name, 'Cargo.toml'), ['crates/one/src']), { cwd: join(ROOT, 'crates'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      return programsIn(output, join(dir, name)).filter(({ source }) => source.startsWith('src/')).map(({ source, what }) => `${what}: ${source}`).sort()
+    }
+    expect(crate('usual', '', ['src/lib.rs', 'src/main.rs', 'src/bin/more/main.rs', 'tests/a.rs'])).toEqual(['bin more: src/bin/more/main.rs', 'bin usual: src/main.rs', 'lib usual: src/lib.rs'])
+    expect(crate('off', '[lib]\ntest = false\n[[bin]]\nname = "off"\npath = "src/main.rs"\ntest = false\n', ['src/lib.rs', 'src/main.rs'])).toEqual(['bin off: src/main.rs', 'lib off: src/lib.rs'])
+    const own = (kind: string, name: string, more = ''): string => `[[${kind}]]\nname = "${name}"\npath = "src/${name}/main.rs"\n${more}\n`
+    expect(crate('own', `[lib]\npath = "src/engine.rs"\n${own('bin', 'x')}${own('test', 'y')}${own('example', 'z', 'test = true')}${own('bin', 'needs', 'required-features = ["off"]')}`, ['src/engine.rs', 'src/x/main.rs', 'src/y/main.rs', 'src/z/main.rs', 'src/needs/main.rs']))
+      .toEqual(['bin x: src/x/main.rs', 'example z: src/z/main.rs', 'lib own: src/engine.rs', 'test y: src/y/main.rs'])
+    expect(crate('none', '[lib]\npath = "engine/lib.rs"\n', ['engine/lib.rs', 'src/data.txt'])).toEqual([])
+  } finally {
+    rmSync(dir, { recursive: true })
+  }
+}, 60_000)
+
 function rounds(unit: string, failedIn: number[] = [], count = 20): Result[] {
   return Array.from({ length: count }, (_, i) => ({ unit, round: i + 1, code: 0, seconds: 1, failed: failedIn.includes(i + 1) ? ['t'] : [], ran: { [unit]: ['a', 'b'] } }))
 }
-const selectionOf = (...targets: string[]): Selection => ({ chosen: Object.fromEntries(targets.map((t) => [t, [t]])), unmatched: [], removed: [] })
+const selectionOf = (...targets: string[]): Selection => ({ chosen: Object.fromEntries(targets.map((t) => [t, [t]])), direct: targets, unmatched: [], removed: [] })
 const firstOf = (results: Result[], more: Partial<First> = {}): First => ({ started: 0, selection: selectionOf('u'), units: { u: ['u'] }, parts: [], results, slowness: [], ...more })
 const verdict = (results: Result[], more?: Partial<First>): Verdict => judge(firstOf(results, more), [], ['success', 'skipped'])
 // A Rust test has nothing but its name.
@@ -907,6 +939,31 @@ describe('judge', () => {
     const two = [...rounds('v (lib)').map((r) => ({ ...r, ran: { v: ['x'] } })), ...none.map((r) => ({ ...r, unit: 'v (main)' }))]
     expect(verdict(two, { selection: selectionOf('v'), units: { 'v (lib)': ['v'], 'v (main)': ['v'] } })).toMatchObject({ red: false, text: expect.stringContaining('led to it:\n\n```text\nv (main)\n```') as string })
     expect(verdict(none, { selection: selectionOf('v'), units: { v: ['v'] } })).toMatchObject({ red: true, reasons: ['broken: the chosen files ran no test'] })
+  })
+
+  test('a crate without tests in src is named and never red', () => {
+    const src = 'crates/one/src'
+    const none = rounds(`${src} (lib)`).map((r) => ({ ...r, ran: { [src]: [] } }))
+    const { red, reasons, text } = verdict(none, { selection: selectionOf(src), units: { [`${src} (lib)`]: [src] } })
+    expect([red, reasons]).toEqual([false, ['no failure in 20 rounds, but 1 ran no test']])
+    expect(text).toContain('**Ran no test**, although a changed file led to it:\n\n```text\ncrates/one/src (lib)\n```')
+    // Still red when a chosen file ran none either, and when a round is missing.
+    const file = 'crates/one/tests/a.rs'
+    const both = [...none, ...rounds(file).map((r) => ({ ...r, ran: { [file]: [] } }))]
+    expect(verdict(both, { selection: selectionOf(src, file), units: { [`${src} (lib)`]: [src], [file]: [file] } })).toMatchObject({ red: true, reasons: ['broken: the chosen files ran no test'] })
+    const passing = none.map((r) => ({ ...r, ran: { [src]: ['x'] } }))
+    expect(verdict([...passing, ...both.slice(20)], { selection: { ...selectionOf(src, file), direct: [file] }, units: { [`${src} (lib)`]: [src], [file]: [file] } })).toMatchObject({ red: true, reasons: ['broken: the chosen files ran no test'] })
+    // They count when a changed file from elsewhere led to them.
+    const led: Selection = { chosen: { [src]: ['crates/one/tests/data/a.txt'], [file]: ['crates/one/tests/data/a.txt'] }, direct: [src, file], unmatched: [], removed: [] }
+    expect(verdict([...passing, ...both.slice(20)], { selection: led, units: { [`${src} (lib)`]: [src], [file]: [file] } })).toMatchObject({ red: false, reasons: ['no failure in 20 rounds, but 1 ran no test'] })
+    // Nor do files that only a change inside src chose.
+    const other = 'crates/two/tests/b.rs'
+    const selection: Selection = { chosen: { [other]: [`${src}/lib.rs`], [file]: [`${src}/lib.rs`, file] }, direct: [file], unmatched: [], removed: [] }
+    expect(verdict([...rounds(other), ...both.slice(20)], { selection, units: { [other]: [other], [file]: [file] } })).toMatchObject({ red: true, reasons: ['broken: the chosen files ran no test'] })
+    // A Vitest file inside src is a chosen file like any other.
+    const vitest = `${src}/a.test.ts`
+    expect(verdict(rounds(vitest).map((r) => ({ ...r, ran: { [vitest]: [] } })), { selection: selectionOf(vitest), units: { [vitest]: [vitest] } }).red).toBe(true)
+    expect(verdict(none.slice(1), { selection: selectionOf(src), units: { [`${src} (lib)`]: [src] } }).red).toBe(true)
   })
 })
 
