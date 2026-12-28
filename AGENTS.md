@@ -40,7 +40,7 @@ iso4/                              ← workspace root
   eslint.config.js                 ← @schplitt/eslint-config
   tsconfig.tests.json              ← types for the lint rule that finds forgotten promises in tests; only eslint reads it
   scripts/build-native.ts          ← cargo build + copy binary into the platform package
-  scripts/repeat-tests.ts          ← CI: runs the test files a PR adds or changes 20 times, red when one fails or not every round ended; its head names what it misses
+  scripts/repeat-tests.ts          ← CI: runs the test files a PR adds or changes 20 times, and all tests in a crate's `src` when any file in there changed; red when one fails or not every round ended; its head names what it misses
   scripts/repeat-reporter.ts       ← its Vitest reporter
   scripts/repeat-runner.ts         ← its Vitest runner: fails a test that failed in an earlier try or before it skipped itself; its head names what stays unseen
   scripts/mutation-rust.ts         ← CI report: changes in a PR's Rust lines (wire, pool, core, server, sqlite, storage) that no test notices; several jobs, joined into one summary

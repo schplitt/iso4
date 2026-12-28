@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 /* eslint-disable no-console */
-// Runs the test files a PR adds or changes 20 times (.github/workflows/repeat-tests.yml). Red when a test
-// fails in any round and when not every round ended.
+// Runs the test files a PR adds or changes 20 times (.github/workflows/repeat-tests.yml), and all tests inside
+// `crates/<name>/src` when any file in there changed. Red when a test fails in any round and when not every round ended.
 //
 // The verdict only looks at how each program ended and at its result file, never at what its tests print. That holds for
 // tests that are unstable or wrong by mistake, also ones that end the program early or print anything they like, not
 // for a test made to forge the file. It does not notice
-// - a test inside `crates/*/src` that a PR only turns on, such as by removing a `#[cfg(...)]` line above it,
-// - a Rust test file outside of `src` and `tests` that only `Cargo.toml` names,
+// - a Rust test file outside of `src` and `tests` that only `Cargo.toml` names, benches and doc tests,
+// - that a change outside of both turns a test on, such as one in `Cargo.toml` or in a build script,
 // - a test that is skipped in every round, beside others in its file that ran,
+// - that no test inside a crate's `src` ran, such as when there is none for Linux: the summary only names the crate,
 // - that a loop makes only one of several tests with the same title in each round, and not always the same one,
 // - an error that a test hides: this job sees what Vitest and the Rust test program report. An error that a test does not
 //   wait for, catches itself or throws while the process is ending stays unseen, such as the panic of a Rust thread when
@@ -50,12 +51,11 @@ const SLOW_SOCKET_BUFFER = 8192
 
 // ---- What the PR changed -------------------------------------------------
 
-// `support` exists in tests and with the feature `test-support`, which other crates' tests turn on.
-type Kind = 'test' | 'support'
-
 const VITEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/
 const RUST_TEST_TARGET = /^crates\/[^/]+\/tests\/[^/]+(?:\.rs|\/main\.rs)$/
-const RUST_SOURCE = /^(crates\/[^/]+)\/src\/.+\.rs$/
+const SRC = /^crates\/[^/]+\/src$/
+const IN_SRC = /^crates\/[^/]+\/src\//
+const RUST_SOURCE = /^crates\/[^/]+\/src\/.+\.rs$/
 const IN_TEST_DIRECTORY = /^(?:crates|packages|scripts)\/(?:.+\/)?(?:tests?|testdata)\//
 
 const isTestFile = (path: string): boolean => VITEST_FILE.test(path) || RUST_TEST_TARGET.test(path)
@@ -90,74 +90,24 @@ function blankOpaque(code: string): string {
 
 const TEST_ATTRIBUTE = /#\[\s*(?:\w+::)*test\s*[\](]/
 
-// Whether a `cfg(…)` can hold when `test`, `test-support` and everything else are as given.
-function cfgHolds(cfg: string, test: boolean, support: boolean, other: boolean): boolean {
-  let text = cfg
-    .replace(/\w+\s*=\s*"([^"]*)"/g, (_, value) => value === 'test-support' ? `${+support}` : `${+other}`)
-    .replace(/\b(?!(?:all|any|not|cfg)\b)[a-z_]\w*/gi, (name) => name === 'test' ? `${+test}` : `${+other}`)
-  for (let last = ''; text !== last;) {
-    last = text
-    text = text.replace(/\b(all|any|not|cfg)\s*\(([01,\s]*)\)/g, (_, group, list: string) => {
-      const values = [...list.matchAll(/[01]/g)].map(([v]) => v === '1')
-      return `${+(group === 'any' ? values.includes(true) : group === 'not' ? !values[0] : !values.includes(false))}`
-    })
-  }
-  return text.trim() === '1'
-}
-
-function attributeKind(attributes: string): Kind | undefined {
-  if (TEST_ATTRIBUTE.test(attributes))
-    return 'test'
-  for (const [cfg] of attributes.matchAll(/\bcfg\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)/g)) {
-    if ([true, false].some((other) => cfgHolds(cfg, false, false, other)))
-      continue
-    return [true, false].some((other) => cfgHolds(cfg, false, true, other)) ? 'support' : 'test'
-  }
-  return undefined
-}
-
-const ITEM = /^(?:pub\b(?:\([^)]*\))?\s*)?(?:(?:async|const|enum|extern|fn|impl|let|macro_rules|mod|static|struct|trait|type|union|unsafe|use)\b|[\w:]+!)/
-
-// For each line of a Rust file, from 1, whether it only exists in tests.
-export function testLines(source: string): Map<number, Kind> {
-  const code = blankOpaque(source)
-  const lineAt = (index: number): number => code.slice(0, index).split('\n').length
-  const lines = new Map<number, Kind>()
-  let end = 0
-  for (const { 0: attributes, index } of code.matchAll(/(?:#\[(?:[^[\]]|\[[^[\]]*\])*\]\s*)+/g)) {
-    const start = index + attributes.length
-    if (index < end)
-      continue
-    const kind = attributeKind(source.slice(index, start))
-    if (!kind)
-      continue
-    // An item ends at its `;` or at the brace that closes its body, a field or an argument also at its comma.
-    const item = ITEM.test(code.slice(start, start + 200))
-    let depth = 0
-    for (end = start; end < code.length; end++) {
-      const c = code[end]!
-      if ('([{'.includes(c))
-        depth++
-      else if (')]}'.includes(c))
-        depth--
-      if (depth < 0 || (depth === 0 && (c === ';' || c === '}' || (c === ',' && !item))))
-        break
-    }
-    const last = lineAt(end)
-    for (let n = lineAt(index); n <= last; n++)
-      lines.set(n, kind)
-  }
-  return lines
-}
-
 export interface Selection {
   // What to run, each with the changed files that led to it: a Vitest file, a file
   // that is a Rust test target, or `crates/<name>/src` for the tests inside a crate.
   chosen: Record<string, string[]>
   // Changed test files that lead to no test.
   unmatched: string[]
-  // Removed tests, which leave nothing to repeat.
+  // Removed files and what Cargo builds no tests from, which leave nothing to repeat.
   removed: string[]
+}
+
+// The chosen files that not only a change inside `src` led to. What else runs does not make up for them.
+function chosenFiles({ chosen }: Selection): string[] {
+  return Object.keys(chosen).filter((target) => !SRC.test(target) && chosen[target]!.some((path) => !IN_SRC.test(path) || VITEST_FILE.test(path)))
+}
+
+// Whether a test file changed and nothing says that any test uses it.
+export function foundNothing(selection: Selection): boolean {
+  return selection.unmatched.length > 0 && chosenFiles(selection).length === 0
 }
 
 // Compares `head` with the commit where it left `base`, so in a stack only the PR's own change counts.
@@ -180,35 +130,6 @@ export function selectTests(root: string, base: string, head: string): Selection
     const reasons = chosen[target] ??= []
     if (!reasons.includes(because))
       reasons.push(because)
-  }
-
-  // A module file is as test-only as the `mod name;` that brings it in. Where the name fits
-  // several of those, one in tests is enough: a round too many is better than a test missed.
-  const moduleKind = (path: string, seen: Set<string> = new Set()): Kind | undefined => {
-    seen.add(path)
-    const module = basename(path) === 'mod.rs' ? dirname(path) : path.slice(0, -'.rs'.length)
-    const attribute = new RegExp(`#\\[path\\s*=\\s*"(?:[^"]*/)?${RegExp.escape(basename(path))}"\\]`, 'g')
-    const usual = new RegExp(`\\bmod\\s+${RegExp.escape(basename(module))}\\s*;`, 'g')
-    for (const parent of files.filter((f) => !seen.has(f) && RUST_SOURCE.test(f) && crateOf(f) === crateOf(path))) {
-      const text = read(parent)
-      const found = [...text.matchAll(attribute)]
-      // The parent's children live in its directory, or for `name.rs` in `name/`, with inline modules further down.
-      const children = /\/(?:mod|lib|main)\.rs$/.test(parent) ? dirname(parent) : parent.slice(0, -'.rs'.length)
-      if (module.startsWith(`${children}/`))
-        found.push(...blankOpaque(text).matchAll(usual))
-      if (found.length === 0)
-        continue
-      const lines = testLines(text)
-      for (const { index } of found) {
-        const kind = lines.get(text.slice(0, index).split('\n').length)
-        if (kind)
-          return kind
-      }
-      const inherited = moduleKind(parent, seen)
-      if (inherited)
-        return inherited
-    }
-    return undefined
   }
 
   // The tests a file belongs to. For a helper these are the tests of all files that name it.
@@ -240,7 +161,11 @@ export function selectTests(root: string, base: string, head: string): Selection
     return users.flatMap((f) => targetsOf(f, seen))
   }
 
-  const chooseSupport = (path: string): void => {
+  // Nothing in the code tells what a change in `src` reaches. The feature `test-support` hands code to the tests of other crates.
+  const chooseSrc = (path: string): void => {
+    choose(`${crateOf(path)}/src`, path)
+    if (!files.some((f) => f === `${crateOf(path)}/Cargo.toml` && /\btest-support["']?\s*=/.test(read(f))))
+      return
     for (const manifest of files.filter((f) => /^crates\/[^/]+\/Cargo\.toml$/.test(f) && read(f).includes('test-support'))) {
       const targets = files.filter((f) => crateOf(f) === dirname(manifest) && (RUST_TEST_TARGET.test(f) || RUST_SOURCE.test(f)))
       for (const file of targets)
@@ -248,56 +173,22 @@ export function selectTests(root: string, base: string, head: string): Selection
     }
   }
 
-  // The kinds of tests a change inside `src` touches.
-  const changedKinds = (path: string, old: string): Set<Kind> => {
-    const whole = files.includes(path) ? moduleKind(path) : undefined
-    if (whole)
-      return new Set([whole])
-    const source = git('show', `${head}:${path}`)
-    const lines = testLines(source)
-    const diff = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '--unified=0', '--inter-hunk-context=0', '--find-renames', fork, head, '--', old, path)
-    const hunks = [...diff.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)]
-    // Renamed and otherwise equal.
-    if (hunks.length === 0)
-      return new Set(lines.values())
-    const kinds = new Set<Kind | undefined>()
-    for (const [, start, count = '1'] of hunks) {
-      const first = Number(start)
-      // Where lines were only removed, git gives the line before the gap.
-      if (count === '0' && lines.has(first + 1))
-        kinds.add(lines.get(first))
-      for (let n = first; n < first + Number(count); n++)
-        kinds.add(lines.get(n))
-    }
-    kinds.delete(undefined)
-    if (kinds.size === 0 && diff.split('\n').some((l) => l.startsWith('-') && TEST_ATTRIBUTE.test(l))) {
-      if (TEST_ATTRIBUTE.test(blankOpaque(source)))
-        kinds.add('test')
-      else
-        removed.push(`${path}: tests inside it`)
-    }
-    return kinds as Set<Kind>
-  }
-
   const names = git('diff', '--name-status', '-z', '--find-renames', fork, head).split('\0')
   while (names.length > 1) {
     const status = names.shift()!
     const old = names.shift()!
     const path = status.startsWith('R') ? names.shift()! : old
+    // A file that left `src` changed it too. Without any file left there is nothing to run.
+    const sources = [...new Set([old, path])].filter((f) => IN_SRC.test(f) && files.some((other) => other.startsWith(`${crateOf(f)}/src/`)))
+    sources.forEach(chooseSrc)
     if (status === 'D') {
-      if (isTestFile(path) || isHelper(path) || (RUST_SOURCE.test(path) && TEST_ATTRIBUTE.test(blankOpaque(git('show', `${fork}:${path}`)))))
+      if (sources.length === 0 && (isTestFile(path) || isHelper(path) || IN_SRC.test(path)))
         removed.push(path)
     } else if (isTestFile(path) || isHelper(path)) {
       const targets = files.includes(path) ? targetsOf(path, new Set()) : []
       targets.forEach((target) => choose(target, path))
-      if (targets.length === 0)
+      if (targets.length === 0 && !IN_SRC.test(path))
         unmatched.push(path)
-    } else if (RUST_SOURCE.test(path)) {
-      const kinds = changedKinds(path, old)
-      if (kinds.size > 0)
-        choose(`${crateOf(path)}/src`, path)
-      if (kinds.has('support'))
-        chooseSupport(path)
     }
   }
   return { chosen, unmatched, removed }
@@ -385,7 +276,7 @@ const block = (lines: string[]): string[] => ['```text', ...lines, '```']
 
 export function describeSelection({ chosen, unmatched, removed }: Selection): string {
   const targets = Object.entries(chosen)
-  const lines = [`Runs every chosen test file ${ROUNDS} times, round ${SLOW_ROUND} with half a processor and small socket buffers.`]
+  const lines = [`Runs every chosen test file, and all tests inside a chosen \`src\`, ${ROUNDS} times, round ${SLOW_ROUND} with half a processor and small socket buffers.`]
   if (targets.length > 0) {
     lines.push('', 'Chosen, and the changed file that led to it:', '', ...block(targets.map(([target, reasons]) => {
       const other = reasons.filter((r) => r !== target)
@@ -395,7 +286,7 @@ export function describeSelection({ chosen, unmatched, removed }: Selection): st
   if (unmatched.length > 0)
     lines.push('', 'Changed, but no test found that uses it:', '', ...block(unmatched))
   if (removed.length > 0)
-    lines.push('', 'Removed, so there is nothing to repeat:', '', ...block(removed))
+    lines.push('', 'Removed or without a program, so there is nothing to repeat:', '', ...block(removed))
   return lines.join('\n')
 }
 
@@ -578,7 +469,8 @@ export function judge(first: First | undefined, parts: (Part | undefined)[], job
     const empty = own.length > 0 ? Object.keys(own[0]!.ran!).filter((target) => own.every((r) => !r.ran![target]?.length)) : []
     return (first.units[unit]?.length ?? 1) > 1 ? empty : empty.map(() => unit)
   })
-  if (reasons.length === 0 && chosen.length > 0 && full.every((r) => Object.values(r.ran!).every((ids) => ids.length === 0)))
+  const files = chosenFiles(first.selection)
+  if (reasons.length === 0 && files.length > 0 && full.every((r) => Object.entries(r.ran!).every(([target, ids]) => ids.length === 0 || (chosen.includes(target) && !files.includes(target)))))
     reasons.push('broken: the chosen files ran no test')
   list('**Ran no test**, although a changed file led to it:', told.flatMap((t) => t.empty))
 
@@ -702,6 +594,15 @@ async function execute({ cwd, command, args, env }: Command, log: string, deadli
 
 const tail = (log: string): string => readFileSync(log, 'utf8').split('\n').slice(-300).join('\n')
 
+// What `cargo metadata` and the build say about a target.
+export interface CargoTarget { name: string, kind: string[], src_path: string }
+
+// The flags with which `cargo test` builds all tests inside `src`. None when nothing that Cargo builds starts in there.
+export function srcFlags(src: string, targets: CargoTarget[]): string[] {
+  const inside = targets.filter((t) => t.src_path.startsWith(`${src}/`) && !['example', 'bench', 'custom-build'].includes(t.kind[0]!))
+  return [...new Set(inside.flatMap(({ name, kind: [kind] }) => kind === 'bin' ? ['--bins'] : kind === 'test' ? [`--test=${name}`] : ['--lib']))]
+}
+
 // Builds what the chosen tests need, once. Returns undefined when the time was up first.
 async function build(targets: string[], dir: string, deadline: number): Promise<Unit[] | undefined> {
   const units: Unit[] = []
@@ -736,22 +637,29 @@ async function build(targets: string[], dir: string, deadline: number): Promise<
   if (crates.size > 0 && await step('node', ['scripts/prepare-v8.ts']) === undefined)
     return undefined
   for (const [crate, own] of crates) {
+    const without: string[] = []
     const wanted = own.flatMap((target) => {
       if (target !== `${crate}/src`)
         return ['--test', /\/tests\/([^/]+)\/main\.rs$/.exec(target)?.[1] ?? basename(target, '.rs')]
-      const has = (path: string): boolean => existsSync(join(ROOT, target, path))
-      return [...has('lib.rs') ? ['--lib'] : [], ...has('main.rs') || has('bin') ? ['--bins'] : []]
+      const metadata = execFileSync('cargo', ['metadata', '--no-deps', '--format-version=1', '--manifest-path', join(ROOT, crate, 'Cargo.toml')], { encoding: 'utf8', maxBuffer: 1024 ** 3 })
+      const flags = srcFlags(join(ROOT, target), (JSON.parse(metadata) as { packages: { targets: CargoTarget[] }[] }).packages.flatMap((p) => p.targets))
+      if (flags.length === 0)
+        without.push(target)
+      return flags
     })
+    // Without any flag Cargo would build everything.
+    if (wanted.length === 0)
+      continue
     const output = await step('cargo', ['test', '--no-run', '--message-format=json', '--manifest-path', join(ROOT, crate, 'Cargo.toml'), ...wanted])
     if (output === undefined)
       return undefined
-    const programs = output.split('\n').filter((l) => l.startsWith('{"reason":"compiler-artifact"')).map((l) => JSON.parse(l) as { executable: string | null, profile: { test: boolean }, target: { src_path: string } }).filter((a) => a.executable && a.profile.test).map((a) => ({ program: a.executable!, source: a.target.src_path.replace(`${ROOT}/`, '') }))
-    for (const target of own) {
+    const programs = output.split('\n').filter((l) => l.startsWith('{"reason":"compiler-artifact"')).map((l) => JSON.parse(l) as { executable: string | null, profile: { test: boolean }, target: CargoTarget }).filter((a) => a.executable && a.profile.test).map((a) => ({ program: a.executable!, source: a.target.src_path.replace(`${ROOT}/`, ''), what: `${a.target.kind[0]} ${a.target.name}` }))
+    for (const target of own.filter((t) => !without.includes(t))) {
       const found = programs.filter(({ source }) => source === target || source.startsWith(`${target}/`))
       if (found.length === 0)
         throw new Error(`cargo built no test program for ${target}`)
-      for (const { program, source } of found) {
-        const name = target === source ? source : `${target} (${basename(source, '.rs')})`
+      for (const { program, source, what } of found) {
+        const name = target === source ? source : `${target} (${what})`
         const cwd = join(ROOT, crate)
         units.push(rustUnit(name, target, cwd, program, (...args) => execFileSync(program, args, { cwd, env: { ...process.env, CARGO_MANIFEST_DIR: cwd }, encoding: 'utf8', timeout: 60_000 })))
       }
@@ -857,6 +765,11 @@ async function runFirst(first: First, dir: string, minutes: number): Promise<voi
   if (!units)
     return
   first.units = Object.fromEntries(units.map((u) => [u.name, u.targets]))
+  const { chosen, removed } = first.selection
+  for (const target of Object.keys(chosen).filter((t) => !units.some((u) => u.targets.includes(t)))) {
+    delete chosen[target]
+    removed.push(target)
+  }
   const names = Object.keys(first.units)
   // Another job needs about as long before its first turn.
   const seconds = (deadline - Date.now() - (MARGIN - 1) * (Date.now() - first.started)) / 1000
@@ -920,7 +833,7 @@ if (import.meta.main) {
     const selection = selectTests(ROOT, dir, second)
     const count = Object.keys(selection.chosen).length
     const first: First = { started: Date.now(), selection, units: {}, parts: [], results: [], slowness: [] }
-    if (count === 0 && selection.unmatched.length > 0) {
+    if (foundNothing(selection)) {
       first.broken = 'a test file changed but no test was found'
       console.log(`::error::broken: ${first.broken}`)
       process.exitCode = 1
