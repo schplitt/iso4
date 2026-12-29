@@ -1,11 +1,12 @@
 //! The side of the sandbox process.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -35,6 +36,55 @@ struct Shared {
     unused: Mutex<Option<UnixStream>>,
     came: Condvar,
     closed: AtomicBool,
+    /// Connections with a save that nobody answered in time. It can still happen
+    /// until the storage program closes them.
+    unconfirmed: Mutex<HashMap<StoreId, Vec<Arc<UnixStream>>>>,
+}
+
+impl Shared {
+    fn unconfirmed(&self) -> MutexGuard<'_, HashMap<StoreId, Vec<Arc<UnixStream>>>> {
+        self.unconfirmed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the connections whose save has ended by now, so that a store nobody
+    /// opens again does not keep one for good.
+    fn close_ended(&self) {
+        self.unconfirmed().retain(|_, streams| {
+            streams.retain(|stream| !time::has_ended(stream));
+            !streams.is_empty()
+        });
+    }
+
+    /// Returns once no earlier save of this process can change the store any
+    /// more: whoever opens it then sees how the last one ended.
+    fn settle(&self, store: StoreId, deadline: &Deadline) -> Result<(), LinkError> {
+        loop {
+            let first = self
+                .unconfirmed()
+                .get(&store)
+                .and_then(|streams| streams.first().cloned());
+            let Some(stream) = first else {
+                return Ok(());
+            };
+            loop {
+                match time::receive(&stream, &mut [0], deadline) {
+                    // Of the answer, which nobody waits for any more.
+                    Ok(()) => {}
+                    Err(LinkError::TimedOut) => return Err(LinkError::TimedOut),
+                    Err(_) => break,
+                }
+            }
+            let mut unconfirmed = self.unconfirmed();
+            if let Some(streams) = unconfirmed.get_mut(&store) {
+                streams.retain(|other| !Arc::ptr_eq(other, &stream));
+                if streams.is_empty() {
+                    unconfirmed.remove(&store);
+                }
+            }
+        }
+    }
 }
 
 impl Endpoint {
@@ -56,8 +106,9 @@ impl Endpoint {
     }
 
     /// Opens a store for `owner`, the number its last claim returned. Waits for
-    /// the storage program, also while it starts again. `deadline` holds for
-    /// this and for all that the session does later.
+    /// the storage program, also while it starts again, and for the end of a save
+    /// that was not answered. `deadline` holds for this and for all that the
+    /// session does later.
     pub fn open_store(
         &self,
         worker: WorkerId,
@@ -72,6 +123,8 @@ impl Endpoint {
             owner,
         }
         .encode(&mut request);
+        self.shared.close_ended();
+        self.shared.settle(store, deadline)?;
         loop {
             let stream = self.connection(deadline)?;
             let mut buffer = Vec::new();
@@ -80,7 +133,9 @@ impl Endpoint {
                 .and_then(|()| answer(&stream, &mut buffer, deadline));
             return match answer {
                 Ok(Answer::Opened { last, size }) => Ok(RemoteSession {
-                    stream,
+                    stream: Arc::new(stream),
+                    shared: Arc::clone(&self.shared),
+                    unconfirmed: false,
                     buffer: Mutex::new(buffer),
                     deadline: deadline.clone(),
                     store,
@@ -109,7 +164,7 @@ impl Endpoint {
             unused = self
                 .shared
                 .came
-                .wait_timeout(unused, deadline.left()?)
+                .wait_timeout(unused, deadline.look_again()?)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -177,7 +232,11 @@ pub(crate) fn answer(
 /// again.
 #[derive(Debug)]
 pub struct RemoteSession {
-    stream: UnixStream,
+    stream: Arc<UnixStream>,
+    shared: Arc<Shared>,
+    /// A save was sent and not answered. The stream now belongs to
+    /// [`Shared::settle`].
+    unconfirmed: bool,
     buffer: Mutex<Vec<u8>>,
     deadline: Deadline,
     store: StoreId,
@@ -243,6 +302,9 @@ impl OpenStore for RemoteSession {
     }
 
     fn read(&self, page: u32, out: &mut Page) -> Result<(), Error> {
+        if self.unconfirmed {
+            return Err(LinkError::Lost.into());
+        }
         let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
         buffer.clear();
         Request::Read { page }.encode(&mut buffer);
@@ -260,6 +322,9 @@ impl OpenStore for RemoteSession {
     }
 
     fn save(&mut self, save: &Save<'_>) -> Result<u64, Error> {
+        if self.unconfirmed {
+            return Err(LinkError::Lost.into());
+        }
         let mut buffer = self.buffer.lock().unwrap_or_else(PoisonError::into_inner);
         // Not all of it was sent, so it cannot have been saved.
         self.send_save(save, &mut buffer)
@@ -267,8 +332,15 @@ impl OpenStore for RemoteSession {
         let number = match answer(&self.stream, &mut buffer, &self.deadline) {
             Ok(Answer::Saved(number)) => number,
             Ok(_) | Err(Error::Link(_)) => {
+                self.unconfirmed = true;
+                // Nothing more comes from here, so the storage program closes
+                // it once it is done with the save.
+                let _ = self.stream.shutdown(std::net::Shutdown::Write);
+                let stream = Arc::clone(&self.stream);
+                let mut unconfirmed = self.shared.unconfirmed();
+                unconfirmed.entry(self.store).or_default().push(stream);
                 let save = save.last.wrapping_add(1);
-                return Err(self.end_if_lost(LinkError::Unconfirmed { save }.into()));
+                return Err(LinkError::Unconfirmed { save }.into());
             }
             Err(e) => return Err(e),
         };

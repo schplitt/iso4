@@ -395,8 +395,8 @@ fn sweep_expired_deadlines(
                     if tainted_now {
                         // Bare terminate mid-turn: classify and conclude
                         // here (the event arm's rule).
-                        let failure = l.rs.fail(reason_error(t.reason));
-                        conclude_run(t.isolate, t.run_table, l, Err(failure), true);
+                        let result = l.rs.end_with(reason_error(t.reason));
+                        conclude_run(t.isolate, t.run_table, l, result, true);
                     } else {
                         leave_turn(&mut l.rs);
                         if let Some(next) = next_deadline(&l.rs) {
@@ -440,8 +440,8 @@ fn sweep_expired_deadlines(
                     }
                     ScanOutcome::Continue => {
                         if tainted_now {
-                            let failure = l.rs.fail(reason_error(t.reason));
-                            conclude_run(t.isolate, t.run_table, l, Err(failure), true);
+                            let result = l.rs.end_with(reason_error(t.reason));
+                            conclude_run(t.isolate, t.run_table, l, result, true);
                         } else {
                             leave_turn(&mut l.rs);
                             if let Some(next) = next_deadline(&l.rs) {
@@ -1018,8 +1018,8 @@ fn serve_message(
                         // Bare terminate mid-turn (a routed abort landed
                         // while this run's own turn ran): the owner is
                         // still live — classify and conclude it here.
-                        let failure = l.rs.fail(reason_error(t.reason));
-                        conclude_run(t.isolate, t.run_table, l, Err(failure), true);
+                        let result = l.rs.end_with(reason_error(t.reason));
+                        conclude_run(t.isolate, t.run_table, l, result, true);
                     } else {
                         leave_turn(&mut l.rs);
                         let current = next_deadline(&l.rs);
@@ -1201,7 +1201,7 @@ fn dispatch_job(
             conclude_run(t.isolate, t.run_table, l, Err(f), tainted_now);
         }
         Ok((rs, outcome)) => {
-            let l = LiveRun {
+            let mut l = LiveRun {
                 rs: LiveState(rs),
                 job,
                 answered: false,
@@ -1212,8 +1212,8 @@ fn dispatch_job(
                 }
                 ScanOutcome::Continue => {
                     if tainted_now {
-                        let f = l.rs.fail(reason_error(t.reason));
-                        conclude_run(t.isolate, t.run_table, l, Err(f), true);
+                        let result = l.rs.end_with(reason_error(t.reason));
+                        conclude_run(t.isolate, t.run_table, l, result, true);
                     } else {
                         // Covers a settling run's wall deadline, a run that
                         // entered grace within its start turn, and any
@@ -1247,12 +1247,12 @@ fn taint_sweep(t: &mut Turn<'_>, live: &mut Vec<LiveRun>, events: &WarmEvents) {
     // The culprit was concluded by the caller before the sweep, so it is
     // the one run NOT in `live`; its wire id is in `last_culprit_run_id`.
     let culprit_run_id = *t.last_culprit_run_id;
-    for l in live.drain(..) {
-        let f = l.rs.fail(RunError::InstanceReset {
+    for mut l in live.drain(..) {
+        let result = l.rs.end_with(RunError::InstanceReset {
             cause,
             culprit_run_id,
         });
-        conclude_run(t.isolate, t.run_table, l, Err(f), true);
+        conclude_run(t.isolate, t.run_table, l, result, true);
     }
     // Jobs already queued but never started: answer them instead of letting
     // their callers hang on a dropped channel. Queued events belong to runs

@@ -860,17 +860,57 @@ fn a_storage_program_that_hangs_holds_nobody_longer_than_the_limit() {
     assert_eq!(link_error(save_page(&mut saves, 9)), LinkError::Lost);
     exec(&db, "INSERT INTO t VALUES (2)").unwrap_err();
     // The save was whole, so it was made after all, and opening tells.
-    let until = Instant::now() + Duration::from_secs(20);
-    loop {
-        let session = open(worker, store).unwrap();
-        if session.last() == 2 {
-            assert_eq!(page(&session).unwrap(), 8);
-            break;
-        }
-        assert!(Instant::now() < until);
-    }
+    let session = open(worker, store).unwrap();
+    assert_eq!((session.last(), page(&session).unwrap()), (2, 8));
     let large = open(other, other_store).unwrap();
     assert_eq!((large.last(), large.size()), (0, 0));
+}
+
+/// Everything of the save was sent, and the storage program reads it only while
+/// the store is opened again. Whoever opens it still sees the save.
+// Elsewhere a socket may take less than this save.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_save_that_was_under_way_is_there_once_the_store_is_open_again() {
+    let dirs = Dirs::new("under-way");
+    let program = dirs.start();
+    let (worker, store) = claimed_store(&program);
+    let socket = dirs.sockets.join("sandbox");
+    let endpoint = Endpoint::bind(&socket).unwrap();
+    program.attach("sandbox", me(), &socket, &[worker]).unwrap();
+    let mut missed = Vec::new();
+    for round in 1..=10 {
+        let deadline = soon();
+        let mut session = endpoint.open_store(worker, store, 1, &deadline).unwrap();
+        // The connection for the next open is there already.
+        std::thread::sleep(Duration::from_millis(60));
+        program.stop();
+        // Enough to send it; there is no answer before the program goes on.
+        deadline.set(Instant::now() + Duration::from_millis(200));
+        let save = session.last() + 1;
+        assert_eq!(
+            link_error(session.save(&Save {
+                store,
+                owner: 1,
+                last: session.last(),
+                size: 20,
+                pages: (1..=20).map(|n| (n, &[7; PAGE_SIZE])).collect(),
+            })),
+            LinkError::Unconfirmed { save }
+        );
+        drop(session);
+        // Someone already opens it when the program reads on.
+        let again = std::thread::scope(|scope| {
+            let opened = scope.spawn(|| endpoint.open_store(worker, store, 1, &soon()));
+            std::thread::sleep(Duration::from_millis(50));
+            program.signal(libc::SIGCONT);
+            opened.join().unwrap().unwrap()
+        });
+        if again.last() != save {
+            missed.push(round);
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
 }
 
 /// Without a storage program, or before the new one knows this process.

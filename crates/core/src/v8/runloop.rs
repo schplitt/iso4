@@ -1276,6 +1276,15 @@ impl RunState {
         failure(error, &unsafe { &*self.logs.0 }.borrow(), self.start)
     }
 
+    /// The end of a run that something else ends. One whose result is out keeps
+    /// it: only its background work ends here.
+    pub(super) fn end_with(&mut self, error: RunError) -> Result<Output, FailureOutput> {
+        if matches!(self.phase, RunPhase::Grace(_)) {
+            return Ok(finish_post_phase(self));
+        }
+        Err(self.fail(error))
+    }
+
     /// The failure a parked run ends with when a Terminate or a lost
     /// connection that arrived at `at` is answered without a turn. A timer
     /// or an earlier message (`first_held`) due by the wall boundary and by
