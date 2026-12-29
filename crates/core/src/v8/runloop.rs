@@ -17,7 +17,7 @@ use crate::blob;
 use crate::errors::{codec_error_to_run_error, failure, reason_error, termination_or};
 use crate::link::{Addr, HostLink, Inbound, Observer, Outbound};
 use crate::types;
-use crate::types::{HostGlobalDef, ImportBinding};
+use crate::types::{EnvEntries, HostGlobalDef, ImportBinding};
 #[cfg(test)]
 use crate::v8::bridge::install_prefix_bridge_placeholders;
 use crate::v8::bridge::{
@@ -194,6 +194,7 @@ pub fn execute(
         call_id_counter,
         call,
         None,
+        None,
         Arc::new(crate::link::NoopObserver),
         None,
         None,
@@ -220,6 +221,7 @@ pub fn execute_with_io(
     token: u64,
     call_id_counter: Arc<AtomicU32>,
     call: Option<&types::CallSpec>,
+    env: Option<EnvEntries>,
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
@@ -236,6 +238,7 @@ pub fn execute_with_io(
         token,
         call_id_counter,
         call,
+        env,
         ctl_slot,
         observer,
         epilogue,
@@ -306,6 +309,7 @@ pub(super) fn run_module(
     token: u64,
     call_id_counter: Arc<AtomicU32>,
     call: Option<&types::CallSpec>,
+    env: Option<EnvEntries>,
     ctl_slot: Option<Arc<OnceLock<GuardCtl>>>,
     observer: Arc<dyn Observer>,
     epilogue: Option<EpilogueSpec>,
@@ -325,6 +329,7 @@ pub(super) fn run_module(
             export_path: c.export_path.clone(),
             args_blob: c.args_blob.clone(),
         }),
+        env,
         ctl_slot,
         observer,
         epilogue,
@@ -380,6 +385,8 @@ pub struct OneoffRun {
     globals: Vec<HostGlobalDef>,
     imports: Vec<ImportBinding>,
     call: Option<types::CallSpec>,
+    /// Taken into the run's table entry at the first turn.
+    env: Option<EnvEntries>,
     /// `None` = no I/O: a pure compute run.
     events: Option<OneoffReceiver>,
     link: Option<Arc<dyn HostLink>>,
@@ -480,6 +487,7 @@ impl OneoffRun {
         token: u64,
         call_ids: Arc<AtomicU32>,
         call: Option<types::CallSpec>,
+        env: Option<EnvEntries>,
         ctl: Option<Arc<OnceLock<GuardCtl>>>,
         observer: Arc<dyn Observer>,
         epilogue: Option<EpilogueSpec>,
@@ -498,6 +506,7 @@ impl OneoffRun {
             globals,
             imports,
             call,
+            env,
             events,
             link,
             held: VecDeque::new(),
@@ -653,10 +662,11 @@ impl OneoffRun {
         let limits = self.limits;
         let token = self.token;
         // A single-entry run table: the same routing warm instances use.
-        let run_table = RunTable::boxed();
+        let run_table = RunTable::boxed(Vec::new());
         let entry = RunCallState::new(
             limits.max_stdout_bytes,
             limits.max_stderr_bytes,
+            self.env.take(),
             Arc::clone(&self.observer),
             Addr::Run(self.epilogue.map_or(0, |e| e.run_id)),
         );
@@ -2132,6 +2142,7 @@ fn start_turn(
                         // A hard abort's mid-turn kill (`GuardCtl::abort_executing`).
                         Some(TerminationReason::Abort) => RunError::Aborted,
                         Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+                        Some(TerminationReason::Exit(code)) => RunError::ProcessExit(code),
                         // Belt-and-suspenders: a terminate with no reason at all.
                         None if facts.cancel_handle.is_execution_terminating() => RunError::Aborted,
                         None => RunError::RuntimeError(Box::new(RuntimeErrorData {
@@ -2357,6 +2368,7 @@ pub(super) fn finish_turn(
             TerminationReason::Memory => RunError::MemoryLimit,
             TerminationReason::Abort => RunError::Aborted,
             TerminationReason::Import(m) => RunError::Import(m.to_string()),
+            TerminationReason::Exit(code) => RunError::ProcessExit(code),
         };
         return finished(Err(rs.fail(error)));
     }
@@ -2421,6 +2433,7 @@ fn scan(
                         Some(TerminationReason::Memory) => RunError::MemoryLimit,
                         Some(TerminationReason::Abort) => RunError::Aborted,
                         Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+                        Some(TerminationReason::Exit(code)) => RunError::ProcessExit(code),
                         None => {
                             if root_is_call_result {
                                 let path = facts
@@ -2793,14 +2806,17 @@ fn grace_scan(
     ScanOutcome::Continue
 }
 
-/// [`finish_post_phase`] after a mid-turn kill; a dynamic `import()` keeps
-/// its message on the grace report.
+/// [`finish_post_phase`] after a mid-turn kill; a dynamic `import()` or a
+/// `process.exit()` keeps its message on the grace report.
 fn finish_killed_grace(facts: &RunFacts<'_>, rs: &mut RunState) -> Output {
-    if let (Some(TerminationReason::Import(message)), RunPhase::Grace(g)) =
-        (facts.reason.get(), &mut rs.phase)
-    {
+    let message = match facts.reason.get() {
+        Some(TerminationReason::Import(message)) => Some(message.to_string()),
+        Some(TerminationReason::Exit(code)) => Some(RunError::ProcessExit(code).message()),
+        _ => None,
+    };
+    if let (Some(message), RunPhase::Grace(g)) = (message, &mut rs.phase) {
         g.error
-            .get_or_insert_with(|| capped_grace_error("Error".to_string(), message.to_string()));
+            .get_or_insert_with(|| capped_grace_error("Error".to_string(), message));
     }
     finish_post_phase(rs)
 }
@@ -2961,6 +2977,8 @@ pub struct CallJob {
     /// The connection's monotonically increasing bridge call-ID counter.
     pub call_id_counter: Arc<AtomicU32>,
     pub call: types::CallSpec,
+    /// This run's `process.env` entries; `None` uses the prefix's.
+    pub env: Option<EnvEntries>,
     /// Per-run identity for the early Result.
     pub epilogue: Option<EpilogueSpec>,
     /// Registry bookkeeping run on the instance's loop thread when the run
@@ -3026,6 +3044,33 @@ pub fn run_call_on_core(
     call_id_counter: Arc<AtomicU32>,
     call: &types::CallSpec,
 ) -> CallOutcome {
+    run_call_on_core_with_env(
+        core,
+        prefix_globals,
+        limits,
+        globals,
+        imports,
+        io,
+        call_id_counter,
+        call,
+        None,
+    )
+}
+
+/// [`run_call_on_core`] with the run's own `process.env` entries.
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "mirrors run_call_on_core")]
+pub fn run_call_on_core_with_env(
+    core: &mut InstanceCore,
+    prefix_globals: &[HostGlobalDef],
+    limits: Limits,
+    globals: &[HostGlobalDef],
+    imports: &[ImportBinding],
+    io: RunIo,
+    call_id_counter: Arc<AtomicU32>,
+    call: &types::CallSpec,
+    env: Option<EnvEntries>,
+) -> CallOutcome {
     let start = std::time::Instant::now();
     let cpu_budget = Arc::new(CpuBudget::new());
     let bridge_log: Arc<Mutex<BridgeCallLog>> = Arc::new(Mutex::new(BridgeCallLog::default()));
@@ -3040,6 +3085,7 @@ pub fn run_call_on_core(
     let entry = RunCallState::new(
         limits.max_stdout_bytes,
         limits.max_stderr_bytes,
+        env,
         Arc::new(crate::link::NoopObserver),
         Addr::Run(0),
     );
@@ -4018,6 +4064,7 @@ mod tests {
                        export function probe() { return typeof waitUntil }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -4436,6 +4483,7 @@ mod tests {
                     code: &prefix_src,
                     filename: "<prefix>",
                     globals: &[],
+                    env: &[],
                     code_cache: None,
                 },
                 Limits::default(),
@@ -4669,6 +4717,7 @@ mod tests {
                          return r }",
                 filename: "<prefix>",
                 globals: &[HostGlobalDef::bridge("g")],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -4728,6 +4777,7 @@ mod tests {
                        export function seven() { return 7 }",
                 filename: "<prefix>",
                 globals: &[HostGlobalDef::bridge("g")],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -4783,6 +4833,7 @@ mod tests {
                 code: "globalThis.hog = [new Uint8Array(6 << 20), new Uint8Array(6 << 20)]",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -4811,6 +4862,7 @@ mod tests {
                     code,
                     filename: "<prefix>",
                     globals: &[],
+                    env: &[],
                     code_cache: None,
                 },
                 &[],
@@ -4841,6 +4893,7 @@ mod tests {
                 code: "console.log('boot diagnostics')\nexport default () => 1",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -4908,6 +4961,7 @@ mod tests {
                        export function read() { return globalThis.leaked ?? 'not-set' }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5061,6 +5115,7 @@ mod tests {
                        export function bump() { return ++n }",
                 filename: "<prefix>",
                 globals: &defs,
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5143,6 +5198,7 @@ mod tests {
                 code: prefix,
                 filename: "<prefix>",
                 globals: &defs,
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5365,6 +5421,7 @@ mod tests {
                 code: "try { import('lodash') } catch {}",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5385,6 +5442,7 @@ mod tests {
                 code: "export function f() { try { import('lodash') } catch {} return 1 }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5421,6 +5479,7 @@ mod tests {
                          return 'early' }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5451,6 +5510,49 @@ mod tests {
     }
 
     #[test]
+    fn process_exit_during_grace_ends_the_phase_with_its_message() {
+        init_platform();
+        let mut core = create_instance_core(
+            PrefixSpec {
+                code: "export default () => { \
+                         waitUntil(new Promise(r => setTimeout(r, 1)).then(() => process.exit(5)).catch(() => {})); \
+                         return 'early' }",
+                filename: "<prefix>",
+                globals: &[],
+                env: &[],
+                code_cache: None,
+            },
+            &[],
+            0,
+            crate::v8::OomRunLabel::NONE,
+            None,
+        )
+        .expect("core");
+        let outcome = run_call_on_core(
+            &mut core,
+            &[],
+            grace_limits(),
+            &[],
+            &[],
+            RunIo::None,
+            Arc::new(AtomicU32::new(0)),
+            &call_spec("default", &[]),
+        );
+        assert!(outcome.tainted);
+        let out = outcome.result.expect("the value settled before grace");
+        assert_eq!(value_of(&out), WireValue::String("early".to_string()));
+        let bg = out.background.expect("grace ran");
+        assert_eq!(bg.status, GraceStatus::Truncated);
+        assert_eq!(
+            bg.error,
+            Some((
+                "Error".to_string(),
+                "process.exit(5) was called; the run was terminated".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn a_long_specifier_is_capped_in_the_message() {
         let err = run_err("try { import('€'.repeat(100_000)) } catch {}\nexport default 1");
         let expected = format!("dynamic import() is not supported: '{}…'", "€".repeat(256));
@@ -5467,6 +5569,7 @@ mod tests {
                          return 1 }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -5597,6 +5700,7 @@ mod tests {
             io,
             0,
             Arc::new(AtomicU32::new(0)),
+            None,
             None,
             None,
             Arc::new(crate::link::NoopObserver),

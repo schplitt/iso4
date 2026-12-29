@@ -36,6 +36,7 @@ pub const RESERVED_GLOBAL_NAMES: &[&str] = &[
     "waitUntil",
     "setTimeout",
     "clearTimeout",
+    "process",
     "Headers",
     "Request",
     "Response",
@@ -465,9 +466,8 @@ mod tests {
 
     #[test]
     fn node_globals_are_not_available() {
-        // `process` and `require` must not exist in the sandbox.
-        let out = run_ok("export default typeof process");
-        assert_eq!(get_default(&out).as_deref(), Some("undefined"));
+        let out = run_ok("export default `${typeof Buffer} ${typeof global}`");
+        assert_eq!(get_default(&out).as_deref(), Some("undefined undefined"));
     }
 
     #[test]

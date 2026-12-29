@@ -1,5 +1,5 @@
 //! The build-time startup snapshot: one context with the runtime surface
-//! (console, web types, `AsyncLocalStorage`, `waitUntil`, timers) already
+//! (console, web types, `AsyncLocalStorage`, `waitUntil`, timers, `process`) already
 //! installed. `build.rs` calls [`create`]; the binary embeds the blob and
 //! every isolate boots from it, so no runtime JS is compiled per isolate.
 //!
@@ -27,7 +27,7 @@ fn external_references() -> &'static [v8::ExternalReference] {
     static REFS: OnceLock<References> = OnceLock::new();
     &REFS
         .get_or_init(|| {
-            let functions: [v8::FunctionCallback; 16] = [
+            let functions: [v8::FunctionCallback; 18] = [
                 crate::v8::console_stdout_callback.map_fn_to(),
                 crate::v8::console_stderr_callback.map_fn_to(),
                 crate::webtypes::headers_shell_ctor.map_fn_to(),
@@ -44,6 +44,8 @@ fn external_references() -> &'static [v8::ExternalReference] {
                 crate::v8::set_timeout_callback.map_fn_to(),
                 crate::v8::clear_timeout_callback.map_fn_to(),
                 crate::v8::resize_callback.map_fn_to(),
+                crate::v8::process_env_callback.map_fn_to(),
+                crate::v8::process_exit_callback.map_fn_to(),
             ];
             // The webtypes.js source restores as an external string pointing
             // into the binary. Null-terminated up front, so CreateParams never
@@ -108,6 +110,7 @@ pub fn create() -> Vec<u8> {
         crate::v8::install_wait_until(scope).expect("install waitUntil");
         crate::v8::install_timers(scope).expect("install timers");
         crate::v8::install_resize_check(scope).expect("install ArrayBuffer resize");
+        crate::v8::install_process(scope).expect("install process");
         scope.set_default_context(context);
     }
     let blob = isolate

@@ -148,7 +148,8 @@ fn send_run_id(stream: &mut UnixStream, run_id: u32, code: &str, memory_mb: Opti
     p.extend_from_slice(&[0u8; 9]);
     p.extend_from_slice(&0u32.to_be_bytes());
     p.extend_from_slice(&0u32.to_be_bytes());
-    p.push(0);
+    p.push(0); // call absent
+    p.push(0); // env absent
     stream.write_all(&frame(0x02, &p)).unwrap();
 }
 

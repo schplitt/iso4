@@ -1165,6 +1165,7 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             None,
             None,
+            None,
             Arc::new(NoopObserver),
             None,
             None,
@@ -1546,6 +1547,7 @@ mod tests {
                 Arc::new(AtomicU32::new(0)),
                 None,
                 None,
+                None,
                 Arc::new(NoopObserver),
                 None,
                 None,
@@ -1755,6 +1757,7 @@ mod tests {
             globals: Vec::new(),
             declared_globals: vec!["tool".to_string()],
             declared_imports: Vec::new(),
+            env: Vec::new(),
             code_cache: Default::default(),
         });
         let key =
@@ -1790,6 +1793,7 @@ mod tests {
                 export_path: export.to_string(),
                 args_blob: crate::testval::to_blob(&WireValue::Array(args)),
             },
+            env: None,
             epilogue: Some(EpilogueSpec {
                 run_id,
                 report_memory: false,
@@ -2388,6 +2392,7 @@ mod tests {
             io,
             0,
             Arc::new(AtomicU32::new(0)),
+            None,
             None,
             None,
             Arc::new(NoopObserver),

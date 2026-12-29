@@ -295,6 +295,7 @@ pub(super) fn invoke_requested_call(
                 // A hard abort's mid-turn kill.
                 Some(TerminationReason::Abort) => RunError::Aborted,
                 Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+                Some(TerminationReason::Exit(code)) => RunError::ProcessExit(code),
                 None if facts.cancel_handle.is_execution_terminating() => RunError::Aborted,
                 None => match scope.exception() {
                     Some(exception) => runtime_error_from_value(scope, exception),
@@ -2770,6 +2771,7 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             Some(&call),
             None,
+            None,
             Arc::new(crate::link::NoopObserver),
             None,
             None,
@@ -2850,6 +2852,7 @@ mod tests {
             0,
             Arc::new(AtomicU32::new(0)),
             Some(&call),
+            None,
             None,
             Arc::new(crate::link::NoopObserver),
             None,

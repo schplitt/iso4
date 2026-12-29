@@ -145,6 +145,8 @@ pub struct PrefixData {
     /// Imports declared at precompile time, used as-is by every run; a run's
     /// rebinds may only re-point host function leaves.
     pub declared_imports: Vec<types::ImportBinding>,
+    /// The prefix's `process.env` entries, in the host's order. Not part of `hash`.
+    pub env: types::EnvEntries,
     /// V8 code cache for `code`, set once by an untainted instance after a call concludes
     /// with no run live on it.
     /// Only ever read back for these exact bytes: V8 checks a cache's source
@@ -153,13 +155,14 @@ pub struct PrefixData {
 }
 
 /// One stored prefix: runnable, or broken by a deterministic cold-start
-/// failure. A broken entry keeps only its hash, heap lines and the clamped
+/// failure. A broken entry keeps only its hash, heap lines, env and the clamped
 /// failure; the source is dropped and refusals share the failure by refcount.
 pub enum PrefixEntry {
     Ready(Arc<PrefixData>),
     Broken {
         hash: [u8; 16],
         heap: types::HeapLimits,
+        env: types::EnvEntries,
         cause: Arc<types::RunErrorPayload>,
     },
 }

@@ -420,11 +420,11 @@ mod tests {
     #[test]
     fn set_clear_loop_keeps_timer_bookkeeping_bounded() {
         init_platform();
-        let table = RunTable::boxed();
+        let table = RunTable::boxed(Vec::new());
         let token = alloc_run_token();
         table.runs.borrow_mut().insert(
             token,
-            RunCallState::new(0, 0, Arc::new(NoopObserver), Addr::Run(0)),
+            RunCallState::new(0, 0, None, Arc::new(NoopObserver), Addr::Run(0)),
         );
         let mut isolate = v8::Isolate::new(crate::snapshot::create_params());
         table.current_token.set(token);
@@ -621,6 +621,7 @@ mod tests {
                        export async function read() { await new Promise(r => setTimeout(r, 30)); return globalThis.hit }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -675,6 +676,7 @@ mod tests {
                        export default () => globalThis.prefixTimerError",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -713,6 +715,7 @@ mod tests {
                        export default async () => { await sleep(20); return 'slept' }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],

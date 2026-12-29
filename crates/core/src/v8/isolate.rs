@@ -211,6 +211,8 @@ pub(crate) enum TerminationReason {
     Abort,
     /// Sandbox code called dynamic `import()`; carries the run's message.
     Import(Arc<str>),
+    /// Sandbox code called `process.exit(code)`.
+    Exit(i32),
 }
 
 /// First-writer-wins slot for the run's termination reason, shared between
@@ -633,15 +635,21 @@ fn dynamic_import_callback<'s>(
         "dynamic import() is not supported: '{}{ellipsis}'",
         String::from_utf16_lossy(head)
     );
-    if let Some(reason) = scope.get_slot::<Arc<ReasonCell>>() {
-        reason.set(TerminationReason::Import(message.into()));
-    }
-    if terminate_here(scope) {
+    if end_run_here(scope, TerminationReason::Import(message.into())) {
         return None;
     }
     // Not delivered yet: a never-settling promise; the pending terminate and
     // the reason end the run at the next check.
     v8::PromiseResolver::new(scope).map(|r| r.get_promise(scope))
+}
+
+/// Ends the run from a native call: the reason first, then the terminate, so
+/// no guest `try`/`catch` can observe it. `true` once the terminate landed.
+pub(super) fn end_run_here(scope: &mut v8::PinScope, why: TerminationReason) -> bool {
+    if let Some(reason) = scope.get_slot::<Arc<ReasonCell>>() {
+        reason.set(why);
+    }
+    terminate_here(scope)
 }
 
 /// Terminates and lands it inside the current native call (a TryCatch would eat
@@ -1095,6 +1103,7 @@ fn warmup_error(reason: &ReasonCell, fallback: RunError) -> RunError {
     match reason.get() {
         Some(TerminationReason::Memory) => RunError::MemoryLimit,
         Some(TerminationReason::Import(m)) => RunError::Import(m.to_string()),
+        Some(TerminationReason::Exit(code)) => RunError::ProcessExit(code),
         Some(_) => RunError::WarmupLimit,
         None => fallback,
     }
@@ -1121,6 +1130,8 @@ pub struct PrefixSpec<'a> {
     /// The full `prepare()`-time global defs — value globals installed before
     /// the prefix evaluates, bridge callables as throwing placeholders.
     pub globals: &'a [HostGlobalDef],
+    /// What `process.env` holds while the prefix evaluates and for runs without their own.
+    pub env: &'a [(String, String)],
     /// A V8 code cache made from exactly `code`, consumed at compile.
     pub code_cache: Option<&'a [u8]>,
 }
@@ -1141,7 +1152,7 @@ pub fn create_instance_core(
     init_platform();
     let start = std::time::Instant::now();
 
-    let run_table = RunTable::boxed();
+    let run_table = RunTable::boxed(prefix.env.to_vec());
     let reason = Arc::new(ReasonCell::new());
     let oom = OomRecord::new(oom);
     let near_heap = NearHeapData::new(&reason, hard_memory_mb);
@@ -1462,6 +1473,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let err = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
@@ -1483,6 +1495,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
@@ -1510,6 +1523,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
@@ -1535,6 +1549,7 @@ mod tests {
                    }",
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 32, crate::v8::OomRunLabel::NONE, None)
@@ -1558,6 +1573,7 @@ mod tests {
             code: "export const ready = true",
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 128, crate::v8::OomRunLabel::NONE, None)
@@ -1646,6 +1662,7 @@ mod tests {
             code: &code,
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 87, crate::v8::OomRunLabel::NONE, None)
@@ -1665,6 +1682,7 @@ mod tests {
             code: "export const ready = true",
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let mut core = create_instance_core(prefix, &[], 64, crate::v8::OomRunLabel::NONE, None)
@@ -1726,6 +1744,7 @@ mod tests {
             code,
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         create_instance_core(
@@ -2058,6 +2077,7 @@ mod tests {
             code,
             filename: "<prefix>",
             globals: &[],
+            env: &[],
             code_cache: None,
         };
         let err = create_instance_core(prefix, &imports, 32, crate::v8::OomRunLabel::NONE, None)
@@ -2911,6 +2931,7 @@ mod tests {
                 code: COUNTER_PREFIX,
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -2962,6 +2983,7 @@ mod tests {
                          return [mk(), denied].join('|') }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -3062,6 +3084,7 @@ mod tests {
                        export function hold() { kept.push(new Uint8Array(16 << 20)); return 1 }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -3102,6 +3125,7 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             None,
             None,
+            None,
             Arc::new(crate::link::NoopObserver),
             None,
             None,
@@ -3120,6 +3144,7 @@ mod tests {
                        export function boom() { throw new Error('x') }",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],
@@ -3163,6 +3188,7 @@ mod tests {
                 code: "for (;;) {}",
                 filename: "<prefix>",
                 globals: &[],
+                env: &[],
                 code_cache: None,
             },
             &[],

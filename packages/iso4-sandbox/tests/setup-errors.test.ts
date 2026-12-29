@@ -630,6 +630,35 @@ describe('prefix ids', () => {
     await again.dispose()
   })
 
+  test('other env under a held id throws ERR_PREFIX_ID_TAKEN and the held prefix stays', async () => {
+    const id = crypto.randomUUID()
+    const code = 'export default () => process.env.STAGE'
+    const held = await sandbox.prepare({ id, code, env: { STAGE: 'dev', X: '1' } })
+    for (const env of [{ STAGE: 'prod', X: '1' }, { STAGE: 'dev' }, {}, undefined]) {
+      await expect(sandbox.prepare({ id, code, ...(env && { env }) })).rejects.toMatchObject({
+        code: 'ERR_PREFIX_ID_TAKEN',
+        message: `prefix id "${id}" is held with other env`,
+      })
+    }
+    // Code and memory limits are compared first.
+    await expect(sandbox.prepare({ id, code: 'export {}' })).rejects.toThrow('is held with other code')
+    await expect(sandbox.prepare({ id, code, memoryMb: 32 })).rejects.toThrow('is held with other memory limits')
+    // The held prefix still answers under its own code hash and env.
+    expect(await held.call({ export: 'default' })).toMatchObject({ ok: true, value: 'dev' })
+    const same = await sandbox.prepare({ id, code, env: { X: '1', STAGE: 'dev' } })
+    expect(await same.call({ export: 'default' })).toMatchObject({ ok: true, value: 'dev' })
+    await same.dispose()
+    await held.dispose()
+    // No env and an empty one are the same.
+    const bare = await sandbox.prepare({ id, code })
+    await (await sandbox.prepare({ id, code, env: {} })).dispose()
+    await bare.dispose()
+    // Released, the id takes the other env at once.
+    const next = await sandbox.prepare({ id, code, env: { STAGE: 'prod' } })
+    expect(await next.call({ export: 'default' })).toMatchObject({ ok: true, value: 'prod' })
+    await next.dispose()
+  })
+
   test('after await dispose() the id takes other code at once, every time', async () => {
     const id = crypto.randomUUID()
     for (let i = 0; i < 20; i++) {

@@ -649,6 +649,7 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             None,
             None,
+            None,
             Arc::clone(&recorder) as Arc<dyn Observer>,
             None,
             None,

@@ -252,6 +252,34 @@ runtime's list that a test checks against the runtime. Names starting with
 host global there may be silently overwritten or dropped, and
 `isValidGlobalName` does not flag it.
 
+## Environment variables (`process.env`)
+
+Worker-style code expects `process.env`, so every sandbox has a small
+`process` global (also `node:process`). Declare entries on the prefix and
+replace them per call when needed. A call's `env` replaces the prefix's as a
+whole; nothing is merged:
+
+```ts
+const prefix = await sandbox.prepare({
+  id: 'stage',
+  code: `export const handler = () => process.env.STAGE`,
+  env: { STAGE: 'dev' },
+})
+
+const a = await prefix.call({ export: 'handler' })
+const b = await prefix.call({ export: 'handler', env: { STAGE: 'prod' } })
+// a.value === 'dev', b.value === 'prod'
+```
+
+Each run gets its own writable copy: writes become strings, as in Node, and
+never reach the host or a later run. `sandbox.run({ env })` works the same
+way. `process.exit(code)` ends the run with `ERR_PROCESS_EXIT`. This is not a
+Node emulation: `docs/conformance.md` lists what `process` has.
+
+Calls on one prefix can share a warm instance, so code in one call can patch
+builtins and see what a later call does, its `env` included. Give workloads
+that do not trust each other separate prefixes.
+
 ## Async context (`AsyncLocalStorage`)
 
 Sandboxed code can carry an ambient value across `await` points without

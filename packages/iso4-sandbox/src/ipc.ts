@@ -853,6 +853,16 @@ class PayloadWriter {
     return this
   }
 
+  writeOptionalEnv(env: Record<string, string> | undefined): this {
+    if (env === undefined)
+      return this.writeU8(0)
+    const entries = Object.entries(env)
+    this.writeU8(1).writeU32(entries.length)
+    for (const [name, value] of entries)
+      this.writeString(name).writeString(value)
+    return this
+  }
+
   writeOptionalCall(call: CallPayload | undefined): this {
     // Optional<CallSpec>: presence byte, then the CallSpec.
     if (call === undefined) {
@@ -1144,6 +1154,10 @@ export interface RunPayloadOptions {
    * instead of the exports, resolved against the freshly evaluated module.
    */
   call?: CallPayload
+  /**
+   * `process.env` for this run; absent = empty.
+   */
+  env?: Record<string, string>
 }
 
 /**
@@ -1161,6 +1175,7 @@ export function encodeRunPayload(options: RunPayloadOptions): Buffer {
     .writeGlobalDefs(options.globals ?? [])
     .writeImports(options.imports ?? [])
     .writeOptionalCall(options.call)
+    .writeOptionalEnv(options.env)
     .toBuffer()
 }
 
@@ -1186,6 +1201,10 @@ export interface PrecompilePayloadOptions {
   heap?: WireHeapLimits
   globals?: readonly GlobalDefPayload[]
   imports?: readonly ImportBindingPayload[]
+  /**
+   * `process.env` for the prefix; outside the code hash.
+   */
+  env?: Record<string, string>
 }
 
 /**
@@ -1215,11 +1234,10 @@ export function encodePrecompilePayload(options: PrecompilePayloadOptions): { pa
   const codeEnd = written()
   writer.writeHeapLimits(options.heap ?? {})
   const shapeStart = written()
-  const payload = writer
-    .writeGlobalDefs(options.globals ?? [])
-    .writeImports(options.imports ?? [])
-    .toBuffer()
-  const hash = prefixHash(payload.subarray(codeStart, codeEnd), payload.subarray(shapeStart))
+  writer.writeGlobalDefs(options.globals ?? []).writeImports(options.imports ?? [])
+  const shapeEnd = written()
+  const payload = writer.writeOptionalEnv(options.env).toBuffer()
+  const hash = prefixHash(payload.subarray(codeStart, codeEnd), payload.subarray(shapeStart, shapeEnd))
   hash.copy(payload, 4)
   return { payload, hash }
 }
@@ -1244,6 +1262,10 @@ export interface PrefixRunPayloadOptions {
    * return value.
    */
   call: CallPayload
+  /**
+   * `process.env` for this run, replacing the prefix's; absent uses the prefix's.
+   */
+  env?: Record<string, string>
 }
 
 /**
@@ -1263,6 +1285,7 @@ export function encodePrefixRunPayload(
     .writeGlobalDefs(options.globals ?? [])
     .writeImportRebinds(options.importRebinds ?? [])
     .writeCall(options.call)
+    .writeOptionalEnv(options.env)
     .toBuffer()
 }
 
@@ -2091,7 +2114,7 @@ function readResetInfo(
   if (present !== 1)
     throw new PayloadDecodeError(`invalid reset-info presence byte: ${present}`)
   const causeByte = reader.readU8()
-  const causes: readonly ResetCause[] = ['cpu', 'memory', 'abort', 'internal', 'wall', 'unsupported']
+  const causes: readonly ResetCause[] = ['cpu', 'memory', 'abort', 'internal', 'wall', 'unsupported', 'exit']
   const resetCause = causes[causeByte]
   if (resetCause === undefined)
     throw new PayloadDecodeError(`invalid instance-reset cause byte: ${causeByte}`)

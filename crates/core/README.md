@@ -72,7 +72,7 @@ network policy; `fetch` is a host-configured bridge global like any other.
   `waitUntil`; `modules.rs` evaluates prefixes, resolves imports and
   extracts exports; `bridge.rs` carries calls in both directions;
   `streams.rs` moves streamed bodies; `node/` holds the `node:*` modules the
-  sandbox mirrors, one file per specifier, starting with `async_hooks.rs`;
+  sandbox mirrors, one file per specifier: `async_hooks.rs`, `process.rs`;
   `testsupport.rs` (test only) holds the run shorthands and the in-memory
   host end of a link that every engine test module uses.
 - `benches/micro.rs` is the criterion suite CodSpeed runs in CI.

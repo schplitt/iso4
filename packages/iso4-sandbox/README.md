@@ -74,9 +74,9 @@ await sandbox.dispose()
 ```
 
 `id` is required: any non-empty string of at most 200 UTF-8 bytes. Preparing
-an id the sandbox still holds with the same code and `memoryMb` returns
+an id the sandbox still holds with the same code, `memoryMb` and `env` returns
 another handle to the same prefix; the runtime drops it when the last handle
-is disposed. Other code or other memory limits under a held id throw
+is disposed. Other code, memory limits or `env` under a held id throw
 `ERR_PREFIX_ID_TAKEN`.
 
 `prefix.dispose()` ends the calls of that handle only. Calls not sent to
@@ -132,7 +132,8 @@ host-module export names in it, except `default`.
 no isolate: global names, the import shape, and option ranges. A prefix that
 does not compile, throws, or imports something unknown fails its first run
 with the prefix's own code (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`,
-`ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`,
+`ERR_IMPORT`, `ERR_PROCESS_EXIT`, `ERR_PREFIX_BRIDGE_CALL`,
+`ERR_PREFIX_DID_NOT_SETTLE`,
 `ERR_WARMUP_LIMIT`). Validate it yourself where it matters — parse the
 source with a tool such as `oxc`, or do one trial run (its instance stays
 warm, so nothing is wasted):
@@ -361,6 +362,40 @@ in-flight bound upstream of `call()` and reject or defer past it —
 fixed number, not a cap on the derived one: it opts out of derivation for
 every workload the sandbox serves.
 
+## Environment variables (`process.env`)
+
+Worker-style code expects `process.env`, so every sandbox has a small
+`process` global (also `node:process`). Declare entries on the prefix and
+replace them per call when needed. A call's `env` replaces the prefix's as a
+whole; nothing is merged:
+
+```ts
+const prefix = await sandbox.prepare({
+  id: 'stage',
+  code: `export const handler = () => process.env.STAGE`,
+  env: { STAGE: 'dev' },
+})
+
+const a = await prefix.call({ export: 'handler' })
+const b = await prefix.call({ export: 'handler', env: { STAGE: 'prod' } })
+// a.value === 'dev', b.value === 'prod'
+```
+
+Each run gets its own writable copy: writes become strings, as in Node, and
+never reach the host or a later run. The prefix's `env` is fixed: preparing
+a held `id` with other entries throws `ERR_PREFIX_ID_TAKEN`, also when the
+prefix is broken. The order of the entries does not matter, and no `env` is the
+same as `{}`. Names and values must be well-formed strings (a `TypeError`
+otherwise). `sandbox.run({ env })` works the same
+way. `process.exit(code)` ends the run with `ERR_PROCESS_EXIT`; in
+prefix code it breaks the prefix. `readExports()` takes no `env`, so the module
+it reads sees an empty one. This is not a
+Node emulation: `docs/conformance.md` lists what `process` has.
+
+Calls on one prefix can share a warm instance, so code in one call can patch
+builtins and see what a later call does, its `env` included. Give workloads
+that do not trust each other separate prefixes.
+
 ## Async context (`AsyncLocalStorage`)
 
 Sandbox code can import a minimal, Node-compatible `AsyncLocalStorage` to
@@ -486,7 +521,7 @@ interface RunError {
   message: string
   stack?: string
   fields?: Record<string, unknown> // all other own-enumerable props of the thrown error
-  resetCause?: 'cpu' | 'memory' | 'wall' | 'abort' | 'internal' | 'unsupported' // ERR_INSTANCE_RESET only
+  resetCause?: 'cpu' | 'memory' | 'wall' | 'abort' | 'internal' | 'unsupported' | 'exit' // ERR_INSTANCE_RESET only
   culpritRunId?: number // ERR_INSTANCE_RESET only: the run whose interruption reset the instance
   stage?: 'prefix' // the prefix itself failed to evaluate on this run's cold start
 }
@@ -503,8 +538,8 @@ name the runtime owns), `ERR_UNDECLARED_BINDING`, `ERR_FROZEN_BINDING` or
 evaluate on an earlier run; `cause` is that failure). The client checks
 these before anything is sent, and
 the runtime repeats the checks. `prepare()` also rejects with
-`ERR_PREFIX_ID_TAKEN` when its `id` is still held with other code or other
-memory limits; only the runtime checks that one. A malformed option, such as a limit out of range or a
+`ERR_PREFIX_ID_TAKEN` when its `id` is still held with other code, memory
+limits or `env`; only the runtime checks that one. A malformed option, such as a limit out of range or a
 global name that is not a well-formed string, rejects with a plain
 `TypeError`. Nothing ran, so retrying with the same options can never
 succeed. Every other code, including a syntax error (`ERR_USER_CODE`
