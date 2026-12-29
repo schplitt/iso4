@@ -222,5 +222,6 @@ argument | server | --kind
 argument | server | --max-waiting
 argument | server | --node-pid
 argument | server | --socket
+argument | server | --tick-ms
 argument | server | --warm-budget-bytes
 build | ISO4_VERSION
