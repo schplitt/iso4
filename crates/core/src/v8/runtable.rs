@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use crate::database::Database;
 use crate::link::{Addr, Observer};
 use crate::v8::bridge::GlobalCallbackData;
 use crate::v8::isolate::LogBuffers;
@@ -186,6 +188,11 @@ pub struct RunTable {
     pub(super) setup_logs: RefCell<LogBuffers>,
     /// A started call has concluded on this instance.
     pub(super) call_concluded: Cell<bool>,
+    /// The database behind `env.db`, if the prefix has one.
+    pub(super) database: Option<Arc<dyn Database>>,
+    /// Until when the current turn may wait in a native call. `None` without
+    /// a limit.
+    pub(super) wait_deadline: Cell<Option<Instant>>,
 }
 
 impl RunTable {
@@ -196,6 +203,8 @@ impl RunTable {
             timers_touched: RefCell::new(BTreeSet::new()),
             setup_logs: RefCell::new(LogBuffers::default()),
             call_concluded: Cell::new(false),
+            database: None,
+            wait_deadline: Cell::new(None),
         })
     }
 

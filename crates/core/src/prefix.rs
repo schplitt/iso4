@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::database::DatabaseBinding;
 use crate::types;
 use crate::v8 as sandbox;
 
@@ -150,16 +151,19 @@ pub struct PrefixData {
     /// Only ever read back for these exact bytes: V8 checks a cache's source
     /// by length alone.
     pub code_cache: OnceLock<Box<[u8]>>,
+    /// The database behind `env.db`; without one there is no `env`.
+    pub database: Option<DatabaseBinding>,
 }
 
 /// One stored prefix: runnable, or broken by a deterministic cold-start
-/// failure. A broken entry keeps only its hash, heap lines and the clamped
-/// failure; the source is dropped and refusals share the failure by refcount.
+/// failure. A broken entry keeps only its hash, heap lines, database and the
+/// clamped failure; the source is dropped and refusals share the failure by refcount.
 pub enum PrefixEntry {
     Ready(Arc<PrefixData>),
     Broken {
         hash: [u8; 16],
         heap: types::HeapLimits,
+        database: Option<types::DatabaseId>,
         cause: Arc<types::RunErrorPayload>,
     },
 }

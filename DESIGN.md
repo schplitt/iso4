@@ -1907,7 +1907,9 @@ iso4/
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
 depends on `types`; `wire` depends on `types`; `types` depends on nothing in
 the repository; `pool` never depends on `core`; `sqlite` depends on
-`storage`, which depends on nothing in the repository. What each crate owns:
+`storage`, which depends on nothing in the repository; `server` also depends
+on `sqlite` and on `storage-link`, for `env.db` (§18.6). `core` knows only the
+trait `Database`, no SQLite. What each crate owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
   prefix store, web globals, console, the value codec, the memory meter, the
@@ -3250,8 +3252,8 @@ per-`await` cost of using it is small in-sandbox JS time, billed to
 
 ### 16.4 `prepare()` does not validate the prefix
 
-`prepare()` boots no isolate. It checks what the host can check without
-running anything — global names (`names.ts`), the import shape, option
+`prepare()` boots no isolate (one exception: §18.6, the global `env`). It checks
+what the host can check without running anything — global names (`names.ts`), the import shape, option
 ranges — and stores the source. The prefix is first compiled, instantiated
 and evaluated when a run cold-starts an instance, and a broken prefix
 (syntax error, unresolved import such as `node:fs`, throwing
@@ -3338,8 +3340,9 @@ are the pool directory helpers and the memory decider.
 
 ## 18. Databases (`iso4-storage`, `iso4-storage-link`, `iso4-storage-server`, `iso4-sqlite`)
 
-Nothing uses these crates yet. SQLite runs in the sandbox process and does not
-open files itself. It gets its pages through a file layer (a custom VFS) in
+Internal: only a runtime started with `--storage-socket` has databases, and no
+package offers it (§18.6). SQLite runs in the sandbox process and does not open
+files itself. It gets its pages through a file layer (a custom VFS) in
 `iso4-sqlite`. The files are held by a process of their own, the storage program
 `iso4-storage-server`, which checks every save with the library `iso4-storage`.
 Both sides talk through `iso4-storage-link` (§18.5). They meet at the trait
@@ -3530,3 +3533,76 @@ also if its sender has gone; only its own process feels that.
 What stays shared is the disk: its speed, and its room, which has no limit per
 process yet. The processor is shared too: a process that opens and closes without
 end keeps it busy.
+
+### 18.6 `env.db`
+
+Code of a prefix prepared with a database finds it as `env.db`:
+
+```ts
+const { rows } = await env.db.query('SELECT x FROM t WHERE id = ?', [7])
+```
+
+**Internal for now.** `--storage-socket <path>` lets the storage program connect to
+the sandbox process there; the path must lie in the directory of `--socket`.
+Without the flag nothing is bound and a `Precompile` with a database fails. The
+flag is for tests. It is not ready for release: SQL has no limits yet.
+
+**The prefix names its database.** `Precompile` carries the worker, the store and
+the owner number (`docs/protocol.md` §5.2). They are not part of the code hash, but
+another database under a held id is `ERR_PREFIX_ID_TAKEN`. Customer code cannot
+read them: they are in no value, error text or log line.
+
+**The global `env`** exists for such a prefix only. If the host declares a data
+global `env`, `db` is put into it. An `env` that is no plain object (a host type such
+as `Request` is none) or has its own `db` is refused at `prepare()` with
+`ERR_RESERVED_NAME`. To see that, `prepare()` reads the value in a short-lived isolate
+with the prefix's memory cap, on the connection's thread and before it takes the
+prefix store's lock. It does so only for a prefix with both a database and a data
+global `env`; no code is evaluated, and every other `prepare()` makes no isolate. All
+of this is in `core/src/v8/database.rs`.
+
+**The call.** `query(sql, params?)` runs one statement and returns a promise.
+
+| In                                              | SQL       | Out                                                   |
+| ----------------------------------------------- | --------- | ----------------------------------------------------- |
+| `null`                                          | `NULL`    | `null`                                                |
+| `true`, `false`                                 | `INTEGER` | 1, 0                                                  |
+| a whole number up to 2^53 - 1, `-0` as 0        | `INTEGER` | number; beyond 2^53 - 1 `ERR_DB_INT_PRECISION`         |
+| a `bigint` that fits 64 bits                    | `INTEGER` | the same                                              |
+| `NaN`                                           | `NULL`    | `null`                                                |
+| any other number                                | `REAL`    | number                                                |
+| string                                          | `TEXT`    | string                                                |
+| `Uint8Array`                                    | `BLOB`    | `Uint8Array`                                          |
+
+The result is `{ columns, raw, rows, meta }`. `raw` holds an array per row, `rows` an
+object per row and is built when it is first read. `meta` holds `changes`,
+`lastInsertRowid` (0 if the statement itself inserted nothing), `rowsRead`,
+`rowsWritten` and `durationMs`. SQL's own `last_insert_rowid()` belongs to the
+connection, which all copies share, so it can be the row of another copy.
+`rowsRead` is a lower bound: SQLite counts the steps of full scans, not rows it
+finds through an index and then drops.
+
+Errors are `Error`s with a `code`: `ERR_DB_QUERY`, with SQLite's own code as
+`sqliteCode` if it comes from there, or `ERR_DB_INT_PRECISION`. While the prefix
+evaluates the call is refused like one to the host (`ERR_PREFIX_BRIDGE_CALL`). It is
+no bridge call and does not count as one.
+
+**It runs in the turn.** SQLite runs on the thread of the customer code, inside the
+call: its CPU time is the run's. Waiting for storage counts as wall time only, and
+a save holds the thread until it is on disk.
+
+**One connection per database and process**, for all copies of all prefixes with
+that database. Who comes first is served first. A copy waits at most until its own
+limit; then it leaves the line, also if the one that holds the database still waits
+for storage. The limit is what is left of the run's wall limit, or in the grace phase
+what is left of the grace limit. After that, while a body still streams, it is the
+run's wall limit anew for each turn.
+A storage error ends the connection and fails that call. The next query opens the
+database again; nothing is repeated.
+
+**No customer code while the database is held**, since it could wait for itself.
+Parameters are read before, getters included. Rows become arrays through calls that
+run no setter. The promise settles after.
+
+**Time.** SQL sees the frozen clock of the run (§4.2.1) as the current time, and
+`durationMs` is in whole milliseconds.

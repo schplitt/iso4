@@ -13,6 +13,9 @@ bench = false
 
 [dependencies]
 iso4-core = { path = "../core" }
+iso4-sqlite = { path = "../sqlite" }
+iso4-storage = { path = "../storage" }
+iso4-storage-link = { path = "../storage-link" }
 iso4-types = { path = "../types" }
 iso4-wire = { path = "../wire" }
 
@@ -30,10 +33,12 @@ seccompiler = "=0.5.0"
 [dev-dependencies]
 iso4-core = { path = "../core", features = ["test-support"] }
 
-# A database inside the locked process
-iso4-sqlite = { path = "../sqlite" }
-iso4-storage-link = { path = "../storage-link" }
+# The program next to the locked process
 iso4-storage-server = { path = "../storage-server" }
+
+[[bench]]
+name = "env_db"
+harness = false
 
 [lints]
 workspace = true

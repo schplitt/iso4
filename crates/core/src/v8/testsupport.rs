@@ -239,6 +239,7 @@ pub(crate) fn evaluate_prefix(
             filename: "<prefix>",
             globals,
             code_cache: None,
+            database: None,
         },
         imports,
         0,
@@ -261,6 +262,7 @@ pub(crate) fn prepared<'a>(
         filename: "<prefix>",
         globals,
         code_cache: None,
+        database: None,
     }
 }
 

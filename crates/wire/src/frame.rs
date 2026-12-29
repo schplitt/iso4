@@ -7,9 +7,9 @@ use std::io::{self, Read, Write};
 use sha2::{Digest, Sha256};
 
 use iso4_types::{
-    resolve_heap_lines, BandPolicy, CallSpec, HeapLimits, HostGlobalDef, HostModuleNode,
-    ImportBinding, ImportModule, ImportRebind, PrefixRunRequest, RunLimits, RunRequest,
-    TerminateMode, DEFAULT_CPU_TIME_MS, DEFAULT_GRACE_MS, DEFAULT_MAX_BRIDGE_CALLS,
+    resolve_heap_lines, BandPolicy, CallSpec, DatabaseId, HeapLimits, HostGlobalDef,
+    HostModuleNode, ImportBinding, ImportModule, ImportRebind, PrefixRunRequest, RunLimits,
+    RunRequest, TerminateMode, DEFAULT_CPU_TIME_MS, DEFAULT_GRACE_MS, DEFAULT_MAX_BRIDGE_CALLS,
     DEFAULT_MAX_BRIDGE_CALL_BYTES, DEFAULT_MAX_EXPORT_BYTES, DEFAULT_MAX_STDERR_BYTES,
     DEFAULT_MAX_STDOUT_BYTES, DEFAULT_MEMORY_MB, DEFAULT_WALL_TIME_MS, DESCRIPTOR_TOKEN_LEN,
     MAX_HOST_MODULE_DEPTH, STREAM_CHUNK_MAX_BYTES,
@@ -875,6 +875,26 @@ impl<'a> PayloadReader<'a> {
         }
     }
 
+    fn read_optional_database(&mut self) -> io::Result<Option<DatabaseId>> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => {
+                let worker = self.read_hash()?;
+                let store = self.read_hash()?;
+                let owner = u64::from(self.read_u32()?) << 32 | u64::from(self.read_u32()?);
+                Ok(Some(DatabaseId {
+                    worker,
+                    store,
+                    owner,
+                }))
+            }
+            b => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid optional presence byte: {b:#04x}"),
+            )),
+        }
+    }
+
     fn assert_done(&self) -> io::Result<()> {
         if self.remaining() != 0 {
             return Err(io::Error::new(
@@ -978,6 +998,8 @@ pub struct PrecompilePayload {
     pub heap: HeapLimits,
     pub globals: Vec<HostGlobalDef>,
     pub imports: Vec<ImportBinding>,
+    /// The database behind `env.db`; not hashed.
+    pub database: Option<DatabaseId>,
 }
 
 /// Parse the payload bytes of a `Precompile` frame per `docs/protocol.md` §5.2.
@@ -1005,8 +1027,11 @@ pub fn parse_precompile_payload(payload: &[u8]) -> io::Result<PrecompilePayload>
     let shape_start = r.offset;
     let globals = r.read_global_defs()?;
     let imports = r.read_import_bindings()?;
+    let shape_end = r.offset;
+    let database = r.read_optional_database()?;
     r.assert_done()?;
-    if prefix_hash(&payload[code_start..code_end], &payload[shape_start..]) != hash {
+    let shape = &payload[shape_start..shape_end];
+    if prefix_hash(&payload[code_start..code_end], shape) != hash {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "code hash does not match the payload",
@@ -1022,6 +1047,7 @@ pub fn parse_precompile_payload(payload: &[u8]) -> io::Result<PrecompilePayload>
         heap,
         globals,
         imports,
+        database,
     })
 }
 
@@ -1901,7 +1927,7 @@ mod tests {
     }
 
     /// Shared with `ipc.test.ts`: the same Precompile bytes, the same hash.
-    const PRECOMPILE_VECTOR: &str = "000000019c0151069957142d7b202a45e999faaa000000017000000000106578706f72742064656661756c7420310100000004612e6a73010000004000000000010100000006616e737765720100000002343200000001000000056c69623a7800000000126578706f727420636f6e73742078203d2031";
+    const PRECOMPILE_VECTOR: &str = "000000019c0151069957142d7b202a45e999faaa000000017000000000106578706f72742064656661756c7420310100000004612e6a73010000004000000000010100000006616e737765720100000002343200000001000000056c69623a7800000000126578706f727420636f6e73742078203d203100";
     const PRECOMPILE_VECTOR_HASH: &str = "9c0151069957142d7b202a45e999faaa";
 
     fn from_hex(hex: &str) -> Vec<u8> {
@@ -1958,7 +1984,41 @@ mod tests {
         v.extend_from_slice(&code_fields);
         v.extend_from_slice(&[0u8; 2]); // heap: memory_mb, hard_memory_mb absent
         v.extend_from_slice(&shape_fields);
+        v.push(0); // no database
         v
+    }
+
+    #[test]
+    fn parse_precompile_payload_reads_a_database_outside_the_hash() {
+        let without = precompile_with_id("p");
+        assert_eq!(parse_precompile_payload(&without).unwrap().database, None);
+        let mut with = without.clone();
+        *with.last_mut().unwrap() = 1;
+        with.extend_from_slice(&[0xaa; 16]);
+        with.extend_from_slice(&[0xbb; 16]);
+        with.extend_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
+        let database = DatabaseId {
+            worker: [0xaa; 16],
+            store: [0xbb; 16],
+            owner: 0x0102_0304_0506_0708,
+        };
+        assert_eq!(
+            parse_precompile_payload(&with).unwrap().database,
+            Some(database)
+        );
+
+        let mut presence = without.clone();
+        *presence.last_mut().unwrap() = 2;
+        let mut trailing = with.clone();
+        trailing.push(0);
+        for (what, bytes) in [
+            ("missing", &without[..without.len() - 1]),
+            ("cut", &with[..with.len() - 1]),
+            ("presence byte", &presence[..]),
+            ("trailing byte", &trailing[..]),
+        ] {
+            assert!(parse_precompile_payload(bytes).is_err(), "{what}");
+        }
     }
 
     #[test]

@@ -678,6 +678,7 @@ impl WarmBody {
             filename: prefix.filename.as_deref().unwrap_or("<prefix>"),
             globals: &prefix.globals,
             code_cache: prefix.code_cache.get().map(|c| &c[..]),
+            database: prefix.database.as_ref().map(|d| &d.database),
         };
         let created = create_instance_core(
             spec,
@@ -1099,12 +1100,14 @@ fn dispatch_job(
     t.run_table.runs.borrow_mut().insert(token, entry);
 
     // Guard up before anything touches the retained context.
+    let wall_deadline = (job.limits.wall_time_ms > 0)
+        .then(|| start + Duration::from_millis(job.limits.wall_time_ms as u64));
+    t.run_table.wait_deadline.set(wall_deadline);
     t.guard.set_for(
         GuardTarget {
             budget: Arc::clone(&cpu_budget),
             cpu_cap_ms: job.limits.cpu_time_ms,
-            wall_deadline: (job.limits.wall_time_ms > 0)
-                .then(|| start + Duration::from_millis(job.limits.wall_time_ms as u64)),
+            wall_deadline,
         },
         token,
     );
@@ -1299,6 +1302,7 @@ mod tests {
             declared_globals: Vec::new(),
             declared_imports: Vec::new(),
             code_cache: OnceLock::new(),
+            database: None,
         };
         let core = create_instance_core(
             PrefixSpec {
@@ -1306,6 +1310,7 @@ mod tests {
                 filename: "<prefix>",
                 globals: &[],
                 code_cache: None,
+                database: None,
             },
             &[],
             0,

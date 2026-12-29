@@ -5,6 +5,7 @@
 mod crash;
 #[cfg(all(test, target_os = "linux"))]
 mod database_in_sandbox;
+mod databases;
 mod hardening;
 mod oom;
 mod outbox;
@@ -18,6 +19,7 @@ use iso4_wire::frame as ipc;
 
 use std::num::NonZeroUsize;
 use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 fn main() {
@@ -34,6 +36,7 @@ fn main() {
         max_waiting,
         node_pid,
         child,
+        storage_socket,
     } = parse_args();
     let child = Arc::new(child);
 
@@ -63,6 +66,21 @@ fn main() {
 
     // Before any thread: the file rules cover only this thread and later ones.
     let sandbox = hardening::lock_files(&socket_path);
+
+    let databases = match storage_socket.as_deref().map(databases::Databases::bind) {
+        None => databases::Databases::default(),
+        Some(Ok(databases)) => {
+            iso4_core::log!(
+                "[iso4-v8] --storage-socket is internal: SQL from customer code has no limits yet"
+            );
+            databases
+        }
+        Some(Err(e)) => {
+            iso4_core::log!("[iso4-v8] failed to bind the storage socket: {e}");
+            std::process::exit(1);
+        }
+    };
+    let databases = Arc::new(databases);
 
     if let Some(node) = node {
         node.watch();
@@ -128,7 +146,10 @@ fn main() {
                 let engine = Arc::clone(&engine);
                 let child = Arc::clone(&child);
                 let conns = Arc::clone(&conns);
-                std::thread::spawn(move || session::handle_client(stream, engine, child, conns));
+                let databases = Arc::clone(&databases);
+                std::thread::spawn(move || {
+                    session::handle_client(stream, engine, child, conns, databases);
+                });
             }
             Err(e) => {
                 iso4_core::log!("[iso4-v8] accept error: {e}");
@@ -147,6 +168,7 @@ struct Args {
     max_waiting: Option<NonZeroUsize>,
     node_pid: Option<i32>,
     child: ipc::ChildFacts,
+    storage_socket: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
@@ -161,6 +183,7 @@ fn parse_args() -> Args {
     let mut key: Option<String> = None;
     let mut id: Option<u64> = None;
     let mut kind = ipc::ChildKind::None;
+    let mut storage_socket: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -285,6 +308,13 @@ fn parse_args() -> Args {
                 }
                 i += 2;
             }
+            "--storage-socket" if i + 1 < args.len() => {
+                // Internal, for tests: lets prefixes have a database. Not ready
+                // for release: SQL has no limits yet.
+                // The path must lie in the directory of `--socket`.
+                storage_socket = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
             "--kind" if i + 1 < args.len() => {
                 // Only reported on Hello; absent = none.
                 kind = match args[i + 1].as_str() {
@@ -328,5 +358,6 @@ fn parse_args() -> Args {
         max_waiting,
         node_pid,
         child: ipc::ChildFacts { id, kind, key },
+        storage_socket,
     }
 }

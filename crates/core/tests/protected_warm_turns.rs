@@ -77,6 +77,7 @@ fn warm_turns_run_on_protected_loops_started_after_v8() {
                 Vec::new(),
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
     }

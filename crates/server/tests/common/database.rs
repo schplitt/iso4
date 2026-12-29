@@ -1,0 +1,436 @@
+//! The real sandbox process next to a storage program in a process of its own,
+//! and the few frames to prepare code with a database and to call it. Used by
+//! the tests and by the benchmark.
+
+#![allow(dead_code, reason = "not every user needs all of it")]
+
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use iso4_storage::{StoreId, WorkerId};
+use iso4_storage_link::message::Attach;
+use iso4_storage_link::{Control, Deadline, ProcessStart};
+use iso4_types::DatabaseId;
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+const STORAGE: &str = "ISO4_TEST_STORAGE_PROGRAM";
+
+/// The storage program, if this process was started as one: the test program
+/// starts itself again, because cargo names it no binary of another package.
+pub fn storage_program() {
+    let Ok(args) = std::env::var(STORAGE) else {
+        return;
+    };
+    let (data, control) = args.split_once('\n').unwrap();
+    let limits = iso4_storage_server::Limits::default();
+    iso4_storage_server::Server::open(Path::new(data), Path::new(control), limits)
+        .unwrap()
+        .run();
+}
+
+/// Kills the process, however the test ends.
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub struct Storage {
+    program: Mutex<Option<Process>>,
+    pub dir: PathBuf,
+    data: PathBuf,
+    control: Control,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        *self.program.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.data);
+    }
+}
+
+fn new_dir(parent: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = parent.join(format!("iso4-env-db-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+impl Storage {
+    pub fn start() -> Self {
+        // The path of a socket has to be short, the files need a real disk.
+        let dir = new_dir(&std::env::temp_dir());
+        let storage = Self {
+            program: Mutex::new(None),
+            data: new_dir(Path::new(env!("CARGO_TARGET_TMPDIR"))),
+            control: Control::new(&dir.join("control"), Deadline::new(Instant::now())),
+            dir,
+        };
+        storage.restart();
+        storage
+    }
+
+    /// Kills the storage program if it runs, and starts it.
+    pub fn restart(&self) {
+        let mut program = self.program.lock().unwrap();
+        *program = None;
+        let control = self.dir.join("control");
+        let _ = std::fs::remove_file(&control);
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["storage_program", "--exact", "--ignored", "--nocapture"])
+            .env(
+                STORAGE,
+                format!("{}\n{}", self.data.display(), control.display()),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        *program = Some(Process(child));
+        let until = Instant::now() + LIMIT;
+        while UnixStream::connect(&control).is_err() {
+            assert!(Instant::now() < until, "the storage program never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn kill(&self) {
+        *self.program.lock().unwrap() = None;
+    }
+
+    /// `SIGSTOP` or `SIGCONT`.
+    pub fn signal(&self, signal: i32) {
+        let program = self.program.lock().unwrap();
+        let pid = program.as_ref().unwrap().0.id() as i32;
+        // SAFETY: a signal to our own child, which was not waited for.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    fn control(&self) -> &Control {
+        self.control.deadline.set(Instant::now() + LIMIT);
+        &self.control
+    }
+
+    /// A new database of a new worker.
+    pub fn create(&self) -> DatabaseId {
+        let worker = self.control().create_worker().unwrap();
+        let store = self.control().create_store(worker).unwrap();
+        self.claim(DatabaseId {
+            worker: *worker.bytes(),
+            store: *store.bytes(),
+            owner: 0,
+        })
+    }
+
+    /// The same database for a new owner.
+    pub fn claim(&self, id: DatabaseId) -> DatabaseId {
+        let (worker, store) = (
+            WorkerId::from_bytes(id.worker),
+            StoreId::from_bytes(id.store),
+        );
+        DatabaseId {
+            owner: self.control().claim(worker, store).unwrap(),
+            ..id
+        }
+    }
+}
+
+/// The real `iso4-v8`.
+pub struct Sandbox {
+    process: Process,
+    dir: PathBuf,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = self.process.0.kill();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Sandbox {
+    /// With `--storage-socket`, unless `flags` are given in its place.
+    pub fn start(flags: Option<&[&str]>) -> Self {
+        Self::start_binary(Path::new(env!("CARGO_BIN_EXE_iso4-v8")), flags)
+    }
+
+    pub fn start_binary(binary: &Path, flags: Option<&[&str]>) -> Self {
+        let dir = new_dir(&std::env::temp_dir());
+        let mut command = Command::new(binary);
+        command.arg("--socket").arg(dir.join("sock"));
+        command.args(["--id", "1", "--cores", "4"]);
+        match flags {
+            Some(flags) => command.args(flags),
+            None => command.arg("--storage-socket").arg(dir.join("storage")),
+        };
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.join("log")).unwrap())
+            .spawn()
+            .unwrap();
+        let sandbox = Self {
+            process: Process(child),
+            dir,
+        };
+        let until = Instant::now() + LIMIT;
+        while UnixStream::connect(sandbox.dir.join("sock")).is_err() {
+            assert!(Instant::now() < until, "{}", sandbox.log());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        sandbox
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.process.0.id()
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("log")).unwrap()
+    }
+
+    pub fn storage_socket(&self) -> PathBuf {
+        self.dir.join("storage")
+    }
+
+    /// Lets this process use the databases of these workers.
+    pub fn attach(&self, storage: &Storage, databases: &[DatabaseId]) {
+        let attach = Attach {
+            name: format!("sandbox{}", self.pid()),
+            process: ProcessStart::of(self.pid()).unwrap(),
+            socket: self.storage_socket(),
+            workers: databases
+                .iter()
+                .map(|id| WorkerId::from_bytes(id.worker))
+                .collect(),
+        };
+        storage.control().attach(attach).unwrap();
+    }
+
+    pub fn connect(&self) -> Connection {
+        let stream = UnixStream::connect(self.dir.join("sock")).unwrap();
+        stream.set_read_timeout(Some(LIMIT * 3)).unwrap();
+        let mut connection = Connection {
+            stream,
+            next: 1,
+            programs: HashMap::new(),
+            hashes: HashMap::new(),
+            answers: HashMap::new(),
+        };
+        let mut auth = Vec::new();
+        push_text(&mut auth, crate::common::VERSION);
+        auth.extend([0, 0]);
+        auth.extend(3u32.to_be_bytes());
+        auth.extend([0xFF, 0x0F, 0x30]);
+        auth.extend(16u32.to_be_bytes());
+        auth.extend([0xAB; 16]);
+        connection.send(0x01, &auth);
+        let hello = connection.read();
+        assert_eq!(hello[..2], [0x05, 0], "Hello, status ok");
+        connection
+    }
+}
+
+fn push_text(out: &mut Vec<u8>, text: &str) {
+    out.extend((text.len() as u32).to_be_bytes());
+    out.extend(text.as_bytes());
+}
+
+/// `body` of an async function as code to prepare: its export `f` gives what
+/// `body` returns, as JSON.
+pub fn code(body: &str) -> String {
+    format!(
+        "export const f = async () => \
+         '<<' + JSON.stringify(await (async () => {{ {body} }})()) + '>>'"
+    )
+}
+
+/// Limits of one run, in milliseconds.
+#[derive(Clone, Copy, Default)]
+pub struct Times {
+    pub cpu: Option<u32>,
+    pub wall: Option<u32>,
+}
+
+/// One connection of a host.
+pub struct Connection {
+    stream: UnixStream,
+    next: u32,
+    programs: HashMap<String, Option<DatabaseId>>,
+    hashes: HashMap<String, [u8; 16]>,
+    /// Results that came while another one was waited for.
+    answers: HashMap<u32, String>,
+}
+
+impl Connection {
+    fn send(&mut self, message_type: u8, payload: &[u8]) {
+        let mut out = (payload.len() as u32 + 1).to_be_bytes().to_vec();
+        out.push(message_type);
+        out.extend(payload);
+        self.stream.write_all(&out).unwrap();
+    }
+
+    fn read(&mut self) -> Vec<u8> {
+        let mut len = [0; 4];
+        self.stream.read_exact(&mut len).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(len) as usize];
+        self.stream.read_exact(&mut body).unwrap();
+        body
+    }
+
+    /// The answer as text: empty if the prefix is stored.
+    pub fn prepare(&mut self, prefix: &str, code: &str, database: Option<DatabaseId>) -> String {
+        self.prepare_with_env(prefix, code, database, None)
+    }
+
+    /// With a data global `env`, given in V8's format.
+    pub fn prepare_with_env(
+        &mut self,
+        prefix: &str,
+        code: &str,
+        database: Option<DatabaseId>,
+        env: Option<&[u8]>,
+    ) -> String {
+        let mut code_fields = Vec::new();
+        push_text(&mut code_fields, code);
+        code_fields.push(0); // no filename
+        let mut shape = Vec::new();
+        shape.extend(u32::from(env.is_some()).to_be_bytes());
+        if let Some(env) = env {
+            shape.push(2); // data
+            push_text(&mut shape, "env");
+            shape.push(1); // enumerable
+            shape.extend((env.len() as u32).to_be_bytes());
+            shape.extend(env);
+        }
+        shape.extend([0; 4]); // no imports
+        let hash = iso4_wire::frame::prefix_hash(&code_fields, &shape);
+        self.hashes.insert(prefix.to_string(), hash);
+        let mut payload = 7u32.to_be_bytes().to_vec();
+        payload.extend(hash);
+        push_text(&mut payload, prefix);
+        payload.push(0); // no key
+        payload.extend(&code_fields);
+        payload.extend([0; 2]); // default heap
+        payload.extend(&shape);
+        match database {
+            None => payload.push(0),
+            Some(id) => {
+                payload.push(1);
+                payload.extend(id.worker);
+                payload.extend(id.store);
+                payload.extend(id.owner.to_be_bytes());
+            }
+        }
+        self.send(0x03, &payload);
+        // Results of runs that go on can come before it.
+        let answer = loop {
+            let body = self.read();
+            if body[0] == 0x03 {
+                break body;
+            }
+            self.keep(&body);
+        };
+        assert_eq!(answer[..5], [0x03, 0, 0, 0, 7], "PrecompileResult");
+        if answer[5] == 1 {
+            return String::new();
+        }
+        String::from_utf8_lossy(&answer[6..]).into_owned()
+    }
+
+    /// Names a program: what is run under `name` uses this database.
+    pub fn program(&mut self, name: &str, database: Option<DatabaseId>) {
+        self.programs.insert(name.to_string(), database);
+    }
+
+    /// Runs `body`, see [`code`], and gives the number of the run. Each body of
+    /// a program is a prefix of its own, prepared when it is first used.
+    pub fn start(&mut self, program: &str, body: &str, times: Times) -> u32 {
+        let prefix = format!("{program} {body}");
+        let prefix = &prefix[..prefix.floor_char_boundary(180)];
+        let prefix = format!("{prefix} {}", body.len());
+        if !self.hashes.contains_key(&prefix) {
+            let database = self.programs[program];
+            assert_eq!(self.prepare(&prefix, &code(body), database), "");
+        }
+        self.start_prefix(&prefix, times)
+    }
+
+    /// Runs `f` of a stored prefix.
+    pub fn start_prefix(&mut self, prefix: &str, times: Times) -> u32 {
+        let run = self.next;
+        self.next += 1;
+        let mut payload = run.to_be_bytes().to_vec();
+        push_text(&mut payload, prefix);
+        payload.extend(self.hashes[prefix]);
+        for limit in [times.cpu, times.wall] {
+            match limit {
+                None => payload.push(0),
+                Some(ms) => {
+                    payload.push(1);
+                    payload.extend(ms.to_be_bytes());
+                }
+            }
+        }
+        payload.extend([0; 6]); // the other limits
+        payload.extend([0; 8]); // no globals, no rebinds
+        push_text(&mut payload, "f");
+        // No arguments, in V8's format: an empty array.
+        let args = [0xFF, 0x0F, b'A', 0, b'$', 0, 0];
+        payload.extend((args.len() as u32).to_be_bytes());
+        payload.extend(args);
+        self.send(PREFIX_RUN, &payload);
+        run
+    }
+
+    /// The result of a run as text, whether it failed or not.
+    pub fn finish(&mut self, run: u32) -> String {
+        loop {
+            if let Some(answer) = self.answers.remove(&run) {
+                return answer;
+            }
+            let body = self.read();
+            self.keep(&body);
+        }
+    }
+
+    fn keep(&mut self, body: &[u8]) {
+        if body[0] == 0x02 {
+            let of = u32::from_be_bytes(body[1..5].try_into().unwrap());
+            let text = String::from_utf8_lossy(&body[9..]).into_owned();
+            self.answers.insert(of, text);
+        }
+    }
+
+    /// The JSON of what `body` returns.
+    pub fn json(&mut self, program: &str, body: &str) -> String {
+        let run = self.start(program, body, Times::default());
+        json_in(&self.finish(run))
+    }
+}
+
+/// `PrefixRun`.
+const PREFIX_RUN: u8 = 0x04;
+
+/// What code of [`code`] returned.
+pub fn json_in(answer: &str) -> String {
+    let json = answer
+        .split_once("<<")
+        .and_then(|(_, rest)| rest.rsplit_once(">>"));
+    json.unwrap_or_else(|| panic!("the run failed: {answer}"))
+        .0
+        .to_string()
+}

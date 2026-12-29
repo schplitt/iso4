@@ -658,6 +658,7 @@ dependencies = [
  "crossbeam-channel",
  "iso4-core",
  "iso4-sqlite",
+ "iso4-storage",
  "iso4-storage-link",
  "iso4-storage-server",
  "iso4-types",
