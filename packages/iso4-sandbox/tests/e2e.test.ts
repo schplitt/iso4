@@ -16,8 +16,13 @@
  * 8. Resource limits
  */
 
+import { mkdtempDisposable, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { resolveRuntimeBinary } from '../src/binary'
 import { createSandbox as createRuntime } from '../src/index'
+import { RUNS_PER_CONNECTION } from '../src/pool'
 import type { HostExportData, Sandbox as Runtime } from '../src/types'
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -459,25 +464,73 @@ await search('dogs')`,
   })
 
   test('runs that join a broken prefix while it cold-starts all settle with the prefix error', async () => {
-    // With more slots than cores, later runs join the cold-starting
-    // instance instead of spawning their own; a failed warm-up has to
-    // answer every one of them, or they hang and leak their slots. A run
-    // that arrives after the mark is refused instead; none hangs.
-    await using many = await createRuntime({ maxConcurrentRuns: 64 })
-    await using prefix = await many.prepare({ id: crypto.randomUUID(), code: 'throw new Error("broken prefix")' })
-    const results = await Promise.allSettled(
-      Array.from({ length: 48 }, () => prefix.call({ export: 'default' })),
-    )
-    for (const settled of results) {
-      if (settled.status === 'fulfilled')
-        expect(settled.value).toMatchObject({ ok: false, error: { code: 'ERR_USER_CODE', message: 'broken prefix', stage: 'prefix' } })
-      else
-        expect(settled.reason).toMatchObject({ code: 'ERR_PREFIX_BROKEN', cause: { code: 'ERR_USER_CODE', message: 'broken prefix' } })
+    // Keep the burst on one connection and stop it spawning parallel cold starts.
+    const runtimeBinary = resolveRuntimeBinary()
+    await using dir = await mkdtempDisposable(join(tmpdir(), 'iso4-broken-prefix-'))
+    const binaryPath = join(dir.path, 'runtime')
+    const binary = runtimeBinary.replaceAll('\'', '\'\\\'\'')
+    await writeFile(binaryPath, `#!/bin/sh\nexec '${binary}' --cores 1 "$@"\n`, { mode: 0o700 })
+    const cpuWaitMessage = 'the oldest waiting turn has waited over 20ms for a CPU; nothing ran, retry when load falls'
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await using many = await createRuntime({ binaryPath, maxConcurrentRuns: RUNS_PER_CONNECTION, maxQueuedRuns: 0 })
+      await using prefix = await many.prepare({
+        id: crypto.randomUUID(),
+        code: `
+          const error = new Error('broken prefix')
+          error.name = 'ColdStart-' + Math.floor(Math.random() * 2 ** 53) + '-' + Math.floor(Math.random() * 2 ** 53)
+          throw error
+        `,
+      })
+      const signal = AbortSignal.timeout(5_000)
+      const results = await Promise.allSettled(
+        Array.from({ length: RUNS_PER_CONNECTION }, () => prefix.call({ export: 'default', hardAbortSignal: signal })),
+      )
+      expect(signal.aborted, 'all prefix calls answered within five seconds').toBe(false)
+
+      // Matching names prove two calls got the error from the same evaluation.
+      const coldStarts = new Set<string>()
+      let joined = false
+      let cpuWaitRefusals = 0
+      for (const settled of results) {
+        if (settled.status === 'rejected') {
+          expect(settled.reason).toMatchObject({ code: 'ERR_PREFIX_BROKEN', cause: { code: 'ERR_USER_CODE', message: 'broken prefix' } })
+          continue
+        }
+        const result = settled.value
+        expect(result.ok).toBe(false)
+        if (result.ok)
+          continue
+        if (result.error.code === 'ERR_CAPACITY_CPU') {
+          expect(result.error.message).toBe(cpuWaitMessage)
+          cpuWaitRefusals++
+          continue
+        }
+        expect(result.error).toMatchObject({ code: 'ERR_USER_CODE', message: 'broken prefix', stage: 'prefix' })
+        expect(result.error.name).toMatch(/^ColdStart-\d+-\d+$/)
+        joined ||= coldStarts.has(result.error.name)
+        coldStarts.add(result.error.name)
+      }
+      expect(prefix.status).toBe('broken')
+      expect((await many.stats()).activeRuns).toBe(0)
+
+      // With no queue, a leaked host slot refuses a follow-up run.
+      const followUpSignal = AbortSignal.timeout(5_000)
+      const followUps = await Promise.all(
+        Array.from({ length: RUNS_PER_CONNECTION }, () => many.run({ code: 'export default 1', hardAbortSignal: followUpSignal })),
+      )
+      for (const result of followUps) {
+        if (!result.ok)
+          expect(result).toMatchObject({ ok: false, error: { code: 'ERR_CAPACITY_CPU', message: cpuWaitMessage } })
+      }
+
+      if (joined) {
+        expect(cpuWaitRefusals, 'at least half the calls were refused for CPU wait').toBeLessThan(results.length / 2)
+        return
+      }
     }
-    expect(results.some((r) => r.status === 'fulfilled')).toBe(true)
-    expect(prefix.status).toBe('broken')
-    expect((await many.stats()).activeRuns).toBe(0)
-  }, 30_000)
+    throw new Error('no call joined the cold start in three attempts')
+  }, 60_000)
 
   test('prefix.alive is false after dispose', async () => {
     const prefix = await runtime.precompile({ id: crypto.randomUUID(), code: '' })
