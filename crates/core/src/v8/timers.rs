@@ -242,6 +242,11 @@ pub(crate) fn set_timeout_callback(
     timers.order.insert((virtual_ms as u64, seq, id));
     drop(timers);
     if let Some(table) = table {
+        #[cfg(test)]
+        if let Some(run) = table.runs.borrow().get(&token) {
+            run.observer
+                .clock_read(crate::link::ClockRead::Timer(deadline));
+        }
         table.timers_touched.borrow_mut().insert(token);
     }
     rv.set(v8::Number::new(scope, id as f64).into());

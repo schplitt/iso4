@@ -2193,6 +2193,33 @@ mod tests {
         assert!(matches!(err, Err(RunError::Internal(_))), "got {err:?}");
     }
 
+    /// The call after one that churned lets the queued interrupts run. The
+    /// watchdog polls a turn after 10 ms and may do so as it ends, so when
+    /// `idle` took that long, it is made again after another churning one.
+    fn assert_interrupts_settle(core: &mut InstanceCore) {
+        let mut again = false;
+        crate::v8::testsupport::until_in_order(|| {
+            if again {
+                let churn = call_on(core, "churn");
+                assert!(!churn.tainted);
+                churn.result.expect("churn succeeds");
+            }
+            again = true;
+            let start = std::time::Instant::now();
+            let idle = call_on(core, "idle");
+            assert!(!idle.tainted);
+            idle.result.expect("idle succeeds");
+            let work = core.alloc_state.work.load(Ordering::SeqCst);
+            let pending = core.alloc_state.pending.load(Ordering::SeqCst);
+            let polled = start.elapsed() >= Duration::from_millis(10);
+            assert_eq!(work & !WORK_CHECK, 0, "the watchdog asks for checks only");
+            assert!(polled || work == 0, "work left over");
+            // `pending` comes with a check, unless its request met the interrupt.
+            assert!(!pending || work != 0, "nothing is asked for");
+            crate::v8::testsupport::again_if(polled, "the watchdog may have asked for a check")
+        });
+    }
+
     /// Dropped buffers do not pile up across warm calls, and the interrupt
     /// state settles.
     #[test]
@@ -2207,7 +2234,11 @@ mod tests {
         );
         for i in 0..100 {
             let out = call_on(&mut core, "churn");
-            assert!(!out.tainted, "call {i} failed: {:?}", out.result.err());
+            assert!(
+                !out.tainted && out.result.is_ok(),
+                "call {i} failed: {:?}",
+                out.result.err()
+            );
             assert!(
                 out.memory_bytes.unwrap() <= 64 << 20,
                 "{}",
@@ -2217,10 +2248,7 @@ mod tests {
         core.isolate.low_memory_notification();
         let state = Arc::clone(&core.alloc_state);
         assert!(state.used.load(Ordering::Relaxed) <= 8 << 20);
-        // A call without buffers lets any queued interrupt run.
-        assert!(!call_on(&mut core, "idle").tainted);
-        assert!(!state.pending.load(Ordering::SeqCst));
-        assert_eq!(state.work.load(Ordering::SeqCst), 0);
+        assert_interrupts_settle(&mut core);
     }
 
     /// Calls too short for the 10 ms poll: the turn-end check collects resized buffers.

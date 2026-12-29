@@ -77,7 +77,7 @@ mod runloop;
 mod runtable;
 mod streams;
 #[cfg(test)]
-mod testsupport;
+pub(crate) mod testsupport;
 mod timers;
 #[cfg(test)]
 mod visible;
