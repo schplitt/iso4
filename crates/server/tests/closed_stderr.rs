@@ -54,6 +54,9 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
         .arg("--socket")
         .arg(&socket)
         .args(["--id", "1"])
+        // debug: the lines this test makes the child write are debug lines.
+        .env("ISO4_LOG", "debug")
+        .env_remove("ISO4_V8_TRACE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -67,10 +70,13 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut capacity = None;
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Some(Ok(line)) = lines.next() {
             if line.starts_with("[iso4-v8] capacity: ") {
                 capacity = Some(line);
             } else if line.starts_with("[iso4-v8] sandbox ") {
+                // Closed before the test goes on, so every later line hits a dead pipe.
+                drop(lines);
                 let _ = ready_tx.send(capacity);
                 return;
             }
@@ -105,7 +111,27 @@ fn a_closed_stderr_pipe_does_not_end_the_session() {
         "Hello, status ok"
     );
 
-    // The session logs the handshake to the dead pipe before it reads this.
+    // Its run line goes to the dead pipe too, on a core thread.
+    let code = b"export default 1";
+    let mut run = 1u32.to_be_bytes().to_vec();
+    run.push(0);
+    run.extend_from_slice(&(code.len() as u32).to_be_bytes());
+    run.extend_from_slice(code);
+    run.extend_from_slice(&[0, 0]);
+    run.extend_from_slice(&[0u8; 9]);
+    run.extend_from_slice(&[0u8; 8]);
+    run.push(0);
+    stream.write_all(&frame(0x02, &run)).unwrap();
+    assert_eq!(
+        read_frame_head(&mut stream).ok().map(|h| h[0]),
+        Some(0x02),
+        "Result"
+    );
+    // A late BridgeResponse is logged on the demux thread before it reads
+    // the Stats below, so that line surely went to the dead pipe.
+    stream
+        .write_all(&frame(0x06, &999u32.to_be_bytes()))
+        .unwrap();
     stream.write_all(&frame(0x08, &[])).unwrap();
     assert_eq!(
         read_frame_head(&mut stream).ok().map(|h| h[0]),

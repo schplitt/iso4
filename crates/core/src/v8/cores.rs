@@ -1797,6 +1797,7 @@ mod tests {
             release: Some(Box::new(move |outcome| {
                 let thread = std::thread::current().name().unwrap_or("").to_string();
                 tx.send((outcome, thread, Instant::now())).ok();
+                None
             })),
             ctl_slot: None,
             place: None,

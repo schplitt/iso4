@@ -86,18 +86,22 @@ struct OutboxShared {
     /// For unblocking both socket halves when the outbox dies: the writer
     /// may be parked in `write_all` and the session demux in its read.
     stream: UnixStream,
+    /// The connection's number on log lines.
+    conn: u64,
 }
 
 impl OutboxShared {
     /// Mark the outbox dead and wake everything parked on it. Idempotent —
-    /// the first reason wins.
-    fn kill(&self, state: &mut OutboxState, reason: String) {
-        if state.dead.is_none() {
+    /// the first reason wins; `true` for the call that killed it.
+    fn kill(&self, state: &mut OutboxState, reason: String) -> bool {
+        let first = state.dead.is_none();
+        if first {
             state.dead = Some(reason);
             self.stream.shutdown(std::net::Shutdown::Both).ok();
         }
         self.not_full.notify_all();
         self.not_empty.notify_all();
+        first
     }
 }
 
@@ -154,7 +158,7 @@ impl Drop for Outbox {
 
 impl Outbox {
     /// Spawn the writer thread for `stream` and hand back the producer face.
-    pub fn spawn(stream: &UnixStream) -> io::Result<Outbox> {
+    pub fn spawn(stream: &UnixStream, conn: u64) -> io::Result<Outbox> {
         let writer_stream = stream.try_clone()?;
         // Per-ATTEMPT write bound. SO_SNDTIMEO is a socket option shared by
         // every fd clone, so this also bounds the inline fast path's first
@@ -173,12 +177,19 @@ impl Outbox {
             not_full: std::sync::Condvar::new(),
             not_empty: std::sync::Condvar::new(),
             stream: stream.try_clone()?,
+            conn,
         });
         let writer_inner = Arc::clone(&inner);
         std::thread::Builder::new()
             .name("iso4-conn-writer".to_string())
             .spawn(move || writer_loop(writer_stream, &writer_inner))?;
         Ok(Outbox { inner })
+    }
+
+    /// Whether the connection can no longer carry frames.
+    pub fn is_dead(&self) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.dead.is_some()
     }
 
     /// Enqueue one frame. Fails synchronously with `InvalidInput` when the
@@ -258,7 +269,10 @@ impl Outbox {
                     }
                     Err(e) => {
                         let reason = format!("socket write failed: {e}");
-                        self.inner.kill(&mut state, reason.clone());
+                        if self.inner.kill(&mut state, reason.clone()) {
+                            drop(state);
+                            log::error!(conn = self.inner.conn; "outbox closed: {reason}");
+                        }
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason));
                     }
                 }
@@ -293,7 +307,10 @@ impl Outbox {
                     "outbound queue stalled for {OUTBOX_STALL_TIMEOUT:?} — the host \
                      stopped draining the connection"
                 );
-                self.inner.kill(&mut state, reason.clone());
+                if self.inner.kill(&mut state, reason.clone()) {
+                    drop(state);
+                    log::error!(conn = self.inner.conn; "outbox closed: {reason}");
+                }
                 return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
             }
         }
@@ -467,7 +484,13 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
                 drop(state);
             }
             Err(reason) => {
-                inner.kill(&mut state, reason);
+                let first = inner.kill(&mut state, reason.clone());
+                drop(state);
+                // Frames the link took are lost: say so at every level, once
+                // nothing waits on the lock (a full stderr can block this).
+                if first {
+                    log::error!(conn = inner.conn; "outbox closed: {reason}");
+                }
                 return;
             }
         }
@@ -482,7 +505,7 @@ mod tests {
     #[test]
     fn outbox_writes_frames_in_queue_order_and_drains_on_last_drop() {
         let (mut host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         drop(runtime);
         for i in 0..100u8 {
             sink.send_frame(RustToTsMessageType::Log, vec![i], vec![i, i])
@@ -504,7 +527,7 @@ mod tests {
         // A frame bigger than the whole queue budget must never deadlock
         // waiting for space that cannot exist: an empty queue admits it.
         let (mut host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         drop(runtime);
         let reader = std::thread::spawn(move || read_rust_to_ts_frame(&mut host).unwrap());
         sink.send_frame(
@@ -524,7 +547,7 @@ mod tests {
         // recovery in session.rs keys on it) and must not poison the
         // connection.
         let (_host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         let e = sink
             .send_frame(
                 RustToTsMessageType::Result,
@@ -543,7 +566,7 @@ mod tests {
         // the queue fills, and the next producer times out — which latches
         // the outbox dead and shuts the socket down.
         let (host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         drop(runtime);
         let chunk = vec![0u8; 1024 * 1024];
         let mut stall_error = None;
@@ -578,7 +601,7 @@ mod tests {
         // When the peer resumes draining, every frame must arrive intact
         // and in order — framing integrity across the handoff.
         let (mut host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         drop(runtime);
 
         // Nobody reads yet: pump patterned frames until the kernel buffer
@@ -625,7 +648,7 @@ mod tests {
         const PRODUCERS: usize = 4;
         const FRAMES: u32 = 500;
         let (mut host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         drop(runtime);
 
         let reader = std::thread::spawn(move || {
@@ -676,7 +699,7 @@ mod tests {
     #[test]
     fn outbox_fails_producers_after_the_peer_closes() {
         let (host, runtime) = UnixStream::pair().unwrap();
-        let sink = Outbox::spawn(&runtime).unwrap();
+        let sink = Outbox::spawn(&runtime, 1).unwrap();
         drop(runtime);
         drop(host);
         // The writer hits EPIPE on its next write; the failure reaches

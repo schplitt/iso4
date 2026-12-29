@@ -58,17 +58,22 @@ Linux, `core/build.rs` needs `clang++` to compile `clock_platform.cc` and
 
 ## Diagnostics
 
-The binary logs to stderr, which `@iso4/sandbox` forwards. Handshake
-failures, protocol violations, and prefix lifecycle events are always
-logged. Per-run trace lines are off by default because they cost 2 to 4 %
-on a hot `prefix.call()`; turn them on with `ISO4_V8_TRACE=1` in the
-environment the host spawns the binary from.
+The binary logs to stderr, which `@iso4/sandbox` forwards. `ISO4_LOG`
+(`error`, `warn`, `info`, `debug`, `trace`; default `info`) in the
+environment the host spawns the binary from sets the level;
+`ISO4_V8_TRACE=1` still means `trace` when `ISO4_LOG` is unset, empty or
+not a level name; a set `ISO4_LOG` level wins. Lines are `[iso4-v8] <message>`
+plus logfmt `key=value` pairs: one `run` line per run at `debug`, one
+`connection` line when a connection ends, and prefix lines (`prefix
+stored` and `prefix disposed` at `info`, `prefix broken` at `warn`;
+DESIGN.md §1.2).
 
-A log line that stderr cannot take is dropped or cut short. Every log line goes through
-`iso4_core::log!` (the fatal line, in `server/src/crash.rs`, has its own allocation-free write),
-never `eprintln!`: that one panics on a failed write, and
-a release build aborts on panic, so a closed stderr pipe would end the
-process and every run in it.
+Code logs with the `log` crate's macros (`log::warn!`, `log::debug!(k = v;
+"msg")`); `server/src/main.rs` installs core's logger (`core/src/log.rs`)
+first thing. A line stderr cannot take is dropped or cut short, never a
+panic: `eprintln!` panics on a failed write, and a release build aborts on
+panic, so a closed stderr pipe would end the process and every run in it.
+The fatal line, in `server/src/crash.rs`, has its own allocation-free write.
 
 ## License
 

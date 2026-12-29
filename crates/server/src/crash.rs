@@ -53,8 +53,8 @@ pub fn install(socket_path: &str, key: Option<&str>) {
         .open(&path)
     {
         Ok(file) => CRASH_FD.store(file.into_raw_fd(), Ordering::Relaxed),
-        Err(e) => iso4_core::log!(
-            "[iso4-v8] cannot open the crash file at {}, a fatal line goes to stderr only: {e}",
+        Err(e) => log::error!(
+            "cannot open the crash file at {}, a fatal line goes to stderr only: {e}",
             path.display()
         ),
     }

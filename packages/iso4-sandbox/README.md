@@ -562,6 +562,35 @@ Thrown errors keep their identity across the bridge, in both directions:
 > handler instead of re-throwing it wholesale. Sanitising is the handler's job,
 > the same as with any value you return.
 
+## Logs
+
+The V8 child writes its own log lines to your process's stderr. Set
+`ISO4_LOG` in the environment you start Node from to choose how much:
+`error`, `warn`, `info` (the default), `debug` or `trace`. `ISO4_V8_TRACE=1`
+still works and means `trace` when `ISO4_LOG` is unset, empty or not a
+level name; a set `ISO4_LOG` level wins.
+
+```sh
+ISO4_LOG=debug node app.js
+```
+
+```
+[iso4-v8] run run_id=7 conn=1 kind=oneoff outcome=ok send=ok code_bytes=16 globals=0 imports=0 duration_ms=0.840 wall_ms=0.840 cpu_ms=0.610 bridge_calls=0 stdout_lines=0 stderr_lines=0 memory_bytes=1048576
+[iso4-v8] connection conn=1 role=node handshake=ok runs=12 refused=0 late_frames=0 stray_terminates=0 close=frame duration_ms=5021.310
+```
+
+Each unit of work is one line of `key=value` pairs after `[iso4-v8]`: a run
+(at `debug`), a connection when it ends, and a prefix being stored or
+disposed (at `info`) or marked broken (at `warn`). `dispose()` ends the
+child right away, so the last connection lines can be missing.
+
+At every level, lines carry error codes, counts and sizes, never the sandboxed
+code, its arguments, its error messages or its console output. Ids you choose
+yourself, such as the `id` of a prefix, do appear, so keep secrets out of them.
+
+The lines are for people to read. Their text and fields may change in any
+version, so do not build on parsing them.
+
 ## Architecture
 
 V8 runs in a separate Rust subprocess communicating over a Unix domain socket.

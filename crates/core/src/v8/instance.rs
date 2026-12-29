@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::errors::{failure, reason_error, termination_or};
 use crate::link::{Addr, HostLink, Inbound, LinkError, Outbound};
+use crate::log::Sent;
 use crate::prefix::PrefixData;
 use crate::types;
 use crate::v8::bridge::{install_prefix_bridge_placeholders, BridgeCallLog, StubSlots};
@@ -123,11 +124,15 @@ pub fn finish_job(job: &mut CallJob, link: Option<Arc<dyn HostLink>>, outcome: C
         .as_ref()
         .map(|_| completion_message(&outcome.result, outcome.memory_bytes, outcome.prefix_failed));
     let release = job.release.take();
-    finish_run(link.as_deref(), run_id, msg, || {
+    let mut line = None;
+    let sent = finish_run(link.as_deref(), run_id, msg, || {
         if let Some(release) = release {
-            release(outcome);
+            line = release(outcome);
         }
     });
+    if let Some(line) = line {
+        line.emit(sent.unwrap_or(Sent::Ok));
+    }
 }
 
 /// Answer a job that never started with `failure`.
@@ -177,19 +182,20 @@ pub(crate) fn dead_instance_outcome() -> CallOutcome {
 
 /// Conclude a run: the frontend drops its route, the registry bookkeeping
 /// runs (the instance is back before the host can see the answer), then the
-/// completion goes out.
+/// completion goes out. `None` when there was none to send.
 pub fn finish_run(
     link: Option<&dyn HostLink>,
     run_id: u32,
     msg: Option<Outbound>,
     release: impl FnOnce(),
-) {
+) -> Option<Sent> {
     if let Some(link) = link {
         link.finished(Addr::Run(run_id));
     }
     release();
-    if let (Some(link), Some(msg)) = (link, msg) {
-        send_completion(link, run_id, msg);
+    match (link, msg) {
+        (Some(link), Some(msg)) => Some(send_completion(link, run_id, msg)),
+        _ => None,
     }
 }
 
@@ -239,16 +245,19 @@ pub fn completion_message(
 /// Send a completion, substituting a minimal one when the host cannot carry
 /// it: a guest-authored oversized rejection message (or an unbounded record
 /// list under `maxBridgeCalls: 0`) costs its telemetry, never the answer.
-/// Other failures are logged: the run's own events report the dead host.
-pub fn send_completion(link: &dyn HostLink, run_id: u32, msg: Outbound) {
+/// Returns what became of it for the run line; the detail is a debug line.
+pub fn send_completion(link: &dyn HostLink, run_id: u32, msg: Outbound) -> Sent {
     let report_status = match &msg {
         Outbound::RunComplete { report } => Some(report.status),
         _ => None,
     };
+    let mut sent = Sent::Ok;
     let outcome = match link.send(Addr::Run(run_id), msg) {
         Err(LinkError::TooLarge(detail)) if report_status.is_none() => {
-            crate::log!(
-                "[iso4-v8] Result for run {run_id} too large to send ({detail}) — \
+            sent = Sent::TooLarge;
+            log::debug!(
+                conn = link.conn();
+                "Result for run {run_id} too large to send — \
                  replacing it with ERR_INTERNAL"
             );
             // stdout/stderr are dropped too: unbounded, and this payload has
@@ -263,9 +272,11 @@ pub fn send_completion(link: &dyn HostLink, run_id: u32, msg: Outbound) {
             ));
             link.send(Addr::Run(run_id), Outbound::Result { completion })
         }
-        Err(LinkError::TooLarge(detail)) => {
-            crate::log!(
-                "[iso4-v8] RunComplete for run {run_id} too large to send ({detail}) — \
+        Err(LinkError::TooLarge(_)) => {
+            sent = Sent::TooLarge;
+            log::debug!(
+                conn = link.conn();
+                "RunComplete for run {run_id} too large to send — \
                  substituting a minimal report"
             );
             let report = GraceReport {
@@ -287,8 +298,10 @@ pub fn send_completion(link: &dyn HostLink, run_id: u32, msg: Outbound) {
         other => other,
     };
     if let Err(e) = outcome {
-        crate::log!("[iso4-v8] failed to send completion for run {run_id}: {e}");
+        log::debug!(conn = link.conn(); "failed to send completion for run {run_id}: {}", e.kind());
+        sent = Sent::Failed;
     }
+    sent
 }
 
 /// The multi-run loop's deadline heap: `(deadline, run token)`, nearest
@@ -952,7 +965,7 @@ fn serve_message(
                 // late-frame rule, but loudly.
                 match &event {
                     RunEvent::Host(msg) => {
-                        crate::log!("[iso4-v8] discarding late {msg} (run already concluded)")
+                        log::debug!("discarding late {msg} (run already concluded)")
                     }
                     RunEvent::Job(_) | RunEvent::Retire => {}
                 }
@@ -1360,6 +1373,7 @@ mod tests {
                     epilogue: None,
                     release: Some(Box::new(move |outcome| {
                         tx.send(outcome).ok();
+                        None
                     })),
                     ctl_slot: None,
                     place: None,

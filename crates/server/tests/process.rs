@@ -57,6 +57,8 @@ fn spawn_in(dir: PathBuf, extra: &[&str]) -> (Spawned, UnixStream) {
             &["--id", "1"][..]
         })
         .args(extra)
+        .env_remove("ISO4_LOG")
+        .env_remove("ISO4_V8_TRACE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -76,6 +78,8 @@ fn spawn_in(dir: PathBuf, extra: &[&str]) -> (Spawned, UnixStream) {
 fn run_to_exit(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_iso4-v8"))
         .args(args)
+        .env_remove("ISO4_LOG")
+        .env_remove("ISO4_V8_TRACE")
         .stdin(Stdio::null())
         .output()
         .unwrap()

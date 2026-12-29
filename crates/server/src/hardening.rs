@@ -18,7 +18,7 @@ pub enum Sandbox {
 
 #[cfg(target_os = "linux")]
 fn fatal(reason: &str) -> ! {
-    iso4_core::log!("[iso4-v8] fatal: {reason}; {OFF_SWITCH}=1 turns the OS sandbox off");
+    log::error!("fatal: {reason}; {OFF_SWITCH}=1 turns the OS sandbox off");
     std::process::exit(1);
 }
 
@@ -58,11 +58,11 @@ pub fn lock_syscalls(sandbox: Sandbox) {
             filters,
         } => {
             linux::restrict_syscalls(filters).unwrap_or_else(|e| fatal(&e));
-            iso4_core::log!("[iso4-v8] sandbox landlock=abi{landlock_abi} seccomp=on");
+            log::info!("sandbox landlock=abi{landlock_abi} seccomp=on");
         }
-        Sandbox::Off => iso4_core::log!("[iso4-v8] sandbox off ({OFF_SWITCH})"),
+        Sandbox::Off => log::info!("sandbox off ({OFF_SWITCH})"),
         #[cfg(not(target_os = "linux"))]
-        Sandbox::NotLinux => iso4_core::log!("[iso4-v8] sandbox off (not linux)"),
+        Sandbox::NotLinux => log::info!("sandbox off (not linux)"),
     }
 }
 
@@ -609,6 +609,8 @@ mod tests {
     #[test]
     fn a_sandboxed_child_reads_no_files_and_keeps_its_threads() {
         if let Ok(mode) = std::env::var(CHILD) {
+            // As `main` does, so the sandbox line reaches stderr.
+            iso4_core::log::init(log::LevelFilter::Info);
             let dir = std::path::PathBuf::from(std::env::var_os(DIR).expect("dir"));
             let socket = dir.join("s.sock");
             let socket_path = socket.to_str().expect("utf-8 path");
@@ -928,7 +930,7 @@ mod tests {
                     && stdout.contains("seccomp on")
                     && !stdout.contains("returned")
                     && crash == line
-                    && stderr.matches("fatal cause=").count() == 1
+                    && stderr.matches("[iso4-v8] fatal cause=").count() == 1
                     && stderr.contains(&line),
                 "{report}"
             );
@@ -944,7 +946,7 @@ mod tests {
                 && stdout.contains("seccomp on")
                 && !stdout.contains("returned")
                 && crash == line
-                && stderr.matches("fatal cause=").count() == 1
+                && stderr.matches("[iso4-v8] fatal cause=").count() == 1
                 && stderr.contains(line)
                 && !stderr.contains("syscall="),
             "{report}"

@@ -19,6 +19,18 @@ use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 
 fn main() {
+    // First, so every later line is filtered and formatted.
+    let (level, complaint) = iso4_core::log::level_from_env(
+        std::env::var_os("ISO4_LOG")
+            .map(|v| v.to_string_lossy().into_owned())
+            .as_deref(),
+        std::env::var("ISO4_V8_TRACE").ok().as_deref(),
+    );
+    iso4_core::log::init(level);
+    if let Some(complaint) = complaint {
+        log::warn!("{complaint}");
+    }
+
     // If the container ever OOMs, the kernel must take this process, not
     // the Node host.
     oom::prefer_this_process_as_victim();
@@ -54,7 +66,7 @@ fn main() {
     }) {
         Ok(preloaded) => preloaded,
         Err(e) => {
-            iso4_core::log!("[iso4-v8] {e}");
+            log::error!("{e}");
             std::process::exit(1);
         }
     };
@@ -69,7 +81,7 @@ fn main() {
     let engine = match preloaded.start() {
         Ok(engine) => Arc::new(engine),
         Err(e) => {
-            iso4_core::log!("[iso4-v8] {e}");
+            log::error!("{e}");
             std::process::exit(1);
         }
     };
@@ -81,12 +93,12 @@ fn main() {
     let listener = match UnixListener::bind(&socket_path) {
         Ok(l) => l,
         Err(e) => {
-            iso4_core::log!("[iso4-v8] failed to bind socket at {socket_path}: {e}");
+            log::error!("failed to bind socket at {socket_path}: {e}");
             std::process::exit(1);
         }
     };
 
-    iso4_core::log!("[iso4-v8] listening on {socket_path}");
+    log::info!("listening on {socket_path}");
 
     // One line answering what a capacity refusal makes an operator ask:
     // where the lines sit and what derived them.
@@ -101,16 +113,16 @@ fn main() {
     let warm_ceiling_mb = default_heap_mb + types::heap_band_mb(default_heap_mb);
     let capacity = engine.capacity();
     match (capacity.container_limit_bytes, capacity.limit_source) {
-        (Some(limit), Some(source)) => iso4_core::log!(
-            "[iso4-v8] capacity: container limit {} MB ({source}), host reserve {} MB, \
+        (Some(limit), Some(source)) => log::info!(
+            "capacity: container limit {} MB ({source}), host reserve {} MB, \
              admission line {} MB, warm budget {budget}, default run heap \
              {default_heap_mb} MB (warm-run ceiling {warm_ceiling_mb} MB)",
             limit / MB,
             capacity.host_reserve_bytes / MB,
             capacity.admission_line_bytes / MB,
         ),
-        _ => iso4_core::log!(
-            "[iso4-v8] capacity: container limit unreadable — admission line disabled; \
+        _ => log::info!(
+            "capacity: container limit unreadable — admission line disabled; \
              warm budget {budget}, default run heap {default_heap_mb} MB \
              (warm-run ceiling {warm_ceiling_mb} MB)"
         ),
@@ -129,7 +141,7 @@ fn main() {
                 std::thread::spawn(move || session::handle_client(stream, engine, child, conns));
             }
             Err(e) => {
-                iso4_core::log!("[iso4-v8] accept error: {e}");
+                log::warn!("accept error: {e}");
                 break;
             }
         }
@@ -174,8 +186,8 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<u64>() {
                     Ok(n) if n > 0 => warm_budget_bytes = Some(n),
                     _ => {
-                        iso4_core::log!(
-                            "[iso4-v8] --warm-budget-bytes must be a positive integer, got {:?}",
+                        log::error!(
+                            "--warm-budget-bytes must be a positive integer, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -190,8 +202,8 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<u64>() {
                     Ok(n) => host_reserve_bytes = n,
                     Err(_) => {
-                        iso4_core::log!(
-                            "[iso4-v8] --host-reserve-bytes must be a non-negative integer, got {:?}",
+                        log::error!(
+                            "--host-reserve-bytes must be a non-negative integer, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -205,8 +217,8 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<u64>() {
                     Ok(n) => idle_settle_secs = n,
                     Err(_) => {
-                        iso4_core::log!(
-                            "[iso4-v8] --idle-settle-secs must be a non-negative integer, got {:?}",
+                        log::error!(
+                            "--idle-settle-secs must be a non-negative integer, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -219,8 +231,8 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<NonZeroUsize>() {
                     Ok(n) => cores = Some(n),
                     _ => {
-                        iso4_core::log!(
-                            "[iso4-v8] --cores must be an integer of at least 1, got {:?}",
+                        log::error!(
+                            "--cores must be an integer of at least 1, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -233,8 +245,8 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<NonZeroUsize>() {
                     Ok(n) => max_waiting = Some(n),
                     _ => {
-                        iso4_core::log!(
-                            "[iso4-v8] --max-waiting must be an integer of at least 1, got {:?}",
+                        log::error!(
+                            "--max-waiting must be an integer of at least 1, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -247,8 +259,8 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<i32>() {
                     Ok(n) if n >= 1 => node_pid = Some(n),
                     _ => {
-                        iso4_core::log!(
-                            "[iso4-v8] --node-pid must be a positive integer, got {:?}",
+                        log::error!(
+                            "--node-pid must be a positive integer, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -260,8 +272,8 @@ fn parse_args() -> Args {
                 // Every Run and Precompile must carry this key; absent = keyless.
                 let value = &args[i + 1];
                 if value.is_empty() || value.len() > ipc::MAX_KEY_BYTES {
-                    iso4_core::log!(
-                        "[iso4-v8] --key must be 1 to {} bytes, got {}",
+                    log::error!(
+                        "--key must be 1 to {} bytes, got {}",
                         ipc::MAX_KEY_BYTES,
                         value.len()
                     );
@@ -274,10 +286,7 @@ fn parse_args() -> Args {
                 match args[i + 1].parse::<u64>() {
                     Ok(n) => id = Some(n),
                     Err(_) => {
-                        iso4_core::log!(
-                            "[iso4-v8] --id must be a non-negative integer, got {:?}",
-                            args[i + 1]
-                        );
+                        log::error!("--id must be a non-negative integer, got {:?}", args[i + 1]);
                         std::process::exit(1);
                     }
                 }
@@ -290,9 +299,7 @@ fn parse_args() -> Args {
                     "oneoff" => ipc::ChildKind::Oneoff,
                     "quarantine" => ipc::ChildKind::Quarantine,
                     other => {
-                        iso4_core::log!(
-                            "[iso4-v8] --kind must be prefix, oneoff or quarantine, got {other:?}"
-                        );
+                        log::error!("--kind must be prefix, oneoff or quarantine, got {other:?}");
                         std::process::exit(1);
                     }
                 };
@@ -301,19 +308,19 @@ fn parse_args() -> Args {
             arg => {
                 // Fatal, like every other bad input here: continuing would
                 // silently run a mistyped flag at its default.
-                iso4_core::log!("[iso4-v8] unknown argument: {arg}");
+                log::error!("unknown argument: {arg}");
                 std::process::exit(1);
             }
         }
     }
 
     let socket = socket.unwrap_or_else(|| {
-        iso4_core::log!("[iso4-v8] --socket <path> is required");
+        log::error!("--socket <path> is required");
         std::process::exit(1);
     });
 
     let id = id.unwrap_or_else(|| {
-        iso4_core::log!("[iso4-v8] --id <u64> is required");
+        log::error!("--id <u64> is required");
         std::process::exit(1);
     });
 
