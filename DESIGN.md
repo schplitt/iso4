@@ -842,6 +842,11 @@ names is rejected with `ERR_RESERVED_NAME`. Allowing a host to shadow
 > and are **not** reserved. `waitUntil` joined the reserved list with the
 > grace-phase feature.
 
+`env` is reserved only for a prefix prepared with a database (§8), because the
+runtime puts `db` into it. There a host global `env` must be a plain data
+object without a `db` of its own; anything else is refused at prepare with
+`ERR_RESERVED_NAME`. Without a database `env` is a name like any other.
+
 Any name **not** on that reserved list may be provided by the host as a
 global. The host passes `globals: { fetch: fn, myTool: fn, transform: fn }`
 and each name becomes a bridge stub in the sandbox's global object —
@@ -1921,6 +1926,10 @@ the repository; `pool` never depends on `core`. What each crate owns:
   records on disk (§17). It never links V8.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
+- A frontend can give the engine an implementation of the `Database` trait
+  (`core/src/database.rs`) for a prefix. The engine calls it synchronously, on
+  the thread the customer's code runs on. `iso4-server` supplies none, so
+  the runtime adds no `env.db` there.
 
 ---
 

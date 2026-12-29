@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::container;
+use crate::database::PrepareDatabase;
 use crate::errors;
 use crate::link::{HostLink, Inbound, Observer, Outbound};
 use crate::prefix::{validate_global_rebinds, validate_import_rebinds, PrefixData, PrefixEntry};
@@ -513,8 +514,9 @@ impl Engine {
 
     /// Store a prefix under the host's `prefix_id`. Nothing is evaluated: a
     /// broken prefix fails its first run instead. `heap` applies to every
-    /// run; every run must carry `hash`. A held id with the same hash and
-    /// heap is the same prefix; otherwise `PrefixIdTaken`.
+    /// run; every run must carry `hash`. A held id with the same hash, heap and
+    /// database is the same prefix, stored anew if it is broken; with others it
+    /// is refused with `PrefixIdTaken`.
     #[allow(
         clippy::too_many_arguments,
         reason = "the prefix's parts, as the wire carries them"
@@ -528,7 +530,13 @@ impl Engine {
         globals: Vec<types::HostGlobalDef>,
         imports: Vec<types::ImportBinding>,
         hash: [u8; 16],
+        database: Option<PrepareDatabase<'_>>,
     ) -> Result<(), sandbox::RunError> {
+        // Before the store lock: it can take an isolate.
+        if let Some(database) = &database {
+            sandbox::check_env_global(&globals, heap.hard_memory_mb, database.brand_key)?;
+        }
+        let database = database.map(|database| database.binding);
         // Only bridge stubs are rebindable per run; value globals and shim
         // wrappers are replayed from the stored defs.
         let declared_globals: Vec<String> = globals
@@ -537,9 +545,17 @@ impl Engine {
             .collect();
         let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(held) = store.get(&prefix_id) {
-            let (held_hash, held_heap, broken) = match held {
-                PrefixEntry::Ready(data) => (data.hash, data.heap, false),
-                PrefixEntry::Broken { hash, heap, .. } => (*hash, *heap, true),
+            let (held_hash, held_heap, held_database, broken) = match held {
+                PrefixEntry::Ready(data) => {
+                    let database = data.database.as_ref().map(|d| d.id);
+                    (data.hash, data.heap, database, false)
+                }
+                PrefixEntry::Broken {
+                    hash,
+                    heap,
+                    database,
+                    ..
+                } => (*hash, *heap, *database, true),
             };
             let taken = if held_hash != hash {
                 Some(format!("prefix id \"{prefix_id}\" is held with other code"))
@@ -555,6 +571,10 @@ impl Engine {
                     "prefix id \"{prefix_id}\" is held with other memory limits (held: {}, asked: {})",
                     limits(held_heap),
                     limits(heap),
+                ))
+            } else if held_database != database.as_ref().map(|d| d.id) {
+                Some(format!(
+                    "prefix id \"{prefix_id}\" is held with another database"
                 ))
             } else {
                 None
@@ -596,6 +616,7 @@ impl Engine {
                 declared_globals,
                 declared_imports: imports,
                 code_cache: OnceLock::new(),
+                database,
             })),
         );
         Ok(())
@@ -902,6 +923,7 @@ impl Engine {
                             store.get(&prefix_id).filter(|e| is_alias(e, alias))
                         {
                             let (hash, heap) = (data.hash, data.heap);
+                            let database = data.database.as_ref().map(|d| d.id);
                             // Stored for the prefix's lifetime: clamp like the
                             // wire does and drop the fields blob it never carries.
                             let raw = failure.error.to_payload();
@@ -925,6 +947,7 @@ impl Engine {
                                 PrefixEntry::Broken {
                                     hash,
                                     heap,
+                                    database,
                                     cause: Arc::new(cause),
                                 },
                             );
@@ -1107,6 +1130,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             [0; 16],
+            None,
         )
         .expect("stored");
         let req = types::PrefixRunRequest {
@@ -1157,6 +1181,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 [1; 16],
+                None,
             )
             .expect("stored");
         for (prefix_id, hash) in [(prefix_id, [2; 16]), ("nope".to_string(), [1; 16])] {
@@ -1196,6 +1221,7 @@ mod tests {
                 hash: [1; 16],
                 heap: types::HeapLimits::default(),
                 cause: Arc::new(cause),
+                database: None,
             },
         );
         let req = |hash| types::PrefixRunRequest {
@@ -1236,6 +1262,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             hash,
+            None,
         )
     }
 
@@ -1292,6 +1319,245 @@ mod tests {
         assert_eq!(alias_of(&engine, "p"), 0, "the held prefix stays");
     }
 
+    /// Never asked anything.
+    struct NoDatabase;
+
+    impl crate::database::Database for NoDatabase {
+        fn query(
+            &self,
+            _: &crate::database::Query<'_>,
+            _: &mut dyn crate::database::QueryRows,
+        ) -> Result<Vec<crate::database::QueryCounters>, crate::database::QueryError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn with_no_database(id: types::DatabaseId, brand_key: &str) -> PrepareDatabase<'_> {
+        PrepareDatabase {
+            binding: crate::DatabaseBinding {
+                id,
+                database: Arc::new(NoDatabase),
+            },
+            brand_key,
+        }
+    }
+
+    #[test]
+    fn a_global_env_that_cannot_take_db_is_refused_at_prepare() {
+        use crate::testval::{to_blob, TestValue};
+        let engine = Engine::new(0, 0);
+        let brand_key = crate::webcodec::brand_key_for_token(&[0xab; 16]);
+        let id = types::DatabaseId {
+            worker: [1; 16],
+            store: [2; 16],
+            owner: 1,
+        };
+        let store = |database: bool, env: types::HostGlobalDef| {
+            engine.prepare(
+                "p".to_string(),
+                "export const a = 1".to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![env],
+                vec![],
+                [1; 16],
+                database.then(|| with_no_database(id, &brand_key)),
+            )
+        };
+        let data = |value: &TestValue| types::HostGlobalDef::Data {
+            name: "env".into(),
+            blob: to_blob(value),
+            enumerable: true,
+        };
+        let object = |fields: Vec<(&str, TestValue)>| {
+            TestValue::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            )
+        };
+        // `new Headers()` and `new Request('https://x.test/')` of the host.
+        let headers = object(vec![
+            (&brand_key, TestValue::Number(1.0)),
+            ("headers", TestValue::Array(vec![])),
+            ("body", TestValue::Null),
+        ]);
+        let request = object(vec![
+            (&brand_key, TestValue::Number(2.0)),
+            ("url", TestValue::String("https://x.test/".into())),
+            ("method", TestValue::String("GET".into())),
+            ("headers", TestValue::Array(vec![])),
+            ("body", TestValue::Null),
+        ]);
+        let nested = object(vec![("db", TestValue::Number(1.0))]);
+        let plain = "must be a plain data object";
+        for (env, why) in [
+            (
+                data(&object(vec![("db", TestValue::Null)])),
+                "has its own 'db'",
+            ),
+            (data(&TestValue::Array(vec![])), plain),
+            (data(&TestValue::String("x".into())), plain),
+            (data(&TestValue::Null), plain),
+            (data(&headers), plain),
+            (data(&request), plain),
+            (
+                types::HostGlobalDef::StringExpr {
+                    name: "env".into(),
+                    expr: "({})".into(),
+                    enumerable: true,
+                },
+                plain,
+            ),
+            (
+                types::HostGlobalDef::Bridge {
+                    name: "env".into(),
+                    enumerable: true,
+                },
+                plain,
+            ),
+            (
+                types::HostGlobalDef::Shim {
+                    name: "env".into(),
+                    shim: "() => ({})".into(),
+                    handler_name: "__iso4_shim_env".into(),
+                    enumerable: true,
+                },
+                plain,
+            ),
+        ] {
+            let Err(refused) = store(true, env.clone()) else {
+                panic!("taken: {env:?}")
+            };
+            assert_eq!(refused.code(), "ERR_RESERVED_NAME");
+            assert!(refused.message().contains(why), "{}", refused.message());
+            assert!(engine.prefixes.lock().unwrap().is_empty());
+        }
+        // Without a database any `env` is the host's business.
+        store(false, data(&nested)).unwrap();
+        engine.dispose_prefix("p");
+        let inside = object(vec![("a", nested), ("b", headers)]);
+        store(true, data(&inside)).unwrap();
+    }
+
+    #[test]
+    fn a_global_env_over_the_memory_cap_is_refused_at_prepare() {
+        use crate::testval::{to_blob, TestValue};
+        let engine = Engine::new(0, 0);
+        let id = types::DatabaseId {
+            worker: [1; 16],
+            store: [2; 16],
+            owner: 1,
+        };
+        let rows = (0..1_000_000)
+            .map(|i| TestValue::Object(vec![("a".into(), TestValue::Number(f64::from(i) + 0.5))]))
+            .collect();
+        let env = TestValue::Object(vec![("rows".into(), TestValue::Array(rows))]);
+        let refused = engine
+            .prepare(
+                "p".to_string(),
+                "export const a = 1".to_string(),
+                None,
+                types::HeapLimits {
+                    hard_memory_mb: 16,
+                    ..Default::default()
+                },
+                vec![types::HostGlobalDef::Data {
+                    name: "env".into(),
+                    blob: to_blob(&env),
+                    enumerable: true,
+                }],
+                vec![],
+                [1; 16],
+                Some(with_no_database(id, "")),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code(), "ERR_MEMORY_LIMIT");
+    }
+
+    #[test]
+    fn a_held_id_with_another_database_is_taken() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::new(0, 0));
+        let id = |worker, store, owner| types::DatabaseId {
+            worker: [worker; 16],
+            store: [store; 16],
+            owner,
+        };
+        let own = id(0xaa, 0xbb, 7);
+        let store = |prefix: &str, id: Option<types::DatabaseId>| {
+            let code = match prefix {
+                "broken" => "throw new Error('cold start')",
+                _ => "export const a = 1",
+            };
+            engine.prepare(
+                prefix.to_string(),
+                code.to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![],
+                vec![],
+                [1; 16],
+                id.map(|id| with_no_database(id, "")),
+            )
+        };
+        store("p", Some(own)).unwrap();
+        store("p", Some(own)).unwrap();
+        store("none", None).unwrap();
+        store("broken", Some(own)).unwrap();
+        let (link, host) = channel_link();
+        let caller = Caller {
+            link,
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        let req = types::PrefixRunRequest {
+            run_id: 1,
+            prefix_id: "broken".to_string(),
+            hash: [1; 16],
+            limits: types::RunLimits::default(),
+            globals: Vec::new(),
+            import_rebinds: Vec::new(),
+            call: types::CallSpec {
+                export_path: "a".to_string(),
+                args_blob: Vec::new(),
+            },
+        };
+        engine.prefix_run(req, &caller, &mut |_| {}).unwrap();
+        host.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the cold start fails");
+        assert!(matches!(
+            engine.prefixes.lock().unwrap().get("broken"),
+            Some(PrefixEntry::Broken { .. })
+        ));
+        for (prefix, what, other) in [
+            ("p", "worker", Some(id(0xab, 0xbb, 7))),
+            ("p", "store", Some(id(0xaa, 0xbc, 7))),
+            ("p", "owner", Some(id(0xaa, 0xbb, 8))),
+            ("p", "nothing", None),
+            ("none", "database", Some(own)),
+            ("broken", "worker", Some(id(0xab, 0xbb, 7))),
+            ("broken", "store", Some(id(0xaa, 0xbc, 7))),
+            ("broken", "owner", Some(id(0xaa, 0xbb, 8))),
+            ("broken", "nothing", None),
+        ] {
+            let Err(error) = store(prefix, other) else {
+                panic!("\"{prefix}\" was taken with another {what}")
+            };
+            assert_eq!(error.code(), "ERR_PREFIX_ID_TAKEN");
+            // Nothing of the ids: no owner number, no hex.
+            assert_eq!(
+                error.message(),
+                format!("prefix id \"{prefix}\" is held with another database")
+            );
+        }
+        store("broken", Some(own)).unwrap();
+        alias_of(&engine, "broken");
+        assert_eq!(format!("{own:?}"), "DatabaseId { .. }");
+    }
+
     #[test]
     fn a_disposed_id_takes_other_code() {
         let engine = Engine::new(0, 0);
@@ -1315,6 +1581,7 @@ mod tests {
             hash: [1; 16],
             heap,
             cause: Arc::new(cause.clone()),
+            database: None,
         };
         engine
             .prefixes
@@ -1358,6 +1625,7 @@ mod tests {
                 hash: [3; 16],
                 heap: heap(128, 160),
                 cause: Arc::new(cause),
+                database: None,
             },
         );
         let info = |id: &str, hash, heap, broken| PrefixInfo {
@@ -1505,6 +1773,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
 
@@ -1575,6 +1844,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         let (hog, queued) = fill_the_core(&engine, 1);
@@ -1611,6 +1881,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         let (first, first_host) = prefix_call(&engine, 1).expect("a place is free");
@@ -1644,6 +1915,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         let (hog, queued) = fill_the_core(&engine, 1);
@@ -1746,6 +2018,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         let (hog, queued) = fill_the_core(&engine, 1);
@@ -1777,6 +2050,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         // The hog holds the core in its first turn; the spawn waits behind it.
@@ -1831,6 +2105,7 @@ mod tests {
                 vec![types::HostGlobalDef::bridge("tool")],
                 Vec::new(),
                 [0; 16],
+                None,
             )
             .expect("stored");
         let hog = one_off(&engine, 1, "tool(); for (;;) {}", 400);

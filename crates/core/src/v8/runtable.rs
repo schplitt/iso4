@@ -186,6 +186,26 @@ pub struct RunTable {
     pub(super) setup_logs: RefCell<LogBuffers>,
     /// A started call has concluded on this instance.
     pub(super) call_concluded: Cell<bool>,
+    /// The database behind `env.db`, if the prefix has one.
+    pub(super) database: Option<Arc<dyn crate::database::Database>>,
+    /// Until when the current turn may wait in a native call. `None` without
+    /// a limit.
+    pub(super) wait_deadline: Cell<Option<WaitDeadline>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WaitDeadline {
+    pub(super) at: std::time::Instant,
+    /// The watchdog of the wall guard ends the run soon after `at`. Otherwise it
+    /// goes on: `at` is what is left for `waitUntil`, or the wall limit anew for
+    /// each turn that only streams.
+    pub(super) guarded: bool,
+}
+
+impl WaitDeadline {
+    pub(super) fn guarded(at: std::time::Instant) -> Self {
+        Self { at, guarded: true }
+    }
 }
 
 impl RunTable {
@@ -196,6 +216,8 @@ impl RunTable {
             timers_touched: RefCell::new(BTreeSet::new()),
             setup_logs: RefCell::new(LogBuffers::default()),
             call_concluded: Cell::new(false),
+            database: None,
+            wait_deadline: Cell::new(None),
         })
     }
 

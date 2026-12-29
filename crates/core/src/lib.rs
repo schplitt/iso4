@@ -8,6 +8,7 @@
 mod blob;
 mod container;
 mod cpuclock;
+mod database;
 mod engine;
 mod errors;
 mod link;
@@ -28,6 +29,10 @@ mod webcodec;
 mod webtypes;
 pub mod wire;
 
+pub use database::{
+    Database, DatabaseBinding, PrepareDatabase, Query, QueryCounters, QueryError, QueryRows,
+    RowsRefused, SqlValue, Statement,
+};
 pub use engine::{
     Admission, AdmissionLine, Ask, AskKind, Caller, Capacity, Engine, EngineOptions, PrefixInfo,
     Preloaded, Refusal, RunHandle, StartError,
