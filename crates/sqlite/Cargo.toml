@@ -1,0 +1,37 @@
+[package]
+name = "iso4-sqlite"
+version = "0.0.0"
+edition = "2021"
+description = "SQLite on iso4-storage: a file layer that reads and saves pages through a storage session"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_sqlite"
+path = "src/lib.rs"
+bench = false
+
+[features]
+# Gives a test the raw connection of a database
+connection = []
+
+[dependencies]
+iso4-storage = { path = "../storage" }
+
+# SQLite's randomness
+getrandom = "0.4"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+
+[dev-dependencies]
+# Turns the feature on for every test here
+iso4-sqlite = { path = ".", features = ["connection"] }
+iso4-storage = { path = "../storage", features = ["faults"] }
+# Tells a whole record from a torn one
+sha2 = "0.11"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Lets a test see the paths a thread opens
+libc = "0.2"
+
+[lints]
+workspace = true

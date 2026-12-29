@@ -128,7 +128,7 @@ iso4/                              ← workspace root
         lib.rs                     ← the export list
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
-    storage/                       ← iso4-storage (lib, no V8): the files of databases, the check of every save
+    storage/                       ← iso4-storage (lib, no SQLite, no V8): the files of databases, the check of every save
       src/
         lib.rs                     ← the export list; what is on disk and what a failed write means
         storage.rs                 ← Storage (create, claim, open, delete a store) and Session (read a page, save)
@@ -137,13 +137,18 @@ iso4/                              ← workspace root
         disk.rs                    ← every change on disk goes through here
         faults.rs                  ← feature `faults`, tests only: a hook that sees those changes and fails them
         id.rs, error.rs            ← random worker and store ids; Error, Refusal
+    sqlite/                        ← iso4-sqlite (lib, no V8): SQLite on a storage session
+      src/
+        lib.rs                     ← Database: opens SQLite on a session; what SQL may not reach
+        setup.rs                   ← set_up: SQLite's settings and start, once per process
+        vfs.rs                     ← SQLite's file layer: reads pages from the session, saves at a commit (DESIGN.md §18.4)
 ```
 
 ### `crates/`
 
-Six crates. `server` → `core` → `types`; `server` → `wire` → `types`;
-`pool` and `storage` stand apart. Only `core` and `server` link V8.
-The runtime does not use `storage` yet.
+Seven crates. `server` → `core` → `types`; `server` → `wire` → `types`;
+`sqlite` → `storage`; `pool` stands apart. Only `core` and `server` link V8.
+The runtime does not use `sqlite` and `storage` yet.
 
 - **`iso4-core`** owns isolates, limits, the turn loop, the warm registry,
   the prefix store, web globals, console, the value codec, the memory meter,
@@ -167,6 +172,11 @@ The runtime does not use `storage` yet.
   the order of writes and flushes, owner numbers, deletion, and the check of
   every save. It knows pages, not SQL. Every change on disk goes through
   `disk.rs`, so the tests can fail and record it.
+- **`iso4-sqlite`** owns SQLite and its file layer. It opens no database,
+  journal or temporary file itself: pages come from an `iso4-storage` session.
+  `set_up` makes SQLite ready once per process and is `unsafe`: its safety
+  comment says what the process has to promise. The raw connection is behind the
+  feature `connection`, meant for tests.
 
 ### `packages/iso4-sandbox`
 
