@@ -24,6 +24,7 @@ import { resolveRuntimeBinary } from '../src/binary'
 import { createSandbox as createRuntime } from '../src/index'
 import { RUNS_PER_CONNECTION } from '../src/pool'
 import type { HostExportData, Sandbox as Runtime } from '../src/types'
+import { expectIndependentRuns } from './independent-runs.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared mock libraries (host-provided JS source strings)
@@ -236,14 +237,7 @@ describe('runtime.run() — direct execution', () => {
   })
 
   test('multiple concurrent runs are independent', async () => {
-    const [a, b, c] = await Promise.all([
-      runtime.run({ code: 'export default 1' }),
-      runtime.run({ code: 'export default 2' }),
-      runtime.run({ code: 'export default 3' }),
-    ])
-    expect(a.ok && a.exports.default).toBe(1)
-    expect(b.ok && b.exports.default).toBe(2)
-    expect(c.ok && c.exports.default).toBe(3)
+    await expectIndependentRuns(runtime, 3)
   })
 })
 

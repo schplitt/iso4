@@ -12,6 +12,7 @@ import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox as createRuntime } from '../src/index.js'
 import type { Sandbox as Runtime } from '../src/types.js'
 import { SANDBOX_GLOBALS } from '../src/utils.js'
+import { expectIndependentRuns } from './independent-runs.js'
 
 // ── Shared runtime ─────────────────────────────────────────────────────────
 
@@ -152,16 +153,7 @@ describe('runtime.run() — basic exports', () => {
   })
 
   test('multiple concurrent runs are independent', async () => {
-    const [a, b, c, d] = await Promise.all([
-      runtime.run({ code: 'export default 1' }),
-      runtime.run({ code: 'export default 2' }),
-      runtime.run({ code: 'export default 3' }),
-      runtime.run({ code: 'export default 4' }),
-    ])
-    expect(a.ok && a.exports['default']).toBe(1)
-    expect(b.ok && b.exports['default']).toBe(2)
-    expect(c.ok && c.exports['default']).toBe(3)
-    expect(d.ok && d.exports['default']).toBe(4)
+    await expectIndependentRuns(runtime, 4)
   })
 })
 
