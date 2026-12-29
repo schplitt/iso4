@@ -112,6 +112,7 @@ fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
 /// incarnation, a format-15 null probe, a 16-byte token. Returns the `Hello` frame body.
 fn authenticate_as(stream: &mut UnixStream, role: u8) -> Vec<u8> {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
     let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
     auth.extend_from_slice(VERSION.as_bytes());
     auth.push(role);
@@ -136,6 +137,18 @@ fn authenticate_supervisor(stream: &mut UnixStream) {
     assert_eq!(read_frame(stream)[0], 0x0E, "the first StatsPush");
 }
 
+/// The next frame that is no `StatsPush`.
+fn after_pushes(sup: &mut UnixStream) -> Vec<u8> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let body = read_frame(sup);
+        if body[0] != 0x0E {
+            return body;
+        }
+        assert!(Instant::now() < deadline, "only pushes, no answer");
+    }
+}
+
 /// The pusher thread works under the child's OS sandbox too.
 #[test]
 fn a_real_child_keeps_pushing_its_stats() {
@@ -151,6 +164,89 @@ fn a_real_child_keeps_pushing_its_stats() {
     // Two ticks since the first push; with the option lost, 0.5 s.
     let took = start.elapsed();
     assert!(took >= Duration::from_secs(2), "{took:?}");
+}
+
+#[test]
+fn a_drained_child_serves_no_new_connection_and_exits_with_the_last_node_one() {
+    let (mut spawned, mut node) = spawn(&[]);
+    authenticate(&mut node);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+
+    sup.write_all(&frame(0x0F, &7u32.to_be_bytes())).unwrap();
+    let answer = after_pushes(&mut sup);
+    assert_eq!(answer, [0x0F, 0, 0, 0, 7, 0], "DrainResult, drained");
+
+    let mut late = UnixStream::connect(&spawned.socket).unwrap();
+    // No read timeout: macOS refuses socket options once the peer has closed.
+    let (read_tx, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || read_tx.send(late.read(&mut [0u8; 1])));
+    let got = read
+        .recv_timeout(TIMEOUT)
+        .expect("a drained child closes a new connection");
+    assert_eq!(got.unwrap(), 0, "closed before any Hello");
+
+    assert!(
+        exit_within(&mut spawned.child, Duration::from_millis(300)).is_none(),
+        "a Node connection is still open"
+    );
+    send_run_id(&mut node, 9, "export default 1", None);
+    assert_draining_refusal(&read_frame(&mut node), 9);
+    drop(node);
+    let status = exit_within(&mut spawned.child, TIMEOUT).expect("the child exits");
+    assert_eq!(status.code(), Some(0));
+    // Closed at the accept: a session would have waited for its first frame.
+    let stderr = read_stderr(&mut spawned.child);
+    assert!(!stderr.contains("failed to read first frame"), "{stderr}");
+}
+
+/// `body` is the `Result` that refuses `run_id` because the child is drained.
+fn assert_draining_refusal(body: &[u8], run_id: u32) {
+    let text = String::from_utf8_lossy(body);
+    assert_eq!(body[0], 0x02, "a Result: {text}");
+    assert_eq!(body[1..5], run_id.to_be_bytes(), "{text}");
+    // Past the u32 slotAllowance: failed, no success, a failure and its code.
+    let code = b"ERR_CAPACITY_CPU";
+    let mut failure = vec![0, 0, 1, 0, 0, 0, code.len() as u8];
+    failure.extend_from_slice(code);
+    assert!(body[9..].starts_with(&failure), "{text}");
+    assert!(text.contains("this child is draining"), "{text}");
+}
+
+#[test]
+fn a_drained_child_with_only_a_supervisor_answers_then_exits() {
+    let (mut spawned, first) = spawn(&[]);
+    drop(first);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    sup.write_all(&frame(0x0F, &7u32.to_be_bytes())).unwrap();
+    let answer = after_pushes(&mut sup);
+    assert_eq!(answer, [0x0F, 0, 0, 0, 7, 0], "DrainResult, drained");
+    let status = exit_within(&mut spawned.child, TIMEOUT).expect("the child exits");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn a_drained_child_answers_a_half_closed_node_peer_before_it_exits() {
+    // Few enough for a default socket buffer; a write that blocks times out.
+    const RUNS: u32 = 100;
+    let (mut spawned, mut node) = spawn(&[]);
+    authenticate(&mut node);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    sup.write_all(&frame(0x0F, &7u32.to_be_bytes())).unwrap();
+    let answer = after_pushes(&mut sup);
+    assert_eq!(answer, [0x0F, 0, 0, 0, 7, 0], "DrainResult, drained");
+
+    for run_id in 0..RUNS {
+        send_run_id(&mut node, run_id, "export default 1", None);
+    }
+    node.shutdown(std::net::Shutdown::Write).unwrap();
+    for run_id in 0..RUNS {
+        assert_draining_refusal(&read_frame(&mut node), run_id);
+    }
+    let status = exit_within(&mut spawned.child, TIMEOUT).expect("the child exits");
+    assert_eq!(status.code(), Some(0));
 }
 
 /// A `Run` frame (run id 1) with no key or filename, default limits but
