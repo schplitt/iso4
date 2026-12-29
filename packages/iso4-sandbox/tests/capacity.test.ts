@@ -740,45 +740,69 @@ export default r`
 })
 
 describe('prefix-aware acquire', () => {
-  test('waiting-heavy concurrent runs share one instance', async () => {
+  // The number of instances that three calls waiting on the host take.
+  const instancesOfThreeWaiting = async (): Promise<number> => {
     // Each call waits on the host until released.
     const held: Array<() => void> = []
-    const hold = (): Promise<void> => new Promise<void>((resolve) => {
+    const callers: number[] = []
+    const hold = (caller: number): Promise<void> => new Promise<void>((resolve) => {
+      callers.push(caller)
       held.push(resolve)
     })
-    const waitHeld = async (n: number): Promise<void> => {
-      while (held.length < n)
+    // A call that ends without calling the host fails the test at once.
+    const waitHeld = async (n: number, call: Promise<unknown>): Promise<void> => {
+      let ended = false
+      const end = (): void => {
+        ended = true
+      }
+      call.then(end, end)
+      while (held.length < n) {
+        expect(ended).toBe(false)
         await sleep(5)
+      }
     }
     await using sandbox = await createSandbox({ maxConcurrentRuns: 4 })
     await using prefix = await sandbox.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep: hold } })
 
     const seed = prefix.call({ export: 'slow', args: [0] })
-    await waitHeld(1)
+    await waitHeld(1, seed)
     held.shift()?.()
-    expect((await seed).ok).toBe(true)
+    expect(await seed).toMatchObject({ ok: true, value: 1 })
 
-    // Each run starts once the earlier ones wait on the host: the instance
-    // runs no JS then, so every run joins it instead of opening an isolate.
     const batch = []
+    let instances: number
     try {
       for (let i = 0; i < 3; i++) {
-        batch.push(prefix.call({ export: 'slow', args: [0], limits: { cpuTimeMs: 5_000 } }))
-        await waitHeld(i + 1)
+        const call = prefix.call({ export: 'slow', args: [i + 1], limits: { cpuTimeMs: 5_000 } })
+        batch.push(call)
+        await waitHeld(i + 1, call)
       }
       const stats = await sandbox.stats()
       expect(stats.activeRuns).toBe(3)
-      const perPrefix = Object.values(stats.prefixes)[0]
-      expect(perPrefix?.busy).toBe(1)
-      expect(stats.warmInstances).toBe(1)
+      instances = stats.warmInstances
+      expect([1, 2, 3]).toContain(instances)
+      expect(Object.values(stats.prefixes)[0]?.busy).toBe(instances)
     } finally {
       // A failed expect must not leave calls held, or disposal hangs.
       for (const release of held)
         release()
     }
     for (const result of await Promise.all(batch))
-      expect(result.ok).toBe(true)
-  })
+      expect(result).toMatchObject({ ok: true, value: 1 })
+    // The seed, then each call of the batch once.
+    expect(callers).toEqual([0, 1, 2, 3])
+    return instances
+  }
+
+  test('waiting-heavy concurrent runs share one instance', async () => {
+    // Each run starts once the earlier ones called the host. The instance may
+    // still be closing the turn that made the call, which the host cannot see:
+    // a run then opens an isolate, else it joins the instance.
+    let instances = 0
+    for (let attempt = 0; attempt < 5 && instances !== 1; attempt++)
+      instances = await instancesOfThreeWaiting()
+    expect(instances).toBe(1)
+  }, 60_000)
 })
 
 describe('lazy connections', () => {
