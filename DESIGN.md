@@ -1511,9 +1511,11 @@ direction. Both tables start at `0x01`.
 | `0x08` | `Stats`          | Ask for a registry snapshot (empty payload)                            |
 | `0x0D` | `Close`          | Orderly close of the connection (empty payload; no reply)              |
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
+| `0x0F` | `Drain`          | If no run is in flight, take no new ones and exit once every `drained` answer is out, or its connection failed, and no Node connection is left; supervisor role only, answered drained or busy; a Node peer is refused |
+| `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
 
 `0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
-TS → Rust byte: `0x0F`.
+TS → Rust byte: `0x11`.
 
 **Rust → TS**
 
@@ -1528,9 +1530,10 @@ TS → Rust byte: `0x0F`.
 | `0x0C` | `DisposePrefixResult` | A `DisposePrefix` is done: the prefix is dropped    |
 | `0x0D` | `ListPrefixesResult` | The held prefixes (id, hash, state, cap), or a refusal |
 | `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, and the loop threads in a turn with their ages |
+| `0x0F` | `DrainResult`      | Answer to `Drain`: drained, busy, or refused                           |
 
 `0x07`–`0x0B` are `RunComplete` and the streaming frames (`docs/protocol.md`
-§2.2). Next free Rust → TS byte: `0x0F`.
+§2.2). Next free Rust → TS byte: `0x10`.
 
 There is **no `StdioChunk` frame**: `console.*` output is buffered in the
 runtime and rides inside the `Result` frame, so a run's stdout/stderr arrive
@@ -2136,8 +2139,8 @@ as encoded on the `Precompile` frame. Request id and limits are not in it.
 The runtime recomputes it over the bytes it received (a mismatch is a
 malformed frame, closing the connection) and stores it with the prefix.
 Every `PrefixRun` carries it; a run whose id the runtime does not hold, or
-holds with another hash, fails with `ERR_PREFIX_UNKNOWN` (docs/protocol.md
-§5.2).
+holds with another hash, fails with `ERR_PREFIX_UNKNOWN`, unless it is
+refused before the lookup (docs/protocol.md §5.2).
 
 **Prefix ids.** The host chooses the id: `prepare({ id, code })`, `id`
 required, any well-formed string of 1 to 200 UTF-8 bytes (a `TypeError`
@@ -3333,4 +3336,9 @@ child from a busy one; the text is for people only. The push has its own thread 
   - a spawn freeze when that room is zero.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
-  (`docs/protocol.md` §5.1 and §5.10).
+  (`docs/protocol.md` §5.1 and §5.10). A supervisor can drain a child (it
+  takes no new runs and exits once every pending `drained` answer is out, or
+  its connection failed, and no Node connection is left; while runs are in
+  flight it answers busy and changes nothing), revoke a prefix by id and
+  hash, and learn on a dispose how many warm instances still finish runs
+  (§5.3, §5.12).
