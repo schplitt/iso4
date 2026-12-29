@@ -15,6 +15,12 @@ function patternBytes(length: number): Uint8Array {
   return out
 }
 
+// Not `toEqual`: on megabytes that takes many seconds. Names the first wrong byte.
+function expectSameBytes(actual: Uint8Array, expected: Uint8Array): void {
+  expect(actual.byteLength).toBe(expected.byteLength)
+  expect(actual.findIndex((byte, i) => byte !== expected[i]), 'index of the first wrong byte (-1: none)').toBe(-1)
+}
+
 describe('outbound streaming bodies', () => {
   let sandbox: Sandbox
 
@@ -79,8 +85,7 @@ describe('outbound streaming bodies', () => {
     if (!result.ok)
       return
     const bytes = new Uint8Array(await (result.value as Response).arrayBuffer())
-    expect(bytes.byteLength).toBe(TOTAL)
-    expect(bytes).toEqual(patternBytes(TOTAL))
+    expectSameBytes(bytes, patternBytes(TOTAL))
   }, 30_000)
 
   test('pass-through: new Response(request.body) echoes an inbound stream', async () => {
@@ -101,8 +106,7 @@ describe('outbound streaming bodies', () => {
     if (!result.ok)
       return
     const bytes = new Uint8Array(await (result.value as Response).arrayBuffer())
-    expect(bytes.byteLength).toBe(payload.byteLength)
-    expect(bytes).toEqual(payload)
+    expectSameBytes(bytes, payload)
   }, 30_000)
 
   test('cancelling the host reader runs the generator finally; instance stays warm', async () => {
