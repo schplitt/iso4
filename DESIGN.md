@@ -1897,6 +1897,7 @@ iso4/
     server/                         ← iso4-server (bin iso4-v8): socket frontend for Node
       src/
     pool/                           ← iso4-pool (lib, no V8): the pool supervisor's logic (§17)
+    storage/                        ← iso4-storage (lib, no V8): the files of databases (§18)
   scripts/
     prepare-v8.ts                   ← unpacks + patches the v8 crate into crates/vendor
     build-native.ts                 ← cargo build + copy the binary into the platform package
@@ -1904,7 +1905,8 @@ iso4/
 
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
 depends on `types`; `wire` depends on `types`; `types` depends on nothing in
-the repository; `pool` never depends on `core`. What each crate owns:
+the repository; `pool` never depends on `core`; `storage` depends on
+nothing in the repository. What each crate owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
   prefix store, web globals, console, the value codec, the memory meter, the
@@ -1919,6 +1921,8 @@ the repository; `pool` never depends on `core`. What each crate owns:
   demux and writer, and the encoders that take engine types.
 - `iso4-pool` owns the pool supervisor's logic: its children and their
   records on disk (§17). It never links V8.
+- `iso4-storage` owns the files of databases and the check of every save
+  (§18). It knows pages, not SQL.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
 
@@ -3327,3 +3331,195 @@ are the pool directory helpers and the memory decider.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
   (`docs/protocol.md` §5.1 and §5.10).
+
+---
+
+## 18. Databases (`iso4-storage`)
+
+A library; the runtime does not use it yet. `iso4-storage` holds the files of databases
+and checks every save. It knows pages of 4096 bytes, not SQL. Pages are read and saved
+through a `Session`.
+
+### 18.1 Stores and owners
+
+- A store is one database. It lies under `data/<worker id>/<store id>/`. Both
+  ids are 16 random bytes made by the storage side, so none comes twice in
+  practice, and a directory that exists is never taken for a new one. A name is the
+  caller's business and appears in no path.
+- A store has an **owner number**. `claim` raises it by one; `open_store` needs
+  the current one. Sessions of an earlier number can neither save nor read.
+  Who may claim is up to the caller.
+- A save names the store, the owner number and the last save it follows. The save
+  and the session must both have the current ones. Otherwise nothing
+  is written and the refusal says which one was wrong.
+- Deleting sets a mark and raises the owner number in one step. A deleted store can
+  never be claimed or opened again. Its data stays on disk. It only replaces the owner
+  file, so it works whatever is wrong with `pages` or `log`.
+- One `Storage` at a time holds a data directory (a lock on it and on the
+  directory above it, where it really is). Links are followed once, when it is opened.
+  That the directory above survives a power loss itself, and that nobody moves either
+  while it is in use, is up to the caller.
+
+### 18.2 Files
+
+Every file starts with a format version (now 1), its kind and the ids of its
+worker and store. Loading a store from disk checks this, and a version this build
+does not know is refused with the files as they are. A claim checks it too. For a
+store that is loaded already, `open_store` reads the owner file again and flushes it
+and its directory. A deletion looks at the owner file only.
+
+| File    | Holds                                                                  | Written                                                                                                                                     |
+| ------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `owner` | owner number, deleted or not, checksum                                 | only as a whole: new file, flush, rename, flush the directory                                                                               |
+| `pages` | a 4096-byte head, then the database's pages of 4096 bytes              | longer before a save that needs it; its pages, and shorter, after the next save or a mark; flushed when the log starts over and by a repair |
+| `log`   | a head, two slots, the done sign, then one checksummed record per save | one flush per save, three more when it starts over                                                                                          |
+
+A single page has no checksum. Reading one does not check what it holds, whether it
+comes from `pages` or, while the last save waits there, from the log.
+
+What stands in the log besides the saves:
+
+- A **slot** names the round of the log, a random salt, and the number and size of
+  the save before the first record. Records and signs of another round do not count.
+- A **mark** is a record without pages that repeats the number of the save before
+  it. It is no save. It proves that the save was whole on disk.
+- The **done sign** says that `pages` was flushed with everything up to save k, and that
+  both slots and the name of this file were on disk by then. It is written after those
+  flushes, without a flush of its own. If it is lost, the next opening only does more
+  work.
+
+### 18.3 Order of a save
+
+1. Check the save. If the database grows and `pages` is too short for it and one more
+   block, make it longer, so a length the file system refuses fails before the save
+   exists. Where files can have holes this takes hardly any room on disk.
+2. Write the record to the log and flush the log. From here on the save
+   counts.
+3. If the pages of the save before this one still wait in the log: check its checksum
+   again, as it may have waited for long, and write them to `pages`, without a flush.
+   They are checked on the way too. If it is damaged by now, this save fails. If it
+   still is at the next opening, that refuses the store if it can read the start of the
+   new record. The pages of this save are read from the log as long as they wait; which
+   ones they are is in memory, for at most 4 MB of pages.
+4. Once the log has more than 4 MB of records: check this save again too. If that finds
+   damage, the save fails and gets no mark. Otherwise write a mark behind it and flush
+   the log, write its pages to `pages` too, checked once more on the way, flush `pages`,
+   write the new slot to one place, flush the log, write it to the other place, flush
+   again, and start over at the front of the log. If the file is longer than its front
+   (four blocks) and 4 MB, cut it to that. Write the done sign.
+5. Answer.
+
+**Opening a store** checks `log` and `pages` before it repairs them. What it copies is
+checked once more on the way. One rule holds for the repair: every record that is still
+needed is in the old log or the new one, until its pages are flushed.
+
+If both slots are the same, the done sign names the last save, that save has its mark
+(or there is none since the slot), and no readable start of a further record follows,
+nothing has to be repaired. Then neither `log` nor `pages` is written, and only a
+left-over `log.new` is removed.
+
+Otherwise, always the same way:
+
+1. Write a new log, `log.new`: two new slots, no sign, every save after the one the
+   old sign names (all of them if there is no sign), and a mark if there is such a
+   save. Flush it.
+2. Take away the sign of the old log and flush that, so that the old log is
+   repaired again should it come back.
+3. Rename the new log over the old one and flush the directory. Until then `pages`
+   is not touched.
+4. If there are such saves, copy them from the new log to `pages`, set its length
+   after each, and flush it.
+5. If the log has more than 4 MB of records, start it over as in step 4 of a save, from
+   the new slot on: the mark is there already, and `pages` is flushed. Otherwise just
+   write the done sign.
+
+Whichever of the two logs a power loss leaves, it has every confirmed save that
+`pages` may lack. So opening can be cut off any number of times.
+
+A record with a wrong checksum at the end of the log is dropped, unless something shows
+that it was whole. If a whole block follows it that starts another record of the same
+store and round, the store is refused as damaged: a save is written only once the record
+before it was flushed, and a new log takes the place of the old one only once all of it
+was. The rest of the later record need not be whole. If the log
+lost a record that `pages` needs, or the start of the later record is unreadable too,
+and no readable start follows, opening notices it only if the done sign names a save
+that is gone, if the log is shorter than its front, or if `pages` is shorter than the
+smallest size named by the save of the done sign (by the slot, if there is no sign or it
+names the slot) and by the saves still there after it. Otherwise the store opens at an
+earlier save, and `pages` may already hold pages of a later one: a mix.
+
+One case looks like damage and is none. The program that uses the library can read the
+file of the log. If it saves a block that starts a record in the present round of the
+log as a page of the same store, and a crash cuts off exactly that save but leaves this
+page whole, opening can take the page for the start of a later record. It then refuses
+the store as damaged, each time, and changes nothing. No confirmed save is lost: all are
+still in `log` and `pages`. Whoever knows where the cut-off record starts can cut the
+log there by hand, and the store opens again. That is no repair for this error in
+general: nothing tells this case from real damage, where the same cut could drop
+confirmed saves. `Debug` of an open store does not show the random bytes that such a
+page needs.
+
+A last record without a mark or a sign that was damaged later looks the same as one that
+a crash cut off, so opening drops it too. That confirmed save is lost, without an error,
+and the one before it is there whole if nothing else is damaged. This is why the pages
+of the last save are not in `pages`: with some of them there, the store would hold parts
+of two saves. They go there only once something flushed behind the record proves that it
+was whole: the next save or a mark. Behind a damaged record either makes opening refuse
+the store. All this is about the log: damage to a page in `pages` may go unnoticed.
+
+**What a flush guarantees.** A confirmed save is on disk as far as the drive keeps its
+word about flushes, so it survives a killed process and a power loss. A save cut off at
+any point is there whole or not at all, if the store opens: the one case above, a saved
+piece of its own log, can refuse it. The order protects saves when a process or the
+power stops, and helps to notice later damage: the record is on disk before a page in
+`pages` changes, `pages` before the slot that makes the record superfluous, the slot
+before the record is overwritten.
+
+This assumes that a write changes no block but its own. A block that the drive puts in
+a wrong place can cost confirmed saves, and not every such case is noticed.
+
+What was not flushed can be old, new or anything else after a power loss. After a failed
+flush, what can be read need not be on disk, and a later flush may not make up for it.
+So opening writes the log and the pages that need repair again, and a length by way of a
+longer one, as the system may skip a change to the same length.
+
+Both places hold the same slot before a record is overwritten or cut off. So one
+damaged slot loses nothing: the other says the same, or the records it needs are
+still there. This is about wrong bytes. While the drive cannot read a slot at all,
+opening fails with the drive's error and loses nothing.
+
+After any failed write or flush of a save all sessions of the store are refused for
+good; it never flushes once more and goes on. Only a new session works, once the store
+was loaded from disk again. The old ones stay refused also then: a lost save's number
+can be used again, and they may know the lost one. Claiming and deleting do not need a
+session. A save answered with an error may exist, whole, at the next opening. Once it
+has read the owner file, opening flushes it and its directory again before it relies on
+them, also when it then refuses; their contents stay as they are. A claim and a deletion
+do the same.
+
+**A failed flush of a directory.** After the one that follows a new owner file, that
+file is flushed, but its name may not be on disk until the next opening, claim or
+deletion flushes the directory again. If the system reports success then although the
+name of the new file never reached the disk, a power loss can bring back the old owner
+file: an earlier owner number, or a store that was deleted. The directory of a worker is
+flushed when a store is created in it, and the one of all data when a worker is. If that
+fails, creating reports the error and gives no id, but what was created may be there, or
+be gone after a power loss. The name of the directory of all data is flushed at every
+`Storage::open`. If that open has just created it and fails at this flush or before, it
+tries to remove it again, so that the next try creates and flushes it anew. If the
+removal fails too, or the process ends before it, the next try finds it and can only
+flush its name again, which proves nothing: a power loss could still take it away, with
+all in it.
+
+**A full disk** loses nothing confirmed. Step 1 may fail: the save does not exist. Step
+2 may fail: the save does not exist, or shows up whole at the next opening. In steps 3
+and 4 a write or flush can still fail; the save then exists although it was answered
+with an error, unless its record is damaged.
+
+Opening a store with something to repair needs free room, for example after a
+crash. The new log takes at most 4 MB of saves, one more save, and five blocks of 4096
+bytes for its front and the mark. `pages` can need room too, at most for the pages of
+those saves, and the file system for its own use. Without it opening fails with an
+error of its own, `DiskFull`. It loses no confirmed save, but files may have changed.
+Trying again starts by removing the unfinished new log, so what is left over does not
+add up.

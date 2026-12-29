@@ -1,0 +1,82 @@
+//! For tests: a hook that sees every change on disk before it is made and can
+//! make it fail.
+
+use std::cell::RefCell;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug)]
+pub enum Op<'a> {
+    CreateDir(&'a Path),
+    /// Creates a file that is not there yet.
+    Create(&'a Path),
+    /// Removes a file, if it is there, or an empty directory.
+    Remove(&'a Path),
+    Write {
+        path: &'a Path,
+        at: u64,
+        data: &'a [u8],
+    },
+    SetLen {
+        path: &'a Path,
+        len: u64,
+    },
+    Flush(&'a Path),
+    Rename {
+        from: &'a Path,
+        to: &'a Path,
+    },
+    FlushDir(&'a Path),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Go,
+    /// The change is not made and reports an error.
+    Fail,
+    /// The change is not made and reports that the disk is full.
+    Full,
+    /// The first half of a write is made, then it reports an error. Any other
+    /// change fails.
+    Half,
+    /// A flush is not made but reports success. Any other change is made.
+    Skip,
+}
+
+static SMALL: AtomicBool = AtomicBool::new(false);
+
+/// From now on, in the whole process and for good, the log starts over much earlier,
+/// so that few pages reach every kind of change. A test with the full size needs a
+/// process of its own.
+pub fn use_small_sizes() {
+    SMALL.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn small_sizes() -> bool {
+    SMALL.load(Ordering::Relaxed)
+}
+
+type Hook = Box<dyn FnMut(&Op<'_>) -> Answer>;
+
+thread_local! {
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+/// Sets the hook for changes made on this thread.
+pub fn set_hook(hook: Option<Hook>) {
+    HOOK.set(hook);
+}
+
+pub(crate) fn ask(op: &Op<'_>) -> io::Result<Answer> {
+    let answer = HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Answer::Go, |h| h(op)));
+    match (answer, op) {
+        (Answer::Go | Answer::Skip, _) | (Answer::Half, Op::Write { .. }) => Ok(answer),
+        (Answer::Full, _) => Err(io::ErrorKind::StorageFull.into()),
+        _ => Err(injected()),
+    }
+}
+
+pub(crate) fn injected() -> io::Error {
+    io::Error::other("injected fault")
+}

@@ -1,0 +1,30 @@
+[package]
+name = "iso4-storage"
+version = "0.0.0"
+edition = "2021"
+description = "The iso4 store files: ids, page files, the check of every save. No SQLite, no V8"
+license = "MIT"
+publish = false
+
+[lib]
+name = "iso4_storage"
+path = "src/lib.rs"
+bench = false
+
+[features]
+# Lets a test watch and fail every change this crate makes on disk, cut a write in
+# half, and make the log start over after far fewer pages
+faults = []
+
+[dependencies]
+# Random ids
+getrandom = "0.4"
+# The checksums that tell a whole record from a torn one
+sha2 = "0.11"
+
+[dev-dependencies]
+# Turns the feature on for every test here, also when only this crate is built
+iso4-storage = { path = ".", features = ["faults"] }
+
+[lints]
+workspace = true

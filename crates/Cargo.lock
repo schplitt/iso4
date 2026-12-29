@@ -629,6 +629,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iso4-storage"
+version = "0.0.0"
+dependencies = [
+ "getrandom",
+ "iso4-storage",
+ "sha2",
+]
+
+[[package]]
 name = "iso4-types"
 version = "0.0.0"
 
