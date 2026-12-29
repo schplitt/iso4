@@ -213,8 +213,9 @@ impl Loops {
     /// (x86_64 PKU) from its creator. Refused on a thread without them. On a
     /// failed spawn, threads already started return.
     pub fn start(threads: usize, max_waiting: usize) -> Result<Arc<Self>, String> {
-        // Unit tests contend for the machine's cores: only the age test refuses by age.
-        let full_after = if cfg!(test) {
+        // Tests (this crate's, and others' through `testing`) contend for the
+        // machine's cores: only the age test refuses by age.
+        let full_after = if crate::native::unprotected() {
             Duration::MAX
         } else {
             FULL_AFTER
