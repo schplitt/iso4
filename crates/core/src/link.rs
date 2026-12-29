@@ -134,6 +134,31 @@ pub trait Observer: Send + Sync {
     /// A console line the run just wrote, before the run's own caps apply;
     /// the result still carries the capped buffer.
     fn console(&self, _to: Addr, _stream: ConsoleStream, _line: &str) {}
+
+    /// The program read its clock for the run's times.
+    #[cfg(test)]
+    fn clock_read(&self, _: ClockRead) {}
+}
+
+/// Readings of the program's clock that make up a run's times.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub enum ClockRead {
+    /// The run's start.
+    Start(std::time::Instant),
+    /// The begin of a turn: the wait before it is counted by now.
+    Enter(std::time::Instant),
+    /// The end of a turn, also of one that ended a one-off run.
+    Leave(std::time::Instant),
+    /// When a timer the run just set is due.
+    Timer(std::time::Instant),
+    /// What the wait before a turn adds to the wall time.
+    Waited(std::time::Duration),
+    /// What the turn that ends adds to the wall time.
+    Billed(std::time::Duration),
+    /// What the open turn, or the time since the last one, adds to the wall time
+    /// that is reported, and a moment right after that was read.
+    Wall(std::time::Instant, std::time::Duration),
 }
 
 /// The observer that watches nothing.

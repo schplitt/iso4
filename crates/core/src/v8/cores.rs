@@ -1115,10 +1115,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::link::{Inbound, NoopObserver, Outbound};
+    use crate::link::{Inbound, NoopObserver, Observer, Outbound};
     use crate::testval::TestValue as WireValue;
     use crate::types::{HostGlobalDef, TerminateMode};
-    use crate::v8::testsupport::{bridge_resp_ok, get_default, test_io, TestHost};
+    use crate::v8::testsupport::{
+        again_if, bridge_resp_ok, get_default, get_field, stamped_link, test_io, until_in_order,
+        Attempt, Ended as Checked, Held, MayEnd, TestHost, Wait,
+    };
     use crate::v8::{
         init_platform, FailureOutput, GraceStatus, Limits, OneoffRun, Output, RunError, RunIo,
     };
@@ -1126,6 +1129,58 @@ mod tests {
     type Ended = (Result<Output, FailureOutput>, Option<u64>, Instant);
 
     const WAIT: Duration = Duration::from_secs(30);
+
+    impl Loops {
+        /// Stops loops of a test's own once their only instance is marked as done.
+        pub(crate) fn stop_after(&self, instance: RunEventSender) {
+            let start = Instant::now();
+            while instance.close.0.state.load(Ordering::SeqCst) != DONE {
+                if gave_up(start) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.stop();
+        }
+
+        /// Stops the one loop of a test's own that has only ended runs left.
+        /// A last run goes behind them: once it ends, the core has also torn
+        /// down those that were answered without it.
+        pub(crate) fn stop_idle(self: &Arc<Self>) {
+            let start = Instant::now();
+            let ticket = loop {
+                match self.reserve() {
+                    Ok(ticket) => break ticket,
+                    Err(_) if gave_up(start) => return,
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            };
+            let last = submit_on(ticket, "", limits(5_000), RunIo::None);
+            let ended = loop {
+                match last.try_recv() {
+                    Ok((result, ..)) => break result,
+                    Err(_) if gave_up(start) => return,
+                    Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            };
+            self.stop();
+            assert!(
+                ended.is_ok() || std::thread::panicking(),
+                "the last run failed"
+            );
+        }
+    }
+
+    /// Whether to leave the loops running: a failed test may have left a run
+    /// that never ends. Otherwise they must get free.
+    fn gave_up(start: Instant) -> bool {
+        let failed = std::thread::panicking();
+        assert!(
+            failed || start.elapsed() < WAIT,
+            "the core did not get free"
+        );
+        failed && start.elapsed() > Duration::from_secs(5)
+    }
 
     fn loops(threads: usize, max_waiting: usize) -> Arc<Loops> {
         init_platform();
@@ -1149,6 +1204,25 @@ mod tests {
         io: RunIo,
     ) -> crossbeam_channel::Receiver<Ended> {
         let ticket = loops.reserve().expect("room for one more run");
+        submit_on(ticket, code, limits, io)
+    }
+
+    fn submit_on(
+        ticket: Ticket,
+        code: &str,
+        limits: Limits,
+        io: RunIo,
+    ) -> crossbeam_channel::Receiver<Ended> {
+        submit_observed(ticket, code, limits, io, Arc::new(NoopObserver))
+    }
+
+    fn submit_observed(
+        ticket: Ticket,
+        code: &str,
+        limits: Limits,
+        io: RunIo,
+        observer: Arc<dyn Observer>,
+    ) -> crossbeam_channel::Receiver<Ended> {
         let globals = match io {
             RunIo::None => Vec::new(),
             _ => vec![HostGlobalDef::bridge("myTool")],
@@ -1165,7 +1239,7 @@ mod tests {
             Arc::new(AtomicU32::new(0)),
             None,
             None,
-            Arc::new(NoopObserver),
+            observer,
             None,
             None,
             Box::new(move |result, memory, _| {
@@ -1183,7 +1257,13 @@ mod tests {
         limits: Limits,
     ) -> (crossbeam_channel::Receiver<Ended>, TestHost) {
         let (io, host) = test_io();
-        (submit(loops, code, limits, io), host)
+        let ticket = loops.reserve().expect("room for one more run");
+        let done = submit_observed(ticket, code, limits, io, host.observer());
+        (done, host)
+    }
+
+    fn called_with(args: &[u8], what: &str) -> bool {
+        crate::testval::from_blob(args) == WireValue::Array(vec![WireValue::String(what.into())])
     }
 
     fn call_id(host: &TestHost) -> u32 {
@@ -1210,10 +1290,80 @@ mod tests {
         done
     }
 
+    /// A [`HOG`] that tells when it held its core.
+    struct Hog {
+        done: crossbeam_channel::Receiver<Ended>,
+        host: TestHost,
+        began: Instant,
+    }
+
+    /// Only for a hang: on half a processor that four tests share, 2600 ms of
+    /// CPU take over 20 s.
+    const HOG_WALL: Duration = Duration::from_secs(60);
+
+    impl Hog {
+        fn start(loops: &Arc<Loops>, cpu_time_ms: u32) -> Hog {
+            let mut l = limits(cpu_time_ms);
+            l.wall_time_ms = HOG_WALL.as_millis() as u32;
+            let (done, host) = submit_io(loops, HOG, l);
+            call_id(&host);
+            let began = host.sent_at(0);
+            Hog { done, host, began }
+        }
+
+        fn end(&self) -> Held {
+            let ended = cpu_killed(self.done.recv_timeout(HOG_WALL + WAIT));
+            let more = self.host.recv_timeout(Duration::ZERO);
+            assert!(more.is_none(), "the hog calls once: {more:?}");
+            Held {
+                began: self.began,
+                ended,
+            }
+        }
+    }
+
+    /// An abort is answered at `ended` without a core, from its sending on;
+    /// `queued` is read once it is sent.
+    fn answered(
+        sent: Instant,
+        queued: Instant,
+        turn: Instant,
+        from: Instant,
+        ended: Checked,
+    ) -> Wait {
+        Wait {
+            turn,
+            queued,
+            from,
+            to: sent,
+            resumed: sent,
+            ended,
+        }
+    }
+
+    /// The run goes on once the hog gives the core back.
+    fn waited(held: &Held, turn: Instant, queued: Instant, from: Instant, ended: Checked) -> Wait {
+        Wait {
+            turn,
+            queued,
+            from,
+            to: held.ended,
+            resumed: held.ended,
+            ended: ended.soon_after(held.ended),
+        }
+    }
+
+    /// A wall limit of 1000 ms cannot be reached before this.
+    fn boundary(submitted: Instant) -> Instant {
+        submitted + Duration::from_millis(1_000)
+    }
+
     fn expect_cpu_kill(done: &crossbeam_channel::Receiver<Ended>) -> Instant {
-        let (result, _, at) = done
-            .recv_timeout(WAIT)
-            .expect("the hog ends at its CPU limit");
+        cpu_killed(done.recv_timeout(WAIT))
+    }
+
+    fn cpu_killed(ended: Result<Ended, crossbeam_channel::RecvTimeoutError>) -> Instant {
+        let (result, _, at) = ended.expect("the hog ends at its CPU limit");
         let failure = result.expect_err("the hog cannot succeed");
         assert!(
             matches!(failure.error, RunError::CpuTimeout),
@@ -1775,6 +1925,19 @@ mod tests {
         link: &Arc<dyn HostLink>,
         limits: Limits,
     ) -> (u64, crossbeam_channel::Receiver<WarmEnded>) {
+        let observer = Arc::new(NoopObserver);
+        warm_call_observed(handle, run_id, export, args, link, limits, observer)
+    }
+
+    fn warm_call_observed(
+        handle: &InstanceHandle,
+        run_id: u32,
+        export: &str,
+        args: Vec<WireValue>,
+        link: &Arc<dyn HostLink>,
+        limits: Limits,
+        observer: Arc<dyn Observer>,
+    ) -> (u64, crossbeam_channel::Receiver<WarmEnded>) {
         let token = crate::v8::alloc_run_token();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let job = CallJob {
@@ -1784,7 +1947,7 @@ mod tests {
             io: RunIo::Instance {
                 link: Arc::clone(link),
             },
-            observer: Arc::new(NoopObserver),
+            observer,
             call_id_counter: Arc::new(AtomicU32::new(0)),
             call: CallSpec {
                 export_path: export.to_string(),
@@ -2204,12 +2367,56 @@ mod tests {
         }
     }
 
+    fn warm_call_id(host: &crossbeam_channel::Receiver<(Addr, Outbound)>) -> u32 {
+        match host.recv_timeout(WAIT).expect("the call calls tool") {
+            (_, Outbound::BridgeCall { call_id, .. }) => call_id,
+            (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+        }
+    }
+
+    /// Ends the threads of a test's own loops with `handle`, their only instance.
+    fn stop_with(loops: &Loops, handle: InstanceHandle) {
+        let instance = handle.sender();
+        drop(handle);
+        loops.stop_after(instance);
+    }
+
     fn reply(handle: &InstanceHandle, token: u64, call_id: u32) {
-        let reply = bridge_resp_ok(call_id, &WireValue::Number(9.0));
+        reply_at(handle, token, call_id, Instant::now());
+    }
+
+    /// [`reply`], arrived at `at`, however late this thread gets to it.
+    fn reply_at(handle: &InstanceHandle, token: u64, call_id: u32, at: Instant) {
+        let event = RunEvent::Host(bridge_resp_ok(call_id, &WireValue::Number(9.0)));
         handle
             .sender()
-            .send(RoutedEvent::new(token, RunEvent::Host(reply)))
+            .send(RoutedEvent { token, event, at })
             .expect("the instance takes the reply");
+    }
+
+    /// Sends `msg` to a call, arrived at `at`. `false` when the instance took
+    /// nothing any more: then the call ended, and the test must say why.
+    fn send_unless_over<T>(
+        handle: &InstanceHandle,
+        done: &crossbeam_channel::Receiver<T>,
+        token: u64,
+        msg: Inbound,
+        at: Instant,
+    ) -> bool {
+        let event = RunEvent::Host(msg);
+        let taken = handle
+            .sender()
+            .send(RoutedEvent { token, event, at })
+            .is_ok();
+        let gone = Instant::now() + WAIT;
+        while !taken && done.is_empty() {
+            assert!(
+                Instant::now() < gone,
+                "the instance is gone, its call never ended"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        taken
     }
 
     #[test]
@@ -2510,35 +2717,77 @@ mod tests {
 
     #[test]
     fn a_timer_due_before_the_wall_fires_before_a_later_held_reply() {
-        let loops = loops(1, MAX_WAITING);
-        let mut l = limits(5_000);
-        l.wall_time_ms = 200;
-        let (done, host) = submit_io(
-            &loops,
-            "myTool('a'); myTool('b'); await new Promise(r => setTimeout(r, 100)); \
+        fn attempt() -> Attempt {
+            let loops = loops(1, MAX_WAITING);
+            let mut l = limits(5_000);
+            l.wall_time_ms = 2_000;
+            let submitted = Instant::now();
+            let (done, host) = submit_io(
+                &loops,
+                "myTool('a'); myTool('b'); await new Promise(r => setTimeout(r, 1000)); \
              export default 1",
-            l,
-        );
-        let (a, b) = (call_id(&host), call_id(&host));
-        let t0 = Instant::now();
-        let hog = start_hog(&loops, 450);
-        host.send(bridge_resp_ok(a, &WireValue::Number(1.0)));
-        std::thread::sleep(Duration::from_millis(250).saturating_sub(t0.elapsed()));
-        host.send(bridge_resp_ok(b, &WireValue::Number(2.0)));
-        expect_cpu_kill(&hog);
-        let out = ok(done.recv_timeout(WAIT).unwrap());
-        assert!(
-            (out.wall_time_ms - 100.0).abs() < 20.0,
-            "wall {} ms",
-            out.wall_time_ms
-        );
+                l,
+            );
+            let (a, b) = (call_id(&host), call_id(&host));
+            let parked = host.parked();
+            let t0 = Instant::now();
+            let hog = Hog::start(&loops, 2_600);
+            host.send_at(bridge_resp_ok(a, &WireValue::Number(1.0)), t0);
+            let late = t0 + Duration::from_millis(2_500);
+            host.send_at(bridge_resp_ok(b, &WireValue::Number(2.0)), late);
+            let queued = Instant::now();
+            let held = hog.end();
+            assert!(held.ended > late, "the hog ended too early");
+            let ended = done.recv_timeout(WAIT).unwrap();
+            let at = MayEnd {
+                well: true,
+                at_wall: Some((submitted, 2_000)),
+                ..Default::default()
+            }
+            .check(&ended.0, ended.2)
+            .soon_after(held.ended);
+            held.check_overlap(at, held.ended);
+            loops.stop_idle();
+            if let Err(failure) = &ended.0 {
+                let times = host.times(failure.duration_ms, failure.wall_time_ms, 2_000);
+                // Right only when its own turns took what the timer left of the limit.
+                let own = times.own(held.ended);
+                assert!(
+                    own >= Duration::from_millis(980),
+                    "its wall limit after {own:?} of its own"
+                );
+                return Err("the run's own turns were held up".to_string());
+            }
+            let out = ok(ended);
+            assert_eq!(get_field(&out, "default"), Some(WireValue::Number(1.0)));
+            let times = host.times(out.duration_ms, out.wall_time_ms, 2_000);
+            times.check_wall_least(980.0);
+            let due = times.timer_due(0, 1_000, parked);
+            let wait = waited(&held, parked, queued, due, at);
+            // Its turn for A counts from A's arrival on, also past the timer.
+            let replied = times.turn_end(held.ended).map_or(due, |end| {
+                t0 + end.saturating_duration_since(times.turn_after(held.ended))
+            });
+            held.check_counted(&times, &wait, replied.max(due) - times.start)
+        }
+        until_in_order(attempt);
     }
+
+    /// A grace limit and when the last background reply comes. The result's
+    /// reply is stamped at 50 ms, the first background one at 100 ms.
+    const GRACES: [(u32, u32); 2] = [(150, 300), (500, 1_500)];
 
     #[test]
     fn a_held_reply_past_the_grace_wall_is_not_delivered() {
+        for (grace_ms, last_ms) in GRACES {
+            until_in_order(|| hold_a_reply_past_the_grace_wall(grace_ms, last_ms));
+        }
+    }
+
+    fn hold_a_reply_past_the_grace_wall(grace_ms: u32, last_ms: u32) -> Attempt {
         let loops = loops(1, MAX_WAITING);
         let mut l = limits(5_000);
-        l.grace_ms = 150;
+        l.grace_ms = grace_ms;
         let (done, host) = submit_io(
             &loops,
             "const bg = Promise.all([myTool('a'), myTool('b')]); waitUntil(bg); \
@@ -2547,15 +2796,49 @@ mod tests {
         );
         let (a, b, r) = (call_id(&host), call_id(&host), call_id(&host));
         let t0 = Instant::now();
-        let hog = start_hog(&loops, 500);
-        for (id, at) in [(r, 50), (a, 100), (b, 300)] {
-            std::thread::sleep(Duration::from_millis(at).saturating_sub(t0.elapsed()));
-            host.send(bridge_resp_ok(id, &WireValue::Number(1.0)));
+        let hog = Hog::start(&loops, last_ms + 500);
+        for (id, at) in [(r, 50), (a, 100), (b, last_ms)] {
+            let at = t0 + Duration::from_millis(u64::from(at));
+            host.send_at(bridge_resp_ok(id, &WireValue::Number(1.0)), at);
         }
-        expect_cpu_kill(&hog);
-        let out = ok(done.recv_timeout(WAIT).unwrap());
-        let bg = out.background.expect("a grace phase");
+        let queued = Instant::now();
+        let last = t0 + Duration::from_millis(u64::from(last_ms));
+        let held = hog.end();
+        assert!(held.ended > last, "the hog ended too early");
+        let ended = done.recv_timeout(WAIT).unwrap();
+        loops.stop_idle();
+        let at = MayEnd {
+            well: true,
+            ..Default::default()
+        }
+        .check(&ended.0, ended.2)
+        .soon_after(held.ended);
+        held.check_overlap(at, held.ended);
+        let result = ended
+            .0
+            .as_ref()
+            .ok()
+            .and_then(|out| out.background.as_ref());
+        let bg = result.expect("a grace phase");
+        let value = ended
+            .0
+            .as_ref()
+            .ok()
+            .and_then(|out| get_field(out, "default"));
+        assert_eq!(value, Some(WireValue::Number(1.0)));
+        if bg.status == GraceStatus::Settled {
+            // Right only when its first turn or the one of its result, which begins
+            // the grace, lasted so long that B came in time.
+            let grace = t0 + Duration::from_millis(50);
+            let own = host.observer().first_two_turns(grace);
+            assert!(
+                own >= Duration::from_millis(u64::from(last_ms - grace_ms - 60)),
+                "delivered after {own:?} of its own"
+            );
+            return Err("the run's own turns were held up".to_string());
+        }
         assert_eq!(bg.status, GraceStatus::Truncated);
+        held.proves(&waited(&held, host.sent_at(2), queued, last, at))
     }
 
     fn wait_for_stamps(loops: &Loops, busy: usize) -> Vec<TurnStamp> {
@@ -2660,20 +2943,30 @@ mod tests {
 
     #[test]
     fn a_swept_parked_warm_call_runs_no_more_js() {
+        until_in_order(sweep_a_parked_warm_call);
+    }
+
+    /// Made again when the timer may have fired before the hog had the core, or
+    /// the abort came after it.
+    fn sweep_a_parked_warm_call() -> Attempt {
         let loops = loops(1, MAX_WAITING);
         let code = "export async function late() { \
-                    setTimeout(() => tool('late'), 50); return await tool('wait'); }\n\
+                    setTimeout(() => tool('late'), 1000); return await tool('wait'); }\n\
                     export function one() { return 1; }";
         let handle = spawn_warm(&loops, code.to_string(), 0);
-        let (link, host) = channel_link();
+        let (link, host, stamps) = stamped_link();
+        let called = Instant::now();
         let (token, done) = warm_call(&handle, 1, "late", Vec::new(), &link, limits(5_000));
-        let t0 = Instant::now();
+        // It calls before its timer can: the first call is the one it waits on.
         assert!(matches!(
             host.recv_timeout(WAIT).expect("the call waits on tool"),
-            (_, Outbound::BridgeCall { .. })
+            (_, Outbound::BridgeCall { args, .. }) if called_with(&args, "wait")
         ));
-        let hog = start_hog(&loops, 400);
-        std::thread::sleep(Duration::from_millis(60).saturating_sub(t0.elapsed()));
+        // The timer is set by now: due at `t0` + 1 s at the latest, while the hog runs.
+        let t0 = Instant::now();
+        let hog = Hog::start(&loops, 2_500);
+        std::thread::sleep(Duration::from_millis(1_060).saturating_sub(t0.elapsed()));
+        let sent = Instant::now();
         handle
             .sender()
             .send(RoutedEvent::new(
@@ -2683,22 +2976,44 @@ mod tests {
                 }),
             ))
             .expect("the instance takes the abort");
+        let queued = Instant::now();
         let ended = done.recv_timeout(WAIT).expect("answered");
-        assert!(matches!(warm_error(&ended), RunError::Aborted));
+        let held = hog.end();
+        assert!(
+            held.ended >= t0 + Duration::from_millis(2_400),
+            "the hog ended too early"
+        );
+        let at = MayEnd {
+            aborted: Some(sent),
+            ..Default::default()
+        }
+        .check(&ended.0.result, ended.2);
         assert!(ended.0.started, "it ran its start turn");
-        assert!(ended.0.swept, "it feeds no sample");
-        assert_eq!(ended.0.memory_bytes, None, "no reading without a turn");
-        expect_cpu_kill(&hog);
+        let due = called + Duration::from_millis(1_000);
+        let order = held.proves(&answered(sent, queued, stamps.at(0), due, at));
+        // The core was held from before its timer was due until its answer.
+        let held_on = held.began <= due && ended.2 < held.ended;
+        assert!(held_on || order.is_err(), "the abort waited for a core");
+        if held_on {
+            assert!(ended.0.swept, "it feeds no sample");
+            assert_eq!(ended.0.memory_bytes, None, "no reading without a turn");
+        }
         let (_, next) = warm_call(&handle, 2, "one", Vec::new(), &link, limits(5_000));
         assert_eq!(warm_value(&next.recv_timeout(WAIT).unwrap()), 1.0);
-        let after: Vec<_> = host
+        let msgs: Vec<_> = host
             .try_iter()
             .filter(|(addr, _)| *addr == Addr::Run(1))
+            .map(|(_, msg)| msg)
             .collect();
-        assert!(
-            matches!(after.as_slice(), [(_, Outbound::Result { .. })]),
-            "{after:?}"
+        // Only on a free core its timer may have fired, and only before the answer.
+        let fired = matches!(
+            msgs.first(),
+            Some(Outbound::BridgeCall { args, .. }) if called_with(args, "late")
         );
+        let answer = &msgs[usize::from(fired && !held_on)..];
+        assert!(matches!(answer, [Outbound::Result { .. }]), "{msgs:?}");
+        stop_with(&loops, handle);
+        order
     }
 
     #[test]
@@ -2798,70 +3113,131 @@ mod tests {
 
     #[test]
     fn a_timer_due_before_the_wall_keeps_a_later_abort_aborted() {
-        let loops = loops(1, MAX_WAITING);
-        let mut l = limits(5_000);
-        l.wall_time_ms = 100;
-        let (done, host) = submit_io(
-            &loops,
-            "myTool(); await new Promise(r => setTimeout(r, 50)); export default 1",
-            l,
-        );
-        call_id(&host);
-        let t0 = Instant::now();
-        let hog = start_hog(&loops, 500);
-        std::thread::sleep(Duration::from_millis(300).saturating_sub(t0.elapsed()));
-        host.send(Inbound::Terminate {
-            mode: TerminateMode::Soft,
-        });
-        let (result, _, at) = done.recv_timeout(WAIT).expect("answered");
-        let hog_end = expect_cpu_kill(&hog);
-        assert!(at < hog_end, "the abort waited for a core");
-        let failure = result.unwrap_err();
-        assert!(
-            matches!(failure.error, RunError::Aborted),
-            "{:?}",
-            failure.error
-        );
-        assert!(
-            (failure.wall_time_ms - 50.0).abs() < 20.0,
-            "wall {} ms",
-            failure.wall_time_ms
-        );
+        fn attempt() -> Attempt {
+            let loops = loops(1, MAX_WAITING);
+            let mut l = limits(5_000);
+            l.wall_time_ms = 1_000;
+            let submitted = Instant::now();
+            let (done, host) = submit_io(
+                &loops,
+                "myTool(); await new Promise(r => setTimeout(r, 500)); export default 1",
+                l,
+            );
+            call_id(&host);
+            let parked = host.parked();
+            let t0 = Instant::now();
+            let hog = Hog::start(&loops, 2_500);
+            std::thread::sleep(Duration::from_millis(1_500).saturating_sub(t0.elapsed()));
+            let sent = Instant::now();
+            let abort = Inbound::Terminate {
+                mode: TerminateMode::Soft,
+            };
+            host.send_at(abort, sent);
+            let queued = Instant::now();
+            let (result, _, at) = done.recv_timeout(WAIT).expect("answered");
+            let held = hog.end();
+            let (duration, wall) = match &result {
+                Ok(out) => (out.duration_ms, out.wall_time_ms),
+                Err(failure) => (failure.duration_ms, failure.wall_time_ms),
+            };
+            let times = host.times(duration, wall, 1_000);
+            let due = times.timer_due(0, 500, parked);
+            // The timer ends the run well, unless a hog that had the core before it
+            // was due kept it until the abort.
+            let ended = MayEnd {
+                well: held.began > due || queued > held.ended,
+                at_wall: Some((submitted, 1_000)),
+                aborted: Some(sent),
+            }
+            .check(&result, at);
+            // A timer set in time is due before the abort and the limit.
+            times.check_wall_least(480.0);
+            if let Ok(out) = &result {
+                assert_eq!(get_field(out, "default"), Some(WireValue::Number(1.0)));
+            }
+            loops.stop_idle();
+            let wait = answered(sent, queued, parked, due, ended);
+            let counted = held.check_uncounted(&times, &wait);
+            held.proves(&wait)?;
+            times.check_counted_least(due - times.start);
+            assert!(at < held.ended, "the abort waited for a core");
+            let failure = result.unwrap_err();
+            assert!(
+                matches!(failure.error, RunError::Aborted),
+                "{:?}",
+                failure.error
+            );
+            counted
+        }
+        until_in_order(attempt);
     }
 
     #[test]
     fn a_warm_timer_due_before_the_wall_keeps_a_later_abort_aborted() {
-        let loops = loops(1, MAX_WAITING);
-        let code = "export async function t() { \
-                    tool(); await new Promise(r => setTimeout(r, 50)); return 1; }";
-        let handle = spawn_warm(&loops, code.to_string(), 0);
-        let (link, host) = channel_link();
-        let mut l = limits(5_000);
-        l.wall_time_ms = 100;
-        let (token, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
-        let t0 = Instant::now();
-        host.recv_timeout(WAIT).expect("the call calls tool");
-        let hog = start_hog(&loops, 500);
-        std::thread::sleep(Duration::from_millis(300).saturating_sub(t0.elapsed()));
-        handle
-            .sender()
-            .send(RoutedEvent::new(
-                token,
-                RunEvent::Host(Inbound::Terminate {
-                    mode: TerminateMode::Soft,
-                }),
-            ))
-            .expect("the instance takes the abort");
-        let ended = done.recv_timeout(WAIT).expect("answered");
-        let hog_end = expect_cpu_kill(&hog);
-        assert!(ended.2 < hog_end, "the abort waited for a core");
-        assert!(
-            matches!(warm_error(&ended), RunError::Aborted),
-            "{:?}",
-            warm_error(&ended)
-        );
-        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
-        assert!((wall - 50.0).abs() < 20.0, "wall {wall} ms");
+        fn attempt() -> Attempt {
+            let loops = loops(1, MAX_WAITING);
+            let code = "export async function t() { \
+                    tool(); await new Promise(r => setTimeout(r, 500)); return 1; }";
+            let handle = spawn_warm(&loops, code.to_string(), 0);
+            let (link, host, stamps) = stamped_link();
+            let mut l = limits(5_000);
+            l.wall_time_ms = 1_000;
+            let submitted = Instant::now();
+            let (token, done) =
+                warm_call_observed(&handle, 1, "t", Vec::new(), &link, l, stamps.clone());
+            warm_call_id(&host);
+            let parked = stamps.parked();
+            let t0 = Instant::now();
+            let hog = Hog::start(&loops, 2_500);
+            std::thread::sleep(Duration::from_millis(1_500).saturating_sub(t0.elapsed()));
+            let sent = Instant::now();
+            let event = RunEvent::Host(Inbound::Terminate {
+                mode: TerminateMode::Soft,
+            });
+            handle
+                .sender()
+                .send(RoutedEvent {
+                    token,
+                    event,
+                    at: sent,
+                })
+                .expect("the instance takes the abort");
+            let queued = Instant::now();
+            let ended = done.recv_timeout(WAIT).expect("answered");
+            let held = hog.end();
+            let (duration, wall) = match &ended.0.result {
+                Ok(out) => (out.duration_ms, out.wall_time_ms),
+                Err(failure) => (failure.duration_ms, failure.wall_time_ms),
+            };
+            let times = stamps.times(duration, wall, 1_000);
+            let due = times.timer_due(0, 500, parked);
+            // The timer ends the run well, unless a hog that had the core before it
+            // was due kept it until the abort.
+            let at = MayEnd {
+                well: held.began > due || queued > held.ended,
+                at_wall: Some((submitted, 1_000)),
+                aborted: Some(sent),
+            }
+            .check(&ended.0.result, ended.2);
+            // A timer set in time is due before the abort and the limit.
+            times.check_wall_least(480.0);
+            if ended.0.result.is_ok() {
+                assert_eq!(warm_value(&ended), 1.0);
+            }
+            stop_with(&loops, handle);
+            let wait = answered(sent, queued, parked, due, at);
+            let counted = held.check_uncounted(&times, &wait);
+            held.proves(&wait)?;
+            times.check_counted_least(due - times.start);
+            assert!(ended.2 < held.ended, "the abort waited for a core");
+            assert!(
+                matches!(warm_error(&ended), RunError::Aborted),
+                "{:?}",
+                warm_error(&ended)
+            );
+            counted
+        }
+        until_in_order(attempt);
     }
 
     /// Parks on a tool reply, then calls the tool again and holds the core
@@ -2980,77 +3356,307 @@ mod tests {
         assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
     }
 
-    /// Calls tool `b` when its turn begins, then computes for tens of ms.
+    /// Calls tool `b` when its turn begins, computes for about 100 ms, then
+    /// calls `end`: an abort sent until that turn parks came during it.
     const BUSY_AFTER_A: &str = "await a; const b = TOOL('b'); let x = 0; \
-                                for (let i = 0; i < 3e7; i++) x = (x + i) | 0;";
+                                for (let i = 0; i < 1e8; i++) x = (x + i) | 0; TOOL('end');";
+
+    /// Waits for the run's next call; `false` once it ended without one.
+    fn call_or_end(host: &TestHost, done: &crossbeam_channel::Receiver<Ended>) -> bool {
+        let gone = Instant::now() + WAIT;
+        loop {
+            let ended = !done.is_empty();
+            match host.recv_timeout(Duration::from_millis(1)) {
+                Some(Outbound::BridgeCall { .. }) => return true,
+                Some(other) => panic!("expected a BridgeCall, got {other:?}"),
+                None if ended => return false,
+                None => assert!(Instant::now() < gone, "the run neither calls nor ends"),
+            }
+        }
+    }
 
     #[test]
     fn an_abort_during_a_late_turn_past_the_wall_ends_with_the_wall_timeout() {
+        until_in_order(abort_during_a_late_turn);
+    }
+
+    /// Made again when the abort came after the turn, or the machine was so slow
+    /// that the watchdog cut the turn off.
+    fn abort_during_a_late_turn() -> Attempt {
         let loops = loops(1, MAX_WAITING);
         let mut l = limits(5_000);
-        l.wall_time_ms = 100;
+        l.wall_time_ms = 1_000;
         let code = format!(
             "const a = myTool('a'); {} export default (await b) + x",
             BUSY_AFTER_A.replace("TOOL", "myTool")
         );
+        let submitted = Instant::now();
         let (done, host) = submit_io(&loops, &code, l);
         let a = call_id(&host);
-        let hog = start_hog(&loops, 300);
-        host.send(bridge_resp_ok(a, &WireValue::Number(1.0)));
-        call_id(&host);
-        host.send(Inbound::Terminate {
-            mode: TerminateMode::Soft,
-        });
-        expect_cpu_kill(&hog);
-        let failure = done.recv_timeout(WAIT).expect("answered").0.unwrap_err();
+        let parked = Instant::now();
+        let hog = Hog::start(&loops, 1_500);
+        // Later, the time up to `parked` would say little about the run's own.
+        // Without its reply it ends at its limit, which passes before or during the hog.
+        if hog.began > parked + Duration::from_millis(200) || hog.began > boundary(submitted) {
+            let held = hog.end();
+            let (result, _, ended) = done.recv_timeout(WAIT).expect("answered");
+            let checked = MayEnd {
+                at_wall: Some((submitted, 1_000)),
+                ..Default::default()
+            }
+            .check(&result, ended)
+            .soon_after(held.ended);
+            held.check_overlap(checked, held.ended);
+            loops.stop_idle();
+            let failure = result.unwrap_err();
+            let times = host.times(failure.duration_ms, failure.wall_time_ms, 1_000);
+            // A first turn that took all of the limit left no wait to check.
+            if times.first_ms < 1_000.0 {
+                times.check_limit();
+            }
+            return Err("the core was taken too late".to_string());
+        }
+        host.send_at(bridge_resp_ok(a, &WireValue::Number(1.0)), parked);
+        let queued = Instant::now();
+        let called = call_or_end(&host, &done);
+        let sending = Instant::now();
+        if called {
+            let abort = Inbound::Terminate {
+                mode: TerminateMode::Soft,
+            };
+            host.send_at(abort, sending);
+        }
+        let held = hog.end();
+        let (result, _, ended) = done.recv_timeout(WAIT).expect("answered");
+        let ended_at = MayEnd {
+            at_wall: Some((submitted, 1_000)),
+            aborted: called.then_some(sending),
+            ..Default::default()
+        }
+        .check(&result, ended);
+        let failure = result.unwrap_err();
+        let times = host.times(failure.duration_ms, failure.wall_time_ms, 1_000);
+        loops.stop_idle();
+        let order = waited(
+            &held,
+            host.sent_at(0),
+            queued,
+            boundary(submitted),
+            ended_at,
+        );
+        held.proves(&order)?;
+        // Its abort came during that turn until the turn was over.
+        let left = times.turn_end(held.ended);
+        // A turn that ended by itself made its last call, before any answer, and
+        // another one followed for its end. One that was cut off was the last.
+        let last_call = match host.recv_timeout(Duration::ZERO) {
+            Some(Outbound::BridgeCall { args, .. }) => {
+                assert!(called_with(&args, "end"), "calls in the wrong order");
+                true
+            }
+            _ => false,
+        };
+        let whole = last_call && left.is_some();
+        if whole && left.is_some_and(|left| sending > left) {
+            // Parked again, with wall left: the core wait did not count.
+            assert!(
+                matches!(failure.error, RunError::Aborted | RunError::WallTimeout),
+                "{:?}",
+                failure.error
+            );
+            // Its own time only: up to its reply, then from its turn for that on.
+            let from = parked.max(times.first_end);
+            let right = (from - times.start)
+                + sending.saturating_duration_since(times.turn_after(held.ended));
+            held.check_counted(&times, &Wait { from, ..order }, right)?;
+            return Err("the abort came after the turn".to_string());
+        }
+        assert!(
+            sending > parked + Duration::from_millis(1_000),
+            "past the wall"
+        );
         assert!(
             matches!(failure.error, RunError::WallTimeout),
             "{:?}",
             failure.error
         );
+        // Cut off by the watchdog: only when the run's own time used up its wall.
+        // Its reply arrived at `parked`, or in its first turn.
+        let own = times.own(held.ended) + parked.saturating_duration_since(times.first_end);
         assert!(
-            (failure.wall_time_ms - 100.0).abs() < 20.0,
-            "wall {} ms",
+            whole || (own > Duration::from_millis(980) && failure.wall_time_ms > 980.0),
+            "cut off after {own:?}, wall {} ms",
             failure.wall_time_ms
         );
+        if !whole {
+            // Until its reply arrived, all the same: that waited for the core.
+            let from = parked.max(times.first_end);
+            held.check_uncounted(&times, &Wait { from, ..order })?;
+            return Err("the watchdog cut the turn off".to_string());
+        }
+        let wait = Wait {
+            resumed: host.sent_at(2),
+            ..order
+        };
+        held.check_at_wall(&times, &wait)
     }
 
     #[test]
     fn a_warm_abort_during_a_late_turn_past_the_wall_ends_with_the_wall_timeout() {
+        until_in_order(abort_during_a_late_warm_turn);
+    }
+
+    /// Made again when the abort came after the turn, or the machine was so slow
+    /// that the watchdog cut the turn off.
+    fn abort_during_a_late_warm_turn() -> Attempt {
         let loops = loops(1, MAX_WAITING);
         let code = format!(
             "export async function t() {{ const a = tool(); {} return (await b) + x; }}",
             BUSY_AFTER_A.replace("TOOL", "tool")
         );
         let handle = spawn_warm(&loops, code, 0);
-        let (link, host) = channel_link();
+        let (link, host, stamps) = stamped_link();
         let mut l = limits(5_000);
-        l.wall_time_ms = 100;
-        let (token, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
-        let a = match host.recv_timeout(WAIT).expect("the call calls tool") {
-            (_, Outbound::BridgeCall { call_id, .. }) => call_id,
+        l.wall_time_ms = 1_000;
+        let submitted = Instant::now();
+        let (token, done) =
+            warm_call_observed(&handle, 1, "t", Vec::new(), &link, l, stamps.clone());
+        let a = warm_call_id(&host);
+        let parked = Instant::now();
+        let hog = Hog::start(&loops, 1_500);
+        // Later, the time up to `parked` would say little about the run's own.
+        // Without its reply it ends at its limit, which passes before or during the hog.
+        if hog.began > parked + Duration::from_millis(200) || hog.began > boundary(submitted) {
+            let held = hog.end();
+            let ended = done.recv_timeout(WAIT).expect("answered");
+            let checked = MayEnd {
+                at_wall: Some((submitted, 1_000)),
+                ..Default::default()
+            }
+            .check(&ended.0.result, ended.2)
+            .soon_after(held.ended);
+            held.check_overlap(checked, held.ended);
+            stop_with(&loops, handle);
+            let failure = ended.0.result.as_ref().unwrap_err();
+            let times = stamps.times(failure.duration_ms, failure.wall_time_ms, 1_000);
+            // A first turn that took all of the limit left no wait to check.
+            if times.first_ms < 1_000.0 {
+                times.check_limit();
+            }
+            return Err("the core was taken too late".to_string());
+        }
+        reply_at(&handle, token, a, parked);
+        let queued = Instant::now();
+        let called = match host.recv_timeout(WAIT).expect("the call calls or ends") {
+            (_, Outbound::BridgeCall { .. }) => true,
+            (_, Outbound::Result { .. }) => false,
             (_, other) => panic!("expected a BridgeCall, got {other:?}"),
         };
-        let hog = start_hog(&loops, 300);
-        reply(&handle, token, a);
-        host.recv_timeout(WAIT).expect("the late turn calls tool");
-        handle
-            .sender()
-            .send(RoutedEvent::new(
-                token,
-                RunEvent::Host(Inbound::Terminate {
-                    mode: TerminateMode::Soft,
-                }),
-            ))
-            .expect("the instance takes the abort");
-        expect_cpu_kill(&hog);
+        let sending = Instant::now();
+        let abort = Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        };
+        let refused = called && !send_unless_over(&handle, &done, token, abort, sending);
+        let held = hog.end();
         let ended = done.recv_timeout(WAIT).expect("answered");
+        let ended_at = MayEnd {
+            at_wall: Some((submitted, 1_000)),
+            aborted: called.then_some(sending),
+            ..Default::default()
+        }
+        .check(&ended.0.result, ended.2);
+        stop_with(&loops, handle);
+        let failure = ended.0.result.as_ref().unwrap_err();
+        let times = stamps.times(failure.duration_ms, failure.wall_time_ms, 1_000);
+        let order = waited(&held, stamps.at(0), queued, boundary(submitted), ended_at);
+        held.proves(&order)?;
+        // Its abort came during that turn until the turn was over.
+        let left = times.turn_end(held.ended);
+        // A turn that ended by itself made its last call, before any answer, and
+        // another one followed for its end. One that was cut off was the last.
+        let last_call = match host.try_recv() {
+            Ok((_, Outbound::BridgeCall { args, .. })) => {
+                assert!(called_with(&args, "end"), "calls in the wrong order");
+                true
+            }
+            _ => false,
+        };
+        let whole = last_call && left.is_some() && !refused;
+        if whole && left.is_some_and(|left| sending > left) {
+            // Parked again, with wall left: the core wait did not count.
+            assert!(
+                matches!(
+                    warm_error(&ended),
+                    RunError::Aborted | RunError::WallTimeout
+                ),
+                "{:?}",
+                warm_error(&ended)
+            );
+            // Its own time only: up to its reply, then from its turn for that on.
+            let from = parked.max(times.first_end);
+            let right = (from - times.start)
+                + sending.saturating_duration_since(times.turn_after(held.ended));
+            held.check_counted(&times, &Wait { from, ..order }, right)?;
+            return Err("the abort came after the turn".to_string());
+        }
+        assert!(
+            sending > parked + Duration::from_millis(1_000),
+            "past the wall"
+        );
         assert!(
             matches!(warm_error(&ended), RunError::WallTimeout),
             "{:?}",
             warm_error(&ended)
         );
-        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
-        assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+        let wall = failure.wall_time_ms;
+        // Cut off by the watchdog: only when the run's own time used up its wall.
+        // Its reply arrived at `parked`, or in its first turn.
+        let own = times.own(held.ended) + parked.saturating_duration_since(times.first_end);
+        assert!(
+            whole || (own > Duration::from_millis(980) && wall > 980.0),
+            "cut off after {own:?}, wall {wall} ms"
+        );
+        if !whole {
+            // Until its reply arrived, all the same: that waited for the core.
+            let from = parked.max(times.first_end);
+            held.check_uncounted(&times, &Wait { from, ..order })?;
+            return Err("the watchdog cut the turn off".to_string());
+        }
+        let wait = Wait {
+            resumed: stamps.at(2),
+            ..order
+        };
+        held.check_at_wall(&times, &wait)
+    }
+
+    #[test]
+    fn a_short_wall_limit_cuts_off_a_turn_in_time() {
+        until_in_order(cut_off_a_turn_at_a_short_wall);
+    }
+
+    /// Made again from 120 ms of reported CPU time or 150 ms of wall time on: a
+    /// watchdog that is always late must show, on a busy machine too.
+    fn cut_off_a_turn_at_a_short_wall() -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(30_000);
+        l.wall_time_ms = 100;
+        let submitted = Instant::now();
+        let (done, host) = submit_io(&loops, "for (;;) {}", l);
+        let (result, _, at) = done.recv_timeout(WAIT).expect("the run is cut off");
+        loops.stop_idle();
+        MayEnd {
+            at_wall: Some((submitted, 100)),
+            ..Default::default()
+        }
+        .check(&result, at)
+        .soon_after(host.observer().started() + Duration::from_millis(100));
+        let failure = result.unwrap_err();
+        assert!(
+            failure.wall_time_ms >= 99.0,
+            "cut off after {} ms",
+            failure.wall_time_ms
+        );
+        let late = failure.cpu_time_ms >= 120.0 || failure.wall_time_ms >= 150.0;
+        again_if(late, "the watchdog came late")
     }
 }

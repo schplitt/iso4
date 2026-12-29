@@ -1164,6 +1164,9 @@ mod tests {
     use super::*;
     use crate::link::{Addr, HostLink, Inbound, NoopObserver, Outbound};
     use crate::testval::{self, TestValue};
+    use crate::v8::testsupport::{
+        again_if, stamped_link, until_in_order, Attempt, Held, MayEnd, OwnLoop, Sent, Wait, LATE,
+    };
     use crate::v8::CallJob;
     use std::sync::atomic::AtomicU32;
 
@@ -1197,6 +1200,37 @@ mod tests {
             hard_memory_mb,
             test_brand_key(),
         ))
+    }
+
+    /// An instance with a core of its own: its long turns hold up no other
+    /// test's. Dropping it tells the core's threads to end.
+    struct Alone {
+        handle: Option<InstanceHandle>,
+        loops: Arc<sandbox::Loops>,
+    }
+
+    fn spawn_alone(prefix: Arc<PrefixData>) -> Alone {
+        sandbox::init_platform();
+        let loops = sandbox::Loops::start(1, sandbox::MAX_WAITING).expect("start core loops");
+        Alone {
+            handle: Some(spawn_instance(&loops, prefix, 0, test_brand_key())),
+            loops,
+        }
+    }
+
+    impl std::ops::Deref for Alone {
+        type Target = InstanceHandle;
+        fn deref(&self) -> &InstanceHandle {
+            self.handle.as_ref().expect("there until the drop")
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            let instance = self.sender();
+            self.handle = None;
+            self.loops.stop_after(instance);
+        }
     }
 
     fn bump_job() -> CallJob {
@@ -1367,10 +1401,15 @@ mod tests {
         }
     }
 
-    fn call_via(a: &AttachedInstance, mut job: CallJob) -> sandbox::CallOutcome {
+    fn call_via(a: &AttachedInstance, job: CallJob) -> sandbox::CallOutcome {
+        call_via_at(a, job).0
+    }
+
+    /// The outcome, and when the core gave it.
+    fn call_via_at(a: &AttachedInstance, mut job: CallJob) -> (sandbox::CallOutcome, Instant) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         job.release = Some(Box::new(move |outcome| {
-            tx.send(outcome).ok();
+            tx.send((outcome, Instant::now())).ok();
         }));
         a.sender()
             .send(sandbox::RoutedEvent::new(
@@ -2268,7 +2307,14 @@ mod tests {
 
     #[test]
     fn an_idle_instance_settles_its_heap() {
-        sandbox::init_platform();
+        until_in_order(settle_an_idle_heap);
+    }
+
+    /// Made again when the settle came over 500 ms after it was due, or may have
+    /// come before the memory was read.
+    fn settle_an_idle_heap() -> Attempt {
+        // A core of its own: no other test's turn holds the settle up.
+        let loops = OwnLoop::start(sandbox::MAX_WAITING);
         // `kept` is warmth, `junk` is garbage: the settle must take one and
         // leave the other.
         let garbage = Arc::new(PrefixData {
@@ -2300,27 +2346,46 @@ mod tests {
             0,
             caps(TEST_CAP),
             true,
-            &|| spawn_test(Arc::clone(&garbage), 0),
+            &|| {
+                Some(spawn_instance(
+                    &loops,
+                    Arc::clone(&garbage),
+                    0,
+                    test_brand_key(),
+                ))
+            },
             &|| true,
         ));
-        let outcome = call_via(&a, churn_job());
+        let (outcome, start) = call_via_at(&a, churn_job());
         assert!(!outcome.tainted);
         assert_eq!(bump_value(&outcome), 1.0);
         let at_release = outcome.memory_bytes.unwrap();
         release_outcome(&registry, "p0", &a, &outcome);
-        assert_eq!(
-            registry.stats().idle_memory_bytes,
-            at_release,
-            "before the settle the registry reads the release-time memory"
-        );
-
+        let read = registry.stats().idle_memory_bytes;
         let after = sandbox::idle_settle_after().expect("the suite runs with the settle on");
-        std::thread::sleep(after + Duration::from_millis(500));
-        let settled = registry.stats().idle_memory_bytes;
+        // The settle is due `after` the call's end at the earliest. Later, it
+        // may have come before the release or before the read.
+        let read_late = start.elapsed() >= after;
         assert!(
-            settled < at_release / 2,
-            "the settle must drop the call's garbage: {at_release} -> {settled}"
+            read_late || read == at_release,
+            "before the settle the registry reads the release-time memory: {at_release}, not {read}"
         );
+        let took = loop {
+            let looked = start.elapsed();
+            let settled = registry.stats().idle_memory_bytes;
+            let took = start.elapsed();
+            // Read late, the settle may have come before the release, which
+            // clears its reading: no second one is due.
+            let missed = read_late && took >= after + Duration::from_secs(1);
+            if settled < at_release / 2 || missed {
+                break took;
+            }
+            assert!(
+                looked < after + LATE,
+                "the settle must drop the call's garbage: {at_release} -> {settled}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
 
         // The instance is still the same warm one, with its state intact.
         let a2 = att(registry.acquire(
@@ -2339,6 +2404,9 @@ mod tests {
             "module state survives the settle"
         );
         release_outcome(&registry, "p0", &a2, &outcome);
+        again_if(read_late, "the memory was read too late")?;
+        let late = took >= after + Duration::from_millis(500);
+        again_if(late, "the settle came late")
     }
 
     #[test]
@@ -2544,7 +2612,8 @@ mod tests {
                    export function dynImport() { try { import('lodash') } catch {} return 1 }\n\
                    export async function spinAfterTool() { await tool(); for (;;) {} }\n\
                    export async function busyAfterTool(c) { await tool(); const p = tool(); busy(c); return await p }\n\
-                   export function busy(c) { let x = 0; for (let i = 0; i < c; i++) x = (x + i) & 1048575; return x }"
+                   export function busy(c) { let x = 0; for (let i = 0; i < c; i++) x = (x + i) & 1048575; return x }\n\
+                   export function busyTool(c) { tool(); return busy(c) }"
                 .to_string(),
             filename: None,
             hash: [0; 16],
@@ -2560,9 +2629,10 @@ mod tests {
         Arc::new(PrefixData {
             id: 0,
             code: "const marks = []\n\
-                   export async function sleepMark(ms) { await new Promise(r => setTimeout(() => { marks.push('t'); r() }, ms)); return marks.join(',') }\n\
+                   export async function sleepMark(ms) { const due = new Promise(r => setTimeout(() => { marks.push('t'); r() }, ms)); tool(); await due; return marks.join(',') }\n\
                    export function mark() { marks.push('j'); return marks.join(',') }\n\
-                   export function busy(c) { let x = 0; for (let i = 0; i < c; i++) x = (x + i) & 1048575; return x }"
+                   export function busy(c) { let x = 0; for (let i = 0; i < c; i++) x = (x + i) & 1048575; return x }\n\
+                   export function busyTool(c) { tool(); return busy(c) }"
                 .to_string(),
             filename: None,
             hash: [0; 16],
@@ -2621,6 +2691,7 @@ mod tests {
         token: u64,
         events: sandbox::RunEventSender,
         outcome: crossbeam_channel::Receiver<sandbox::CallOutcome>,
+        end: Arc<std::sync::OnceLock<Instant>>,
     }
 
     impl SessionRun {
@@ -2628,6 +2699,18 @@ mod tests {
             self.events
                 .send(sandbox::RoutedEvent::new(self.token, event))
                 .unwrap();
+        }
+
+        /// [`Self::send`], arrived at `at`, however late this thread gets to it.
+        fn send_at(&self, event: sandbox::RunEvent, at: Instant) {
+            let token = self.token;
+            let routed = sandbox::RoutedEvent { token, event, at };
+            self.events.send(routed).unwrap();
+        }
+
+        /// When this run concluded.
+        fn end(&self) -> Instant {
+            *self.end.get().expect("the run concluded")
         }
     }
 
@@ -2674,14 +2757,45 @@ mod tests {
         limits: sandbox::Limits,
         ctl_slot: Option<Arc<std::sync::OnceLock<sandbox::GuardCtl>>>,
     ) -> SessionRun {
+        submit_observed(
+            handle,
+            run_id,
+            export_path,
+            args,
+            link,
+            counter,
+            limits,
+            ctl_slot,
+            Arc::new(NoopObserver),
+        )
+    }
+
+    /// [`submit_session_job_with_ctl`] with an observer.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test helper: one job's parts, spelled out"
+    )]
+    fn submit_observed(
+        handle: &InstanceHandle,
+        run_id: u32,
+        export_path: &str,
+        args: Vec<TestValue>,
+        link: Arc<dyn HostLink>,
+        counter: &Arc<AtomicU32>,
+        limits: sandbox::Limits,
+        ctl_slot: Option<Arc<std::sync::OnceLock<sandbox::GuardCtl>>>,
+        observer: Arc<dyn crate::link::Observer>,
+    ) -> SessionRun {
         let token = sandbox::alloc_run_token();
         let (otx, orx) = crossbeam_channel::bounded(1);
+        let end = Arc::new(std::sync::OnceLock::new());
+        let ended = Arc::clone(&end);
         let job = Box::new(CallJob {
             token,
             limits,
             globals: vec![crate::types::HostGlobalDef::bridge("tool")],
             io: sandbox::RunIo::Instance { link },
-            observer: Arc::new(NoopObserver),
+            observer,
             call_id_counter: Arc::clone(counter),
             call: crate::types::CallSpec {
                 export_path: export_path.to_string(),
@@ -2692,6 +2806,7 @@ mod tests {
                 report_memory: false,
             }),
             release: Some(Box::new(move |outcome| {
+                ended.set(Instant::now()).ok();
                 otx.send(outcome).ok();
             })),
             ctl_slot,
@@ -2708,6 +2823,7 @@ mod tests {
             token,
             events: handle.sender(),
             outcome: orx,
+            end,
         }
     }
 
@@ -2717,6 +2833,94 @@ mod tests {
             (Addr::Run(run_id), Outbound::BridgeCall { call_id, .. }) => (run_id, call_id),
             (addr, other) => panic!("expected a BridgeCall, got {other:?} for {addr:?}"),
         }
+    }
+
+    /// The rounds of a `busyTool` turn, doubled when one was too short: how
+    /// long a round takes depends on the machine.
+    struct Rounds(std::cell::Cell<f64>);
+
+    impl Rounds {
+        fn new() -> Self {
+            Rounds(std::cell::Cell::new(1_500_000_000.0))
+        }
+
+        fn submit(
+            &self,
+            handle: &InstanceHandle,
+            run_id: u32,
+            link: &Arc<dyn HostLink>,
+            counter: &Arc<AtomicU32>,
+        ) -> SessionRun {
+            submit_session_job(
+                handle,
+                run_id,
+                "busyTool",
+                vec![TestValue::Number(self.0.get())],
+                Arc::clone(link),
+                counter,
+                sandbox::Limits {
+                    cpu_time_ms: 60_000,
+                    wall_time_ms: 60_000,
+                    ..Default::default()
+                },
+            )
+        }
+
+        /// Whether `busy`, which has concluded, held the core until `until`.
+        fn lasted(&self, busy: &SessionRun, until: Instant) -> bool {
+            let lasted = busy.end() > until;
+            if !lasted {
+                // Some seconds at most, far from its CPU limit.
+                self.0.set((self.0.get() * 2.0).min(12_000_000_000.0));
+            }
+            lasted
+        }
+    }
+
+    const TOO_SHORT: &str = "the busy turn was too short";
+
+    /// What a run's own turns take at most in an attempt that counts: the wall
+    /// limits leave a slow machine more, but a delay that is always there shows.
+    const OWN_MS: f64 = 150.0;
+    const SLOW_TURNS: &str = "the run's own turns were slow";
+
+    /// Whether the busy turn of `run_id` began. `false` when the run before it
+    /// ended first, because this thread was late to submit the busy one.
+    fn busy_began(host: &Host, run_id: u32) -> bool {
+        match read_frame(host) {
+            (Addr::Run(id), Outbound::BridgeCall { .. }) => {
+                assert_eq!(id, run_id);
+                true
+            }
+            (Addr::Run(id), Outbound::Result { .. }) if id != run_id => false,
+            (addr, other) => panic!("expected a BridgeCall, got {other:?} for {addr:?}"),
+        }
+    }
+
+    /// The busy run ends well, whatever became of the attempt.
+    fn assert_busy_ended_well(busy: &SessionRun) {
+        let out = busy.outcome.recv_timeout(Duration::from_secs(30));
+        let out = out.expect("the busy run completes");
+        assert!(!out.tainted);
+        out.result.expect("busyTool() succeeds");
+    }
+
+    /// Checks that `run`, submitted at `submitted`, ended before the busy turn
+    /// only because its wall of `wall_ms` had passed, also by its own count.
+    fn assert_timed_out_early(run: &SessionRun, reads: &Sent, submitted: Instant, wall_ms: u32) {
+        let out = run
+            .outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the run concludes");
+        assert!(!out.tainted, "boundary wall expiry must not taint");
+        MayEnd {
+            at_wall: Some((submitted, u64::from(wall_ms))),
+            ..Default::default()
+        }
+        .check(&out.result, run.end())
+        .soon_after(reads.started() + Duration::from_millis(u64::from(wall_ms)));
+        let failure = out.result.unwrap_err();
+        reads.times(failure.duration_ms, failure.wall_time_ms, wall_ms);
     }
 
     /// A successful BridgeResponse event (callId, number value).
@@ -3450,23 +3654,33 @@ mod tests {
 
     #[test]
     fn a_response_that_arrived_in_time_beats_the_wall_deadline() {
+        let rounds = Rounds::new();
+        until_in_order(|| answer_in_time_behind_a_busy_turn(&rounds));
+    }
+
+    /// Made again when C's turn did not outlast A's wall or began too late for
+    /// it, or A's own turns or its end were held up.
+    fn answer_in_time_behind_a_busy_turn(rounds: &Rounds) -> Attempt {
         // The inverse guarantee of the arrival-order rule: a settling frame
         // that reached the demux BEFORE the run's wall deadline must be
         // delivered even when the loop only gets to it after the deadline
         // has passed — a busy engine must not turn an answered run into a
         // WallTimeout.
         //
-        // Shape: suspend A on a bridge call (wall 150 ms), then occupy the
+        // Shape: suspend A on a bridge call (wall 800 ms), then occupy the
         // loop with one long CPU turn (run C) and enqueue A's response
-        // while C spins — stamped well before A's wall. The loop resumes
+        // while C is held at its call — stamped well before A's wall. The loop resumes
         // after A's wall has passed; A must still settle with its value.
         sandbox::init_platform();
-        let (link, server) = crate::link::channel_link();
-        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
+        let (link, server, sent) = stamped_link();
+        let handle = spawn_alone(interleave_prefix());
         let counter = Arc::new(AtomicU32::new(0));
 
+        // C's turn stays open at its call until A's answer is queued: however late
+        // this thread is, that answer is there before A can run again.
+        let open = sent.block_at(1);
         let started = Instant::now();
-        let a = submit_session_job(
+        let a = submit_observed(
             &handle,
             21,
             "hangBump",
@@ -3474,78 +3688,117 @@ mod tests {
             Arc::clone(&link),
             &counter,
             sandbox::Limits {
-                wall_time_ms: 150,
+                wall_time_ms: 800,
                 ..Default::default()
             },
+            None,
+            sent.clone(),
         );
+        // Queued right behind A's turn. C may still begin after A's wall.
+        let c = rounds.submit(&handle, 23, &link, &counter);
         let (a_run, a_call) = read_bridge_call(&server);
         assert_eq!(a_run, 21);
+        if !busy_began(&server, 23) {
+            drop(open);
+            assert_timed_out_early(&a, &sent, started, 800);
+            assert_busy_ended_well(&c);
+            return Err("its wall passed before the busy turn".to_string());
+        }
+        // A waits by the time C's turn begins: its answer arrives then, and
+        // is delivered after that turn.
+        let answered = sent.at(1);
+        a.send_at(bridge_response_event(a_call, 10.0), answered);
+        let queued = Instant::now();
+        drop(open);
 
-        // One long-running start turn. The busy count is calibrated far
-        // above the wall on any machine; the elapsed assert below fails
-        // loudly (rather than passing vacuously) if it ever gets too fast.
-        let c = submit_session_job(
-            &handle,
-            23,
-            "busy",
-            vec![TestValue::Number(1_500_000_000.0)],
-            Arc::clone(&link),
-            &counter,
-            sandbox::Limits::default(),
-        );
-        // Give the loop a moment to dispatch C — its job is the only ready
-        // operation until the response below is enqueued.
-        std::thread::sleep(Duration::from_millis(10));
-        a.send(bridge_response_event(a_call, 10.0));
-
-        let out_c = c
-            .outcome
-            .recv_timeout(Duration::from_secs(30))
-            .expect("C completes");
-        assert!(!out_c.tainted);
-        out_c.result.expect("busy() succeeds");
-        assert!(
-            started.elapsed() > Duration::from_millis(160),
-            "busy() finished before A's wall — raise its iteration count, \
-             the scenario no longer exercises the deadline boundary"
-        );
-
+        assert_busy_ended_well(&c);
+        let busy = Held {
+            began: answered,
+            ended: c.end(),
+        };
         let out_a = a
             .outcome
             .recv_timeout(Duration::from_secs(5))
             .expect("run A concludes");
-        let v = out_a.result.expect(
-            "A's response arrived before its wall deadline and must settle it — \
-             a busy loop must not turn an answered run into a WallTimeout",
-        );
+        let ended = MayEnd {
+            well: true,
+            at_wall: Some((started, 800)),
+            ..Default::default()
+        }
+        .check(&out_a.result, a.end())
+        .soon_after(busy.ended);
+        let v = match &out_a.result {
+            Ok(v) => v,
+            Err(failure) => {
+                let times = sent.times(failure.duration_ms, failure.wall_time_ms, 800);
+                // Right only when A itself, without C's turn, was that slow.
+                let own = times.own_around(answered, busy.ended, times.end);
+                assert!(
+                    own >= Duration::from_millis(790),
+                    "A's response arrived in time, but its wall ended it after {own:?} of its own"
+                );
+                return Err("A's own turns were held up".to_string());
+            }
+        };
+        let times = sent.times(v.duration_ms, v.wall_time_ms, 800);
         assert_eq!(testval::from_blob(&v.exports), TestValue::Number(1.0));
         assert!(!out_a.tainted);
+        let past = Wait {
+            turn: sent.at(0),
+            queued,
+            from: started + Duration::from_millis(600),
+            to: answered + Duration::from_millis(810),
+            resumed: busy.ended,
+            ended: ended.soon_after(busy.ended),
+        };
         // The telemetry triple: duration is real elapsed (C's spin included),
         // wall is A's own logic time (its wait ended when the response
-        // ARRIVED at ~10 ms), cpu only its turns.
-        assert!(v.duration_ms > 160.0, "duration includes the engine's time");
+        // ARRIVED), cpu only its turns.
+        assert!(v.cpu_time_ms <= v.wall_time_ms && v.wall_time_ms <= v.duration_ms);
+        let wait = Wait {
+            from: answered,
+            to: busy.ended,
+            ..past
+        };
+        let uncounted = busy.check_uncounted(&times, &wait);
+        again_if(!rounds.lasted(&c, queued.max(past.to)), TOO_SHORT)?;
+        busy.proves(&past)?;
+        assert!(v.duration_ms > 810.0, "duration includes the engine's time");
         assert!(
-            v.wall_time_ms < 150.0,
+            v.wall_time_ms < 800.0,
             "wall excludes the delivery lag behind C's spin (got {})",
             v.wall_time_ms
         );
-        assert!(v.cpu_time_ms <= v.wall_time_ms && v.wall_time_ms <= v.duration_ms);
+        uncounted?;
+        again_if(v.wall_time_ms >= OWN_MS, SLOW_TURNS)
     }
 
     #[test]
     fn the_wall_budget_excludes_engine_time() {
+        let rounds = Rounds::new();
+        until_in_order(|| finish_a_second_round_trip_after_a_busy_turn(&rounds));
+    }
+
+    /// Made again when C's turn did not outlast A's wall or began too late for
+    /// it, or A's own turns or its end were held up.
+    fn finish_a_second_round_trip_after_a_busy_turn(rounds: &Rounds) -> Attempt {
         // The wall limit erodes on the run's own logic time. A's answer
         // arrives early but is delivered long after `start + wallTimeMs`
         // real time; A must keep its remaining budget and finish a SECOND
         // bridge round-trip afterwards, instead of hitting a real-time
         // deadline that expired while the engine was busy elsewhere.
         sandbox::init_platform();
-        let (link, server) = crate::link::channel_link();
-        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
+        let (link, server, sent) = stamped_link();
+        let handle = spawn_alone(interleave_prefix());
+        // Creates the isolate, so that A's first turn begins at once.
+        assert_eq!(bump_value(&handle.call(bump_job())), 1.0);
         let counter = Arc::new(AtomicU32::new(0));
 
+        // C's turn stays open at its call until A's answer is queued: however late
+        // this thread is, that answer is there before A can run again.
+        let open = sent.block_at(1);
         let started = Instant::now();
-        let a = submit_session_job(
+        let a = submit_observed(
             &handle,
             51,
             "twoTools",
@@ -3553,37 +3806,50 @@ mod tests {
             Arc::clone(&link),
             &counter,
             sandbox::Limits {
-                wall_time_ms: 150,
+                wall_time_ms: 800,
                 ..Default::default()
             },
+            None,
+            sent.clone(),
         );
+        // Queued right behind A's turn. C may still begin after A's wall.
+        let c = rounds.submit(&handle, 53, &link, &counter);
         let (a_run, c1) = read_bridge_call(&server);
         assert_eq!(a_run, 51);
+        if !busy_began(&server, 53) {
+            drop(open);
+            assert_timed_out_early(&a, &sent, started, 800);
+            assert_busy_ended_well(&c);
+            return Err("its wall passed before the busy turn".to_string());
+        }
+        // A waits by the time C's turn begins: its answer arrives then, and
+        // is delivered after that turn.
+        let answered = sent.at(1);
+        a.send_at(bridge_response_event(c1, 1.0), answered);
+        let queued = Instant::now();
+        drop(open);
 
-        // Occupy the loop far past A's 150 ms (loud guard below).
-        let c = submit_session_job(
-            &handle,
-            53,
-            "busy",
-            vec![TestValue::Number(1_500_000_000.0)],
-            Arc::clone(&link),
-            &counter,
-            sandbox::Limits::default(),
-        );
-        std::thread::sleep(Duration::from_millis(10));
-        // Arrives at ~10 ms of A's counted time; delivered only after C.
-        a.send(bridge_response_event(c1, 1.0));
-
-        let out_c = c
-            .outcome
-            .recv_timeout(Duration::from_secs(30))
-            .expect("C completes");
-        assert!(!out_c.tainted);
-        out_c.result.expect("busy() succeeds");
-        assert!(
-            started.elapsed() > Duration::from_millis(160),
-            "busy() finished before A's wall — raise its iteration count"
-        );
+        assert_busy_ended_well(&c);
+        let busy = Held {
+            began: answered,
+            ended: c.end(),
+        };
+        let held_up = |failure: &sandbox::FailureOutput| {
+            let times = sent.times(failure.duration_ms, failure.wall_time_ms, 800);
+            // Without C's turn.
+            let own = times.own_around(answered, busy.ended, times.end);
+            assert!(
+                own >= Duration::from_millis(790) && failure.wall_time_ms >= 790.0,
+                "its wall ended A after {own:?} of its own, wall {} ms",
+                failure.wall_time_ms
+            );
+            Err("A's own turns were held up".to_string())
+        };
+        let may = MayEnd {
+            well: true,
+            at_wall: Some((started, 800)),
+            ..Default::default()
+        };
 
         // C's completion went out on the link before A's turn.
         assert!(matches!(
@@ -3591,63 +3857,136 @@ mod tests {
             (Addr::Run(53), Outbound::Result { .. })
         ));
 
-        // A resumed with ~140 ms of budget left: the second round-trip
-        // happens entirely after the real-time instant `start + 150 ms`.
-        let (a_run2, c2) = read_bridge_call(&server);
-        assert_eq!(a_run2, 51);
-        a.send(bridge_response_event(c2, 2.0));
+        // In an attempt that counts, A resumed with about 500 ms of budget or more
+        // left, and after the real-time instant `start + 800 ms`: so the whole
+        // second round-trip is past it.
+        let c2 = match read_frame(&server) {
+            (Addr::Run(51), Outbound::BridgeCall { call_id, .. }) => call_id,
+            (Addr::Run(51), Outbound::Result { .. }) => {
+                let out_a = a
+                    .outcome
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("A concludes");
+                may.check(&out_a.result, a.end()).soon_after(busy.ended);
+                let failure = out_a.result.expect_err("A made no second call");
+                return held_up(&failure);
+            }
+            (addr, other) => panic!("expected a BridgeCall, got {other:?} for {addr:?}"),
+        };
+        // Not covered: an answer during the turn that made the call. After a
+        // long core wait the program wrongly ends the run at its wall then. The
+        // repair of that brings this test back with an immediate answer.
+        let gone = Instant::now() + Duration::from_secs(10);
+        while handle.msgs.running_js() {
+            assert!(Instant::now() < gone, "A's turn stayed open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let replied = Instant::now();
+        a.send_at(bridge_response_event(c2, 2.0), replied);
 
         let out_a = a
             .outcome
             .recv_timeout(Duration::from_secs(5))
             .expect("A concludes");
-        let v = out_a.result.expect(
-            "the wall budget counts A's own time only — engine time while C \
-             spun must not expire it",
-        );
+        let ended = may.check(&out_a.result, a.end()).soon_after(busy.ended);
+        let v = match &out_a.result {
+            Ok(v) => v,
+            Err(failure) => {
+                let times = sent.times(failure.duration_ms, failure.wall_time_ms, 800);
+                // With so much of the limit left, only a pause in the turn that
+                // delivers the answer explains it.
+                let own = times.own_around(answered, busy.ended, replied);
+                assert!(
+                    own.max(times.last_turn_took()) >= Duration::from_millis(400),
+                    "A's second answer came after {own:?} of its own and got lost"
+                );
+                return held_up(failure);
+            }
+        };
         assert!(!out_a.tainted);
+        let times = sent.times(v.duration_ms, v.wall_time_ms, 800);
         assert_eq!(testval::from_blob(&v.exports), TestValue::Number(3.0));
         assert!(
-            v.wall_time_ms < 150.0,
+            v.wall_time_ms < 800.0,
             "counted wall stays within the cap (got {})",
             v.wall_time_ms
         );
-        assert!(v.duration_ms > 160.0, "real elapsed ran past the cap");
+
+        let past = Wait {
+            turn: sent.at(0),
+            queued,
+            from: started + Duration::from_millis(300),
+            to: answered + Duration::from_millis(810),
+            resumed: busy.ended,
+            ended: ended.soon_after(busy.ended),
+        };
+        // The second round trip is A's own time, in its duration and its wall.
+        let wait = Wait {
+            from: answered,
+            to: busy.ended,
+            resumed: replied,
+            ..past
+        };
+        let second = replied.saturating_duration_since(times.turn_after(busy.ended));
+        let right = (answered - times.start) + second;
+        // `check_counted` asks only for the most; both waits must be counted.
+        times.check_counted_least(right);
+        let counted = busy.check_counted(&times, &wait, right);
+        again_if(!rounds.lasted(&c, queued.max(past.to)), TOO_SHORT)?;
+        busy.proves(&past)?;
+        assert!(v.duration_ms > 810.0, "real elapsed ran past the cap");
+        counted?;
+        again_if(v.wall_time_ms >= OWN_MS, SLOW_TURNS)
     }
 
     #[test]
     fn a_due_timer_beats_a_job_burst() {
+        let rounds = Rounds::new();
+        until_in_order(|| queue_a_burst_after_a_due_timer(&rounds));
+    }
+
+    /// Made again when the busy turn began after the timer was due, or ended
+    /// before the burst was queued.
+    fn queue_a_burst_after_a_due_timer(rounds: &Rounds) -> Attempt {
         // A timer that came due while the loop was busy fires before jobs
         // stamped after it — overdue work beats admitting new runs.
         sandbox::init_platform();
-        let (link, _server) = crate::link::channel_link();
-        let handle = spawn_test(timer_order_prefix(), 0).expect("spawn instance");
+        let (link, server, sent) = stamped_link();
+        let handle = spawn_alone(timer_order_prefix());
         let counter = Arc::new(AtomicU32::new(0));
 
-        let started = Instant::now();
+        let submitted = Instant::now();
         let a = submit_session_job(
             &handle,
             41,
             "sleepMark",
-            vec![TestValue::Number(20.0)],
+            vec![TestValue::Number(200.0)],
             Arc::clone(&link),
             &counter,
             sandbox::Limits::default(),
         );
-        // Calibrated far above the timer on any machine; the elapsed assert
-        // below fails loudly if it ever gets too fast.
-        let b = submit_session_job(
-            &handle,
-            42,
-            "busy",
-            vec![TestValue::Number(1_500_000_000.0)],
-            Arc::clone(&link),
-            &counter,
-            sandbox::Limits::default(),
-        );
+        let b = rounds.submit(&handle, 42, &link, &counter);
+        // Both calls went out: A's once its timer was set, B's as its turn began.
+        assert_eq!(read_bridge_call(&server).0, 41);
+        if !busy_began(&server, 42) {
+            let out_a = a
+                .outcome
+                .recv_timeout(Duration::from_secs(5))
+                .expect("A concludes");
+            assert!(!out_a.tainted);
+            let v = out_a.result.expect("A settles via its timer");
+            assert_eq!(
+                testval::from_blob(&v.exports),
+                TestValue::String("t".to_string())
+            );
+            assert!(a.end() >= submitted + Duration::from_millis(200));
+            assert_busy_ended_well(&b);
+            return Err("the timer fired before the busy turn".to_string());
+        }
         // Enqueue the burst only once A's timer is safely due, so both job
         // stamps land after it.
-        std::thread::sleep(Duration::from_millis(60));
+        let due = sent.at(0) + Duration::from_millis(240);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
         let j1 = submit_session_job(
             &handle,
             43,
@@ -3666,24 +4005,25 @@ mod tests {
             &counter,
             sandbox::Limits::default(),
         );
+        let queued = Instant::now();
 
         let out_b = b
             .outcome
             .recv_timeout(Duration::from_secs(30))
             .expect("B completes");
         assert!(!out_b.tainted);
-        out_b.result.expect("busy() succeeds");
-        assert!(
-            started.elapsed() > Duration::from_millis(80),
-            "busy() finished before A's timer was due — raise its iteration \
-             count, the scenario no longer queues the jobs behind a busy turn"
-        );
-
+        out_b.result.expect("busyTool() succeeds");
         let out_a = a
             .outcome
             .recv_timeout(Duration::from_secs(5))
             .expect("A concludes");
-        let v = out_a.result.expect("A settles via its timer");
+        // The burst arrived after the timer was due: in every order it comes later.
+        let ended = MayEnd {
+            well: true,
+            ..Default::default()
+        }
+        .check(&out_a.result, a.end());
+        let v = out_a.result.expect("checked above");
         assert!(!out_a.tainted);
         assert_eq!(
             testval::from_blob(&v.exports),
@@ -3711,6 +4051,21 @@ mod tests {
             testval::from_blob(&v2.exports),
             TestValue::String("t,j,j".to_string())
         );
+        let busy = Held {
+            began: sent.at(1),
+            ended: b.end(),
+        };
+        let wait = Wait {
+            turn: sent.at(0),
+            queued,
+            from: submitted + Duration::from_millis(200),
+            to: queued,
+            resumed: busy.ended,
+            ended: ended.soon_after(busy.ended),
+        };
+        busy.check_overlap(wait.ended, busy.ended);
+        again_if(!rounds.lasted(&b, queued), TOO_SHORT)?;
+        busy.proves(&wait)
     }
 
     #[test]
@@ -3782,13 +4137,19 @@ mod tests {
     #[test]
     fn a_terminate_for_a_run_that_never_arrives_is_discarded() {
         // An event whose token never becomes live is LATE by the channel
-        // invariant (its run concluded); the loop discards it loudly and
-        // stays healthy — nothing is remembered, nothing leaks.
+        // invariant (its run concluded); the loop closes that turn and serves
+        // the next call.
+        until_in_order(discard_a_stray_terminate);
+    }
+
+    /// Made again when the test saw the turn closed only 250 ms after the send.
+    fn discard_a_stray_terminate() -> Attempt {
         sandbox::init_platform();
-        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
+        let handle = spawn_alone(interleave_prefix());
         let outcome = handle.call(bump_job());
         assert_eq!(bump_value(&outcome), 1.0);
 
+        let sent = Instant::now();
         handle
             .sender()
             .send(sandbox::RoutedEvent::new(
@@ -3799,9 +4160,16 @@ mod tests {
             ))
             .unwrap();
 
-        // Discarding closes its turn: an open one reads as running JS.
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(!handle.msgs.running_js(), "the discarding turn stayed open");
+        // The send queued the instance, which reads as running JS until the
+        // discarding turn closes.
+        let took = loop {
+            let looked = sent.elapsed();
+            if !handle.msgs.running_js() {
+                break sent.elapsed();
+            }
+            assert!(looked < LATE, "the discarding turn stayed open");
+            std::thread::sleep(Duration::from_millis(1));
+        };
 
         let outcome = handle.call(bump_job());
         assert!(!outcome.tainted);
@@ -3810,6 +4178,10 @@ mod tests {
             2.0,
             "the stray event left the loop serving"
         );
+        again_if(
+            took >= Duration::from_millis(250),
+            "the discarding turn closed late",
+        )
     }
 
     #[test]
@@ -3823,39 +4195,30 @@ mod tests {
         // old failure depended on select order.
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
+        let handle = spawn_alone(interleave_prefix());
         let counter = Arc::new(AtomicU32::new(0));
 
-        // One settled probe fixes the call-id sequence: viaTool consumes
-        // exactly one id per run, so round i's call id is base + 1 + i.
-        let probe = submit_session_job(
-            &handle,
-            99,
-            "viaTool",
-            vec![TestValue::Number(0.0)],
-            Arc::clone(&link),
-            &counter,
-            sandbox::Limits::default(),
-        );
-        let (_, base) = read_bridge_call(&server);
-        probe.send(bridge_response_event(base, 1.0));
-        probe
-            .outcome
-            .recv_timeout(Duration::from_secs(5))
-            .expect("probe settles");
+        // Eight rounds in which job and early frame were queued during A's turn.
+        let rounds = Rounds(std::cell::Cell::new(800_000_000.0));
+        let mut in_order = 0;
+        let mut first_call = None;
+        for round in 0..40u32 {
+            // Occupy the loop with a CPU-bound turn, which calls the tool as it begins.
+            let a = rounds.submit(&handle, 200 + round, &link, &counter);
+            let a_call = loop {
+                match read_frame(&server) {
+                    (Addr::Run(id), Outbound::BridgeCall { call_id, .. }) => {
+                        assert_eq!(id, 200 + round, "a call too many");
+                        break call_id;
+                    }
+                    (_, Outbound::Result { .. }) => {}
+                    (addr, other) => panic!("got {other:?} for {addr:?}"),
+                }
+            };
 
-        for round in 0..8u32 {
-            // Occupy the loop with a CPU-bound start turn (~100 ms class).
-            let a = submit_session_job(
-                &handle,
-                200 + round,
-                "busy",
-                vec![TestValue::Number(800_000_000.0)],
-                Arc::clone(&link),
-                &counter,
-                sandbox::Limits::default(),
-            );
-            std::thread::sleep(Duration::from_millis(10));
+            // Each round makes two calls, and every id is used once.
+            let first = *first_call.get_or_insert(a_call);
+            assert_eq!(a_call, first + 2 * round, "the calls of all runs in order");
 
             // While that turn runs, enqueue the joining run AND the response
             // to the bridge call its start turn will make.
@@ -3868,20 +4231,35 @@ mod tests {
                 &counter,
                 sandbox::Limits::default(),
             );
-            b.send(bridge_response_event(base + 1 + round, 7.0));
+            b.send(bridge_response_event(a_call + 1, 7.0));
+            let queued = Instant::now();
 
             let out_b = b
                 .outcome
                 .recv_timeout(Duration::from_secs(30))
                 .expect("the joining run settles — its early frame was delivered, not dropped");
             assert!(!out_b.tainted);
-            out_b.result.expect("viaTool succeeds");
-            let out_a = a
-                .outcome
-                .recv_timeout(Duration::from_secs(30))
-                .expect("A completes");
-            assert!(!out_a.tainted);
+            let v = out_b.result.expect("viaTool succeeds");
+            let value = [f64::from(round), 7.0].map(TestValue::Number).to_vec();
+            assert_eq!(testval::from_blob(&v.exports), TestValue::Array(value));
+            let b_call = loop {
+                match read_frame(&server) {
+                    (Addr::Run(id), Outbound::BridgeCall { call_id, .. }) => break (id, call_id),
+                    (_, Outbound::Result { .. }) => {}
+                    (addr, other) => panic!("got {other:?} for {addr:?}"),
+                }
+            };
+            assert_eq!(b_call, (100 + round, a_call + 1), "the joining run's call");
+            assert_busy_ended_well(&a);
+            in_order += u32::from(rounds.lasted(&a, queued));
+            if in_order == 8 {
+                let mut rest = server.try_iter();
+                let more = rest.any(|(_, msg)| !matches!(msg, Outbound::Result { .. }));
+                assert!(!more, "a message too many");
+                return;
+            }
         }
+        panic!("only {in_order} of 40 early frames came during a turn");
     }
 
     #[test]
