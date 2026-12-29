@@ -24,7 +24,7 @@ import { resolveRuntimeBinary } from '../src/binary'
 import { createSandbox as createRuntime } from '../src/index'
 import { RUNS_PER_CONNECTION } from '../src/pool'
 import type { HostExportData, Sandbox as Runtime } from '../src/types'
-import { expectIndependentRuns } from './independent-runs.js'
+import { expectConcurrentResults, expectIndependentRuns } from './independent-runs.js'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared mock libraries (host-provided JS source strings)
@@ -289,24 +289,16 @@ describe('prepare + prefix.call()', () => {
   })
 
   test('many calls against the same prefix', async () => {
-    const prefix = await runtime.prepare({
+    await using prefix = await runtime.prepare({
       id: crypto.randomUUID(),
       code: 'globalThis.multiplier = 10\nexport default (n) => n * globalThis.multiplier',
     })
 
-    const results = await Promise.all(
-      [1, 2, 3, 4, 5].map((n) =>
-        prefix.call({ export: 'default', args: [n] })),
+    await expectConcurrentResults(
+      [1, 2, 3, 4, 5],
+      (n) => prefix.call({ export: 'default', args: [n] }),
+      (n) => ({ value: n * 10 }),
     )
-
-    for (const [i, result] of results.entries()) {
-      expect(result.ok).toBe(true)
-      if (!result.ok)
-        continue
-      expect(result.value).toBe((i + 1) * 10)
-    }
-
-    await prefix.dispose()
   })
 
   test('warm reuse: a later call may see an earlier call\'s globals', async () => {

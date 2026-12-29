@@ -12,7 +12,7 @@ import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox as createRuntime } from '../src/index.js'
 import type { Sandbox as Runtime } from '../src/types.js'
 import { SANDBOX_GLOBALS } from '../src/utils.js'
-import { expectIndependentRuns } from './independent-runs.js'
+import { expectConcurrentResults, expectIndependentRuns } from './independent-runs.js'
 
 // ── Shared runtime ─────────────────────────────────────────────────────────
 
@@ -323,16 +323,11 @@ describe('prepare + prefix.call()', () => {
       id: crypto.randomUUID(),
       code: 'globalThis.multiplier = 10\nexport default (n) => n * globalThis.multiplier',
     })
-    const results = await Promise.all(
-      [1, 2, 3, 4, 5].map((n) =>
-        prefix.call({ export: 'default', args: [n] })),
+    await expectConcurrentResults(
+      [1, 2, 3, 4, 5],
+      (n) => prefix.call({ export: 'default', args: [n] }),
+      (n) => ({ value: n * 10 }),
     )
-    for (const [i, result] of results.entries()) {
-      expect(result.ok).toBe(true)
-      if (!result.ok)
-        continue
-      expect(result.value).toBe((i + 1) * 10)
-    }
   })
 
   test('warm reuse: state carryover is permitted, never guaranteed', async () => {
@@ -379,14 +374,11 @@ describe('prepare + prefix.call()', () => {
       id: crypto.randomUUID(),
       code: 'globalThis.base = 5\nexport default (n) => globalThis.base + n',
     })
-    const [a, b, c] = await Promise.all([
-      prefix.call({ export: 'default', args: [1] }),
-      prefix.call({ export: 'default', args: [2] }),
-      prefix.call({ export: 'default', args: [3] }),
-    ])
-    expect(a.ok && a.value).toBe(6)
-    expect(b.ok && b.value).toBe(7)
-    expect(c.ok && c.value).toBe(8)
+    await expectConcurrentResults(
+      [1, 2, 3],
+      (n) => prefix.call({ export: 'default', args: [n] }),
+      (n) => ({ value: 5 + n }),
+    )
   })
 
   test('console available in run code', async () => {
@@ -530,7 +522,7 @@ describe('fetch bridge — real HTTP server', () => {
   })
 
   test('3 concurrent prefix runs all fetch the same server and sum correctly', async () => {
-    const prefix = await runtime.precompile({
+    await using prefix = await runtime.precompile({
       id: crypto.randomUUID(),
       code: `
         globalThis.fetchSum = async (url) => {
@@ -551,19 +543,11 @@ describe('fetch bridge — real HTTP server', () => {
       },
     })
 
-    const [r1, r2, r3] = await Promise.all([
-      prefix.call({ export: 'default', args: [serverUrl] }),
-      prefix.call({ export: 'default', args: [serverUrl] }),
-      prefix.call({ export: 'default', args: [serverUrl] }),
-    ])
-    await prefix.dispose()
-
-    for (const result of [r1, r2, r3]) {
-      expect(result.ok).toBe(true)
-      if (!result.ok)
-        continue
-      expect(result.value).toBe(expectedSum)
-    }
+    await expectConcurrentResults(
+      [serverUrl, serverUrl, serverUrl],
+      (url) => prefix.call({ export: 'default', args: [url] }),
+      () => ({ value: expectedSum }),
+    )
   })
 })
 
@@ -2028,14 +2012,11 @@ describe('async patterns', () => {
   })
 
   test('10 concurrent runs return independent results', async () => {
-    const codes = Array.from({ length: 10 }, (_, i) => `export default ${i * i}`)
-    const results = await Promise.all(codes.map((code) => runtime.run({ code })))
-    for (const [i, result] of results.entries()) {
-      expect(result.ok).toBe(true)
-      if (!result.ok)
-        continue
-      expect(result.exports['default']).toBe(i * i)
-    }
+    await expectConcurrentResults(
+      Array.from({ length: 10 }, (_, i) => i * i),
+      (value) => runtime.run({ code: `export default ${value}` }),
+      (value) => ({ exports: { default: value } }),
+    )
   })
 })
 
@@ -2358,16 +2339,11 @@ describe('error edge cases', () => {
 describe('precompile stress', () => {
   test('20 concurrent calls — all independent', async () => {
     await using prefix = await runtime.prepare({ id: crypto.randomUUID(), code: 'globalThis.base = 7\nexport default (i) => globalThis.base * i' })
-    const results = await Promise.all(
-      Array.from({ length: 20 }, (_, i) => (
-        prefix.call({ export: 'default', args: [i + 1] })
-      )),
+    await expectConcurrentResults(
+      Array.from({ length: 20 }, (_, i) => i + 1),
+      (n) => prefix.call({ export: 'default', args: [n] }),
+      (n) => ({ value: 7 * n }),
     )
-    for (const [i, result] of results.entries()) {
-      expect(result.ok).toBe(true)
-      // @ts-expect-error value present as it is a successful call
-      expect(result.value).toBe(7 * (i + 1))
-    }
   })
 
   test('prefix with factorial + fibonacci lookup tables', async () => {
@@ -2385,16 +2361,14 @@ describe('precompile stress', () => {
         export const fibAt = (i) => globalThis.fib[i]
       `,
     })
-    const [r1, r2] = await Promise.all([
-      prefix.call({ export: 'factAt', args: [10] }),
-      prefix.call({ export: 'fibAt', args: [15] }),
-    ])
-    expect(r1.ok).toBe(true)
-    if (r1.ok)
-      expect(r1.value).toBe(3_628_800)
-    expect(r2.ok).toBe(true)
-    if (r2.ok)
-      expect(r2.value).toBe(610)
+    await expectConcurrentResults(
+      [
+        { name: 'factAt', n: 10, value: 3_628_800 },
+        { name: 'fibAt', n: 15, value: 610 },
+      ],
+      ({ name, n }) => prefix.call({ export: name, args: [n] }),
+      ({ value }) => ({ value }),
+    )
   })
 
   test('two independent prefixes run concurrently', async () => {
@@ -2402,17 +2376,20 @@ describe('precompile stress', () => {
       runtime.prepare({ id: crypto.randomUUID(), code: 'globalThis.name = "alpha"\nexport default (s) => globalThis.name + s' }),
       runtime.prepare({ id: crypto.randomUUID(), code: 'globalThis.name = "beta"\nexport default (s) => globalThis.name + s' }),
     ])
-    const [r1, r2, r3, r4] = await Promise.all([
-      pA.call({ export: 'default', args: ['1'] }),
-      pB.call({ export: 'default', args: ['2'] }),
-      pA.call({ export: 'default', args: ['3'] }),
-      pB.call({ export: 'default', args: ['4'] }),
-    ])
-    await Promise.all([pA.dispose(), pB.dispose()])
-    expect(r1.ok && r1.value).toBe('alpha1')
-    expect(r2.ok && r2.value).toBe('beta2')
-    expect(r3.ok && r3.value).toBe('alpha3')
-    expect(r4.ok && r4.value).toBe('beta4')
+    try {
+      await expectConcurrentResults(
+        [
+          { prefix: pA, arg: '1', value: 'alpha1' },
+          { prefix: pB, arg: '2', value: 'beta2' },
+          { prefix: pA, arg: '3', value: 'alpha3' },
+          { prefix: pB, arg: '4', value: 'beta4' },
+        ],
+        ({ prefix, arg }) => prefix.call({ export: 'default', args: [arg] }),
+        ({ value }) => ({ value }),
+      )
+    } finally {
+      await Promise.all([pA.dispose(), pB.dispose()])
+    }
   })
 
   test('prefix slot recycles correctly after dispose', async () => {
