@@ -63,7 +63,7 @@ the handshake hard-fails otherwise.
 |   Byte | Name             | Payload                 | Response                                                                                                                                                          |
 | -----: | ---------------- | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `0x01` | `Authenticate`   | `AuthenticatePayload`   | exactly one `Hello`; on a malformed payload, or once drained (§5.12, which names an exception), Rust closes the socket without replying                           |
-| `0x02` | `Run`            | `RunPayload`            | zero or more `BridgeCall`, then exactly one `Result`; when it reports pending background work: more `BridgeCall`s, then one `RunComplete`                         |
+| `0x02` | `Run`            | `RunPayload`            | at most one `Started`, zero or more `BridgeCall`, then exactly one `Result`; with pending background work: more `BridgeCall`s, then one `RunComplete`             |
 | `0x03` | `Precompile`     | `PrecompilePayload`     | exactly one `PrecompileResult`                                                                                                                                    |
 | `0x04` | `PrefixRun`      | `PrefixRunPayload`      | same as `Run`                                                                                                                                                     |
 | `0x05` | `DisposePrefix`  | `DisposePrefixPayload`  | exactly one `DisposePrefixResult`, once the prefix is dropped; idempotent (an id the runtime does not hold is answered too)                                       |
@@ -98,6 +98,7 @@ the handshake hard-fails otherwise.
 | `0x0D` | `ListPrefixesResult`  | `ListPrefixesResultPayload`  | Answer to `ListPrefixes`: the prefixes the runtime holds, or a refusal (§5.10).                                  |
 | `0x0E` | `StatsPush`           | `StatsPushPayload`           | Unrequested, supervisor peers only: load and the running turns, right after `Hello` and then every tick (§5.11). |
 | `0x0F` | `DrainResult`         | `DrainResultPayload`         | Answer to `Drain`: drained, busy, or refused (§5.12).                                                            |
+| `0x10` | `Started`             | `u32 runId`                  | Sandbox code of the run may run from now on; before it, none did (§5.13).                                        |
 
 ---
 
@@ -1478,6 +1479,48 @@ are handled in order, so the answer to any later control frame (a
 `Revoke` is logged and ignored. A malformed `Revoke` closes the connection of
 either peer.
 
+### 5.13 Started payloads
+
+`Started` is one `u32 runId`. The runtime sends it at most once per run,
+right before the first sandbox code it executes for that run: the module of a
+one-off, the function a `PrefixRun` calls, or the prefix itself when this run
+cold-starts the instance. Compiling and linking execute nothing, so a syntax
+error or a missing module ends a run without one, unless a string or shim
+global of the run was evaluated before its module compiled. A run that joins an
+instance another run is starting gets its own frame only when its own call
+begins. On a running instance the frame precedes the lookup of the export and
+the decoding of the arguments, so a call that fails there has one too.
+
+The code runs only after the socket has taken the whole frame, so the frame
+outlives a crash that follows it. If the frame cannot be written, the run
+executes nothing.
+
+When the frame has to queue behind earlier output of the connection, because
+the host reads slowly, only that run waits. It uses no core, and it keeps
+counting as accepted: it holds its place among the waiting runs, its memory
+and its run id, and a `Drain` answers `busy`. The run's time limits do not
+count this wait: they start once it is over, the wall limit with the run's
+setup and the CPU limit with its code. The wait has no limit of its
+own while the host keeps reading; a connection on which nothing moves for 5 s
+is closed, as for any other frame. An abort (`Terminate`) ends the wait at once, and so does the end
+of the run's instance. The runtime then takes the queued frame back, so the
+`Result` comes without one. If the frame was already being written, it may
+still go out; the host then reports `started: true`.
+
+The host reports the frame as `started` on failed and aborted results.
+`started: false` is a promise that no sandbox code ran, so the host says it
+only with proof:
+
+- the `Result` came, was readable, and no `Started` before it;
+- the run was never sent: refused or aborted in the host's queue, no
+  connection, or a write that failed before the whole frame got out;
+- the runtime's end of the connection closed, everything it had sent was
+  read, and no `Started` was among it.
+
+Every other loss is `started: true`: the host closed the connection itself,
+a write failed with frames possibly unread, or the frames stopped making
+sense.
+
 ---
 
 ## 6. Session lifecycle
@@ -1505,6 +1548,8 @@ TS (one shared connection)            Rust (one-offs and warm instances
 │──── Run (run 1) ─────────────────────▶│  create or restore isolate
 │──── PrefixRun (run 2) ───────────────▶│  concurrent — routed by run id
 │                                       │
+│◀─── Started (run 1) ──────────────────│  sent before the code runs
+│◀─── Started (run 2) ──────────────────│
 │◀─── BridgeCall (run 2) ───────────────│  sandbox called configured host fn
 │◀─── BridgeCall (run 1) ───────────────│  frames interleave, never mid-frame
 │──── BridgeResponse (run 1) ──────────▶│  TS handler result/error
@@ -1636,9 +1681,9 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_PREFIX_UNKNOWN`                  | `PrefixRun` named a prefix id the runtime does not hold with this `hash`: never prepared there, disposed, revoked, or prepared with other code. Nothing ran, telemetry is zero. A failed result, not a setup error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `ERR_PREFIX_BROKEN`                   | The prefix is broken: an earlier cold start failed with one of the prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), the runtime dropped the source and kept the failure, and this `PrefixRun` was refused without booting an isolate. Carries that failure as `cause`. The run that paid for the cold start got the failure itself, with `stage = 1`. Load-dependent cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`) never break a prefix. Cleared by `DisposePrefix` or `Revoke`, or by a `Precompile` of the held id with the same `hash` and heap lines, which rebuilds it as a fresh prefix. |
 | `ERR_INSTANCE_RESET`                  | The run was an innocent victim: a co-resident run on the same shared instance was interrupted mid-execution (a CPU/memory/wall guard fired, a forced abort landed on running code, or it called dynamic `import()`, cause `unsupported`), so the instance could no longer be trusted and every run in flight on it failed. Carries `ResetInfo` (§5.6): the cause class and the culprit's wire run id (`0` when the instance retired while idle, with no run to blame). Telemetry fields are this run's real partial values. Never retried automatically — the victim may have had side effects.                                                                                                              |
-| `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, a frame with no place in the run protocol, or a frame whose layout it cannot decode, so the two sides lost frame alignment. A value inside a well-formed `Result` that the host cannot rebuild is thrown instead. What became of the run is unknown, telemetry is zero, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                           |
-| `ERR_CHILD_CRASHED`                   | **Host-detected, never sent by the runtime.** The host saw the runtime process exit before the run's `Result` arrived, or the process had already exited when the run was sent. Whether sandbox code of the run ran is not known; telemetry is zero.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `ERR_CHILD_UNREACHABLE`               | **Host-detected, never sent by the runtime.** The connection was lost before the run's `Result` arrived, or could not be opened, and the host did not see the process exit. That is not proof that it lives. Either side may have closed the connection (§6). Whether sandbox code of the run ran is not known; telemetry is zero.                                                                                                                                                                                                                                                                                                                                                                           |
+| `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, a frame with no place in the run protocol, or a frame whose layout it cannot decode, so the two sides lost frame alignment. A value inside a well-formed `Result` that the host cannot rebuild is thrown instead. What became of a run already sent is unknown (`started` is `true`), telemetry is zero, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                          |
+| `ERR_CHILD_CRASHED`                   | **Host-detected, never sent by the runtime.** The host saw the runtime process exit before the run's `Result` arrived, or the process had already exited when the run was sent. Telemetry is zero; `started` says whether sandbox code ran (§5.13).                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `ERR_CHILD_UNREACHABLE`               | **Host-detected, never sent by the runtime.** The connection was lost before the run's `Result` arrived, or could not be opened, and the host did not see the process exit. That is not proof that it lives. Either side may have closed the connection (§6). Telemetry is zero; `started` as above.                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `ERR_CAPACITY_MEMORY`                 | The memory admission refused the run: it needed a NEW isolate and the runtime process's RSS plus the run's own hard line (band included) would cross the admission line (90% of container limit − host reserve) — or the run is uncapped (`memoryMb: 0`) while usage is at/above the budget. Nothing ran, telemetry is zero; retry when memory frees. Also refused: joining a warm instance that already serves runs while usage is at/above the budget. Reuse of an idle warm instance is never refused for memory.                                                                                                                                                                                         |
 | `ERR_CAPACITY_CPU`                    | The cores are full: the oldest waiting turn has waited over 20 ms, or the waiting cap (`--max-waiting`, 1,024 by default) of fresh runs already wait for their first turn on a core (DESIGN.md §6.4). The message says which. A fresh run (a one-off, a new instance, or a prefix run that joins or reuses one) is refused; replies, timers and aborts of admitted runs never are. A drained child refuses every fresh run with this code too, but for the exception in §5.12. Refused before anything ran; telemetry is zero; retry when load falls (never helps on a drained child).                                                                                                                       |
 | `ERR_QUEUE_FULL`                      | **Host-detected, never sent by the runtime.** The run was shed at the host's `maxQueuedRuns` bound — that many callers were already waiting for a run slot. Never reached the runtime; telemetry is zero.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |

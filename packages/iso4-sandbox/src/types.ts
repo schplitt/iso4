@@ -1652,6 +1652,13 @@ export interface RunSuccess {
 export interface RunFailure {
   status: 'failed'
   ok: false
+  /**
+   * `false` is a promise: no sandbox code ran for this run, so repeating it
+   * is safe. Prefix code counts when this run cold-started the instance.
+   * `true` means code ran, or may have: whenever that is uncertain, such as a
+   * connection lost at the wrong moment, it is `true`.
+   */
+  started: boolean
   error: RunError
   stdout: string[]
   stderr: string[]
@@ -1692,6 +1699,11 @@ export interface RunFailure {
 export interface RunAborted {
   status: 'aborted'
   ok: false
+  /**
+   * See {@link RunFailure.started}. `false` for a signal that had already
+   * fired at entry, and for a run aborted while it waited in the queue.
+   */
+  started: boolean
   error: RunError
   reason?: AbortReason
   stdout: string[]
@@ -1954,7 +1966,8 @@ export type RunErrorCode =
      * layout the host cannot read, on a connection already in use. A returned
      * value that cannot be rebuilt here is thrown instead. Host-detected, never
      * reported by the runtime: the two sides lost frame alignment on that
-     * connection, so what became of this run is unknown, and the telemetry
+     * connection, so what became of this run is unknown. `started` is `true`
+     * for a run already sent, `false` for one that was not, and the telemetry
      * fields are zero.
      *
      * The connection is destroyed before the result is returned, so a retry
@@ -1965,9 +1978,9 @@ export type RunErrorCode =
     /**
      * The sandbox process exited before the run finished, or had already
      * exited when the run was sent. Host-detected; telemetry is zero.
-     * Whether sandbox code of this run ran is not known.
+     * `started: false` means no sandbox code ran and the run can be repeated.
      * The process does not come back: {@link Sandbox.alive} is `false`, and
-     * later runs need a new `createSandbox()`. Which run ended the process is
+     * a repeat needs a new `createSandbox()`. Which run ended the process is
      * not known.
      */
   | 'ERR_CHILD_CRASHED'
@@ -1978,8 +1991,8 @@ export type RunErrorCode =
      * answer in time, an answer to a host call could not be sent, this host
      * stopped reading, or it has no free file handles. The message says what
      * the host saw of it, which may be only that the connection closed.
-     * Host-detected; telemetry is zero. Whether sandbox code of this run ran is
-     * not known. The next run uses another connection.
+     * Host-detected; telemetry is zero. `started: false` means no sandbox code
+     * ran and the run can be repeated; the next run uses another connection.
      */
   | 'ERR_CHILD_UNREACHABLE'
   | 'ERR_INTERNAL'

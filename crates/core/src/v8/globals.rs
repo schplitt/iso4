@@ -60,6 +60,16 @@ pub(super) fn check_not_reserved(name: &str) -> Result<(), RunError> {
     Ok(())
 }
 
+/// Whether [`install_value_globals`] evaluates source for any of `globals`.
+pub(super) fn evaluates_code(globals: &[HostGlobalDef]) -> bool {
+    globals.iter().any(|g| {
+        matches!(
+            g,
+            HostGlobalDef::StringExpr { .. } | HostGlobalDef::Shim { .. }
+        )
+    })
+}
+
 /// Install the value globals — string expressions, data constants, and shim
 /// wrappers — natively on the sandbox global object. Plain bridge stubs are
 /// installed separately by [`super::bridge::install_bridge_globals`]; their defs are skipped

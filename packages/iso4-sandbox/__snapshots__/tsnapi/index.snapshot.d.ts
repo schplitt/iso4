@@ -116,6 +116,7 @@ export interface RunError {
 export interface RunFailure {
   status: "failed";
   ok: false;
+  started: boolean;
   error: RunError;
   stdout: string[];
   stderr: string[];
@@ -250,6 +251,7 @@ export declare function createSandbox(_?: SandboxOptions): Promise<Sandbox>;
 interface RunAborted {
   status: "aborted";
   ok: false;
+  started: boolean;
   error: RunError;
   reason?: AbortReason;
   stdout: string[];

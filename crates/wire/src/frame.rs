@@ -129,6 +129,8 @@ pub enum RustToTsMessageType {
     StatsPush = 0x0E,
     /// Answer to a `Drain`: drained, busy, or refused.
     DrainResult = 0x0F,
+    /// A run's code is about to run. In the socket before any of it does.
+    Started = 0x10,
 }
 
 /// Handshake status reported on a `Hello` frame.
@@ -1099,6 +1101,14 @@ pub fn parse_drain_payload(payload: &[u8]) -> io::Result<u32> {
     Ok(request_id)
 }
 
+/// Parse a `Started` payload, `u32 runId` (the caller's side).
+pub fn parse_started_payload(payload: &[u8]) -> io::Result<u32> {
+    let mut r = PayloadReader::new(payload);
+    let run_id = r.read_u32()?;
+    r.assert_done()?;
+    Ok(run_id)
+}
+
 /// The answer a `DrainResult` carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1511,6 +1521,7 @@ pub fn parse_rust_to_ts_message_type(byte: u8) -> io::Result<RustToTsMessageType
         0x0D => Ok(RustToTsMessageType::ListPrefixesResult),
         0x0E => Ok(RustToTsMessageType::StatsPush),
         0x0F => Ok(RustToTsMessageType::DrainResult),
+        0x10 => Ok(RustToTsMessageType::Started),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown Rust->TS message type: {byte:#04x}"),
@@ -2999,6 +3010,17 @@ mod tests {
         assert_eq!(
             parse_rust_to_ts_message_type(0x0F).unwrap(),
             RustToTsMessageType::DrainResult
+        );
+    }
+
+    #[test]
+    fn started_payload_is_the_run_id_and_no_other_length() {
+        assert_eq!(parse_started_payload(&[1, 2, 3, 4]).unwrap(), 0x0102_0304);
+        assert!(parse_started_payload(&[1, 2, 3]).is_err());
+        assert!(parse_started_payload(&[1, 2, 3, 4, 0]).is_err());
+        assert_eq!(
+            parse_rust_to_ts_message_type(0x10).unwrap(),
+            RustToTsMessageType::Started
         );
     }
 

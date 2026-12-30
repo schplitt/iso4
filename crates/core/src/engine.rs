@@ -157,7 +157,7 @@ pub struct RunHandle {
     events: Events,
     /// The owning instance guard's cross-thread face, filled once the
     /// isolate exists; the mid-turn target of a hard Terminate.
-    ctl: Arc<OnceLock<sandbox::GuardCtl>>,
+    ctl: sandbox::CtlSlot,
     /// The run's heap lines: the one-off's own, or its prefix's.
     pub heap: types::HeapLimits,
 }
@@ -181,7 +181,7 @@ impl RunHandle {
             mode: types::TerminateMode::Hard,
         } = msg
         {
-            if let Some(ctl) = self.ctl.get() {
+            if let Some(ctl) = &*self.ctl.lock().unwrap_or_else(|p| p.into_inner()) {
                 if ctl.abort_executing(self.token) {
                     crate::log!(
                         "[iso4-v8] hard Terminate for run {} landed mid-turn — terminating",
@@ -701,7 +701,7 @@ impl Engine {
         let starting = self.warm.reserve_oneoff(run_cap_bytes)?;
 
         let token = sandbox::alloc_run_token();
-        let ctl = Arc::new(OnceLock::new());
+        let ctl = sandbox::CtlSlot::default();
         let (events_tx, events) = sandbox::oneoff_channel();
         register(RunHandle {
             token,
@@ -850,7 +850,7 @@ impl Engine {
         );
 
         let token = sandbox::alloc_run_token();
-        let ctl = Arc::new(OnceLock::new());
+        let ctl = sandbox::CtlSlot::default();
 
         // Cold = shedding with no instance; Refused = the admission line, or a
         // join at the budget; Denied = the frontend's check.
@@ -1029,6 +1029,7 @@ impl Engine {
                 report_memory: true,
             }),
             release: Some(release),
+            announced: false,
             ctl_slot: Some(ctl),
             place: place.take(),
         });
@@ -1056,6 +1057,7 @@ fn is_alias(entry: &PrefixEntry, alias: u64) -> bool {
 mod tests {
     use super::*;
     use crate::link::{channel_link, Addr, HostLink, Inbound, LinkError, NoopObserver};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn the_keeper_isolate_is_on_by_default() {
@@ -1122,6 +1124,7 @@ mod tests {
     impl HostLink for NotingLink {
         fn send(&self, _to: Addr, msg: Outbound) -> Result<(), LinkError> {
             let _ = self.0.send(match msg {
+                Outbound::Started => "Started",
                 Outbound::Result { .. } => "Result",
                 Outbound::RunComplete { .. } => "RunComplete",
                 Outbound::BridgeCall { .. } => "BridgeCall",
@@ -1193,11 +1196,11 @@ mod tests {
             handle.expect("registered")
         };
         call("f");
-        heard(&["finished", "Result", "answered"]);
+        heard(&["Started", "finished", "Result", "answered"]);
         call("g");
-        heard(&["Result", "finished", "RunComplete", "answered"]);
+        heard(&["Started", "Result", "finished", "RunComplete", "answered"]);
         let parked = call("h");
-        heard(&["BridgeCall"]);
+        heard(&["Started", "BridgeCall"]);
         parked.deliver(Inbound::ConnectionLost { detail: None });
         heard(&["finished", "Result", "answered"]);
 
@@ -1221,6 +1224,7 @@ mod tests {
             engine
                 .run(req, &caller, &mut |h| handle = Some(h))
                 .expect("admitted");
+            heard(&["Started"]);
             if lost {
                 heard(&["BridgeCall"]);
                 let handle = handle.expect("registered");
@@ -1600,6 +1604,17 @@ mod tests {
 
     fn one_off(engine: &Arc<Engine>, run_id: u32, code: &str, cpu_time_ms: u32) -> Host {
         let (caller, host) = new_caller();
+        one_off_from(engine, &caller, run_id, code, cpu_time_ms);
+        host
+    }
+
+    fn one_off_from(
+        engine: &Arc<Engine>,
+        caller: &Caller,
+        run_id: u32,
+        code: &str,
+        cpu_time_ms: u32,
+    ) {
         engine
             .run(
                 types::RunRequest {
@@ -1616,11 +1631,10 @@ mod tests {
                     imports: Vec::new(),
                     call: None,
                 },
-                &caller,
+                caller,
                 &mut |_| {},
             )
             .expect("the one-off is admitted");
-        host
     }
 
     /// Holds the only core and the only first-turn place: a one-off that
@@ -2027,5 +2041,504 @@ mod tests {
         assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
         answer(&next, &next_host);
         assert_eq!(engine.warm.stats().warm_idle, 1);
+    }
+
+    // ── Runs set aside while their Started waits ───────────────────────────
+
+    /// Keeps every `Started` queued until `out` is told; other messages go through.
+    struct JamLink {
+        host: crossbeam_channel::Sender<(Addr, Outbound)>,
+        jammed: AtomicBool,
+        queued: Mutex<Vec<u32>>,
+        withdrawn: Mutex<Vec<u32>>,
+    }
+
+    impl crate::link::HostLink for JamLink {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            let Addr::Run(run_id) = to;
+            if matches!(msg, Outbound::Started) {
+                if self.jammed.load(Ordering::SeqCst) {
+                    self.queued.lock().unwrap().push(run_id);
+                    return Err(crate::link::LinkError::Queued);
+                }
+                return Ok(());
+            }
+            self.host.send((to, msg)).ok();
+            Ok(())
+        }
+
+        fn withdraw_started(&self, to: Addr) {
+            let Addr::Run(run_id) = to;
+            self.withdrawn.lock().unwrap().push(run_id);
+        }
+    }
+
+    fn jam_link() -> (Arc<JamLink>, Host, Caller) {
+        let (tx, host) = crossbeam_channel::unbounded();
+        let link = Arc::new(JamLink {
+            host: tx,
+            jammed: AtomicBool::new(true),
+            queued: Mutex::default(),
+            withdrawn: Mutex::default(),
+        });
+        let caller = Caller {
+            link: Arc::clone(&link) as Arc<dyn crate::link::HostLink>,
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        (link, host, caller)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        OneOff,
+        Warm,
+        Cold,
+    }
+
+    const KINDS: [Kind; 3] = [Kind::OneOff, Kind::Warm, Kind::Cold];
+
+    /// Run 1 of `kind`, set aside on an engine with one core and `waiting` places.
+    struct SetAside {
+        engine: Arc<Engine>,
+        asks: Arc<warm::RecordingAdmission>,
+        link: Arc<JamLink>,
+        host: Host,
+        handle: RunHandle,
+    }
+
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(std::time::Instant::now() < end, "never: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn set_aside(kind: Kind, waiting: usize) -> SetAside {
+        let (engine, asks) = checked_engine(0, waiting);
+        let heap = types::HeapLimits {
+            soft_memory_mb: 0,
+            hard_memory_mb: 64,
+        };
+        engine
+            .prepare(
+                "p".to_string(),
+                "export async function wait() { return await tool() }
+                 export async function spin() { await tool(); for (;;) {} }"
+                    .to_string(),
+                None,
+                heap,
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        if kind == Kind::Warm {
+            let (first, first_host) = prefix_call(&engine, 90).expect("a place is free");
+            answer(&first, &first_host);
+        }
+        asks.seen.lock().unwrap().clear();
+        let (link, host, caller) = jam_link();
+        let mut handle = None;
+        let mut register = |h| handle = Some(h);
+        if kind == Kind::OneOff {
+            let req = types::RunRequest {
+                run_id: 1,
+                code: "export default await tool()".to_string(),
+                filename: None,
+                heap,
+                limits: types::RunLimits::default(),
+                globals: vec![types::HostGlobalDef::bridge("tool")],
+                imports: Vec::new(),
+                call: None,
+            };
+            engine.run(req, &caller, &mut register).expect("admitted");
+        } else {
+            engine
+                .prefix_run(call_request(1, "wait", 5_000), &caller, &mut register)
+                .expect("admitted");
+        }
+        wait_for("queued", || *link.queued.lock().unwrap() == [1]);
+        wait_for("off the core", || engine.turn_stamps().is_empty());
+        SetAside {
+            engine,
+            asks,
+            link,
+            host,
+            handle: handle.expect("registered"),
+        }
+    }
+
+    fn call_request(run_id: u32, export: &str, cpu_time_ms: u32) -> types::PrefixRunRequest {
+        types::PrefixRunRequest {
+            run_id,
+            prefix_id: "p".to_string(),
+            hash: [0; 16],
+            limits: types::RunLimits {
+                cpu_time_ms,
+                ..Default::default()
+            },
+            globals: vec![types::HostGlobalDef::bridge("tool")],
+            import_rebinds: Vec::new(),
+            call: types::CallSpec {
+                export_path: export.to_string(),
+                args_blob: crate::testval::to_blob(&crate::testval::TestValue::Array(Vec::new())),
+            },
+        }
+    }
+
+    /// Answers `tool` for the run of `handle`, which then ends well.
+    fn finish(handle: &RunHandle, host: &Host) {
+        let call_id = call_id(host);
+        handle.deliver(Inbound::BridgeResponse {
+            call_id,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        assert_eq!(result_code(host), None);
+    }
+
+    /// Ends the threads of a test's own core once all its runs have ended.
+    fn stop_core(engine: &Engine) {
+        engine.loops.get().expect("its own loops").stop_idle();
+    }
+
+    impl SetAside {
+        fn running(&self) -> usize {
+            let stats = self.engine.stats();
+            stats.oneoff_running + stats.warm_busy
+        }
+
+        /// The run ended without its code: its message was taken back, and
+        /// its place, its memory and its instance are free.
+        fn assert_given_back(&self, kind: Kind) {
+            assert_eq!(*self.link.withdrawn.lock().unwrap(), [1], "{kind:?}");
+            wait_for("released", || self.running() == 0);
+            self.asks.seen.lock().unwrap().clear();
+            let next = one_off(&self.engine, 50, "export default 1", 5_000);
+            assert_eq!(result_code(&next), None);
+            assert_eq!(self.asks.seen.lock().unwrap()[0].starting_bytes, 0);
+            let (next, next_host) = prefix_call(&self.engine, 51).expect("a place is free");
+            answer(&next, &next_host);
+        }
+    }
+
+    #[test]
+    fn a_run_set_aside_is_no_turn_and_keeps_its_place_and_memory() {
+        for kind in KINDS {
+            let run = set_aside(kind, 1);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(run.engine.turn_stamps().is_empty(), "{kind:?}: a turn");
+            assert_eq!(run.running(), 1, "{kind:?}");
+            assert!(
+                matches!(prefix_call(&run.engine, 2), Err(Refusal::CapacityCpu(_))),
+                "{kind:?}: its place was free"
+            );
+            assert!(run.host.is_empty(), "{kind:?}: no code ran");
+            run.handle.deliver(Inbound::StartedOut);
+            let call_id = call_id(&run.host);
+            // Its code started: the place is free, the memory is still its own.
+            assert_eq!(run.running(), 1, "{kind:?}");
+            let other = one_off(&run.engine, 3, "export default 1", 5_000);
+            assert_eq!(result_code(&other), None);
+            run.handle.deliver(Inbound::BridgeResponse {
+                call_id,
+                result: Ok(Some(crate::testval::to_blob(
+                    &crate::testval::TestValue::Number(1.0),
+                ))),
+            });
+            assert_eq!(result_code(&run.host), None, "{kind:?}");
+            assert!(run.link.withdrawn.lock().unwrap().is_empty());
+            assert_eq!(run.link.queued.lock().unwrap().len(), 1, "said once");
+            stop_core(&run.engine);
+        }
+    }
+
+    #[test]
+    fn another_event_does_not_start_a_run_set_aside() {
+        for kind in KINDS {
+            let run = set_aside(kind, 2);
+            run.handle.deliver(Inbound::StreamEnd {
+                stream_id: 1,
+                error: None,
+            });
+            // One core serves by arrival: this one ends after the event is served.
+            let behind = one_off(&run.engine, 2, "export default 1", 5_000);
+            assert_eq!(result_code(&behind), None);
+            wait_for("off the core", || run.engine.turn_stamps().is_empty());
+            assert!(run.host.is_empty(), "{kind:?}: started by another event");
+            run.handle.deliver(Inbound::StartedOut);
+            finish(&run.handle, &run.host);
+            stop_core(&run.engine);
+        }
+    }
+
+    /// Holds the core in every `Started` until told to go on.
+    struct StepLink {
+        inner: Arc<JamLink>,
+        asked: crossbeam_channel::Sender<u32>,
+        go_on: crossbeam_channel::Receiver<()>,
+    }
+
+    impl crate::link::HostLink for StepLink {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            if matches!(msg, Outbound::Started) {
+                let Addr::Run(run_id) = to;
+                self.asked.send(run_id).ok();
+                self.go_on.recv().ok();
+            }
+            self.inner.send(to, msg)
+        }
+    }
+
+    #[test]
+    fn one_offs_set_aside_pass_the_waiting_cap_by_one_per_core_and_keep_their_memory() {
+        let (engine, asks) = checked_engine(0, 2);
+        let (inner, host, caller) = jam_link();
+        let (asked_tx, asked) = crossbeam_channel::unbounded();
+        let (go_on, go_on_rx) = crossbeam_channel::unbounded();
+        let caller = Caller {
+            link: Arc::new(StepLink {
+                inner: Arc::clone(&inner),
+                asked: asked_tx,
+                go_on: go_on_rx,
+            }),
+            ..caller
+        };
+        let registered = std::cell::RefCell::new(Vec::new());
+        let admit = |run_id| {
+            let req = types::RunRequest {
+                run_id,
+                code: "export default await tool()".to_string(),
+                filename: None,
+                heap: types::HeapLimits {
+                    soft_memory_mb: 0,
+                    hard_memory_mb: 64,
+                },
+                limits: types::RunLimits::default(),
+                globals: vec![types::HostGlobalDef::bridge("tool")],
+                imports: Vec::new(),
+                call: None,
+            };
+            engine.run(req, &caller, &mut |handle| {
+                registered.borrow_mut().push(handle)
+            })
+        };
+        let wait = std::time::Duration::from_secs(30);
+        let full = |refused| matches!(refused, Err(Refusal::CapacityCpu(_)));
+        // The first gave its place up for its turn: two more fit.
+        admit(1).expect("a place is free");
+        assert_eq!(asked.recv_timeout(wait), Ok(1));
+        admit(2).expect("the first's place");
+        admit(3).expect("the second place");
+        assert!(full(admit(4)));
+        // It takes a place back: three wait, and a turn makes no room.
+        for next in [2, 3] {
+            go_on.send(()).unwrap();
+            assert_eq!(asked.recv_timeout(wait), Ok(next));
+            assert!(full(admit(4)), "beside {next}");
+        }
+        go_on.send(()).unwrap();
+        wait_for("off the core", || engine.turn_stamps().is_empty());
+        assert!(full(admit(4)));
+        assert_eq!(engine.stats().oneoff_running, 3);
+        // One place is free after two of the three have begun. The third's
+        // memory still counts as starting.
+        let deliver = |run_id: u32, msg| {
+            // Run 4 was never admitted.
+            let nth = [1, 2, 3, 5].iter().position(|id| *id == run_id);
+            registered.borrow()[nth.expect("admitted")].deliver(msg);
+        };
+        let called = || match host.recv_timeout(wait).expect("it calls tool") {
+            (Addr::Run(run_id), Outbound::BridgeCall { call_id, .. }) => (run_id, call_id),
+            (_, other) => panic!("expected a BridgeCall, got {other:?}"),
+        };
+        deliver(1, Inbound::StartedOut);
+        deliver(2, Inbound::StartedOut);
+        let mut calls = vec![called(), called()];
+        wait_for("both parked", || engine.turn_stamps().is_empty());
+        asks.seen.lock().unwrap().clear();
+        admit(5).expect("a free place");
+        assert_eq!(
+            asks.seen.lock().unwrap()[0].starting_bytes,
+            64 * 1024 * 1024
+        );
+        go_on.send(()).unwrap();
+        assert_eq!(engine.stats().oneoff_running, 4);
+        wait_for("the fifth queued", || {
+            inner.queued.lock().unwrap().len() == 4
+        });
+        deliver(3, Inbound::StartedOut);
+        deliver(5, Inbound::StartedOut);
+        calls.extend([called(), called()]);
+        for (run_id, call_id) in calls {
+            deliver(
+                run_id,
+                Inbound::BridgeResponse {
+                    call_id,
+                    result: Ok(None),
+                },
+            );
+            assert_eq!(result_code(&host), None);
+        }
+        stop_core(&engine);
+    }
+
+    #[test]
+    fn a_new_isolate_set_aside_still_counts_as_starting() {
+        for kind in [Kind::OneOff, Kind::Cold] {
+            let run = set_aside(kind, 2);
+            let next = one_off(&run.engine, 2, "export default 1", 5_000);
+            assert_eq!(result_code(&next), None);
+            let seen = run.asks.seen.lock().unwrap().clone();
+            assert_eq!(seen[1].starting_bytes, 64 * 1024 * 1024, "{kind:?}");
+            run.handle.deliver(Inbound::StartedOut);
+            finish(&run.handle, &run.host);
+            stop_core(&run.engine);
+        }
+    }
+
+    #[test]
+    fn an_abort_or_a_lost_connection_ends_a_run_set_aside_and_gives_all_back() {
+        let stop = |mode| Inbound::Terminate { mode };
+        for kind in KINDS {
+            for (end, code) in [
+                (stop(types::TerminateMode::Soft), "ERR_ABORTED"),
+                (stop(types::TerminateMode::Hard), "ERR_ABORTED"),
+                (Inbound::ConnectionLost { detail: None }, "ERR_INTERNAL"),
+            ] {
+                let run = set_aside(kind, 1);
+                run.handle.deliver(end);
+                assert_eq!(result_code(&run.host).as_deref(), Some(code), "{kind:?}");
+                run.assert_given_back(kind);
+                // Late, its run is over.
+                run.handle.deliver(Inbound::StartedOut);
+                let (next, next_host) = prefix_call(&run.engine, 60).expect("a free place");
+                answer(&next, &next_host);
+                assert!(run.host.is_empty(), "{kind:?}: a second answer");
+                stop_core(&run.engine);
+            }
+        }
+    }
+
+    #[test]
+    fn an_abort_behind_the_news_that_started_is_out_still_ends_the_run() {
+        for kind in KINDS {
+            let run = set_aside(kind, 2);
+            // Another run holds the core until both messages wait.
+            let (inner, other, caller) = jam_link();
+            inner.jammed.store(false, Ordering::SeqCst);
+            let (asked_tx, asked) = crossbeam_channel::unbounded();
+            let (go_on, go_on_rx) = crossbeam_channel::unbounded();
+            let caller = Caller {
+                link: Arc::new(StepLink {
+                    inner,
+                    asked: asked_tx,
+                    go_on: go_on_rx,
+                }),
+                ..caller
+            };
+            one_off_from(&run.engine, &caller, 2, "export default 1", 5_000);
+            let wait = std::time::Duration::from_secs(30);
+            assert_eq!(asked.recv_timeout(wait), Ok(2), "it holds the core");
+            run.handle.deliver(Inbound::StartedOut);
+            run.handle.deliver(Inbound::Terminate {
+                mode: types::TerminateMode::Soft,
+            });
+            go_on.send(()).unwrap();
+            assert_eq!(result_code(&run.host).as_deref(), Some("ERR_ABORTED"));
+            assert_eq!(result_code(&other), None);
+            run.assert_given_back(kind);
+            stop_core(&run.engine);
+        }
+    }
+
+    /// Run 2, a call to `spin`, parked on the instance run 1 is set aside on.
+    fn spinner(run: &SetAside) -> (RunHandle, Host, u32) {
+        let (caller, host) = new_caller();
+        let mut handle = None;
+        run.engine
+            .prefix_run(call_request(2, "spin", 100), &caller, &mut |h| {
+                handle = Some(h);
+            })
+            .expect("a second place");
+        let call = call_id(&host);
+        assert_eq!(run.engine.stats().warm_busy, 1, "one shared instance");
+        (handle.expect("registered"), host, call)
+    }
+
+    #[test]
+    fn the_death_of_its_instance_ends_a_run_set_aside_and_gives_all_back() {
+        for kind in [Kind::Warm, Kind::Cold] {
+            let run = set_aside(kind, 2);
+            // The other call works on the same instance meanwhile, and kills it.
+            let (other, other_host, call_id) = spinner(&run);
+            other.deliver(Inbound::BridgeResponse {
+                call_id,
+                result: Ok(None),
+            });
+            assert_eq!(
+                result_code(&other_host).as_deref(),
+                Some("ERR_CPU_TIMEOUT"),
+                "{kind:?}"
+            );
+            assert_eq!(
+                result_code(&run.host).as_deref(),
+                Some("ERR_INSTANCE_RESET"),
+                "{kind:?}"
+            );
+            run.assert_given_back(kind);
+        }
+    }
+
+    #[test]
+    fn a_failed_cold_start_ends_a_run_set_aside_on_that_instance() {
+        let (engine, _) = checked_engine(0, 2);
+        engine
+            .prepare(
+                "p".to_string(),
+                "throw new Error('x')".to_string(),
+                None,
+                types::HeapLimits::default(),
+                vec![types::HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                [0; 16],
+            )
+            .expect("stored");
+        let (link, host, caller) = jam_link();
+        engine
+            .prefix_run(call_request(1, "wait", 5_000), &caller, &mut |_| {})
+            .expect("admitted");
+        wait_for("queued", || *link.queued.lock().unwrap() == [1]);
+        let (_, other) = prefix_call(&engine, 2).expect("admitted");
+        assert_eq!(result_code(&other).as_deref(), Some("ERR_USER_CODE"));
+        assert_eq!(result_code(&host).as_deref(), Some("ERR_USER_CODE"));
+        assert_eq!(*link.withdrawn.lock().unwrap(), [1]);
+        wait_for("released", || engine.stats().warm_busy == 0);
+    }
+
+    #[test]
+    fn a_dispose_or_revoke_leaves_a_run_set_aside_to_finish() {
+        for (kind, revoke) in [
+            (Kind::Warm, false),
+            (Kind::Cold, false),
+            (Kind::Warm, true),
+            (Kind::Cold, true),
+        ] {
+            let run = set_aside(kind, 1);
+            if revoke {
+                assert!(run.engine.revoke_prefix("p", &[0; 16]), "{kind:?}");
+            } else {
+                assert_eq!(run.engine.dispose_prefix("p"), (1, 1), "{kind:?}");
+            }
+            assert!(run.host.is_empty());
+            run.handle.deliver(Inbound::StartedOut);
+            answer(&run.handle, &run.host);
+            wait_for("dropped", || run.running() == 0);
+            assert_eq!(run.engine.stats().warm_idle, 0, "{kind:?}: pooled");
+        }
     }
 }
