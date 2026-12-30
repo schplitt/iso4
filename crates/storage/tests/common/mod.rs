@@ -5,7 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use iso4_storage::{Error, Page, Refusal, Save, Session, Storage, StoreId, WorkerId, PAGE_SIZE};
+use crate::side::{Session, Storage};
+use iso4_storage::{Error, Page, Refusal, Save, StoreId, WorkerId, PAGE_SIZE};
 
 /// An empty directory, removed again unless the test fails.
 pub struct TempDir(pub PathBuf);

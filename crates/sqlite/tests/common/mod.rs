@@ -10,8 +10,9 @@ use std::fs;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::path::{Path, PathBuf};
 
+use crate::side::Storage;
 use iso4_sqlite::Database;
-use iso4_storage::{Session, Storage, StoreId, WorkerId};
+use iso4_storage::{StoreId, WorkerId};
 use rusqlite::ffi;
 
 /// An empty directory, removed again unless the test fails.
@@ -54,7 +55,9 @@ pub fn claim_and_open(
 }
 
 /// Opens a database, after setting SQLite up if that has not happened yet.
-pub fn open(session: Session) -> Result<Database, iso4_sqlite::Error> {
+pub fn open(
+    session: impl iso4_storage::OpenStore + 'static,
+) -> Result<Database, iso4_sqlite::Error> {
     // SAFETY: a test that uses SQLite before the first database is alone in its process
     // and has shut SQLite down again.
     unsafe { iso4_sqlite::set_up() }.unwrap();
@@ -212,6 +215,9 @@ pub fn life(storage: &Storage, known: &mut Known) -> Result<(), String> {
             (known.row, known.adding) = (Some(0), false);
         }
         for n in rows {
+            if n == LAST_ROW {
+                crate::side::unfinished_save(storage, worker, store, owner).map_err(text)?;
+            }
             known.adding = true;
             ROWS.insert(&db, n).map_err(|e| cause(&db, e))?;
             (known.row, known.adding) = (Some(n), false);

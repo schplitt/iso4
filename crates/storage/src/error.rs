@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -71,7 +72,7 @@ pub enum Error {
     },
     Damaged {
         file: PathBuf,
-        what: &'static str,
+        what: Cow<'static, str>,
     },
     /// The disk or a quota is full. That alone loses no confirmed save, but files may
     /// have changed: make room and open the store again.
@@ -80,6 +81,49 @@ pub enum Error {
     /// does not bring this one back.
     Broken,
     Io(io::Error),
+    /// Only from a storage program in another process.
+    Link(LinkError),
+}
+
+/// What only happens between two processes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// The process may not use this worker.
+    NotAllowed,
+    /// The process has as many databases open as it may.
+    TooManyOpen,
+    /// The two programs are of different builds.
+    OtherVersion,
+    /// The socket does not belong to the process start it was given for.
+    WrongProcess,
+    /// A process of this name is attached already.
+    AlreadyAttached,
+    /// The connection ended. If this was a save, it does not exist.
+    Lost,
+    /// The caller's time was up. If this was a save, it does not exist.
+    TimedOut,
+    /// The connection or the caller's time ended before this save was
+    /// answered. It exists if the store, opened again, is at this number and
+    /// nobody else saved since: with another session of this owner or a new
+    /// owner, the number may be theirs. At an earlier number it does not exist.
+    Unconfirmed { save: u64 },
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotAllowed => "the worker does not belong to this process",
+            Self::TooManyOpen => "too many open databases",
+            Self::OtherVersion => "the storage program is of another build",
+            Self::WrongProcess => "the socket belongs to another process",
+            Self::AlreadyAttached => "the process is attached already",
+            Self::Lost => "the connection to storage was lost",
+            Self::TimedOut => "storage did not answer in time",
+            Self::Unconfirmed { save } => {
+                return write!(f, "no answer to save {save}: it may exist or not")
+            }
+        })
+    }
 }
 
 impl fmt::Display for Error {
@@ -100,6 +144,7 @@ impl fmt::Display for Error {
                 f.write_str("an earlier error closed the store, it must be opened again")
             }
             Self::Io(e) => e.fmt(f),
+            Self::Link(e) => e.fmt(f),
         }
     }
 }
@@ -112,11 +157,32 @@ impl From<Refusal> for Error {
     }
 }
 
+impl From<LinkError> for Error {
+    fn from(e: LinkError) -> Self {
+        Self::Link(e)
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         match e.kind() {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::DiskFull,
             _ => Self::Io(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_between_two_processes_says_what_happened() {
+        let says = |e: LinkError| Error::from(e).to_string();
+        assert_eq!(says(LinkError::Lost), "the connection to storage was lost");
+        assert_eq!(
+            says(LinkError::Unconfirmed { save: 5 }),
+            "no answer to save 5: it may exist or not"
+        );
     }
 }

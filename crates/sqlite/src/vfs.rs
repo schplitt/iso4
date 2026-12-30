@@ -10,7 +10,7 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use iso4_storage::{Error, Page, Save, Session, PAGE_SIZE};
+use iso4_storage::{Error, OpenStore, Page, Save, PAGE_SIZE};
 use rusqlite::ffi;
 
 use crate::setup::{check, SetupError};
@@ -95,7 +95,7 @@ struct Handle {
 /// The open database: the stored pages and, on top, what SQLite wrote since
 /// the last save.
 pub struct File {
-    session: Session,
+    session: Box<dyn OpenStore>,
     /// The size the last save left, in pages.
     stored: u32,
     size: u32,
@@ -111,7 +111,7 @@ const _: () = {
 };
 
 impl File {
-    pub fn new(session: Session, failure: Arc<OnceLock<Error>>) -> Self {
+    pub fn new(session: Box<dyn OpenStore>, failure: Arc<OnceLock<Error>>) -> Self {
         Self {
             stored: session.size(),
             size: session.size(),
@@ -534,7 +534,7 @@ mod tests {
         let store = storage.create_store(worker).unwrap();
         let owner = storage.claim(worker, store).unwrap();
         let session = storage.open_store(worker, store, owner).unwrap();
-        let mut file = File::new(session, Arc::default());
+        let mut file = File::new(Box::new(session), Arc::default());
         let page = PAGE_SIZE as i64;
         for by_write in [true, false] {
             for no in 1..=5 {
@@ -562,7 +562,7 @@ mod tests {
             assert_eq!(pages(&file), [7, 0, 0, last], "after the save");
             drop(file);
             let session = storage.open_store(worker, store, owner).unwrap();
-            file = File::new(session, Arc::default());
+            file = File::new(Box::new(session), Arc::default());
             assert_eq!(pages(&file), [7, 0, 0, last], "opened again");
             assert_eq!(file.size, 5);
         }
@@ -581,7 +581,7 @@ mod tests {
         let store = storage.create_store(worker).unwrap();
         let owner = storage.claim(worker, store).unwrap();
         let session = storage.open_store(worker, store, owner).unwrap();
-        let mut file = File::new(session, Arc::default());
+        let mut file = File::new(Box::new(session), Arc::default());
 
         assert_eq!(file.save(), ffi::SQLITE_OK);
         assert_eq!(file.session.last(), 0, "nothing changed");
