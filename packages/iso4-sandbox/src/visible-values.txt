@@ -16,7 +16,8 @@ limit | SandboxOptions.memoryBudgetMb | 80 % of the container limit after hostRe
 limit | SandboxOptions.memoryBudgetMb, largest that counts | 9007199254740991 bytes
 limit | answer of the runtime to a new connection | =HELLO_TIMEOUT_MS ms
 limit | entries of a Headers object | =MAX_HEADER_ENTRIES entries
-limit | hard abort without an answer of the runtime | =TERMINATE_GRACE_MS ms until the connection is closed
+limit | hard abort without an answer of the runtime | =TERMINATE_GRACE_MS ms until the caller gets `aborted`, and until a silent connection is closed
+limit | hard abort without an answer while data keeps arriving | =ANSWER_LIMIT_MS ms until the connection is closed
 limit | host module, nesting | =MAX_HOST_MODULE_DEPTH levels
 limit | id of a prefix | =MAX_PREFIX_ID_BYTES bytes
 limit | largest number in ResourceLimits and memoryMb | =U32_MAX, in the unit of the field

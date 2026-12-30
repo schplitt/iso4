@@ -148,7 +148,8 @@ limit | buffer without a memory limit | 34359738367 bytes
 limit | console argument printed as JSON | 65536 bytes
 limit | console argument printed as JSON, nesting | 256 levels
 limit | entries of a Headers object | 1024 entries
-limit | hard abort without an answer of the runtime | 100 ms until the connection is closed
+limit | hard abort without an answer of the runtime | 100 ms until the caller gets `aborted`, and until a silent connection is closed
+limit | hard abort without an answer while data keeps arriving | 5000 ms until the connection is closed
 limit | hard line of a prefix with memoryMb 128 | 160 MB
 limit | host module, nesting | 64 levels
 limit | id of a prefix | 200 bytes

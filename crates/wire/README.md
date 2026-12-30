@@ -9,6 +9,9 @@ payload), both message-type tables, the `Authenticate` and `Hello`
 payloads, the parsers for what the host sends (except `BridgeResponse`) and
 the stream encoders. The layouts are documented in `docs/protocol.md`.
 
+`pieces` holds what a large run message in pieces needs: the header of a
+piece and the receiver that checks and joins them (`docs/protocol.md` §5.14).
+
 V8-serialized values stay opaque bytes here. The encoders that take engine
 types (run results, stats, prefix lists), the bridge call header and the
 `BridgeResponse` parser live in `crates/server/src/wire.rs`.

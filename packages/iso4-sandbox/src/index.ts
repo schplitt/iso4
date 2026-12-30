@@ -232,7 +232,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
         socketPath,
         descriptorToken,
         runIds,
-        // Every Result carries the runtime's current allowance; an explicit
+        // A Result can carry the runtime's current allowance; an explicit
         // maxConcurrentRuns pins the number and ignores it.
         onSlotAllowance: pinnedConcurrency === undefined
           ? (allowance) => pool.setSlotLimit(allowance)
@@ -1196,7 +1196,7 @@ class SandboxImpl implements Sandbox {
    * @param id the prefix id
    */
   private async dropPrefix(id: string): Promise<void> {
-    const send = (): Promise<boolean> => this.pool.withClient((client) => client.disposePrefix(id))
+    const send = (): Promise<boolean> => this.pool.withClient((client) => client.disposePrefix(id, this.pool.clients))
     const disposed = (async () => {
       if (await send() || !this._alive)
         return
@@ -1492,7 +1492,7 @@ implements Prefix<G, M> {
       throw new TypeError(`dispose({ mode }) must be 'graceful' or 'abort', got ${String(mode)}`)
     const first = this._status !== 'disposed'
     this._status = 'disposed'
-    // Calls not sent yet always end; sent ones only in abort mode.
+    // Calls without a connection always end; the others only in abort mode.
     for (const open of this.openCalls) {
       if (!open.sent || mode === 'abort')
         open.controller.abort(this.disposedError())

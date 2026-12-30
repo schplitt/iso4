@@ -1,22 +1,41 @@
 //! One connection's outbound frame queue and its writer thread.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iso4_wire::frame::{RustToTsMessageType, DEFAULT_MAX_FRAME_LENGTH};
+use iso4_wire::pieces::{
+    encode_piece_header, PIECE_MAX_DATA, PIECE_MAX_FRAME, RUST_TO_TS_SPLIT, STREAM_CHUNK_MAX_FRAME,
+};
 
-/// Byte budget of one connection's outbound queue. A single frame larger
-/// than the budget is still admitted when the queue is empty, so a
-/// legitimately large Result can never deadlock its own connection.
+/// Byte budget of one connection's outbound queue, for small messages and
+/// for large ones apart. The oldest value begun in pieces is not counted, and
+/// a large message enters whatever its size when no other large one is, so it
+/// can never deadlock its own connection. [`OUTBOX_MAX_HELD`] bounds it all.
 pub const OUTBOX_CAP_BYTES: usize = 16 * 1024 * 1024;
+
+/// What the begun values, a large whole frame being written and everything
+/// waiting add up to at most: one value under way and one waiting, less room
+/// for a small frame being written, which is not counted.
+const OUTBOX_MAX_HELD: usize = 2 * (DEFAULT_MAX_FRAME_LENGTH - PIECE_MAX_FRAME) as usize;
+const _: () = assert!(
+    OUTBOX_MAX_HELD + STREAM_CHUNK_MAX_FRAME as usize <= 2 * DEFAULT_MAX_FRAME_LENGTH as usize
+);
+
+/// Room in [`OUTBOX_MAX_HELD`] that large messages leave to small ones.
+const SMALL_RESERVE: usize = 1024 * 1024;
 
 /// How long the outbox tolerates zero write progress — a producer waiting
 /// for queue space, or the writer thread retrying a jammed socket — before
-/// the connection is declared dead. The host drains its socket continuously
+/// the connection is declared dead. The host's `STALL_LIMIT_MS` for its own
+/// sending is the same: change both. The host drains its socket continuously
 /// in normal operation; sitting at this bound means it stopped. Tests use a
-/// shorter bound, still well above the pause of a host that reads slowly.
+/// shorter bound, which still leaves a slow machine time to make a 60 MiB
+/// payload while nobody reads.
 #[cfg(not(test))]
 const OUTBOX_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 #[cfg(test)]
@@ -48,6 +67,16 @@ enum OutFrame {
         head: Vec<u8>,
         tail: Vec<u8>,
     },
+    /// A run message too long for one frame: the writer thread sends it in
+    /// pieces. `sent` counts its type byte and payload.
+    Large {
+        run_id: u32,
+        message_type: RustToTsMessageType,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+        sent: usize,
+        begun: bool,
+    },
     /// The unwritten remainder of a frame whose INLINE write hit a jammed
     /// socket: raw bytes, mid-frame, no envelope. Always at the queue
     /// front, and must reach the socket before anything else — framing
@@ -66,19 +95,84 @@ impl OutFrame {
     fn len(&self) -> usize {
         match self {
             OutFrame::Frame { head, tail, .. } => head.len() + tail.len(),
+            OutFrame::Large {
+                head, tail, sent, ..
+            } => 1 + head.len() + tail.len() - sent,
             OutFrame::Remainder(bytes) => bytes.len(),
             OutFrame::Started { .. } => 4,
         }
     }
+
+    /// Whether it is a large message, one begun in pieces aside. What is
+    /// left of a frame has no type: up to a `StreamChunk` it is small.
+    fn counts_as_large(&self) -> bool {
+        match self {
+            OutFrame::Frame { message_type, .. } => is_large(*message_type, self.len() + 1),
+            OutFrame::Large { begun, .. } => !begun,
+            OutFrame::Remainder(bytes) => bytes.len() > 4 + STREAM_CHUNK_MAX_FRAME as usize,
+            OutFrame::Started { .. } => false,
+        }
+    }
+
+    /// The run a message belongs to. A `Remainder` needs none: it goes first.
+    fn run_id(&self) -> Option<u32> {
+        match self {
+            OutFrame::Large { run_id, .. } | OutFrame::Started { run_id, .. } => Some(*run_id),
+            OutFrame::Frame {
+                message_type:
+                    RustToTsMessageType::BridgeCall
+                    | RustToTsMessageType::Result
+                    | RustToTsMessageType::RunComplete
+                    | RustToTsMessageType::StreamPull
+                    | RustToTsMessageType::StreamCancel
+                    | RustToTsMessageType::StreamChunk
+                    | RustToTsMessageType::StreamEnd,
+                head,
+                ..
+            } => leading_run_id(head),
+            OutFrame::Frame { .. } | OutFrame::Remainder(_) => None,
+        }
+    }
+}
+
+/// A `StreamChunk` has a cap of its own and is small at any length.
+fn is_large(message_type: RustToTsMessageType, frame_length: usize) -> bool {
+    frame_length > PIECE_MAX_FRAME as usize && message_type != RustToTsMessageType::StreamChunk
+}
+
+fn leading_run_id(head: &[u8]) -> Option<u32> {
+    head.first_chunk().map(|b| u32::from_be_bytes(*b))
+}
+
+/// A frame and its place in the count of accepted ones.
+struct Queued {
+    seq: u64,
+    frame: OutFrame,
 }
 
 #[cfg_attr(test, derive(Default))]
 struct OutboxState {
-    queue: std::collections::VecDeque<OutFrame>,
-    /// Bytes queued: payload bytes for whole frames (their 5 envelope bytes
-    /// ignored), raw remaining bytes for a `Remainder` (which may include
-    /// unwritten envelope bytes). Symmetric with `OutFrame::len`.
-    bytes: usize,
+    queue: VecDeque<Queued>,
+    /// Per run with a value begun or in `blocked`: its later messages, which
+    /// go back to the queue's front once the value is out.
+    held: HashMap<u32, VecDeque<Queued>>,
+    /// Values that cannot begin yet: with them, those begun would exceed
+    /// the frame ceiling, or one before them has no piece out.
+    blocked: VecDeque<Queued>,
+    /// Run and total of each value begun and not finished, oldest first.
+    begun: VecDeque<(u32, usize)>,
+    /// How many of `begun` have no piece out yet.
+    unsent: usize,
+    /// Bytes of the small messages waiting, by [`OutFrame::len`].
+    small_waiting: usize,
+    /// The same for the large ones; a value moves to `begun` when it begins.
+    large_waiting: usize,
+    /// Size of the large whole frame being written, else 0.
+    writing_large: usize,
+    /// Tickets of the producers waiting with a large message, first come first.
+    large_line: VecDeque<u64>,
+    /// The last ticket given out.
+    last_ticket: u64,
     /// Set once the connection can no longer carry frames (socket write
     /// failed or stalled, or a producer gave up waiting). Every later send
     /// fails with this reason.
@@ -90,15 +184,18 @@ struct OutboxState {
     producers: usize,
     /// The socket token: exactly one party writes at a time — the writer
     /// thread, or a producer on the inline fast path. Guards byte-level
-    /// framing integrity; queue order still decides frame order (inline is
-    /// only taken when the queue is empty, so nothing is bypassed).
+    /// framing integrity; `next` decides the order of queued frames (inline
+    /// is only taken when the queue is empty, so nothing is bypassed).
     writing: bool,
     /// The socket token is held on the inline fast path.
     inline: bool,
-    /// Frames taken for writing so far, and those fully written. Frames go
-    /// out in the order they were taken.
+    /// Frames taken for writing so far.
     accepted: u64,
-    written: u64,
+    /// The `seq` of the frame the holder of the socket token writes.
+    writing_seq: Option<u64>,
+    /// The `seq` of the newest `Result` the writer thread began. One written
+    /// inline does not count: no older one waits then.
+    newest_result: u64,
     /// Runs without their `run_answered` yet, which follows the completion.
     open_runs: usize,
     /// The run whose `Started` the writer thread is writing; `None` once
@@ -117,25 +214,173 @@ struct OutboxState {
 impl OutboxState {
     /// Nothing was left to write, and nothing was written, for
     /// [`OUTBOX_STALL_TIMEOUT`] since the drain. `idle` keeps the frames
-    /// written when that began, and the time.
+    /// accepted, all of them out, when that began, and the time.
     fn idle_too_long(
         &self,
         idle: &mut Option<(u64, std::time::Instant)>,
         drained: bool,
         now: std::time::Instant,
     ) -> bool {
-        if !drained || self.written != self.accepted {
+        if !drained || !self.is_out(self.accepted) {
             *idle = None;
             return false;
         }
         match *idle {
-            Some((written, since)) if written == self.written => {
+            Some((accepted, since)) if accepted == self.accepted => {
                 now.duration_since(since) >= OUTBOX_STALL_TIMEOUT
             }
             _ => {
-                *idle = Some((self.written, now));
+                *idle = Some((self.accepted, now));
                 false
             }
+        }
+    }
+
+    /// Whether a message may enter the queue now. `ticket`: its place in
+    /// `large_line`, if it has one; small messages never look at the line.
+    fn admits(&self, len: usize, large: bool, ticket: Option<u64>) -> bool {
+        let held = self.held_bytes() + len;
+        if !large {
+            return held <= OUTBOX_MAX_HELD && self.small_waiting + len <= OUTBOX_CAP_BYTES;
+        }
+        let others = self.large_behind_oldest();
+        self.is_first(ticket)
+            && held <= OUTBOX_MAX_HELD - SMALL_RESERVE
+            && (others == 0 || others + len <= OUTBOX_CAP_BYTES)
+    }
+
+    /// All that is bounded by [`OUTBOX_MAX_HELD`]. A begun value counts whole
+    /// until its last piece is out: its memory stays as long.
+    fn held_bytes(&self) -> usize {
+        self.begun_total() + self.writing_large + self.large_waiting + self.small_waiting
+    }
+
+    /// The large messages waiting or begun, without the oldest begun one.
+    fn large_behind_oldest(&self) -> usize {
+        let oldest = self.begun.front().map_or(0, |(_, total)| *total);
+        self.large_waiting + self.begun_total() - oldest
+    }
+
+    /// The counter a waiting message belongs to.
+    fn waiting(&mut self, large: bool) -> &mut usize {
+        if large {
+            &mut self.large_waiting
+        } else {
+            &mut self.small_waiting
+        }
+    }
+
+    /// No other large message came before the one with this ticket, or
+    /// before one that has none yet.
+    fn is_first(&self, ticket: Option<u64>) -> bool {
+        self.large_line.front().copied() == ticket
+    }
+
+    fn begun_total(&self) -> usize {
+        self.begun.iter().map(|(_, total)| total).sum()
+    }
+
+    /// The next frame to write from. Messages of a run whose value is not
+    /// out, and values that cannot begin, are set aside on the way.
+    fn next(&mut self) -> Option<Queued> {
+        while let Some(mut next) = self.queue.pop_front() {
+            if matches!(next.frame, OutFrame::Large { begun: true, .. }) {
+                return Some(next);
+            }
+            if let Some(run_id) = next.frame.run_id() {
+                if let Some(later) = self.held.get_mut(&run_id) {
+                    later.push_back(next);
+                    continue;
+                }
+                if matches!(next.frame, OutFrame::Large { .. }) {
+                    self.held.insert(run_id, VecDeque::new());
+                    // Its first piece stays behind those of all before it.
+                    let behind = !self.blocked.is_empty() || self.unsent > 0;
+                    if behind || !self.begin(&mut next.frame) {
+                        self.blocked.push_back(next);
+                        continue;
+                    }
+                    return Some(next);
+                }
+            }
+            *self.waiting(next.frame.counts_as_large()) -= next.frame.len();
+            return Some(next);
+        }
+        None
+    }
+
+    /// Before a frame's first write: a `Result` gives no opinion on the runs
+    /// allowed when one queued after it began to go out before it.
+    fn clear_old_allowance(&mut self, next: &mut Queued) {
+        let (OutFrame::Frame {
+            message_type: RustToTsMessageType::Result,
+            head,
+            ..
+        }
+        | OutFrame::Large {
+            message_type: RustToTsMessageType::Result,
+            head,
+            sent: 0,
+            ..
+        }) = &mut next.frame
+        else {
+            return;
+        };
+        if next.seq > self.newest_result {
+            self.newest_result = next.seq;
+        } else if let Some(allowance) = head.get_mut(4..8) {
+            allowance.fill(0);
+        }
+    }
+
+    /// None of the first `accepted` frames is waiting or being written.
+    fn is_out(&self, accepted: u64) -> bool {
+        let held = self.held.values().flatten();
+        let mut waiting = self.queue.iter().chain(&self.blocked).chain(held);
+        self.writing_seq.is_none_or(|seq| seq > accepted) && waiting.all(|q| q.seq > accepted)
+    }
+
+    /// Begin a value, unless those begun would add up to more than the ceiling.
+    fn begin(&mut self, value: &mut OutFrame) -> bool {
+        let total = value.len();
+        let OutFrame::Large { run_id, begun, .. } = value else {
+            return false;
+        };
+        if self.begun_total() + total > DEFAULT_MAX_FRAME_LENGTH as usize {
+            return false;
+        }
+        *begun = true;
+        self.large_waiting -= total;
+        self.begun.push_back((*run_id, total));
+        self.unsent += 1;
+        true
+    }
+
+    /// `len` more bytes of `value` are out: it waits for its next turn, or
+    /// ends and lets go what waited for it.
+    fn piece_out(&mut self, mut value: Queued, len: usize) {
+        let OutFrame::Large { run_id, sent, .. } = &mut value.frame else {
+            return;
+        };
+        let run_id = *run_id;
+        if *sent == 0 {
+            self.unsent -= 1;
+        }
+        *sent += len;
+        if value.frame.len() > 0 {
+            self.queue.push_back(value);
+        } else {
+            self.begun.retain(|(run, _)| *run != run_id);
+            for later in self.held.remove(&run_id).into_iter().flatten().rev() {
+                self.queue.push_front(later);
+            }
+        }
+        while let Some(mut value) = self.blocked.pop_front() {
+            if !self.begin(&mut value.frame) {
+                self.blocked.push_front(value);
+                break;
+            }
+            self.queue.push_back(value);
         }
     }
 }
@@ -159,6 +404,8 @@ struct OutboxShared {
     not_empty: std::sync::Condvar,
     /// An inline write ended.
     inline_done: std::sync::Condvar,
+    /// Bytes the socket took, whoever wrote them, also within a frame.
+    bytes_out: AtomicU64,
     /// For unblocking both socket halves when the outbox dies: the writer
     /// may be parked in `write_all` and the session demux in its read.
     stream: UnixStream,
@@ -188,6 +435,7 @@ impl OutboxShared {
                 self.stream.shutdown(half).ok();
             }
         }
+        state.large_line.clear();
         self.not_full.notify_all();
         self.not_empty.notify_all();
     }
@@ -197,6 +445,7 @@ impl OutboxShared {
     fn end_inline(&self, state: &mut OutboxState) {
         state.writing = false;
         state.inline = false;
+        state.writing_seq = None;
         self.inline_done.notify_all();
         if !state.queue.is_empty() {
             self.not_empty.notify_one();
@@ -211,8 +460,8 @@ impl OutboxShared {
 /// peer stops draining — under a direct-write lock that would stall the
 /// writing instance mid-turn AND every other instance sharing the
 /// connection, unboundedly. The queue + writer thread bound that: a stalled
-/// peer parks the WRITER, producers fill the queue (bounded by
-/// [`OUTBOX_CAP_BYTES`]), and whoever cannot make progress within
+/// peer parks the WRITER, producers fill the queue (bounded as `admits`
+/// says), and whoever cannot make progress within
 /// [`OUTBOX_STALL_TIMEOUT`] declares the connection dead — every run on it
 /// then fails cleanly (no instance taint), so the connection-death blast
 /// radius stays one connection.
@@ -228,7 +477,9 @@ impl OutboxShared {
 ///
 /// Frames from concurrent runs interleave on the stream but never
 /// mid-frame: the socket token serializes bytes, and inline is only taken
-/// when the queue is empty, so queue order is still write order.
+/// when the queue is empty. A run message too long for one frame is never
+/// written inline: the writer thread sends one piece of it per turn. Behind it
+/// wait its own run's messages, and large ones for which there is no room yet.
 pub struct Outbox {
     inner: Arc<OutboxShared>,
 }
@@ -267,14 +518,23 @@ impl Outbox {
         writer_stream.set_write_timeout(Some(OUTBOX_WRITE_ATTEMPT))?;
         let inner = Arc::new(OutboxShared {
             state: Mutex::new(OutboxState {
-                queue: std::collections::VecDeque::new(),
-                bytes: 0,
+                queue: VecDeque::new(),
+                held: HashMap::new(),
+                blocked: VecDeque::new(),
+                begun: VecDeque::new(),
+                unsent: 0,
+                small_waiting: 0,
+                large_waiting: 0,
+                writing_large: 0,
+                large_line: VecDeque::new(),
+                last_ticket: 0,
                 dead: None,
                 producers: 1,
                 writing: false,
                 inline: false,
                 accepted: 0,
-                written: 0,
+                writing_seq: None,
+                newest_result: 0,
                 open_runs: 0,
                 writing_started: None,
                 #[cfg(test)]
@@ -287,6 +547,7 @@ impl Outbox {
             not_full: std::sync::Condvar::new(),
             not_empty: std::sync::Condvar::new(),
             inline_done: std::sync::Condvar::new(),
+            bytes_out: AtomicU64::new(0),
             stream: stream.try_clone()?,
             #[cfg(test)]
             waits: Mutex::default(),
@@ -361,7 +622,7 @@ impl Outbox {
         let accepted = self.enqueue(message_type, head, tail)?;
         self.wait_written(accepted);
         let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.written >= accepted {
+        if state.is_out(accepted) {
             return Ok(());
         }
         let reason = state.dead.clone().unwrap_or_default();
@@ -388,7 +649,7 @@ impl Outbox {
     /// The first `accepted` frames are out, or never will be.
     fn written(&self, accepted: u64) -> bool {
         let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.dead.is_some() || state.written >= accepted
+        state.dead.is_some() || state.is_out(accepted)
     }
 
     /// Write `run_id`'s `Started`: `true` when it is in the socket already.
@@ -420,6 +681,7 @@ impl Outbox {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, reason.clone()));
         }
         state.accepted += 1;
+        let seq = state.accepted;
         if !state.queue.is_empty() || state.writing {
             let on_out = on_out();
             let frame = OutFrame::Started {
@@ -427,33 +689,31 @@ impl Outbox {
                 sent: 0,
                 on_out,
             };
-            state.bytes += frame.len();
-            state.queue.push_back(frame);
+            state.small_waiting += frame.len();
+            state.queue.push_back(Queued { seq, frame });
             self.inner.not_empty.notify_one();
             return Ok(false);
         }
         state.writing = true;
         state.inline = true;
+        state.writing_seq = Some(seq);
         drop(state);
         let bytes = started_bytes(run_id);
-        let mut progress = FrameProgress::new(&bytes, &[], &[]);
+        let mut progress = FrameProgress::new(&bytes, &[], &[], &self.inner.bytes_out);
         // Never waits for the host: the caller is a core thread.
         let outcome = progress.write_some(&mut NoWait(&self.inner.stream), None);
         let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         self.inner.end_inline(&mut state);
         match outcome {
-            Ok(true) => {
-                state.written += 1;
-                Ok(true)
-            }
+            Ok(true) => Ok(true),
             Ok(false) => {
                 let frame = OutFrame::Started {
                     run_id,
                     sent: progress.written,
                     on_out: on_out(),
                 };
-                state.bytes += frame.len();
-                state.queue.push_front(frame);
+                state.small_waiting += frame.len();
+                state.queue.push_front(Queued { seq, frame });
                 self.inner.not_empty.notify_one();
                 Ok(false)
             }
@@ -473,10 +733,10 @@ impl Outbox {
             state.writing_started = None;
         }
         let state = &mut *state;
-        for frame in &mut state.queue {
+        let held = state.held.values_mut().flatten();
+        for Queued { frame, .. } in state.queue.iter_mut().chain(held) {
             if matches!(frame, OutFrame::Started { run_id: id, sent: 0, .. } if *id == run_id) {
-                state.bytes -= frame.len();
-                // Keeps its place in the count of written frames.
+                state.small_waiting -= frame.len();
                 *frame = OutFrame::Remainder(Vec::new());
                 self.inner.not_full.notify_all();
             }
@@ -486,8 +746,8 @@ impl Outbox {
     /// Enqueue one frame. Fails synchronously with `InvalidInput` when the
     /// frame exceeds the protocol ceiling (the caller's cue to substitute a
     /// smaller one), with `BrokenPipe` when the connection is dead, and
-    /// with `TimedOut` when the queue stays full past the stall bound —
-    /// which also declares the connection dead.
+    /// with `TimedOut` when it waits for room and no byte goes out for the
+    /// stall bound — which also declares the connection dead.
     pub(crate) fn send_frame(
         &self,
         message_type: RustToTsMessageType,
@@ -526,7 +786,14 @@ impl Outbox {
             ));
         }
 
-        let len = head.len() + tail.len();
+        let large_run = leading_run_id(&head).filter(|_| {
+            payload_len > PIECE_MAX_FRAME && RUST_TO_TS_SPLIT.contains(&(message_type as u8))
+        });
+        let len = head.len() + tail.len() + usize::from(large_run.is_some());
+        let large = is_large(message_type, payload_len as usize);
+        let mut ticket = None;
+        // `bytes_out` at the last look, and since when it has not changed.
+        let mut seen = (0, None);
         let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             if let Some(reason) = &state.dead {
@@ -538,38 +805,55 @@ impl Outbox {
             // from this thread — the near-universal case, and it skips the
             // writer-thread wakeup entirely (a flat ~4 µs per frame that
             // dominates short calls).
-            if state.queue.is_empty() && !state.writing {
+            if state.queue.is_empty()
+                && !state.writing
+                && large_run.is_none()
+                && (!large || state.is_first(ticket))
+            {
+                if ticket.is_some() {
+                    state.large_line.pop_front();
+                    self.inner.not_full.notify_all();
+                }
                 state.writing = true;
                 state.inline = true;
+                if large {
+                    state.writing_large = len;
+                }
                 state.accepted += 1;
-                let accepted = state.accepted;
+                let seq = state.accepted;
+                state.writing_seq = Some(seq);
                 drop(state);
                 let mut envelope = [0u8; 5];
                 envelope[..4].copy_from_slice(&payload_len.to_be_bytes());
                 envelope[4] = message_type as u8;
-                let mut progress = FrameProgress::new(&envelope, &head, &tail);
+                let mut progress =
+                    FrameProgress::new(&envelope, &head, &tail, &self.inner.bytes_out);
                 // Bounded exposure: one attempt window in total. Worst case
                 // mid-turn on a jammed or dripping socket is ~2× the attempt
                 // timeout, once — later sends see the queue and skip inline.
-                let deadline = std::time::Instant::now() + OUTBOX_WRITE_ATTEMPT;
-                let outcome = progress.write_some(&mut &self.inner.stream, Some(deadline));
+                let deadline = Some(std::time::Instant::now() + OUTBOX_WRITE_ATTEMPT);
+                #[cfg(test)]
+                let deadline = deadline
+                    .filter(|_| !self.inner.patient.load(std::sync::atomic::Ordering::SeqCst));
+                let outcome = progress.write_some(&mut &self.inner.stream, deadline);
                 let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                if large {
+                    state.writing_large = 0;
+                    self.inner.not_full.notify_all();
+                }
                 self.inner.end_inline(&mut state);
                 match outcome {
-                    Ok(true) => {
-                        state.written += 1;
-                        return Ok(accepted);
-                    }
+                    Ok(true) => return Ok(seq),
                     Ok(false) => {
                         // Jammed mid-frame: the unwritten remainder goes to
                         // the queue FRONT (framing integrity), and the
                         // writer thread takes over the patient retrying.
                         // The frame is accepted — same contract as enqueue.
-                        let remainder = progress.remainder();
-                        state.bytes += remainder.len();
-                        state.queue.push_front(OutFrame::Remainder(remainder));
+                        let frame = OutFrame::Remainder(progress.remainder());
+                        *state.waiting(frame.counts_as_large()) += frame.len();
+                        state.queue.push_front(Queued { seq, frame });
                         self.inner.not_empty.notify_one();
-                        return Ok(accepted);
+                        return Ok(seq);
                     }
                     Err(e) => {
                         let reason = format!("socket write failed: {e}");
@@ -580,31 +864,52 @@ impl Outbox {
             }
 
             // ── Queue path ────────────────────────────────────────────
-            // An empty queue admits any frame — a frame larger than the
-            // whole budget must never deadlock waiting for space that
-            // cannot exist.
-            if state.queue.is_empty() || state.bytes + len <= OUTBOX_CAP_BYTES {
-                state.queue.push_back(OutFrame::Frame {
-                    message_type,
-                    head,
-                    tail,
-                });
-                state.bytes += len;
+            // With no other large one there a large frame only needs room in
+            // the total, which fits the longest one — a frame larger than its
+            // budget must never deadlock waiting for space that cannot exist.
+            if state.admits(len, large, ticket) {
+                if ticket.is_some() {
+                    state.large_line.pop_front();
+                    self.inner.not_full.notify_all();
+                }
+                let frame = match large_run {
+                    Some(run_id) => OutFrame::Large {
+                        run_id,
+                        message_type,
+                        head,
+                        tail,
+                        sent: 0,
+                        begun: false,
+                    },
+                    None => OutFrame::Frame {
+                        message_type,
+                        head,
+                        tail,
+                    },
+                };
+                *state.waiting(large) += len;
                 state.accepted += 1;
+                let seq = state.accepted;
+                state.queue.push_back(Queued { seq, frame });
                 self.inner.not_empty.notify_one();
-                return Ok(state.accepted);
+                return Ok(seq);
             }
-            let (guard, wait) = self
-                .inner
-                .not_full
-                .wait_timeout(state, OUTBOX_STALL_TIMEOUT)
-                .unwrap_or_else(|p| p.into_inner());
-            state = guard;
-            if wait.timed_out()
-                && state.dead.is_none()
-                && !state.queue.is_empty()
-                && state.bytes + len > OUTBOX_CAP_BYTES
-            {
+            if large && ticket.is_none() {
+                state.last_ticket += 1;
+                let last = state.last_ticket;
+                state.large_line.push_back(last);
+                ticket = Some(last);
+            }
+            // Any byte out counts, a wake-up without room does not.
+            let out = self.inner.bytes_out.load(Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            let since = match seen {
+                (before, Some(since)) if before == out => since,
+                _ => now,
+            };
+            seen = (out, Some(since));
+            let left = OUTBOX_STALL_TIMEOUT.saturating_sub(now.duration_since(since));
+            if left.is_zero() {
                 let reason = format!(
                     "outbound queue stalled for {OUTBOX_STALL_TIMEOUT:?} — the host \
                      stopped draining the connection"
@@ -612,6 +917,8 @@ impl Outbox {
                 self.inner.kill(&mut state, reason.clone());
                 return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
             }
+            let woken = self.inner.not_full.wait_timeout(state, left);
+            state = woken.unwrap_or_else(|p| p.into_inner()).0;
         }
     }
 }
@@ -622,13 +929,15 @@ impl Outbox {
 struct FrameProgress<'a> {
     parts: [&'a [u8]; 3],
     written: usize,
+    bytes_out: &'a AtomicU64,
 }
 
 impl<'a> FrameProgress<'a> {
-    fn new(envelope: &'a [u8], head: &'a [u8], tail: &'a [u8]) -> Self {
+    fn new(envelope: &'a [u8], head: &'a [u8], tail: &'a [u8], bytes_out: &'a AtomicU64) -> Self {
         Self {
             parts: [envelope, head, tail],
             written: 0,
+            bytes_out,
         }
     }
 
@@ -671,7 +980,10 @@ impl<'a> FrameProgress<'a> {
             }
             match stream.write_vectored(&bufs) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => self.written += n,
+                Ok(n) => {
+                    self.written += n;
+                    self.bytes_out.fetch_add(n as u64, Ordering::Relaxed);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e)
                     if matches!(
@@ -754,7 +1066,7 @@ fn takes_a_low_water_mark(stream: &UnixStream) -> io::Result<bool> {
 /// handle has dropped.
 fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
     loop {
-        let frame = {
+        let Queued { seq, frame } = {
             let mut state = inner.state.lock().unwrap_or_else(|p| p.into_inner());
             loop {
                 if state.dead.is_some() {
@@ -764,14 +1076,18 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
                 // finish (it clears the flag and notifies) before touching
                 // the socket — bytes from two writers must never interleave.
                 if !state.writing {
-                    if let Some(frame) = state.queue.pop_front() {
-                        state.bytes -= frame.len();
+                    if let Some(mut next) = state.next() {
+                        state.clear_old_allowance(&mut next);
                         state.writing = true;
-                        if let OutFrame::Started { run_id, .. } = &frame {
+                        state.writing_seq = Some(next.seq);
+                        if next.frame.counts_as_large() {
+                            state.writing_large = next.frame.len();
+                        }
+                        if let OutFrame::Started { run_id, .. } = &next.frame {
                             state.writing_started = Some(*run_id);
                         }
                         inner.not_full.notify_all();
-                        break frame;
+                        break next;
                     }
                     if state.producers == 0 {
                         return;
@@ -794,6 +1110,9 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
 
         let started: [u8; 9];
         let mut envelope = [0u8; 5];
+        // A piece's header, and on the first piece the message's type byte.
+        let mut piece = [0u8; 14];
+        let mut piece_len = 0;
         let (envelope_slice, head, tail): (&[u8], &[u8], &[u8]) = match &frame {
             OutFrame::Frame {
                 message_type,
@@ -805,6 +1124,35 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
                 envelope[4] = *message_type as u8;
                 (&envelope, head, tail)
             }
+            OutFrame::Large {
+                run_id,
+                message_type,
+                head,
+                tail,
+                sent,
+                ..
+            } => {
+                let left = frame.len();
+                piece_len = left.min(PIECE_MAX_DATA);
+                let header = encode_piece_header(
+                    RustToTsMessageType::Piece as u8,
+                    *run_id,
+                    left as u32,
+                    piece_len,
+                );
+                piece[..13].copy_from_slice(&header);
+                piece[13] = *message_type as u8;
+                let first = *sent == 0;
+                // The piece's range within the payload.
+                let from = sent.saturating_sub(1);
+                let to = sent + piece_len - 1;
+                let split = head.len();
+                (
+                    &piece[..13 + usize::from(first)],
+                    &head[from.min(split)..to.min(split)],
+                    &tail[from.saturating_sub(split)..to.saturating_sub(split)],
+                )
+            }
             // Mid-frame remainder from a jammed inline write: raw bytes,
             // the envelope already went out.
             OutFrame::Remainder(bytes) => (&[], bytes, &[]),
@@ -813,7 +1161,7 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
                 (&[], &started, &[])
             }
         };
-        let mut progress = FrameProgress::new(envelope_slice, head, tail);
+        let mut progress = FrameProgress::new(envelope_slice, head, tail, &inner.bytes_out);
         if let OutFrame::Started { sent, .. } = &frame {
             progress.written = *sent;
         }
@@ -848,9 +1196,19 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
         };
 
         let mut state = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.writing_large != 0 {
+            state.writing_large = 0;
+            inner.not_full.notify_all();
+        }
         match result {
             Ok(()) => {
-                state.written += 1;
+                state.writing_seq = None;
+                if let OutFrame::Large { .. } = frame {
+                    state.piece_out(Queued { seq, frame }, piece_len);
+                    state.writing = false;
+                    inner.not_full.notify_all();
+                    continue;
+                }
                 let wanted = state.writing_started.take().is_some();
                 // Under the socket token: once the run's `Result` is out, the
                 // host may reuse the run id this looks up.
@@ -907,14 +1265,15 @@ mod held {
         pub(crate) fn waiting_started(&self) -> Vec<u32> {
             let inner = self.0.upgrade().expect("the connection is open");
             let state = inner.state.lock().unwrap();
-            let queued = state.queue.iter().filter_map(|frame| match frame {
+            let queued = state.queue.iter().filter_map(|queued| match &queued.frame {
                 OutFrame::Started { run_id, .. } => Some(*run_id),
                 _ => None,
             });
             state.writing_started.into_iter().chain(queued).collect()
         }
 
-        /// From now on no stall ends the connection.
+        /// From now on no stall ends the connection, and an inline write has no
+        /// deadline of its own.
         pub(crate) fn never_stalls(&self) {
             let inner = self.0.upgrade().expect("the connection is open");
             inner
@@ -943,7 +1302,8 @@ mod held {
             loop {
                 let mut state = inner.state.lock().unwrap();
                 assert!(state.dead.is_none(), "{:?}", state.dead);
-                if !state.writing && state.queue.is_empty() {
+                let waiting = !state.queue.is_empty() || !state.held.is_empty();
+                if !state.writing && !waiting {
                     state.writing = true;
                     drop(state);
                     return WriterHeld(inner);
@@ -1013,10 +1373,11 @@ mod held {
     }
 
     impl WriterHeld {
-        /// Frames accepted and frames written so far.
+        /// How many frames are accepted, and how many are out without a gap.
         pub(crate) fn counts(&self) -> (u64, u64) {
             let state = self.0.state.lock().unwrap();
-            (state.accepted, state.written)
+            let out = (0..=state.accepted).rev().find(|n| state.is_out(*n));
+            (state.accepted, out.unwrap_or(0))
         }
 
         /// Return once a thread waits, after a look, until `accepted` frames
@@ -1041,15 +1402,13 @@ mod held {
                 message_type,
                 head,
                 tail,
-            }) = state.queue.pop_front()
+            }) = state.next().map(|queued| queued.frame)
             else {
                 panic!("no whole frame is queued");
             };
-            state.bytes -= head.len() + tail.len();
             let payload = [head, tail].concat();
             iso4_wire::frame::write_rust_to_ts_frame(&mut &self.0.stream, message_type, &payload)
                 .unwrap();
-            state.written += 1;
         }
     }
 
@@ -1066,7 +1425,8 @@ mod held {
 mod tests {
     use super::held::until;
     use super::*;
-    use iso4_wire::frame::read_rust_to_ts_frame;
+    use iso4_wire::frame::{read_rust_to_ts_frame, RustToTsMessageType as Kind};
+    use iso4_wire::pieces::{Arrival, Assembler};
 
     const SOON: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -1113,7 +1473,7 @@ mod tests {
         ] {
             let state = OutboxState {
                 accepted,
-                written,
+                writing_seq: (written < accepted).then_some(accepted),
                 ..OutboxState::default()
             };
             let is = state.idle_too_long(&mut idle, drained, after(time));
@@ -1222,11 +1582,11 @@ mod tests {
         log(1);
         let (flushed_tx, flushed) = std::sync::mpsc::channel();
         let flusher = sink.clone();
-        std::thread::spawn(move || {
+        let flushing = std::thread::spawn(move || {
             for _ in 0..2 {
                 flusher.flush();
-                let written = flusher.inner.state.lock().unwrap().written;
-                let _ = flushed_tx.send(written);
+                let state = flusher.inner.state.lock().unwrap();
+                let _ = flushed_tx.send([state.is_out(1), state.is_out(2)]);
             }
         });
         writer.until_awaited(1);
@@ -1236,18 +1596,19 @@ mod tests {
 
         writer.write_one();
         assert_eq!(read_rust_to_ts_frame(&mut host).unwrap().payload, [1]);
-        let written = flushed.recv_timeout(SOON).expect("the first flush ends");
-        assert_eq!(written, 1, "ended once the first was out");
+        let out = flushed.recv_timeout(SOON).expect("the first flush ends");
+        assert_eq!(out, [true, false], "ended once the first was out");
         assert_eq!(writer.counts(), (2, 1), "the second still waits");
         assert!(!sink.written(2));
 
         writer.until_awaited(2);
         drop(writer);
         assert_eq!(read_rust_to_ts_frame(&mut host).unwrap().payload, [2]);
-        let written = flushed.recv_timeout(SOON).expect("the second flush ends");
-        assert_eq!(written, 2);
+        let out = flushed.recv_timeout(SOON).expect("the second flush ends");
+        assert_eq!(out, [true, true]);
+        joined(flushing);
         let state = sink.inner.state.lock().unwrap();
-        assert_eq!((state.written, &state.dead), (2, &None));
+        assert!(state.dead.is_none() && state.is_out(2));
     }
 
     /// An outbox whose unread socket holds up the 4 MB frame before a
@@ -1307,8 +1668,9 @@ mod tests {
             tail: Vec::new(),
         };
         state.accepted += 1;
-        state.bytes += frame.len();
-        state.queue.push_back(frame);
+        let seq = state.accepted;
+        state.small_waiting += frame.len();
+        state.queue.push_back(Queued { seq, frame });
         sink.inner.end_inline(&mut state);
         assert!(!state.writing && !state.inline);
         drop(state);
@@ -1440,7 +1802,7 @@ mod tests {
     #[test]
     fn a_withdrawn_started_never_reaches_the_host() {
         let (mut host, sink, out) = started_behind_a_big_frame();
-        let queued_bytes = || sink.inner.state.lock().unwrap().bytes;
+        let queued_bytes = || sink.inner.state.lock().unwrap().small_waiting;
         let deadline = std::time::Instant::now() + SOON;
         while sink.inner.state.lock().unwrap().queue.len() > 1 {
             assert!(std::time::Instant::now() < deadline, "the writer is idle");
@@ -1454,8 +1816,10 @@ mod tests {
         read_rust_to_ts_frame(&mut host).expect("the big frame");
         let next = read_rust_to_ts_frame(&mut host).expect("the frame after");
         assert_eq!(next.message_type, RustToTsMessageType::Result);
-        sink.flush();
-        assert!(out.recv_timeout(SOON).is_err(), "told of a withdrawn one");
+        flush_soon(&sink);
+        let told = out.recv_timeout(SOON);
+        let forgotten = Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+        assert_eq!(told, forgotten, "told of a withdrawn one");
     }
 
     #[test]
@@ -1508,7 +1872,7 @@ mod tests {
         until("the writer still tries", || {
             let state = sink.inner.state.lock().unwrap();
             assert_eq!(state.dead, None);
-            !state.writing && state.written == state.accepted
+            !state.writing && state.is_out(state.accepted)
         });
         assert_eq!(
             told.try_recv(),
@@ -1546,20 +1910,18 @@ mod tests {
         let (host, runtime) = UnixStream::pair().unwrap();
         let sink = Outbox::spawn(&runtime).unwrap();
         let writer = sink.watch().hold();
-        let (outcome_tx, outcome) = std::sync::mpsc::channel();
         let waiting = sink.clone();
-        std::thread::spawn(move || {
-            let sent = waiting.send_and_wait(RustToTsMessageType::Log, vec![1], Vec::new());
-            let _ = outcome_tx.send(sent);
+        let sending = std::thread::spawn(move || {
+            waiting.send_and_wait(RustToTsMessageType::Log, vec![1], Vec::new())
         });
         // Accepted before the connection is lost.
         writer.until_awaited(1);
         drop(host);
         drop(writer);
-        let sent = outcome.recv_timeout(SOON).expect("the wait ends");
+        let sent = joined(sending);
         assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         let state = sink.inner.state.lock().unwrap();
-        assert_eq!((state.accepted, state.written), (1, 0));
+        assert!(state.accepted == 1 && !state.is_out(1));
     }
 
     #[test]
@@ -1756,5 +2118,1033 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(failed, "writes must fail once the peer is gone");
+    }
+
+    /// The thread's result; one that hangs fails the test.
+    fn joined<T>(thread: std::thread::JoinHandle<T>) -> T {
+        let deadline = std::time::Instant::now() + SOON;
+        while !thread.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "a thread hangs");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        thread.join().unwrap()
+    }
+
+    // ── Pieces ──────────────────────────────────────────────────────────────
+
+    const MIB: usize = 1024 * 1024;
+
+    /// A payload of `len` bytes for `run_id`, cut where the outbox cannot
+    /// rely on it: the head ends inside the first piece or beyond it.
+    fn send(sink: &Outbox, kind: Kind, run_id: u32, len: usize) -> io::Result<()> {
+        let mut head = payload(run_id, len);
+        let tail = head.split_off(len / 3 + 4);
+        sink.send_frame(kind, head, tail)
+    }
+
+    fn payload(run_id: u32, len: usize) -> Vec<u8> {
+        // The pattern repeats after 251 * 256 bytes; copying keeps the
+        // largest ones well under the stall bound.
+        let period = len.clamp(1, 251 * 256);
+        let block: Vec<u8> = (0..period).map(|i| (i / 251) as u8 ^ i as u8).collect();
+        let mut out = block.repeat(len.div_ceil(block.len()));
+        out.truncate(len);
+        out[..4].copy_from_slice(&run_id.to_be_bytes());
+        // A `Result`'s allowance: none, as in one that a later one overtook.
+        if let Some(allowance) = out.get_mut(4..8) {
+            allowance.fill(0);
+        }
+        out
+    }
+
+    /// The host end: joins pieces, and fails on whatever a receiver refuses.
+    struct Host {
+        stream: UnixStream,
+        pieces: Assembler,
+        /// Length of the last whole message's payload.
+        last: usize,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Read {
+        /// A piece of this run's value, not its last.
+        Piece(u32),
+        /// A whole message; `true` when it came in pieces.
+        Message(Kind, u32, bool),
+    }
+
+    /// Close the host's end: a producer that waits for room fails, without a panic.
+    fn hang_up(host: Host, producer: std::thread::JoinHandle<io::Result<()>>) {
+        drop(host);
+        let e = joined(producer).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!e.to_string().contains("no progress"), "{e}");
+    }
+
+    impl Host {
+        /// The next frame. A message's payload must be [`payload`]'s.
+        fn read(&mut self) -> Read {
+            let frame = read_rust_to_ts_frame(&mut self.stream).expect("a frame");
+            self.take(frame)
+        }
+
+        /// `read`, a KiB every `pause`.
+        fn read_slowly(&mut self, pause: std::time::Duration) -> Read {
+            struct Slow<'a>(&'a UnixStream, std::time::Duration);
+            impl io::Read for Slow<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    std::thread::sleep(self.1);
+                    let len = buf.len().min(1024);
+                    self.0.read(&mut buf[..len])
+                }
+            }
+            let frame = read_rust_to_ts_frame(&mut Slow(&self.stream, pause)).expect("a frame");
+            self.take(frame)
+        }
+
+        fn take(&mut self, frame: iso4_wire::frame::RustToTsFrame) -> Read {
+            let (kind, body, joined) = if frame.message_type == Kind::Piece {
+                match self.pieces.push(&frame.payload).expect("a valid piece") {
+                    Arrival::Begun { run_id, .. } => return Read::Piece(run_id),
+                    Arrival::More => return Read::Piece(leading_run_id(&frame.payload).unwrap()),
+                    Arrival::Whole { frame, .. } => {
+                        let kind = iso4_wire::frame::parse_rust_to_ts_message_type;
+                        (kind(frame.message_type).unwrap(), frame.payload, true)
+                    }
+                    Arrival::Gone { .. } => panic!("the runtime dropped a value"),
+                }
+            } else {
+                (frame.message_type, frame.payload, false)
+            };
+            let run_id = leading_run_id(&body).unwrap();
+            assert!(body == payload(run_id, body.len()), "the payload changed");
+            self.last = body.len();
+            Read::Message(kind, run_id, joined)
+        }
+
+        /// Read `run_id`'s pieces until a whole frame comes next. That one is
+        /// being written then, if it is longer than the socket holds.
+        fn read_up_to_a_whole_frame(&mut self, run_id: u32) {
+            loop {
+                let mut head = [0u8; 5];
+                // SAFETY: `head` is valid for writes of its length for the
+                // whole call, and `self.stream` keeps the descriptor open.
+                let got = unsafe {
+                    libc::recv(
+                        self.stream.as_raw_fd(),
+                        head.as_mut_ptr().cast(),
+                        head.len(),
+                        libc::MSG_PEEK | libc::MSG_WAITALL,
+                    )
+                };
+                assert_eq!(got, 5, "a frame comes");
+                if head[4] != Kind::Piece as u8 {
+                    return;
+                }
+                assert_eq!(self.read(), Read::Piece(run_id));
+            }
+        }
+
+        /// Read on to `n` whole messages.
+        fn messages(&mut self, n: usize) -> Vec<(Kind, u32)> {
+            let mut out = Vec::new();
+            while out.len() < n {
+                if let Read::Message(kind, run_id, _) = self.read() {
+                    out.push((kind, run_id));
+                }
+            }
+            out
+        }
+    }
+
+    fn pair() -> (Host, Outbox) {
+        pair_on(UnixStream::pair().unwrap())
+    }
+
+    /// [`pair`] on a socket that holds less than a piece: the writer cannot
+    /// finish one before the host reads it.
+    fn narrow_pair() -> (Host, Outbox) {
+        let ends = UnixStream::pair().unwrap();
+        let room: libc::c_int = 4096;
+        // SAFETY: `room` is one int, as the length says, and `ends` keeps the
+        // descriptor open.
+        let ok = unsafe {
+            libc::setsockopt(
+                ends.1.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const room).cast(),
+                size_of_val(&room) as libc::socklen_t,
+            )
+        };
+        assert_eq!(ok, 0);
+        pair_on(ends)
+    }
+
+    fn pair_on((stream, runtime): (UnixStream, UnixStream)) -> (Host, Outbox) {
+        stream.set_read_timeout(Some(SOON)).unwrap();
+        let pieces = Assembler::new(RUST_TO_TS_SPLIT);
+        let host = Host {
+            stream,
+            pieces,
+            last: 0,
+        };
+        (host, Outbox::spawn(&runtime).unwrap())
+    }
+
+    fn wait_until(sink: &Outbox, what: &str, done: impl Fn(&OutboxState) -> bool) {
+        let deadline = std::time::Instant::now() + SOON;
+        while !done(&sink.inner.state.lock().unwrap()) {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// [`Outbox::flush`], which must end soon.
+    fn flush_soon(sink: &Outbox) {
+        let flusher = sink.clone();
+        joined(std::thread::spawn(move || flusher.flush()));
+    }
+
+    /// Everything is out and nothing is counted any more.
+    fn assert_idle(sink: &Outbox) {
+        flush_soon(sink);
+        let state = sink.inner.state.lock().unwrap();
+        assert!(state.dead.is_none());
+        assert_eq!(state.held_bytes(), 0);
+        assert!(state.queue.is_empty() && state.held.is_empty());
+        assert!(state.blocked.is_empty() && state.begun.is_empty());
+    }
+
+    #[test]
+    fn a_run_message_goes_in_pieces_only_over_64_kib() {
+        // Frame lengths, type byte included.
+        for (length, in_pieces) in [
+            (65535, false),
+            (65536, false),
+            (65537, true),
+            (2 * PIECE_MAX_DATA, true),
+            (DEFAULT_MAX_FRAME_LENGTH as usize, true),
+        ] {
+            let (mut host, sink) = pair();
+            let sender = sink.clone();
+            let sending =
+                std::thread::spawn(move || send(&sender, Kind::Result, 7, length - 1).unwrap());
+            let mut pieces = 0;
+            let last = loop {
+                match host.read() {
+                    Read::Piece(7) => pieces += 1,
+                    other => break other,
+                }
+            };
+            assert_eq!(last, Read::Message(Kind::Result, 7, in_pieces));
+            assert_eq!(host.last, length - 1);
+            assert_eq!(
+                pieces,
+                (length - 1) / PIECE_MAX_DATA * usize::from(in_pieces)
+            );
+            joined(sending);
+            assert_idle(&sink);
+        }
+    }
+
+    #[test]
+    fn a_long_prefix_list_and_a_stream_chunk_stay_whole() {
+        let (mut host, sink) = pair();
+        for kind in [Kind::ListPrefixesResult, Kind::StreamChunk] {
+            send(&sink, kind, 7, 65536 + 12).unwrap();
+            assert_eq!(host.read(), Read::Message(kind, 7, false));
+        }
+    }
+
+    #[test]
+    fn small_messages_of_other_runs_go_out_between_the_pieces_and_never_wait() {
+        let (mut host, sink) = narrow_pair();
+        send(&sink, Kind::Result, 1, 16 * MIB).unwrap();
+        wait_until(&sink, "the first piece is being written", |s| {
+            s.writing && s.unsent == 1
+        });
+        // Nobody reads: a producer that waited would fail on the stall bound.
+        for run_id in 2..102 {
+            send(&sink, Kind::StreamPull, run_id, 12).unwrap();
+        }
+        assert_eq!(host.read(), Read::Piece(1), "the one being written");
+        for run_id in 2..102 {
+            assert_eq!(host.read(), Read::Message(Kind::StreamPull, run_id, false));
+        }
+        assert_eq!(host.read(), Read::Piece(1));
+        assert_eq!(host.messages(1), [(Kind::Result, 1)]);
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn two_values_take_turns() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 4 * MIB).unwrap();
+        send(&sink, Kind::BridgeCall, 2, 4 * MIB).unwrap();
+        while host.read() != Read::Piece(2) {}
+        // Run 1 is ahead, so both still have at least this many.
+        for _ in 0..40 {
+            assert_eq!(host.read(), Read::Piece(1));
+            assert_eq!(host.read(), Read::Piece(2));
+        }
+        assert_eq!(host.messages(2), [(Kind::Result, 1), (Kind::BridgeCall, 2)]);
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn the_messages_of_one_run_keep_their_order() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::BridgeCall, 1, 2 * MIB).unwrap();
+        send(&sink, Kind::BridgeCall, 1, MIB).unwrap();
+        send(&sink, Kind::StreamPull, 1, 12).unwrap();
+        send(&sink, Kind::Result, 1, 2 * MIB).unwrap();
+        send(&sink, Kind::StreamChunk, 1, 65536 + 12).unwrap();
+        send(&sink, Kind::StreamEnd, 1, 9).unwrap();
+        send(&sink, Kind::RunComplete, 1, 100).unwrap();
+        send(&sink, Kind::Result, 2, 100).unwrap();
+        let read: Vec<_> = (0..8)
+            .map(|_| {
+                let (kind, run_id) = host.messages(1)[0];
+                (kind, run_id, host.last)
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (Kind::Result, 2, 100),
+                (Kind::BridgeCall, 1, 2 * MIB),
+                (Kind::BridgeCall, 1, MIB),
+                (Kind::StreamPull, 1, 12),
+                (Kind::Result, 1, 2 * MIB),
+                (Kind::StreamChunk, 1, 65536 + 12),
+                (Kind::StreamEnd, 1, 9),
+                (Kind::RunComplete, 1, 100),
+            ]
+        );
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn a_value_that_would_pass_64_mib_waits_while_everything_else_goes_on() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 54 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::Result, 2, 10 * MIB - 100_000).unwrap();
+        send(&sink, Kind::BridgeCall, 3, MIB).unwrap();
+        send(&sink, Kind::StreamPull, 3, 12).unwrap();
+        send(&sink, Kind::Result, 4, 70_000).unwrap();
+        send(&sink, Kind::Result, 5, 100).unwrap();
+        let (mut done, mut begun) = (Vec::new(), Vec::new());
+        while done.len() < 6 {
+            match host.read() {
+                Read::Piece(run_id) if !begun.contains(&run_id) => {
+                    if run_id > 2 {
+                        assert!(done.contains(&(Kind::Result, 2)), "{done:?}");
+                    }
+                    begun.push(run_id);
+                }
+                Read::Piece(_) => {}
+                Read::Message(kind, run_id, _) => done.push((kind, run_id)),
+            }
+        }
+        assert_eq!(begun, [1, 2, 3, 4], "none begins before one that waits");
+        assert_eq!(
+            done,
+            [
+                (Kind::Result, 5),
+                (Kind::Result, 2),
+                (Kind::Result, 4),
+                (Kind::BridgeCall, 3),
+                (Kind::StreamPull, 3),
+                (Kind::Result, 1),
+            ]
+        );
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn a_started_waits_for_the_piece_being_written_not_for_the_value() {
+        let (mut host, sink) = narrow_pair();
+        send(&sink, Kind::Result, 1, 16 * MIB).unwrap();
+        wait_until(&sink, "the first piece is being written", |s| {
+            s.writing && s.unsent == 1
+        });
+        let (tx, out) = std::sync::mpsc::channel();
+        let told = move || {
+            tx.send(()).ok();
+        };
+        assert!(!sink.send_started(2, || Box::new(told)).unwrap());
+        assert_eq!(out.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert_eq!(host.read(), Read::Piece(1));
+        assert_eq!(host.read(), Read::Message(Kind::Started, 2, false));
+        out.recv_timeout(SOON).expect("said to be out");
+        assert_eq!(host.read(), Read::Piece(1), "the value goes on");
+    }
+
+    #[test]
+    fn a_started_held_behind_its_own_runs_value_can_be_withdrawn() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 2 * MIB).unwrap();
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tell = Arc::clone(&told);
+        let told_now = move || tell.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!sink.send_started(1, || Box::new(told_now)).unwrap());
+        while sink
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .held
+            .values()
+            .all(|h| h.is_empty())
+        {
+            assert_eq!(host.read(), Read::Piece(1));
+        }
+        sink.withdraw_started(1);
+        send(&sink, Kind::Result, 1, 10).unwrap();
+        assert_eq!(host.messages(2), [(Kind::Result, 1); 2]);
+        assert_idle(&sink);
+        // The writer drops its callback, unused, before it ends.
+        assert!(!told.load(std::sync::atomic::Ordering::SeqCst), "told");
+    }
+
+    #[test]
+    fn a_flush_waits_for_a_value_before_it_and_for_no_later_one() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 2 * MIB).unwrap();
+        let before = sink.accepted();
+        let (tx, flushed) = std::sync::mpsc::channel();
+        let flusher = sink.clone();
+        let flushing = std::thread::spawn(move || {
+            flusher.flush();
+            let _ = tx.send(());
+        });
+        let deadline = std::time::Instant::now() + SOON;
+        while !sink.inner.waits.lock().unwrap().contains(&before) {
+            assert!(std::time::Instant::now() < deadline, "no flush waits");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        send(&sink, Kind::Result, 2, 100).unwrap();
+        send(&sink, Kind::Result, 3, 8 * MIB).unwrap();
+        let all = sink.accepted();
+        assert_eq!(host.messages(1), [(Kind::Result, 2)]);
+        assert!(!sink.written(before), "a later message counts for nothing");
+        let still = Err(std::sync::mpsc::TryRecvError::Empty);
+        assert_eq!(flushed.try_recv(), still, "the flush waits for run 1");
+        assert_eq!(host.messages(1), [(Kind::Result, 1)]);
+        wait_until(&sink, "run 1 is out", |s| s.begun.len() == 1);
+        assert!(sink.written(before));
+        flushed.recv_timeout(SOON).expect("the flush ends");
+        joined(flushing);
+        assert!(!sink.written(all));
+        assert_eq!(host.messages(1), [(Kind::Result, 3)]);
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn a_result_overtaken_before_its_first_write_brings_no_older_allowance() {
+        let (mut host, sink) = pair();
+        let result = |run_id: u32, allowance: u32, len: usize| {
+            let mut out = payload(run_id, len);
+            out[4..8].copy_from_slice(&allowance.to_be_bytes());
+            sink.send_frame(Kind::Result, out, Vec::new()).unwrap();
+        };
+        let mut next = || loop {
+            let frame = read_rust_to_ts_frame(&mut host.stream).expect("a frame");
+            let payload = if frame.message_type == Kind::Piece {
+                match host.pieces.push(&frame.payload).expect("a valid piece") {
+                    Arrival::Whole { frame, .. } => frame.payload,
+                    _ => continue,
+                }
+            } else {
+                frame.payload
+            };
+            let allowance = payload[4..8].try_into().unwrap();
+            return (leading_run_id(&payload), u32::from_be_bytes(allowance));
+        };
+        // Written inline.
+        result(9, 7, 100);
+        assert_eq!(next(), (Some(9), 7));
+        send(&sink, Kind::BridgeCall, 1, 60 * MIB).unwrap();
+        wait_until(&sink, "run 1's call begins", |s| s.begun.len() == 1);
+        // One waits behind its run's own call, one for room.
+        result(1, 16, 100);
+        result(2, 15, 6 * MIB);
+        result(3, 4, 100);
+        assert_eq!(next(), (Some(3), 4));
+        assert_eq!(next().0, Some(1), "the call");
+        assert_eq!(next(), (Some(1), 0));
+        assert_eq!(next(), (Some(2), 0));
+        result(4, 5, 100);
+        assert_eq!(next(), (Some(4), 5));
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn all_but_the_oldest_begun_value_count_against_the_budget() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 20 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::Result, 2, 10 * MIB).unwrap();
+        let behind = sink.inner.state.lock().unwrap().large_behind_oldest();
+        assert_eq!(behind, 10 * MIB + 1);
+        // 7 MiB more do not fit until run 2's value is out as a whole.
+        let sender = sink.clone();
+        let value = payload(3, 7 * MIB);
+        let third = std::thread::spawn(move || sender.send_frame(Kind::Result, value, Vec::new()));
+        wait_until(&sink, "run 3 waits", |s| s.large_line.len() == 1);
+        for _ in 0..200 {
+            assert!(matches!(host.read(), Read::Piece(_)));
+        }
+        assert!(!third.is_finished());
+        assert_eq!(host.messages(1), [(Kind::Result, 2)]);
+        joined(third).unwrap();
+        assert_eq!(host.messages(2).len(), 2);
+        assert_idle(&sink);
+    }
+
+    /// A producer in a thread of its own.
+    fn sending(
+        sink: &Outbox,
+        kind: Kind,
+        run_id: u32,
+        len: usize,
+    ) -> std::thread::JoinHandle<io::Result<()>> {
+        let sink = sink.clone();
+        std::thread::spawn(move || send(&sink, kind, run_id, len))
+    }
+
+    fn assert_within_bound(sink: &Outbox) {
+        let state = sink.inner.state.lock().unwrap();
+        let held = state.held_bytes();
+        assert!(held <= OUTBOX_MAX_HELD, "{held} bytes are held");
+    }
+
+    #[test]
+    fn a_value_that_waits_for_room_begins_before_every_later_one() {
+        let (mut host, sink) = narrow_pair();
+        send(&sink, Kind::Result, 1, 56 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::Result, 2, 12 * MIB).unwrap();
+        // One later value that would fit is always there, small ones too.
+        let mut next = 3;
+        send(&sink, Kind::Result, next, MIB).unwrap();
+        for _ in 0..3 {
+            send(&sink, Kind::StreamPull, 1000, 12).unwrap();
+        }
+        let (mut begun, mut small, mut frames) = (Vec::new(), 0, 0);
+        while !begun.contains(&2) {
+            frames += 1;
+            assert!(frames < 20_000, "run 2 never begins, only {begun:?}");
+            match host.read() {
+                Read::Piece(run_id) if !begun.contains(&run_id) => begun.push(run_id),
+                Read::Piece(_) => {}
+                Read::Message(Kind::StreamPull, ..) => {
+                    small += 1;
+                    send(&sink, Kind::StreamPull, 1000, 12).unwrap();
+                }
+                Read::Message(_, 1, _) => {}
+                Read::Message(..) => {
+                    next += 1;
+                    send(&sink, Kind::Result, next, MIB).unwrap();
+                }
+            }
+        }
+        assert_eq!(begun, [1, 2]);
+        assert!(small > 100, "{small} small messages went in between");
+    }
+
+    #[test]
+    fn a_large_message_goes_in_beside_one_value_and_small_messages() {
+        let (_host, sink) = pair();
+        send(&sink, Kind::Result, 1, 60 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        for run_id in 10..30 {
+            send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
+        }
+        // Nobody reads: a producer that waited would fail on the stall bound.
+        send(&sink, Kind::Result, 2, 60 * MIB).unwrap();
+        assert_within_bound(&sink);
+    }
+
+    #[test]
+    fn small_messages_get_in_at_once_within_their_reserve() {
+        const MAX_VALUE: usize = DEFAULT_MAX_FRAME_LENGTH as usize - 1;
+        // As much as two large ones may add up to, their type bytes included.
+        const HALF: usize = OUTBOX_MAX_HELD / 2 - MIB / 2 - 1;
+        for (first, second, begun, small) in [
+            // Only the first one is begun, the second one waits.
+            (40 * MIB, 30 * MIB, 1, 10),
+            (60 * MIB, 60 * MIB, 1, 10),
+            (HALF, HALF, 1, 10),
+            (MIB, MAX_VALUE, 1, 10),
+            // Both are begun. Counting the second one twice would leave
+            // room for 50 small messages.
+            (MIB, 62 * MIB, 2, 100),
+        ] {
+            let (mut host, sink) = pair();
+            send(&sink, Kind::Result, 1, first).unwrap();
+            wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+            send(&sink, Kind::Result, 2, second).unwrap();
+            while sink.inner.state.lock().unwrap().begun.len() < begun {
+                assert!(matches!(host.read(), Read::Piece(_)));
+            }
+            // Nobody reads: one that waited would fail on the stall bound.
+            for run_id in 3..3 + small {
+                send(&sink, Kind::Result, run_id, 60_000)
+                    .unwrap_or_else(|e| panic!("{first} {second}, run {run_id}: {e}"));
+            }
+            let state = sink.inner.state.lock().unwrap();
+            assert_eq!(state.begun.len(), begun);
+            if begun == 2 {
+                // Each value counts once, its type byte included.
+                let values = (first + 1) + (second + 1);
+                assert_eq!(state.held_bytes(), values + state.small_waiting);
+            }
+            drop(state);
+            assert_within_bound(&sink);
+            let done = host.messages(small as usize + 2);
+            let expected: Vec<_> = (3..3 + small).map(|id| (Kind::Result, id)).collect();
+            assert_eq!(done[..small as usize], expected, "{first} {second}");
+            assert_idle(&sink);
+        }
+    }
+
+    #[test]
+    fn a_frame_is_large_only_past_what_never_goes_in_pieces() {
+        let frame = |message_type, len| OutFrame::Frame {
+            message_type,
+            head: vec![0; 4],
+            tail: vec![0; len - 4],
+        };
+        const LONGEST: usize = PIECE_MAX_FRAME as usize - 1;
+        assert!(!frame(Kind::PrecompileResult, LONGEST).counts_as_large());
+        assert!(frame(Kind::PrecompileResult, LONGEST + 1).counts_as_large());
+        assert!(!frame(Kind::StreamChunk, LONGEST + 1).counts_as_large());
+        // What is left of a frame: its length field may be among it.
+        let rest = 4 + STREAM_CHUNK_MAX_FRAME as usize;
+        assert!(!OutFrame::Remainder(vec![0; rest]).counts_as_large());
+        assert!(OutFrame::Remainder(vec![0; rest + 1]).counts_as_large());
+    }
+
+    #[test]
+    fn a_frame_being_written_is_not_written_yet() {
+        let (_host, sink) = pair();
+        sink.inner.state.lock().unwrap().writing_seq = Some(5);
+        assert!(sink.written(4));
+        assert!(!sink.written(5));
+        assert!(!sink.written(6));
+        sink.inner.state.lock().unwrap().writing_seq = None;
+        assert!(sink.written(6));
+    }
+
+    #[test]
+    fn a_frame_held_back_is_not_written_yet() {
+        let (_host, sink) = pair();
+        let frame = OutFrame::Frame {
+            message_type: Kind::Result,
+            head: Vec::new(),
+            tail: Vec::new(),
+        };
+        let held = VecDeque::from([Queued { seq: 5, frame }]);
+        sink.inner.state.lock().unwrap().held.insert(1, held);
+        assert!(sink.written(4));
+        assert!(!sink.written(5));
+        assert!(!sink.written(6));
+        sink.inner.state.lock().unwrap().held.clear();
+        assert!(sink.written(6));
+    }
+
+    #[test]
+    fn a_message_is_queued_while_another_frame_is_being_written() {
+        let (_host, sink) = pair();
+        sink.inner.state.lock().unwrap().writing = true;
+        send(&sink, Kind::Result, 1, 8).unwrap();
+        {
+            let mut state = sink.inner.state.lock().unwrap();
+            assert_eq!(state.queue.len(), 1);
+            state.writing = false;
+        }
+        sink.inner.not_empty.notify_one();
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn large_messages_leave_the_reserve_to_small_ones() {
+        assert_eq!(SMALL_RESERVE, MIB);
+        let (host, sink) = pair();
+        let half = (OUTBOX_MAX_HELD - SMALL_RESERVE) / 2 - 1;
+        send(&sink, Kind::Result, 1, half).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        let second = sending(&sink, Kind::Result, 2, half + 1);
+        wait_until(&sink, "run 2 waits", |s| s.large_line.len() == 1);
+        assert!(!second.is_finished());
+        send(&sink, Kind::StreamPull, 3, 60_000).unwrap();
+        assert_within_bound(&sink);
+        hang_up(host, second);
+    }
+
+    #[test]
+    fn small_messages_alone_stop_at_their_budget() {
+        // Not `OUTBOX_CAP_BYTES`: a changed budget must fail here.
+        const LEFT: usize = 16 * MIB - 279 * 60_000;
+        let (mut host, sink) = pair();
+        let writer = sink.watch().hold();
+        send(&sink, Kind::Result, 1, 40 * MIB).unwrap();
+        for run_id in 2..2 + 279 {
+            send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
+        }
+        assert_within_bound(&sink);
+        let state = sink.inner.state.lock().unwrap();
+        assert!(state.admits(LEFT, false, None));
+        assert!(!state.admits(LEFT + 1, false, None));
+        drop(state);
+        drop(writer);
+        // The small ones go out between the value's pieces.
+        let mut expected: Vec<_> = (2..2 + 279).map(|id| (Kind::StreamPull, id)).collect();
+        expected.push((Kind::Result, 1));
+        assert_eq!(host.messages(expected.len()), expected);
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn a_message_that_finds_no_room_in_time_ends_the_connection() {
+        let (_host, sink) = pair();
+        let _writer = sink.watch().hold();
+        for run_id in 1..=279 {
+            send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = sink.clone();
+        // On its own thread: one that waited on would never end.
+        let sending =
+            std::thread::spawn(move || tx.send(send(&producer, Kind::StreamPull, 280, 60_000)));
+        let error = rx.recv_timeout(2 * SOON).expect("it gives up").unwrap_err();
+        joined(sending).unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(sink.inner.state.lock().unwrap().dead.is_some());
+    }
+
+    #[test]
+    fn two_values_near_64_mib_reach_a_host_that_reads_slowly() {
+        let (mut host, sink) = narrow_pair();
+        let most = DEFAULT_MAX_FRAME_LENGTH as usize - 1;
+        send(&sink, Kind::Result, 1, most).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        let second = sending(&sink, Kind::Result, 2, most);
+        wait_until(&sink, "run 2 waits", |s| s.large_line.len() == 1);
+        // One piece takes longer than the stall bound, each KiB of it does not.
+        let start = std::time::Instant::now();
+        let pause = OUTBOX_STALL_TIMEOUT / 48;
+        assert_eq!(host.read_slowly(pause), Read::Piece(1));
+        assert!(start.elapsed() > OUTBOX_STALL_TIMEOUT);
+        assert!(!second.is_finished());
+        for run_id in [1, 2] {
+            while host.read() != Read::Message(Kind::Result, run_id, true) {
+                assert_within_bound(&sink);
+            }
+        }
+        joined(second).unwrap();
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn only_bytes_out_keep_a_waiting_message_waiting() {
+        let (_host, sink) = pair();
+        let _writer = sink.watch().hold();
+        for run_id in 1..=279 {
+            send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
+        }
+        let waiting = sending(&sink, Kind::StreamPull, 280, 60_000);
+        let step = OUTBOX_STALL_TIMEOUT / 20;
+        for _ in 0..25 {
+            std::thread::sleep(step);
+            sink.inner.bytes_out.fetch_add(1, Ordering::Relaxed);
+            sink.inner.not_full.notify_all();
+        }
+        assert!(!waiting.is_finished());
+        // Woken all the time, but nothing goes out any more.
+        for _ in 0..100 {
+            if waiting.is_finished() {
+                break;
+            }
+            std::thread::sleep(step);
+            sink.inner.not_full.notify_all();
+        }
+        assert!(waiting.is_finished(), "it waits on without a byte out");
+        let e = joined(waiting).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+    }
+
+    #[test]
+    fn a_large_message_waits_behind_a_large_whole_frame() {
+        let (host, sink) = pair();
+        send(&sink, Kind::Result, 1, 2 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        // The writer may have taken one of them already.
+        for run_id in [1000, 1001] {
+            send(&sink, Kind::ListPrefixesResult, run_id, 6 * MIB).unwrap();
+        }
+        let waiting = sending(&sink, Kind::Result, 2, 12 * MIB);
+        wait_until(&sink, "run 2 waits", |s| s.large_line.len() == 1);
+        assert!(!waiting.is_finished());
+        hang_up(host, waiting);
+    }
+
+    #[test]
+    fn a_large_whole_frame_counts_while_the_writer_thread_writes_it() {
+        for small in [0, 1] {
+            let (mut host, sink) = pair();
+            send(&sink, Kind::Result, 1, 60 * MIB).unwrap();
+            wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+            send(&sink, Kind::ListPrefixesResult, 1000, 60 * MIB).unwrap();
+            host.read_up_to_a_whole_frame(1);
+            for _ in 0..small {
+                send(&sink, Kind::StreamPull, 1001, 12).unwrap();
+            }
+            let third = sending(&sink, Kind::ListPrefixesResult, 1002, 60 * MIB);
+            wait_until(&sink, "it waits", |s| s.large_line.len() == 1);
+            assert_within_bound(&sink);
+            let mut done = 0;
+            while done < 3 + small {
+                if let Read::Message(..) = host.read() {
+                    done += 1;
+                }
+                assert_within_bound(&sink);
+            }
+            joined(third).unwrap();
+            assert_idle(&sink);
+        }
+    }
+
+    #[test]
+    fn a_large_whole_frame_waits_for_its_turn_on_a_free_socket() {
+        let (mut host, sink) = pair();
+        // The ticket of a producer that came first and has not woken yet.
+        sink.inner.state.lock().unwrap().large_line.push_back(0);
+        let later = sending(&sink, Kind::ListPrefixesResult, 1, 2 * MIB);
+        wait_until(&sink, "it waits", |s| s.large_line.len() == 2);
+        sink.inner.state.lock().unwrap().large_line.pop_front();
+        sink.inner.not_full.notify_all();
+        assert!(matches!(host.read(), Read::Message(..)));
+        joined(later).unwrap();
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn a_large_whole_frame_counts_while_it_is_written_inline() {
+        let (mut host, sink) = pair();
+        // The inline write lasts until the host reads.
+        sink.inner.stream.set_write_timeout(None).unwrap();
+        sink.watch().never_stalls();
+        let first = sending(&sink, Kind::ListPrefixesResult, 1000, 60 * MIB);
+        wait_until(&sink, "the inline write runs", |s| s.inline);
+        // They get in before anything is read.
+        let sender = sink.clone();
+        joined(std::thread::spawn(move || {
+            for _ in 0..180 {
+                send(&sender, Kind::StreamPull, 1001, 60_000).unwrap();
+            }
+        }));
+        let second = sending(&sink, Kind::ListPrefixesResult, 1002, 60 * MIB);
+        wait_until(&sink, "it waits", |s| s.large_line.len() == 1);
+        assert!(sink.inner.state.lock().unwrap().inline);
+        let mut done = 0;
+        while done < 182 {
+            assert_within_bound(&sink);
+            assert!(matches!(host.read(), Read::Message(..)));
+            done += 1;
+        }
+        joined(first).unwrap();
+        joined(second).unwrap();
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn waiting_for_a_large_whole_frame_that_goes_out_slowly_is_no_stall() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 60 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::ListPrefixesResult, 1000, 60 * MIB).unwrap();
+        host.read_up_to_a_whole_frame(1);
+        let third = sending(&sink, Kind::Result, 2, 60 * MIB);
+        wait_until(&sink, "it waits", |s| s.large_line.len() == 1);
+        let from = std::time::Instant::now();
+        let mut some = vec![0; MIB / 2];
+        while from.elapsed() < OUTBOX_STALL_TIMEOUT * 3 / 2 {
+            std::io::Read::read_exact(&mut host.stream, &mut some).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let state = sink.inner.state.lock().unwrap();
+        assert!(state.writing_large > 0 && state.dead.is_none());
+        assert!(!third.is_finished());
+        drop(state);
+        hang_up(host, third);
+    }
+
+    #[test]
+    fn first_pieces_keep_the_order_the_values_came_in() {
+        let (_host, sink) = pair();
+        // The test takes the writer's part.
+        let writer = sink.watch().hold();
+        let state = || sink.inner.state.lock().unwrap();
+        send(&sink, Kind::BridgeCall, 1, 60 * MIB).unwrap();
+        let first = state().next().unwrap();
+        // No room beside the first; then one held behind it that would fit.
+        send(&sink, Kind::Result, 2, 6 * MIB).unwrap();
+        send(&sink, Kind::BridgeCall, 1, 2 * MIB).unwrap();
+        assert!(state().next().is_none());
+        let len = first.frame.len();
+        state().piece_out(first, len);
+        send(&sink, Kind::Result, 3, MIB).unwrap();
+        let mut order = Vec::new();
+        loop {
+            let mut state = state();
+            let Some(next) = state.next() else { break };
+            if matches!(next.frame, OutFrame::Large { sent: 0, .. }) {
+                order.push(next.frame.run_id().unwrap());
+            }
+            let len = next.frame.len().min(PIECE_MAX_DATA);
+            state.piece_out(next, len);
+        }
+        assert_eq!(order, [2, 1, 3]);
+        assert_eq!(state().unsent, 0);
+        drop(writer);
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn what_fits_the_queue_budget_also_keeps_to_the_bound() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, 60 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::ListPrefixesResult, 1000, 60 * MIB).unwrap();
+        host.read_up_to_a_whole_frame(1);
+        // Nothing is read now, so 60 + 60 + 6 MiB stay in.
+        send(&sink, Kind::Result, 2, 6 * MIB).unwrap();
+        // The values count with their type byte.
+        let room = OUTBOX_MAX_HELD - (126 * MIB + 2);
+        let admits = |len| sink.inner.state.lock().unwrap().admits(len, false, None);
+        let mut run_id = 10;
+        for _ in 0..room / 60_000 {
+            assert!(admits(60_000), "run {run_id}");
+            send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
+            run_id += 1;
+        }
+        assert!(admits(room % 60_000) && !admits(room % 60_000 + 1));
+        assert_within_bound(&sink);
+        let last = sending(&sink, Kind::StreamPull, run_id, 60_000);
+        let mut done = 0;
+        while done < run_id - 10 + 4 {
+            if let Read::Message(..) = host.read() {
+                done += 1;
+            }
+        }
+        joined(last).unwrap();
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn a_large_message_that_would_pass_the_bound_waits_for_the_begun_value() {
+        let (mut host, sink) = pair();
+        let most = DEFAULT_MAX_FRAME_LENGTH as usize - 1;
+        send(&sink, Kind::Result, 1, most).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        for run_id in 10..30 {
+            send(&sink, Kind::StreamPull, run_id, 60_000).unwrap();
+        }
+        let second = sending(&sink, Kind::Result, 2, most);
+        wait_until(&sink, "run 2 waits", |s| s.large_line.len() == 1);
+        let mut done = 0;
+        while done < 22 {
+            if let Read::Message(..) = host.read() {
+                done += 1;
+            }
+            assert_within_bound(&sink);
+        }
+        joined(second).unwrap();
+        assert_idle(&sink);
+    }
+
+    #[test]
+    fn large_producers_get_in_in_order_under_steady_small_and_large_traffic() {
+        let (mut host, sink) = pair();
+        send(&sink, Kind::Result, 1, MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::Result, 2, 10 * MIB).unwrap();
+        let mut producers = Vec::new();
+        for (at, len) in [40, 5, 5, 5].into_iter().enumerate() {
+            producers.push(sending(&sink, Kind::Result, 3 + at as u32, len * MIB));
+            wait_until(&sink, "it waits", |s| s.large_line.len() == at + 1);
+        }
+        // A full `StreamChunk` does not join them, nor wait for them.
+        send(&sink, Kind::StreamChunk, 1000, 65536 + 12).unwrap();
+        assert_eq!(sink.inner.state.lock().unwrap().large_line.len(), 4);
+        // More small messages than the socket holds wait at the start, and one
+        // follows for each that was read while run 3 is in line.
+        const SMALL: usize = 60;
+        for _ in 0..SMALL {
+            send(&sink, Kind::StreamPull, 1000, 60_000).unwrap();
+        }
+        let (more, wanted) = std::sync::mpsc::channel();
+        let sender = sink.clone();
+        let small = std::thread::spawn(move || {
+            let value = payload(1000, 60_000);
+            for () in wanted {
+                sender
+                    .send_frame(Kind::StreamPull, value.clone(), Vec::new())
+                    .unwrap();
+            }
+        });
+        let (mut begun, mut done, mut read, mut beside) = (Vec::new(), 0, 0, 0);
+        while done < 6 {
+            read += 1;
+            let in_line = !producers[0].is_finished();
+            assert!(read < 3000 || !in_line, "run 3 never gets in: {begun:?}");
+            match host.read() {
+                Read::Piece(run_id) if !begun.contains(&run_id) => begun.push(run_id),
+                Read::Message(Kind::StreamPull, ..) if in_line => {
+                    beside += 1;
+                    more.send(()).unwrap();
+                }
+                Read::Message(Kind::Result, ..) => done += 1,
+                _ => {}
+            }
+            assert_within_bound(&sink);
+        }
+        drop(more);
+        assert_eq!(begun, [1, 2, 3, 4, 5, 6]);
+        assert!(beside >= SMALL, "{beside} small ones while run 3 waited");
+        joined(small);
+        for producer in producers {
+            joined(producer).unwrap();
+        }
+    }
+
+    #[test]
+    fn no_producer_stays_in_line_on_a_dead_connection() {
+        let (_host, sink) = pair();
+        send(&sink, Kind::Result, 1, 2 * MIB).unwrap();
+        wait_until(&sink, "run 1 begins", |s| s.begun.len() == 1);
+        send(&sink, Kind::Result, 2, 10 * MIB).unwrap();
+        let waiting = [3, 4].map(|run_id| sending(&sink, Kind::Result, run_id, 10 * MIB));
+        wait_until(&sink, "both wait", |s| s.large_line.len() == 2);
+        // Nobody reads: the stall bound ends the connection for both.
+        for producer in waiting {
+            joined(producer).unwrap_err();
+        }
+        send(&sink, Kind::Result, 5, 10 * MIB).unwrap_err();
+        assert!(sink.inner.state.lock().unwrap().large_line.is_empty());
+    }
+
+    #[test]
+    fn a_peer_that_stops_reading_a_value_ends_the_connection() {
+        let (_host, sink) = pair();
+        send(&sink, Kind::Result, 1, 16 * MIB).unwrap();
+        flush_soon(&sink);
+        let e = send(&sink, Kind::Result, 2, 100).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+        assert!(e.to_string().contains("no progress"), "{e}");
     }
 }

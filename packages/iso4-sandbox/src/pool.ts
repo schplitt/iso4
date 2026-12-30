@@ -276,6 +276,10 @@ export class ConnectionRegistry {
     return this.connections.length + this.opening
   }
 
+  get clients(): RuntimeIpcClient[] {
+    return this.connections.map(({ client }) => client)
+  }
+
   /**
    * A usable connection below the per-connection run cap, or `undefined`
    * when every one is full (the caller opens a fresh one via {@link open}).
@@ -440,9 +444,16 @@ export class RunPool {
   }
 
   /**
+   * The open connections.
+   */
+  get clients(): RuntimeIpcClient[] {
+    return this.connections.clients
+  }
+
+  /**
    * Adopt the runtime's concurrency allowance. Ignored by `createSandbox`
    * when `maxConcurrentRuns` pinned the number.
-   * @param allowance runs the runtime grants; `0` = no opinion yet
+   * @param allowance runs the runtime grants; `0` = no opinion
    */
   setSlotLimit(allowance: number): void {
     if (allowance > 0)
@@ -452,7 +463,8 @@ export class RunPool {
   /**
    * Take a run slot (queueing FIFO when `maxConcurrentRuns` are executing),
    * pick a shared connection, run `fn`, then release the slot when `fn`
-   * settles — which is at the run's Result. A run that ended with pending
+   * settles — which is at the run's Result. Only an aborted run the runtime
+   * has not answered yet keeps it until then. A run that ended with pending
    * `waitUntil` work holds no slot during its grace phase: the grace frames
    * ride the shared connection, routed by run id, until its RunComplete.
    * @param fn ran with the shared connection and how long the slot was
@@ -476,10 +488,19 @@ export class RunPool {
       throw error
     }
 
+    // An aborted run whose answer is still missing is still in the runtime.
+    let answered: Promise<void> | undefined
     try {
       return await fn(client, queueWaitMs)
+    } catch (error) {
+      if (error instanceof RunAbortedError)
+        answered = error.answered
+      throw error
     } finally {
-      this.slots.release()
+      if (answered === undefined)
+        this.slots.release()
+      else
+        answered.then(() => this.slots.release())
     }
   }
 
