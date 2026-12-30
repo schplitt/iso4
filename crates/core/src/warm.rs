@@ -2932,10 +2932,54 @@ mod tests {
     }
 
     #[test]
-    fn one_instance_interleaves_two_runs_with_correct_attribution() {
+    fn one_instance_interleaves_two_runs_with_correct_attribution_on_same_loop() {
+        check_interleaved_attribution(false);
+    }
+
+    #[test]
+    fn one_instance_interleaves_two_runs_with_correct_attribution_on_another_loop() {
+        check_interleaved_attribution(true);
+    }
+
+    fn check_interleaved_attribution(move_runs: bool) {
         sandbox::init_platform();
         let (link, server) = crate::link::channel_link();
-        let handle = spawn_test(interleave_prefix(), 0).expect("spawn instance");
+        let loops = sandbox::Loops::start(2, sandbox::MAX_WAITING).expect("start core loops");
+        let instance = spawn_instance(&loops, interleave_prefix(), 0, test_brand_key());
+        let handle = Alone {
+            handle: Some(instance),
+            loops,
+        };
+        // A one-off holds its loop after teardown until the sender drops.
+        let hold_loop = || {
+            let (ready, held) = crossbeam_channel::bounded(1);
+            let ticket = handle.loops.reserve().expect("room for a one-off");
+            ticket.submit(sandbox::OneoffRun::new(
+                String::new(),
+                "<iso4>".to_string(),
+                sandbox::Limits::default(),
+                Vec::new(),
+                Vec::new(),
+                sandbox::RunIo::None,
+                0,
+                Arc::new(AtomicU32::new(0)),
+                None,
+                None,
+                Arc::new(NoopObserver),
+                None,
+                None,
+                Box::new(move |result, _, _| {
+                    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+                    ready.send(result.map(|_| release)).ok();
+                    wait.recv().ok();
+                    None
+                }),
+            ));
+            held.recv_timeout(Duration::from_secs(10))
+                .expect("loop held")
+                .expect("one-off succeeds")
+        };
+        let first_loop = hold_loop();
         let counter = Arc::new(AtomicU32::new(0));
 
         // Two runs, both suspended awaiting their bridge response.
@@ -2966,6 +3010,15 @@ mod tests {
         assert_eq!(calls.len(), 2, "two distinct runs sent bridge calls");
         let c1 = calls.remove(&101).expect("run 101 sent a call");
         let c2 = calls.remove(&102).expect("run 102 sent a call");
+
+        // Leave only the chosen loop free for both replies.
+        let _held_loop = if move_runs {
+            let second_loop = hold_loop();
+            drop(first_loop);
+            second_loop
+        } else {
+            first_loop
+        };
 
         // Answer run 2 FIRST: routing must deliver each response to its own
         // run even though run 1 suspended earlier.
