@@ -1949,15 +1949,37 @@ export type RunErrorCode =
      */
   | 'ERR_PREFIX_UNKNOWN'
     /**
-     * The runtime answered with a `Result` belonging to a different run, or
-     * sent a frame that has no place in the run protocol. Host-detected, never
+     * The runtime answered with a `Result` belonging to a different run, sent
+     * a frame that has no place in the run protocol, or sent a frame whose
+     * layout the host cannot read, on a connection already in use. A returned
+     * value that cannot be rebuilt here is thrown instead. Host-detected, never
      * reported by the runtime: the two sides lost frame alignment on that
-     * connection, so **this run never executed** — nothing ran, nothing was
-     * observed, and the telemetry fields are zero rather than partial.
+     * connection, so what became of this run is unknown, and the telemetry
+     * fields are zero.
      *
-     * The connection is destroyed and replaced before the result is returned,
-     * so a retry runs on a fresh one. Seeing this at all is a bug worth
+     * The connection is destroyed before the result is returned, so a retry
+     * runs on another one. Seeing this at all is a bug worth
      * reporting; it should be unreachable.
      */
   | 'ERR_PROTOCOL_DESYNC'
+    /**
+     * The sandbox process exited before the run finished, or had already
+     * exited when the run was sent. Host-detected; telemetry is zero.
+     * Whether sandbox code of this run ran is not known.
+     * The process does not come back: {@link Sandbox.alive} is `false`, and
+     * later runs need a new `createSandbox()`. Which run ended the process is
+     * not known.
+     */
+  | 'ERR_CHILD_CRASHED'
+    /**
+     * The connection to the sandbox process was lost or could not be opened,
+     * and the process was not seen to exit. That is not proof that it lives.
+     * Causes: another run on the same connection was hard-aborted and got no
+     * answer in time, an answer to a host call could not be sent, this host
+     * stopped reading, or it has no free file handles. The message says what
+     * the host saw of it, which may be only that the connection closed.
+     * Host-detected; telemetry is zero. Whether sandbox code of this run ran is
+     * not known. The next run uses another connection.
+     */
+  | 'ERR_CHILD_UNREACHABLE'
   | 'ERR_INTERNAL'

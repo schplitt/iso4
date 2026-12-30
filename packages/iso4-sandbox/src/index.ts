@@ -16,11 +16,12 @@ import { randomBytes } from 'node:crypto'
 import type { ChildProcess } from 'node:child_process'
 
 import { resolveRuntimeBinary } from './binary'
-import type { RunIdCounter } from './client'
-import { ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
+import type { ReadResult, RunIdCounter } from './client'
+import { ConnectionLostError, HandshakeTimeoutError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
 import { QueueFullError, RunPool } from './pool'
 import {
+  PayloadDecodeError,
   decodePrecompileResultPayload,
   decodeRunCompletionPayload,
 } from './ipc'
@@ -450,27 +451,6 @@ async function connectAtStartup(
 }
 
 /**
- * The `RunResult` returned when a run is aborted — whether the signal was
- * already aborted at run entry or fired mid-flight. `error` (code `ERR_ABORTED`)
- * is retained for backward compatibility; `reason` carries whatever was passed
- * to `abort(reason)`.
- *
- * When graceful termination succeeds, Rust sends a real `ERR_ABORTED`
- * Result and `from` carries its telemetry — duration, CPU time, bridge records,
- * and any logs produced before the abort landed — which is grafted onto the
- * aborted shape. When it falls back to socket teardown (or the signal was
- * already aborted at entry), no Result arrives from Rust, so `from` is omitted
- * and timings/`bridgeCalls` report zeros/empty.
- * @param reason
- * @param from
- */
-/**
- * Synthesized result for a run displaced by a connection desync. The run never
- * reached the isolate, so unlike {@link abortedResult} there is no partial
- * telemetry to carry over — every field is empty by construction.
- * @param error
- */
-/**
  * Map a decoded `RunComplete` frame to the public {@link WaitUntilResult},
  * synthesizing a truncated report when the connection died mid-grace.
  * @param report the decoded frame, or `undefined` on connection loss
@@ -653,10 +633,19 @@ function heapCapsForWire(
  * @param error the pool's refusal, carrying the bound in its message
  */
 function queueFullResult(error: QueueFullError): RunFailure {
+  return hostFailure({ code: 'ERR_QUEUE_FULL', name: 'Error', message: error.message })
+}
+
+/**
+ * A failed result the host builds itself. The runtime reported nothing for
+ * the run, so there is no telemetry to carry.
+ * @param error
+ */
+function hostFailure(error: RunError): RunFailure {
   return {
     status: 'failed',
     ok: false,
-    error: { code: 'ERR_QUEUE_FULL', name: 'Error', message: error.message },
+    error,
     stdout: [],
     stderr: [],
     durationMs: 0,
@@ -681,28 +670,145 @@ function withQueueWait<T extends RunResult | CallResult>(
   return result
 }
 
-function desyncResult(error: ProtocolDesyncError): RunFailure {
-  return {
-    status: 'failed',
-    ok: false,
-    error: {
-      code: 'ERR_PROTOCOL_DESYNC',
-      name: error.name,
-      message: error.message,
-    },
-    stdout: [],
-    stderr: [],
-    durationMs: 0,
-    wallTimeMs: 0,
-    cpuTimeMs: 0,
-    bridgeCalls: [],
+/**
+ * How long the runs of a lost connection wait for the process's exit: a
+ * dying process closes its sockets before its exit is reported.
+ */
+const EXIT_WAIT_MS = 500
+
+/**
+ * Tells a sandbox process that died from one that only lost a connection.
+ */
+class ExitWatch {
+  readonly proc: ChildProcess
+  /**
+   * One wait per lost connection, shared by its runs.
+   */
+  private readonly waits = new WeakMap<object, Promise<void>>()
+  private readonly pending = new Set<() => void>()
+  private over = false
+
+  constructor(proc: ChildProcess) {
+    this.proc = proc
+    proc.once('exit', () => this.end())
   }
+
+  /**
+   * `true` is proof, `false` only means no exit was seen.
+   */
+  get exited(): boolean {
+    return this.proc.exitCode !== null || this.proc.signalCode !== null
+  }
+
+  /**
+   * {@link exited}, after giving the exit {@link EXIT_WAIT_MS} to be reported.
+   * @param connection identifies the lost connection
+   */
+  async exitedAfterLoss(connection: object): Promise<boolean> {
+    if (this.exited || this.over)
+      return this.exited
+    let wait = this.waits.get(connection)
+    if (wait === undefined) {
+      wait = new Promise((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const settle = (): void => {
+          clearTimeout(timer)
+          this.pending.delete(settle)
+          resolve()
+        }
+        timer = setTimeout(settle, EXIT_WAIT_MS)
+        this.pending.add(settle)
+      })
+      this.waits.set(connection, wait)
+    }
+    await wait
+    return this.exited
+  }
+
+  /**
+   * End every wait now, and start no other.
+   */
+  end(): void {
+    this.over = true
+    for (const settle of this.pending)
+      settle()
+  }
+}
+
+/**
+ * The result for what `run()` or `call()` caught, or `undefined` when the
+ * error is one to throw.
+ * @param error
+ * @param exit
+ * @param connection the connection the run was sent on, if it got that far
+ * @param signals the run's abort signals
+ */
+async function resultForError(
+  error: unknown,
+  exit: ExitWatch,
+  connection: object | undefined,
+  signals: (AbortSignal | undefined)[],
+): Promise<RunFailure | RunAborted | undefined> {
+  if (error instanceof RunAbortedError)
+    return abortedResult(error.reason)
+  if (error instanceof QueueFullError)
+    return queueFullResult(error)
+  if (error instanceof ProtocolDesyncError)
+    return hostFailure({ code: 'ERR_PROTOCOL_DESYNC', name: error.name, message: error.message })
+  if (error instanceof ConnectionLostError || error instanceof HandshakeTimeoutError) {
+    // The client answers for an abort once it has the run.
+    const aborted = connection === undefined ? signals.find((signal) => signal?.aborted) : undefined
+    if (aborted !== undefined)
+      return abortedResult(aborted.reason)
+    const crashed = error instanceof ConnectionLostError && error.givenUp
+      ? exit.exited
+      : await exit.exitedAfterLoss(connection ?? error)
+    return hostFailure(crashed
+      ? {
+          code: 'ERR_CHILD_CRASHED',
+          name: 'Error',
+          message: `the sandbox process exited before the run finished (exit code ${exit.proc.exitCode}, signal ${exit.proc.signalCode})`,
+        }
+      : {
+          code: 'ERR_CHILD_UNREACHABLE',
+          name: 'Error',
+          message: `the connection to the sandbox process failed: ${error.message}`,
+        })
+  }
+  return undefined
 }
 
 /**
  * The longest `prepare({ id })`, in UTF-8 bytes; the runtime enforces it too.
  */
 const MAX_PREFIX_ID_BYTES = 200
+
+/**
+ * Reads a run's reply where the client asks for it, and keeps the outcome
+ * for the run. A value the host refuses to rebuild is no malformed reply:
+ * sandbox code can forge one, and `take` throws its error.
+ * @param decode
+ */
+function replyReader<T>(decode: (raw: Parameters<ReadResult>[0]) => T): { readResult: ReadResult, take: () => T } {
+  let take = (): T => {
+    throw new Error('the reply was not read')
+  }
+  return {
+    readResult: (raw) => {
+      try {
+        const value = withBodyStreamBinder((id) => raw.outStreams.attach(id), () => decode(raw))
+        take = () => value
+      } catch (error) {
+        if (error instanceof PayloadDecodeError)
+          throw error
+        take = () => {
+          throw error
+        }
+      }
+    },
+    take: () => take(),
+  }
+}
 
 /**
  * Codes the runtime reports for a run whose options are invalid. The client
@@ -731,7 +837,13 @@ function thrownRunError<C extends string>(error: Pick<RunError, 'name' | 'messag
   return err
 }
 
-function abortedResult(reason?: unknown, from?: RunResult | CallResult): RunAborted {
+/**
+ * The result of an aborted run. `error` always carries `ERR_ABORTED`; the
+ * telemetry is zero unless the runtime answered.
+ * @param reason whatever was passed to `abort(reason)`
+ * @param from the runtime's `ERR_ABORTED` answer, when there was one
+ */
+function abortedResult(reason: unknown, from?: RunResult | CallResult): RunAborted {
   return {
     status: 'aborted',
     ok: false,
@@ -750,6 +862,7 @@ function abortedResult(reason?: unknown, from?: RunResult | CallResult): RunAbor
 
 class SandboxImpl implements Sandbox {
   private readonly proc: ChildProcess
+  private readonly exit: ExitWatch
   private readonly pool: RunPool
   /**
    * Control connection for `stats()` — outside the pool so a snapshot
@@ -795,6 +908,7 @@ class SandboxImpl implements Sandbox {
     memoryMb?: number | MemoryLimit,
   ) {
     this.proc = proc
+    this.exit = new ExitWatch(proc)
     this.pool = pool
     this.statsClient = statsClient
     this.socketPath = socketPath
@@ -864,6 +978,7 @@ class SandboxImpl implements Sandbox {
     // Per-run stream registry: bodies that outgrow the probe cross as
     // stream handles pumped under flow control instead of inline bytes.
     const streams = new StreamSourceRegistry()
+    let connection: RuntimeIpcClient | undefined
     try {
       const call = options.call === undefined
         ? undefined
@@ -872,6 +987,14 @@ class SandboxImpl implements Sandbox {
             argsBlob: await serializeHostValue(options.call.args ?? [], this.brandKey, streams),
           }
       return await this.pool.withClient(async (client, queueWaitMs) => {
+        connection = client
+        // `call` present ⇒ the value blob is the function's return value;
+        // absent ⇒ the exports object. Never both. A result body that
+        // streamed hydrates through the run's outbound registry into
+        // a real ReadableStream.
+        const reply = replyReader((raw) => call === undefined
+          ? decodeRunCompletionPayload(raw.result, undefined, raw.droppedCallIds).result
+          : decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds).result)
         // Every global is installed natively by the runtime, so user code
         // always starts at line 1.
         const raw = await client.runRawCode(options.code, {
@@ -886,17 +1009,9 @@ class SandboxImpl implements Sandbox {
           hardAbortSignal: options.hardAbortSignal,
           call,
           streams,
+          readResult: reply.readResult,
         })
-        // `call` present ⇒ the value blob is the function's return value;
-        // absent ⇒ the exports object. Never both. A result body that
-        // streamed hydrates through the run's outbound registry into
-        // a real ReadableStream.
-        const decoded = withBodyStreamBinder(
-          (id) => raw.outStreams.attach(id),
-          () => call === undefined
-            ? decodeRunCompletionPayload(raw.result, undefined, raw.droppedCallIds).result
-            : decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds).result,
-        )
+        const decoded = reply.take()
         if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
           throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
         // waitUntil: the value arrived early; hand the caller the grace
@@ -921,13 +1036,10 @@ class SandboxImpl implements Sandbox {
       // sources anymore; release them (idempotent with the client's own
       // terminal cleanup on the success paths).
       streams.releaseAll()
-      if (error instanceof RunAbortedError)
-        return abortedResult(error.reason)
-      if (error instanceof QueueFullError)
-        return queueFullResult(error)
-      if (error instanceof ProtocolDesyncError)
-        return desyncResult(error)
-      throw error
+      const result = await resultForError(error, this.exit, connection, [options.signal, options.hardAbortSignal])
+      if (result === undefined)
+        throw error
+      return result
     }
   }
 
@@ -1060,7 +1172,7 @@ class SandboxImpl implements Sandbox {
         if (!result.ok)
           throw thrownRunError(result.error)
 
-        return new PrefixImpl<G, M>(id, hash, this.pool, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
+        return new PrefixImpl<G, M>(id, hash, this.pool, this.exit, release, declaredGlobals, handlers, declaredImportShape(bindings), this.brandKey, wireLimits(options.limits))
       })
     } catch (error) {
       await release().catch(() => {})
@@ -1096,6 +1208,7 @@ class SandboxImpl implements Sandbox {
       return
     this._alive = false
     process.removeListener('exit', this.exitHook)
+    this.exit.end()
     await this.pool.dispose()
     await this.statsClient.dispose()
     this.proc.kill()
@@ -1124,6 +1237,7 @@ implements Prefix<G, M> {
    */
   private readonly hash: Uint8Array
   private readonly pool: RunPool
+  private readonly exit: ExitWatch
   /**
    * Gives up this handle's hold on the id; the last one disposes the prefix.
    */
@@ -1166,6 +1280,7 @@ implements Prefix<G, M> {
     id: string,
     hash: Uint8Array,
     pool: RunPool,
+    exit: ExitWatch,
     release: () => Promise<void>,
     declaredGlobals: ReadonlyMap<string, DeclaredGlobal>,
     defaultImportHandlers: ImportHandlerMap,
@@ -1176,6 +1291,7 @@ implements Prefix<G, M> {
     this.id = id
     this.hash = hash
     this.pool = pool
+    this.exit = exit
     this.release = release
     this.declaredGlobals = declaredGlobals
     this.defaultImportHandlers = defaultImportHandlers
@@ -1274,6 +1390,7 @@ implements Prefix<G, M> {
       throw e
     }
     const streams = new StreamSourceRegistry()
+    let connection: RuntimeIpcClient | undefined
     const open = { controller: new AbortController(), sent: false }
     this.openCalls.add(open)
     // The handle's abort acts as a second hard-abort signal for this call.
@@ -1291,10 +1408,14 @@ implements Prefix<G, M> {
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
       return await this.pool.withClient(async (client, queueWaitMs) => {
+        connection = client
         // Disposed while waiting for a connection: never sent.
         if (open.controller.signal.aborted)
           throw open.controller.signal.reason
         open.sent = true
+        // The value blob is the function's return value. Streamed result
+        // bodies hydrate through the run's outbound registry.
+        const reply = replyReader((raw) => decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds))
         const raw = await client.prefixRun({
           prefixId: this.id,
           hash: this.hash,
@@ -1307,13 +1428,9 @@ implements Prefix<G, M> {
           hardAbortSignal,
           call,
           streams,
+          readResult: reply.readResult,
         })
-        // The value blob is the function's return value. Streamed result
-        // bodies hydrate through the run's outbound registry.
-        const completion = withBodyStreamBinder(
-          (id) => raw.outStreams.attach(id),
-          () => decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds),
-        )
+        const completion = reply.take()
         const decoded = completion.result
         if (decoded.status === 'failed' && (decoded.error.code as string) === 'ERR_PREFIX_BROKEN') {
           // The runtime remembered a cold start this client did not see.
@@ -1345,13 +1462,10 @@ implements Prefix<G, M> {
       // Disposed before the send: the same refusal as a call after dispose.
       if (!open.sent && open.controller.signal.aborted)
         throw open.controller.signal.reason
-      if (error instanceof RunAbortedError)
-        return abortedResult(error.reason)
-      if (error instanceof QueueFullError)
-        return queueFullResult(error)
-      if (error instanceof ProtocolDesyncError)
-        return desyncResult(error)
-      throw error
+      const result = await resultForError(error, this.exit, connection, [options.signal, hardAbortSignal])
+      if (result === undefined)
+        throw error
+      return result
     } finally {
       // A call with background work stays open, so an abort dispose can cut it.
       const close = (): boolean => this.openCalls.delete(open)

@@ -493,9 +493,23 @@ interface RunError {
 ```
 
 `run()` never throws for sandboxed failures. `ok: false` with an error code is
-the normal failure path. It throws only for infrastructure errors (subprocess
-crashed, binary not found) and for invalid options, the same way `prepare()`
-does. `sandbox.run()` and `prefix.call()` reject with an
+the normal failure path.
+
+A sandbox process that dies is a failed result too, not a thrown error. The
+run's code may have run already, wholly or in part:
+
+- `ERR_CHILD_CRASHED`: the process was seen to exit. `sandbox.alive` is `false`;
+  later runs need a new sandbox.
+- `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
+  the process was not seen to exit. The next run uses another connection.
+
+`createSandbox()`, `prepare()` and `readExports()` still throw when the
+process is gone, and a run throws when you call `sandbox.dispose()` while it
+is going. A run whose connection was already lost by then may still return its
+failed result.
+
+Invalid options throw as well, the same way they do from `prepare()`.
+`sandbox.run()` and `prefix.call()` reject with an
 `Error` whose `code` is a `SetupErrorCode`: `ERR_RESERVED_NAME` (a global
 name the runtime owns), `ERR_UNDECLARED_BINDING`, `ERR_FROZEN_BINDING` or
 `ERR_INVALID_REBIND` (a rebind the prefix does not allow),
