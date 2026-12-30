@@ -853,8 +853,12 @@ export interface Sandbox {
    * option (a bad limit or `memoryMb`, a global name that is not a
    * well-formed string, an invalid host-module shape) rejects with a plain
    * `Error`/`TypeError`.
-   * Nothing ran. Everything that happens once the run starts resolves as
-   * `{ ok: false, error }` — see {@link RunErrorCode}.
+   * Nothing ran. What fails after that resolves as `{ ok: false, error }` —
+   * see {@link RunErrorCode}. Not every failure does. It still rejects, for
+   * example, for an argument or body that cannot be read or sent, for a
+   * returned value that cannot be rebuilt here, when a new connection meets
+   * another version or is refused, and when `sandbox.dispose()` ends a run
+   * that had no outcome yet.
    */
   run: {
     (options: RunCallOptions): Promise<CallResult>
@@ -875,10 +879,11 @@ export interface Sandbox {
    * Prepare a prefix of code for repeated runs.
    *
    * `prepare()` stores the source and declared shape; it does not evaluate
-   * the prefix. It rejects only for options it can check without running
-   * anything: a missing or bad `id`, a reserved or malformed global name,
-   * an invalid import shape, a bad limit or `memoryMb`, or an `id` still
-   * held with other code or other memory limits (`ERR_PREFIX_ID_TAKEN`). A
+   * the prefix. It rejects when the runtime cannot be reached or gives no
+   * answer, and for options it can check without running anything: a missing
+   * or bad `id`, a reserved or malformed global name, an invalid import
+   * shape, a bad limit or `memoryMb`, or an `id` still held with other code
+   * or other memory limits (`ERR_PREFIX_ID_TAKEN`). A
    * prefix that does not compile, throws at top level, imports something
    * unknown, calls the bridge, never settles, or exceeds the warm-up budget
    * fails on its first `call()` as an
@@ -1949,15 +1954,37 @@ export type RunErrorCode =
      */
   | 'ERR_PREFIX_UNKNOWN'
     /**
-     * The runtime answered with a `Result` belonging to a different run, or
-     * sent a frame that has no place in the run protocol. Host-detected, never
+     * The runtime answered with a `Result` belonging to a different run, sent
+     * a frame that has no place in the run protocol, or sent a frame whose
+     * layout the host cannot read, on a connection already in use. A returned
+     * value that cannot be rebuilt here is thrown instead. Host-detected, never
      * reported by the runtime: the two sides lost frame alignment on that
-     * connection, so **this run never executed** — nothing ran, nothing was
-     * observed, and the telemetry fields are zero rather than partial.
+     * connection, so what became of this run is unknown, and the telemetry
+     * fields are zero.
      *
-     * The connection is destroyed and replaced before the result is returned,
-     * so a retry runs on a fresh one. Seeing this at all is a bug worth
+     * The connection is destroyed before the result is returned, so a retry
+     * runs on another one. Seeing this at all is a bug worth
      * reporting; it should be unreachable.
      */
   | 'ERR_PROTOCOL_DESYNC'
+    /**
+     * The sandbox process exited before the run finished, or had already
+     * exited when the run was to be sent. Host-detected; telemetry is zero.
+     * Whether sandbox code of this run ran is not known.
+     * The process does not come back: {@link Sandbox.alive} is `false`, and
+     * later runs need a new `createSandbox()`. Which run ended the process is
+     * not known.
+     */
+  | 'ERR_CHILD_CRASHED'
+    /**
+     * The connection to the sandbox process was lost or could not be opened,
+     * and the process was not seen to exit. That is not proof that it lives.
+     * Causes: another run on the same connection was hard-aborted and got no
+     * answer in time, an answer to a host call could not be sent, this host
+     * stopped reading, or it has no free file handles. The message says what
+     * the host saw of it, which may be only that the connection closed.
+     * Host-detected; telemetry is zero. Whether sandbox code of this run ran is
+     * not known. A later run tries another connection.
+     */
+  | 'ERR_CHILD_UNREACHABLE'
   | 'ERR_INTERNAL'

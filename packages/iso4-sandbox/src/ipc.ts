@@ -1,4 +1,4 @@
-import { Buffer } from 'node:buffer'
+import { Buffer, isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { version as packageVersion } from '../package.json' with { type: 'json' }
 import { deserializeValue, serializeValue } from './v8-codec.js'
@@ -969,10 +969,7 @@ class PayloadReader {
    * far below 2^53.
    */
   readOptionalU64(): number | undefined {
-    const present = this.readU8()
-    if (present === 0)
-      return undefined
-    return this.readU64()
+    return this.readBool() ? this.readU64() : undefined
   }
 
   readBool(): boolean {
@@ -1014,7 +1011,10 @@ class PayloadReader {
   }
 
   readString(): string {
-    return Buffer.from(this.readRawBytes(this.readU32())).toString('utf8')
+    const bytes = this.readRawBytes(this.readU32())
+    if (!isUtf8(bytes))
+      throw new PayloadDecodeError('invalid UTF-8 in a string')
+    return Buffer.from(bytes).toString('utf8')
   }
 
   readStringList(): string[] {
@@ -1041,8 +1041,15 @@ class PayloadReader {
    * Read a value slot: `u32 byteLength` + V8 serialization blob.
    */
   readValueBlob(): unknown {
+    return deserializeValue(this.readValueBytes())
+  }
+
+  /**
+   * The bytes of a value slot, for a caller that rebuilds the value later.
+   */
+  readValueBytes(): Uint8Array {
     this.lastValueBlobBytes = this.readU32()
-    return deserializeValue(this.readRawBytes(this.lastValueBlobBytes))
+    return this.readRawBytes(this.lastValueBlobBytes)
   }
 
   /**
@@ -1931,6 +1938,8 @@ export function decodeRunCompletionPayload(
   resultKind?: 'call',
   droppedCallIds?: ReadonlySet<number>,
 ): DecodedRunCompletion | DecodedCallCompletion {
+  // The whole layout is read before a value is rebuilt: a value the host refuses
+  // must not hide that the rest is unreadable.
   const reader = new PayloadReader(buf)
   const runId = reader.readU32()
   const slotAllowance = reader.readU32()
@@ -1943,7 +1952,7 @@ export function decodeRunCompletionPayload(
         'expected success present byte = 1 when ok = true',
       )
     }
-    const valueRaw = reader.readValueBlob()
+    const valueBytes = reader.readValueBytes()
     const skippedExports = reader.readStringList()
     const stdout = reader.readStringList()
     const stderr = reader.readStringList()
@@ -1953,9 +1962,10 @@ export function decodeRunCompletionPayload(
     const bridgeCalls = readBridgeCallRecords(reader, droppedCallIds)
     const memoryBytes = reader.readOptionalU64()
     const backgroundFlags = reader.readU8()
-    reader.readU8() // failurePresent = 0; consumed for forward-compat
-
+    if (reader.readU8() !== 0)
+      throw new PayloadDecodeError('expected failure present byte = 0 when ok = true')
     reader.assertDone()
+    const valueRaw = deserializeValue(valueBytes)
     if (resultKind === 'call') {
       return {
         runId,
@@ -1995,7 +2005,8 @@ export function decodeRunCompletionPayload(
     }
   }
 
-  reader.readU8() // successPresent = 0
+  if (reader.readU8() !== 0)
+    throw new PayloadDecodeError('expected success present byte = 0 when ok = false')
   const failurePresent = reader.readU8()
   if (failurePresent !== 1) {
     throw new PayloadDecodeError(
@@ -2006,9 +2017,8 @@ export function decodeRunCompletionPayload(
   const code = reader.readString() as RunErrorCode
   const name = reader.readString()
   const message = reader.readString()
-  const stackPresent = reader.readU8()
-  const stack = stackPresent === 1 ? reader.readString() : undefined
-  const fields = reader.readOptionalValueBlob() as Record<string, unknown> | undefined
+  const stack = reader.readBool() ? reader.readString() : undefined
+  const fieldBytes = reader.readBool() ? reader.readValueBytes() : undefined
   const reset = readResetInfo(reader)
   const stage = readPrefixStage(reader)
   const prefixCause = readErrorCause(reader)
@@ -2021,6 +2031,9 @@ export function decodeRunCompletionPayload(
   const memoryBytes = reader.readOptionalU64()
 
   reader.assertDone()
+  const fields = fieldBytes === undefined
+    ? undefined
+    : deserializeValue(fieldBytes) as Record<string, unknown>
   return {
     runId,
     slotAllowance,
@@ -2071,8 +2084,7 @@ function readErrorCause(reader: PayloadReader): RunError | undefined {
   const code = reader.readString() as RunErrorCode
   const name = reader.readString()
   const message = reader.readString()
-  const stackPresent = reader.readU8()
-  const stack = stackPresent === 1 ? reader.readString() : undefined
+  const stack = reader.readBool() ? reader.readString() : undefined
   return stack === undefined ? { code, name, message } : { code, name, message, stack }
 }
 

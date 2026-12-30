@@ -16,7 +16,7 @@ import { describe, expect, test, vi } from 'vitest'
 
 import { ConnectionRegistry, IDLE_CONNECTION_TTL_MS, QueueFullError, RUNS_PER_CONNECTION, RunPool, SlotPool } from '../src/pool'
 import { RunAbortedError } from '../src/client'
-import type { RuntimeIpcClient } from '../src/client'
+import type { RunAttempt, RuntimeIpcClient } from '../src/client'
 
 /**
  * Minimal stand-in for a shared connection: `usable`, `load` and `quiescent`
@@ -431,21 +431,17 @@ describe('RunPool composition', () => {
 
   test('hands the run its queue wait, undefined when it never queued', async () => {
     const pool = new RunPool(1, 1000, async () => fakeClient())
-    const seen: Array<number | undefined> = []
-
-    const first = pool.withClient(async (_client, queueWaitMs) => {
-      seen.push(queueWaitMs)
+    const seen: RunAttempt[] = [{}, {}]
+    const first = pool.withClient(async () => {
       await new Promise((r) => {
         setTimeout(r, 20)
       })
-    })
-    const second = pool.withClient(async (_client, queueWaitMs) => {
-      seen.push(queueWaitMs)
-    })
+    }, undefined, undefined, seen[0])
+    const second = pool.withClient(async () => {}, undefined, undefined, seen[1])
     await Promise.all([first, second])
 
-    expect(seen[0]).toBeUndefined()
-    expect(seen[1]).toBeGreaterThanOrEqual(15)
+    expect(seen[0]!.queueWaitMs).toBeUndefined()
+    expect(seen[1]!.queueWaitMs).toBeGreaterThanOrEqual(15)
   })
 
   test('concurrent runs below the cap share one connection', async () => {

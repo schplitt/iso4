@@ -67,8 +67,8 @@ call time, not at precompile time.
 
 `@iso4/sandbox` runs the V8 isolate in a **separate Rust process**
 communicating over UDS. A crash or OOM in the isolate kills the
-subprocess; the host process and all other concurrent runs are
-unaffected. Adds ~30–100 µs per bridge call. Right for any deployment
+subprocess, not the host process; the runs inside it fail with
+`ERR_CHILD_CRASHED` once the host has seen the exit (§5.2). Adds ~30–100 µs per bridge call. Right for any deployment
 where the code is not fully trusted or where crash isolation matters.
 
 The child does not inherit the host environment: only `TZ`, `LANG`,
@@ -1360,10 +1360,29 @@ to `AbortController.abort(reason)`:
 }
 ```
 
+**When the process or its connection is lost**, the run fails too:
+
+- `ERR_CHILD_CRASHED`: the host saw the process exit. `alive` is `false`;
+  later runs need a new sandbox.
+- `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
+  no exit was seen within 500 ms (no wait when the host itself closed a
+  connection that still worked). That connection is given up; a later run tries
+  another one, opened when none has room.
+
+Neither says whether code of the run ran. A run that was aborted stays aborted,
+and one that already returned loses only the report of its `waitUntil` work
+and what was left of a streamed result.
+
 The result is _always_ an object; `status` (or the `ok` alias) discriminates.
-`run()` does not throw for sandboxed failures — only for infrastructure failures
-(e.g., the Rust process crashed) and for **setup errors**: options that are
-invalid before anything runs. Those reject `sandbox.run()` and
+The rule for throwing: only for mistakes the developer can fix in their own
+code. What depends on the state of the runtime is a result, but for these:
+`run()` and `prefix.call()` throw for `sandbox.dispose()` while a run is
+going (one whose connection was already lost may still return its failed
+result), for a new connection whose other side refuses the handshake, sends no
+valid greeting or has another version or value format, for a returned value the host cannot rebuild, and for **setup errors**:
+options that are invalid before anything
+runs. `createSandbox()`, `prepare()` and `readExports()` have no failed
+result, so they also throw when the process is gone. Setup errors reject `sandbox.run()` and
 `prefix.call()` exactly as they reject `prepare()` — a plain `Error` whose
 `code` is a `SetupErrorCode` (`ERR_RESERVED_NAME`, `ERR_UNDECLARED_BINDING`,
 `ERR_FROZEN_BINDING`, `ERR_INVALID_REBIND`, `ERR_PREFIX_DISPOSED`,
@@ -1388,10 +1407,11 @@ did not see. A prefix the runtime does not hold under that id and code hash
 aborted, except disposal: using a disposed prefix always throws
 `ERR_PREFIX_DISPOSED`, and using a broken one (§16.4) always throws
 `ERR_PREFIX_BROKEN`. Everything else — user code, limits,
-bridge failures, abort, capacity and queue refusals — stays a result. That
+bridge failures, abort, capacity and queue refusals, a lost process — is a result. That
 includes `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`,
 `ERR_CALL_TARGET_NOT_FOUND`, `ERR_CAPACITY_MEMORY`, `ERR_CAPACITY_CPU`,
-`ERR_QUEUE_FULL`, `ERR_PREFIX_UNKNOWN` and `ERR_TYPE_NOT_SERIALIZABLE`.
+`ERR_QUEUE_FULL`, `ERR_PREFIX_UNKNOWN`, `ERR_TYPE_NOT_SERIALIZABLE`,
+`ERR_CHILD_CRASHED` and `ERR_CHILD_UNREACHABLE`.
 
 ### 5.3 Host → sandbox calls
 
@@ -3031,7 +3051,8 @@ answers promptly, so if no result arrives within `TERMINATE_GRACE_MS`
 closes the frame reader and destroys the socket. The `run()` promise
 resolves as aborted immediately with synthesized zeros, and the connection
 is marked unusable and dropped by the connection registry — capacity lives
-in the slot pool, so the next caller opens a fresh one.
+in the slot pool, so the next caller opens a fresh one. Other runs on that
+connection fail with `ERR_CHILD_UNREACHABLE` (§5.2).
 
 The `run()` promise resolves with `status: 'aborted'` (see §5.2) in all cases —
 carrying the value passed to `abort(reason)`, and retaining `error.code:

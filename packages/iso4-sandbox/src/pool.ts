@@ -29,7 +29,7 @@
  */
 
 import { RunAbortedError } from './client'
-import type { RuntimeIpcClient } from './client'
+import type { RunAttempt, RuntimeIpcClient } from './client'
 
 /**
  * How many concurrent runs one connection carries before another is opened.
@@ -380,7 +380,10 @@ export class ConnectionRegistry {
     this.opening++
     let opened: RuntimeIpcClient | undefined
     try {
-      const client = await this.connect()
+      const client = await this.connect().catch((error: unknown) => {
+        // dispose() ends the process, which can fail the connect first.
+        throw this.disposed ? new Error('runtime is disposed', { cause: error }) : error
+      })
       if (this.disposed) {
         client.dispose().catch(() => {})
         throw new Error('runtime is disposed')
@@ -452,29 +455,36 @@ export class RunPool {
    * settles — which is at the run's Result. A run that ended with pending
    * `waitUntil` work holds no slot during its grace phase: the grace frames
    * ride the shared connection, routed by run id, until its RunComplete.
-   * @param fn ran with the shared connection and how long the slot was
-   * waited for — `undefined` when one was free
+   * @param fn ran with the shared connection
    * @param signal the caller's abort signal, honoured while queued
    * @param hardAbortSignal the caller's hard-abort signal — while queued it
    * dequeues exactly like `signal`
+   * @param attempt told how long the slot was waited for, the connection, and
+   * why there was no slot or connection
    */
   async withClient<T>(
-    fn: (client: RuntimeIpcClient, queueWaitMs: number | undefined) => Promise<T>,
+    fn: (client: RuntimeIpcClient) => Promise<T>,
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
+    attempt: RunAttempt = {},
   ): Promise<T> {
-    const queueWaitMs = await this.slots.acquire(signal, hardAbortSignal)
-
     let client: RuntimeIpcClient
     try {
-      client = this.connections.tryAcquire() ?? await this.connections.openOrWait()
+      attempt.queueWaitMs = await this.slots.acquire(signal, hardAbortSignal)
+      try {
+        client = this.connections.tryAcquire() ?? await this.connections.openOrWait()
+      } catch (error) {
+        this.slots.release()
+        throw error
+      }
     } catch (error) {
-      this.slots.release()
+      attempt.lost = error
       throw error
     }
+    attempt.client = client
 
     try {
-      return await fn(client, queueWaitMs)
+      return await fn(client)
     } finally {
       this.slots.release()
     }
