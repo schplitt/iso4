@@ -1111,9 +1111,9 @@ export interface Prefix<
    * handle's calls already running finish (`mode: 'graceful'`, the default)
    * or are hard-aborted like a fired `hardAbortSignal` (`mode: 'abort'`):
    * they end with `status: 'aborted'` and the `ERR_PREFIX_DISPOSED` error
-   * as `reason`, and the `waitUntil` work of calls that already returned is
-   * cut too. Other handles of the same id are untouched. `dispose()` does
-   * not wait for running calls.
+   * as `reason`, and the `waitUntil` work of calls that already returned, or
+   * rejected because Node could not rebuild their value, is cut too. Other handles of the same id are untouched. `dispose()` does not
+   * wait for running calls.
    *
    * The runtime drops the prefix when the last handle
    * to its id is disposed; that handle's `dispose()` resolves once the
@@ -1174,9 +1174,10 @@ export interface PrefixDisposeOptions {
    * What happens to this handle's calls already running in the runtime:
    * `'graceful'` (default) lets them finish, `'abort'` hard-aborts them
    * (`status: 'aborted'`, `reason` = the `ERR_PREFIX_DISPOSED` error) and
-   * cuts the `waitUntil` work of calls that already returned. Calls not sent
-   * yet reject with `ERR_PREFIX_DISPOSED` in both modes; one still
-   * serializing its arguments rejects once they have been read.
+   * cuts the `waitUntil` work of calls that already returned or whose value
+   * Node could not rebuild. Calls not sent yet reject with
+   * `ERR_PREFIX_DISPOSED` in both modes; one still serializing its arguments
+   * rejects once they have been read.
    */
   mode?: 'graceful' | 'abort'
 }

@@ -864,6 +864,7 @@ class SandboxImpl implements Sandbox {
     // Per-run stream registry: bodies that outgrow the probe cross as
     // stream handles pumped under flow control instead of inline bytes.
     const streams = new StreamSourceRegistry()
+    let answered = false
     try {
       const call = options.call === undefined
         ? undefined
@@ -887,6 +888,7 @@ class SandboxImpl implements Sandbox {
           call,
           streams,
         })
+        answered = true
         // `call` present ⇒ the value blob is the function's return value;
         // absent ⇒ the exports object. Never both. A result body that
         // streamed hydrates through the run's outbound registry into
@@ -917,10 +919,10 @@ class SandboxImpl implements Sandbox {
         return withQueueWait(decoded, queueWaitMs)
       }, options.signal, options.hardAbortSignal)
     } catch (error) {
-      // Failure before or during the exchange: nothing will pump these
-      // sources anymore; release them (idempotent with the client's own
-      // terminal cleanup on the success paths).
-      streams.releaseAll()
+      // No answer: nothing will pump these sources anymore. After one, the
+      // client releases them when the run's background work is over.
+      if (!answered)
+        streams.releaseAll()
       if (error instanceof RunAbortedError)
         return abortedResult(error.reason)
       if (error instanceof QueueFullError)
@@ -1274,6 +1276,7 @@ implements Prefix<G, M> {
       throw e
     }
     const streams = new StreamSourceRegistry()
+    let answered = false
     const open = { controller: new AbortController(), sent: false }
     this.openCalls.add(open)
     // The handle's abort acts as a second hard-abort signal for this call.
@@ -1308,6 +1311,10 @@ implements Prefix<G, M> {
           call,
           streams,
         })
+        answered = true
+        // Before the decode, which throws for a refused value while the work goes on.
+        if (raw.graceWork)
+          epilogue = raw.epilogue
         // The value blob is the function's return value. Streamed result
         // bodies hydrate through the run's outbound registry.
         const completion = withBodyStreamBinder(
@@ -1326,10 +1333,8 @@ implements Prefix<G, M> {
         if (decoded.status === 'failed' && (SETUP_ERROR_CODES as ReadonlySet<string>).has(decoded.error.code))
           throw thrownRunError({ ...decoded.error, code: decoded.error.code as string as SetupErrorCode })
         // waitUntil — see the note in SandboxImpl.run.
-        if (raw.epilogue !== undefined && raw.graceWork && decoded.ok) {
+        if (raw.epilogue !== undefined && raw.graceWork && decoded.ok)
           decoded.waitUntil = raw.epilogue.then(waitUntilResultFrom)
-          epilogue = raw.epilogue
-        }
         // See the note in SandboxImpl.run — remap a graceful ERR_ABORTED Result
         // to `status: 'aborted'`, preserving the runtime's telemetry.
         if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
@@ -1341,7 +1346,9 @@ implements Prefix<G, M> {
         return withQueueWait(decoded, queueWaitMs)
       }, options.signal, hardAbortSignal)
     } catch (error) {
-      streams.releaseAll()
+      // See the note in SandboxImpl.run.
+      if (!answered)
+        streams.releaseAll()
       // Disposed before the send: the same refusal as a call after dispose.
       if (!open.sent && open.controller.signal.aborted)
         throw open.controller.signal.reason

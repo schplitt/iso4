@@ -127,14 +127,48 @@ export class StreamSourceRegistry {
   private nextId = 1
   readonly sources: Map<number, StreamSource> = new Map()
   private readonly newIds: number[] = []
+  /**
+   * Set by {@link releaseAll}: the run is over, nothing will pump a source.
+   */
+  private released = false
+  /**
+   * Bodies being probed, not registered yet.
+   */
+  private readonly probing = new Set<ReadableStreamDefaultReader<Uint8Array>>()
 
   /**
-   * Register a source and return its stream id.
+   * A body is about to be probed: {@link releaseAll} cancels it from here on.
+   * If the run is over already, it is cancelled now.
+   * @param reader the body reader
+   */
+  beginProbe(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+    if (this.released)
+      reader.cancel().catch(() => {})
+    else
+      this.probing.add(reader)
+  }
+
+  /**
+   * The body ended or failed within the probe.
+   * @param reader the body reader
+   */
+  endProbe(reader: ReadableStreamDefaultReader<Uint8Array>): void {
+    this.probing.delete(reader)
+  }
+
+  /**
+   * Register a source and return its stream id. If the run ended during the
+   * probe, the source is cancelled already: it is only unlocked, not listed.
    * @param reader the body reader, positioned after the probe
    * @param prefix probed chunks to send first
    */
   register(reader: ReadableStreamDefaultReader<Uint8Array>, prefix: Uint8Array[]): number {
     const id = this.nextId++
+    if (this.released) {
+      reader.releaseLock()
+      return id
+    }
+    this.probing.delete(reader)
     this.sources.set(id, { reader, prefix, credit: 0, pumping: false, done: false })
     this.newIds.push(id)
     return id
@@ -152,12 +186,16 @@ export class StreamSourceRegistry {
    * Release every remaining source (run over, or torn down).
    */
   releaseAll(): void {
+    this.released = true
     for (const source of this.sources.values()) {
       source.done = true
       source.reader.cancel().catch(() => {})
     }
     this.sources.clear()
     this.newIds.length = 0
+    for (const reader of this.probing)
+      reader.cancel().catch(() => {})
+    this.probing.clear()
   }
 }
 
@@ -177,7 +215,7 @@ interface OutboundState {
   buffered: Uint8Array[]
   ended?: { error?: string }
   cancelled: boolean
-  failed?: Error
+  failed: Error | undefined
   /**
    * Wakes the pending consumer pull when a chunk/end/failure arrives.
    */
@@ -195,6 +233,10 @@ interface OutboundState {
 export class OutboundStreamRegistry {
   private readonly states = new Map<number, OutboundState>()
   private readonly transport: OutboundStreamTransport
+  /**
+   * Set by {@link failAll}: a body attached later fails with it too.
+   */
+  private failure: Error | undefined
 
   constructor(transport: OutboundStreamTransport) {
     this.transport = transport
@@ -203,7 +245,7 @@ export class OutboundStreamRegistry {
   private state(streamId: number): OutboundState {
     let st = this.states.get(streamId)
     if (st === undefined) {
-      st = { buffered: [], cancelled: false }
+      st = { buffered: [], cancelled: false, failed: this.failure }
       this.states.set(streamId, st)
     }
     return st
@@ -240,6 +282,7 @@ export class OutboundStreamRegistry {
    * @param error
    */
   failAll(error: Error): void {
+    this.failure ??= error
     for (const st of this.states.values()) {
       if (st.ended === undefined && !st.cancelled && st.failed === undefined) {
         st.failed = error
@@ -384,6 +427,7 @@ async function materializeBody(
   // byte cap apply.
   const probeLimit = streams === undefined ? MAX_BODY_BYTES : STREAM_PROBE_BYTES
   const reader = stream.getReader()
+  streams?.beginProbe(reader)
   const chunks: Uint8Array[] = []
   let total = 0
   for (;;) {
@@ -391,6 +435,7 @@ async function materializeBody(
     try {
       result = await reader.read()
     } catch (error) {
+      streams?.endProbe(reader)
       reader.releaseLock()
       throw error
     }
@@ -408,6 +453,7 @@ async function materializeBody(
       )
     }
   }
+  streams?.endProbe(reader)
   reader.releaseLock()
   if (total === 0)
     return null

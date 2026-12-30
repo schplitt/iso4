@@ -775,6 +775,9 @@ budget. Grace wall and CPU time are metered separately and reported on the
 `RunComplete` frame; they are never billed to the run's own
 `durationMs`/`cpuTimeMs`. Zero disables the grace phase: registered work dies
 when the value settles. Cloudflare's `ctx.waitUntil` (30 s) is the model.
+If Node cannot rebuild the value, the call rejects and the host gets no
+report, but the background work goes on and can use its streams until it is
+done, its budget is up, it is aborted or the connection ends.
 
 Hardening from the pre-merge security review: the grace loop ends
 the phase as soon as the CPU guard kills a background task, so the connection
@@ -2156,7 +2159,7 @@ reject with `ERR_PREFIX_DISPOSED` (queued for a slot or a connection at
 once, still serializing once the arguments have been read); those running
 finish (`'graceful'`, the default) or get a hard `Terminate` like a fired
 `hardAbortSignal` (`'abort'`), which also cuts the `waitUntil` work of
-calls that already returned. A
+calls that already returned or whose value Node could not rebuild. A
 later `dispose({ mode: 'abort' })` on a gracefully disposed handle still
 aborts what runs. Node only; the wire is unchanged. A `prepare()`
 of an id whose dispose is still unanswered waits for that answer first.
