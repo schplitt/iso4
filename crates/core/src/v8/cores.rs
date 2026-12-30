@@ -2074,6 +2074,33 @@ mod tests {
         }
     }
 
+    /// Keep the loop occupied after the CPU kill until the test releases it.
+    fn hold_loop(loops: &Arc<Loops>, limits: Limits, wait: Duration) -> impl FnOnce() + use<> {
+        struct Hold(crossbeam_channel::Receiver<()>);
+
+        impl Observer for Hold {
+            fn clock_read(&self, read: crate::link::ClockRead) {
+                if matches!(read, crate::link::ClockRead::Leave(_)) {
+                    // A failing test drops the sender and frees the loop too.
+                    self.0.recv().ok();
+                }
+            }
+        }
+
+        let (release, held) = crossbeam_channel::bounded(0);
+        let (io, host) = test_io();
+        let ticket = loops.reserve().expect("room for one more run");
+        let done = submit_observed(ticket, HOG, limits, io, Arc::new(Hold(held)));
+        call_id(&host);
+        move || {
+            let deadline = Instant::now() + wait;
+            release
+                .send_deadline((), deadline)
+                .expect("the hog leaves its turn");
+            cpu_killed(done.recv_deadline(deadline));
+        }
+    }
+
     #[test]
     fn a_warm_instance_moves_to_another_loop_and_keeps_its_state() {
         let loops = loops(2, MAX_WAITING);
@@ -2084,17 +2111,17 @@ mod tests {
             0,
         );
         // The hog holds one loop, so the first job runs on the other.
-        let first_hog = start_hog(&loops, 800);
+        let release_first = hold_loop(&loops, limits(800), WAIT);
         let (_, first) = warm_call(&handle, 1, "bump", Vec::new(), &link, limits(5_000));
         let first = first.recv_timeout(WAIT).expect("the first job ends");
         // A second hog takes that loop; the next job waits for the first hog's.
-        let second_hog = start_hog(&loops, 1_500);
+        let release_second = hold_loop(&loops, limits(1_500), WAIT);
         let (_, second) = warm_call(&handle, 2, "bump", Vec::new(), &link, limits(5_000));
-        expect_cpu_kill(&first_hog);
+        release_first();
         let second = second.recv_timeout(WAIT).expect("the second job ends");
+        release_second();
         assert_eq!((warm_value(&first), warm_value(&second)), (1.0, 2.0));
         assert_ne!(first.1, second.1, "both turns ran on one loop thread");
-        expect_cpu_kill(&second_hog);
     }
 
     #[test]
@@ -2102,13 +2129,15 @@ mod tests {
         let loops = loops(1, MAX_WAITING);
         let (link, _host) = channel_link();
         let handle = spawn_warm(&loops, "export function one() { return 1; }".to_string(), 0);
-        // Long enough to cover queueing 300 jobs on a slow runner.
-        let hog = start_hog(&loops, 2_000);
+        // On a shared half core, 2 s of CPU can take over 20 s.
+        let mut busy = limits(2_000);
+        busy.wall_time_ms = HOG_WALL.as_millis() as u32;
+        let release = hold_loop(&loops, busy, HOG_WALL);
         let call = |run_id| warm_call(&handle, run_id, "one", Vec::new(), &link, limits(5_000)).1;
         let mut jobs: Vec<_> = (1..=150u32).map(call).collect();
         let oneoff = submit(&loops, "export default 7", limits(5_000), RunIo::None);
         jobs.extend((151..=300u32).map(call));
-        expect_cpu_kill(&hog);
+        release();
         let oneoff_at = oneoff.recv_timeout(WAIT).expect("the one-off ends").2;
         let ended: Vec<_> = jobs
             .iter()

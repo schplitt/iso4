@@ -2693,7 +2693,7 @@ mod tests {
         for i in 0..200 {
             assert!(!call_on(&mut core, "churn").tainted, "call {i}");
         }
-        assert!(!call_on(&mut core, "idle").tainted);
+        assert_interrupts_settle(&mut core);
         assert_eq!(Arc::strong_count(&core.alloc_state), refs);
         assert!(!core.alloc_state.pending.load(Ordering::SeqCst));
         assert_eq!(core.alloc_state.work.load(Ordering::SeqCst), 0);
