@@ -3335,17 +3335,23 @@ mod tests {
 
     #[test]
     fn a_warm_abort_behind_a_held_reply_past_the_wall_ends_with_the_wall_timeout() {
+        until_in_order(warm_abort_behind_a_held_reply);
+    }
+
+    fn warm_abort_behind_a_held_reply() -> Attempt {
         let loops = loops(1, MAX_WAITING);
         let code = "export async function t() { \
                     const a = tool(), b = tool(); await a; await b; return 1; }";
         let handle = spawn_warm(&loops, code.to_string(), 0);
-        let (link, host) = channel_link();
+        let (link, host, stamps) = stamped_link();
         let mut l = limits(5_000);
         l.wall_time_ms = 100;
         // Its reply arrives before B, so the call waits behind this hog with
         // B held. Parked before the call, so its start is not in the call's wait.
         let (second, second_host, second_call) = start_returning_hog(&loops, 400);
-        let (token, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
+        let resume = second_host.observer().block_at(1);
+        let (token, done) =
+            warm_call_observed(&handle, 1, "t", Vec::new(), &link, l, stamps.clone());
         let mut calls = [0; 2];
         for call in &mut calls {
             *call = match host.recv_timeout(WAIT).expect("the call calls tool") {
@@ -3353,27 +3359,32 @@ mod tests {
                 (_, other) => panic!("expected a BridgeCall, got {other:?}"),
             };
         }
-        let parked = Instant::now();
-        let first = start_hog(&loops, 300);
-        // A at once, B well past the wall boundary, both held behind `first`.
-        reply(&handle, token, calls[0]);
+        let release_first = hold_loop(&loops, limits(300), WAIT);
+        let parked = stamps.parked();
+        // A arrived as the call parked, even if setting up the hog took most of its wall.
+        reply_at(&handle, token, calls[0], parked);
         sleep_until(parked + Duration::from_millis(140));
         second_host.send(bridge_resp_ok(second_call, &WireValue::Number(0.0)));
         sleep_until(parked + Duration::from_millis(150));
         reply(&handle, token, calls[1]);
-        expect_cpu_kill(&first);
+        release_first();
         // Its second call: the call's turn for A ended, so the abort finds B held.
         call_id(&second_host);
-        handle
-            .sender()
-            .send(RoutedEvent::new(
-                token,
-                RunEvent::Host(Inbound::Terminate {
-                    mode: TerminateMode::Soft,
-                }),
-            ))
-            .expect("the instance takes the abort");
-        let ended = done.recv_timeout(WAIT).expect("answered");
+        let sent = Instant::now();
+        let taken = send_unless_over(
+            &handle,
+            &done,
+            token,
+            Inbound::Terminate {
+                mode: TerminateMode::Soft,
+            },
+            sent,
+        );
+        let deadline = Instant::now() + WAIT;
+        resume
+            .send_deadline((), deadline)
+            .expect("the second hog still holds the core");
+        let ended = done.recv_deadline(deadline).expect("answered");
         let hog_end = expect_cpu_kill(&second);
         assert!(ended.2 < hog_end, "the abort waited for a core");
         assert!(
@@ -3381,8 +3392,21 @@ mod tests {
             "{:?}",
             warm_error(&ended)
         );
-        let wall = ended.0.result.as_ref().unwrap_err().wall_time_ms;
+        let failure = ended.0.result.as_ref().unwrap_err();
+        let wall = failure.wall_time_ms;
         assert!((wall - 100.0).abs() < 20.0, "wall {wall} ms");
+        stop_with(&loops, handle);
+        if ended.0.tainted {
+            // The watchdog interrupted a turn before the abort could reach it.
+            stamps.times(failure.duration_ms, wall, 100);
+            assert!(ended.2 <= sent && wall >= 100.0);
+            return Err("a turn took the wall limit before the abort".to_string());
+        }
+        assert!(
+            taken && ended.0.swept && sent <= ended.2,
+            "the abort answered a parked call"
+        );
+        Ok(())
     }
 
     /// Calls tool `b` when its turn begins, computes for about 100 ms, then
