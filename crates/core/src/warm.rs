@@ -928,6 +928,15 @@ impl WarmRegistry {
         inner.pressure_pass(usage, self.warm_budget_bytes);
     }
 
+    /// Clean completions counted since start.
+    #[cfg(test)]
+    pub(crate) fn completions(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .completions
+    }
+
     /// [`Self::release_with`] with a sample.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments, reason = "the release facts, all scalars")]
@@ -3099,6 +3108,263 @@ mod tests {
         }
     }
 
+    /// The next message, which must be the success of `run_id` that announces
+    /// what stays open: 1 = `waitUntil` work, 2 = a body, 3 = both.
+    fn read_early_result(host: &Host, run_id: u32, open: u8) -> crate::types::RunSuccessPayload {
+        match read_frame(host) {
+            (
+                Addr::Run(id),
+                Outbound::Result {
+                    completion: crate::types::RunCompletion::Success(result),
+                },
+            ) if (id, result.background_flags) == (run_id, open) => result,
+            other => panic!("expected the early Result of run {run_id}, got {other:?}"),
+        }
+    }
+
+    /// The next message, which must fail `run_id` at its CPU limit.
+    fn read_cpu_timeout(host: &Host, run_id: u32) {
+        match read_frame(host) {
+            (
+                Addr::Run(id),
+                Outbound::Result {
+                    completion: crate::types::RunCompletion::Failure(failure),
+                },
+            ) if id == run_id => assert_eq!(failure.error.code, "ERR_CPU_TIMEOUT"),
+            other => panic!("expected run {run_id} to fail, got {other:?}"),
+        }
+    }
+
+    /// The next message, which must end the background work of `run_id`, cut
+    /// by a reset with the cause CPU.
+    fn read_cut_by_cpu_reset(host: &Host, run_id: u32) {
+        match read_frame(host) {
+            (Addr::Run(id), Outbound::RunComplete { report }) if id == run_id => {
+                assert_eq!(report.status, sandbox::GraceStatus::Truncated);
+                let reset = sandbox::RunError::InstanceReset {
+                    cause: sandbox::ResetCause::Cpu,
+                    // The message does not name the culprit.
+                    culprit_run_id: 0,
+                };
+                assert_eq!(report.error, Some(("Error".to_string(), reset.message())));
+            }
+            other => panic!("expected the end of the background work, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_mid_turn_kill_truncates_background_work_whose_result_is_out() {
+        sandbox::init_platform();
+        for export in ["f", "rejecting"] {
+            let (link, server) = crate::link::channel_link();
+            let prefix = prefix_of(
+                "export function f() { waitUntil(new Promise(() => {})); return 1 }\n\
+                 export function rejecting() {\n\
+                   waitUntil(Promise.reject({ get message() { tool(); return 'early' } }))\n\
+                   return f()\n\
+                 }\n\
+                 export function spin() { for (;;) {} }",
+            );
+            let handle = spawn_test(prefix, 0).expect("spawn instance");
+            let counter = Arc::new(AtomicU32::new(0));
+            let limits = sandbox::Limits {
+                cpu_time_ms: 50,
+                wall_time_ms: 600_000,
+                grace_ms: 3_600_000,
+                ..Default::default()
+            };
+            let submit = |run_id, export: &str| {
+                let link = Arc::clone(&link);
+                submit_session_job(&handle, run_id, export, vec![], link, &counter, limits)
+            };
+            let _background = submit(8, export);
+            read_early_result(&server, 8, 1);
+            if export == "rejecting" {
+                // Noting the rejection reads its message, in a turn before the kill.
+                read_bridge_call(&server);
+            }
+            let _culprit = submit(7, "spin");
+            read_cpu_timeout(&server, 7);
+            read_cut_by_cpu_reset(&server, 8);
+            // The instance drops its links when it ends: no second answer came.
+            drop(link);
+            assert!(matches!(
+                server.recv_timeout(Duration::from_secs(60)),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_kill_cuts_an_open_body_and_keeps_the_settled_status() {
+        sandbox::init_platform();
+        let settled = (sandbox::GraceStatus::Settled, None);
+        let own = Some(("Error".to_string(), "own".to_string()));
+        for (export, own_error, end) in [
+            ("rejecting", false, (sandbox::GraceStatus::Failed, own)),
+            ("f", true, settled.clone()),
+            ("f", false, settled),
+        ] {
+            let (link, server) = crate::link::channel_link();
+            // More than the first credit, so the body stays open.
+            let prefix = prefix_of(
+                "let kept\n\
+                 export function f() {\n\
+                   waitUntil(Promise.resolve())\n\
+                   tool().then((r) => { kept = r })\n\
+                   async function* g() { yield new Uint8Array(300000) }\n\
+                   return new Response(g())\n\
+                 }\n\
+                 export function rejecting() {\n\
+                   waitUntil(Promise.reject(new Error('own')))\n\
+                   return f()\n\
+                 }\n\
+                 export function spin() { for (;;) {} }",
+            );
+            let handle = spawn_test(prefix, 32).expect("spawn instance");
+            let counter = Arc::new(AtomicU32::new(0));
+            let limits = sandbox::Limits {
+                cpu_time_ms: 200,
+                hard_memory_mb: 32,
+                wall_time_ms: 600_000,
+                grace_ms: 3_600_000,
+                ..Default::default()
+            };
+            let submit = |run_id, export: &str| {
+                let link = Arc::clone(&link);
+                submit_session_job(&handle, run_id, export, vec![], link, &counter, limits)
+            };
+            let run = submit(sandbox::LONG_IDLE_RUN, export);
+            let (_, call_id) = read_bridge_call(&server);
+            let result = read_early_result(&server, sandbox::LONG_IDLE_RUN, 3);
+            // The Response's last field names its open body: stream 1.
+            let body = vec![("bodyStream".to_string(), TestValue::Number(1.0))];
+            let body = testval::to_blob(&TestValue::Object(body));
+            assert!(result.exports.ends_with(&body), "{:?}", result.exports);
+            let mut received = 0;
+            while received < crate::types::STREAM_CREDIT_WINDOW_BYTES as usize {
+                match read_frame(&server) {
+                    (
+                        Addr::Run(sandbox::LONG_IDLE_RUN),
+                        Outbound::StreamChunk { stream_id: 1, data },
+                    ) => received += data.len(),
+                    other => panic!("expected a chunk, got {other:?}"),
+                }
+            }
+            if own_error {
+                let too_big = testval::to_blob(&TestValue::Bytes(vec![1; 40 << 20]));
+                run.send(sandbox::RunEvent::Host(Inbound::BridgeResponse {
+                    call_id,
+                    result: Ok(Some(too_big)),
+                }));
+            } else {
+                submit(7, "spin");
+                read_cpu_timeout(&server, 7);
+            }
+            match read_frame(&server) {
+                (
+                    Addr::Run(sandbox::LONG_IDLE_RUN),
+                    Outbound::StreamEnd {
+                        stream_id: 1,
+                        error,
+                    },
+                ) => assert_eq!(error.as_deref(), Some("run ended")),
+                other => panic!("expected the end of the body, got {other:?}"),
+            }
+            match read_frame(&server) {
+                (Addr::Run(sandbox::LONG_IDLE_RUN), Outbound::RunComplete { report }) => {
+                    assert_eq!((report.status, report.error), end);
+                }
+                other => panic!("expected the end of the run, got {other:?}"),
+            }
+            // The instance drops its links when it ends: no second answer came.
+            drop(link);
+            assert!(matches!(
+                server.recv_timeout(Duration::from_secs(60)),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+            ));
+        }
+    }
+
+    /// Refuses the first message and hands it to the test; passes on the rest.
+    struct RefusesFirst {
+        refused: crossbeam_channel::Sender<(Addr, Outbound)>,
+        done: std::sync::atomic::AtomicBool,
+        inner: Arc<dyn HostLink>,
+    }
+
+    impl HostLink for RefusesFirst {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            if self.done.swap(true, Ordering::SeqCst) {
+                return self.inner.send(to, msg);
+            }
+            self.refused.send((to, msg)).unwrap();
+            Err(crate::link::LinkError::Closed("refused".to_string()))
+        }
+    }
+
+    #[test]
+    fn a_mid_turn_kill_fails_a_run_whose_result_was_not_sent() {
+        sandbox::init_platform();
+        let (inner, server) = crate::link::channel_link();
+        let (refused, refusals) = crossbeam_channel::unbounded();
+        let link: Arc<dyn HostLink> = Arc::new(RefusesFirst {
+            refused,
+            done: false.into(),
+            inner,
+        });
+        let prefix = prefix_of(
+            "export function f() { waitUntil(new Promise(() => {})); return 1 }\n\
+             export function spin() { for (;;) {} }",
+        );
+        let handle = spawn_test(prefix, 0).expect("spawn instance");
+        let counter = Arc::new(AtomicU32::new(0));
+        let submit = |run_id, export: &str, limits| {
+            let link = Arc::clone(&link);
+            submit_session_job(&handle, run_id, export, vec![], link, &counter, limits)
+        };
+        let _held = submit(
+            8,
+            "f",
+            sandbox::Limits {
+                wall_time_ms: 600_000,
+                grace_ms: 3_600_000,
+                ..Default::default()
+            },
+        );
+        read_early_result(&refusals, 8, 1);
+        let _culprit = submit(
+            7,
+            "spin",
+            sandbox::Limits {
+                cpu_time_ms: 50,
+                wall_time_ms: 600_000,
+                ..Default::default()
+            },
+        );
+        read_cpu_timeout(&server, 7);
+        match read_frame(&server) {
+            (
+                Addr::Run(8),
+                Outbound::Result {
+                    completion: crate::types::RunCompletion::Failure(failure),
+                },
+            ) => {
+                assert_eq!(failure.error.code, "ERR_INSTANCE_RESET");
+                let reset = failure.error.reset.expect("the reset is described");
+                assert_eq!(reset.cause, sandbox::ResetCause::Cpu);
+                assert_eq!(reset.culprit_run_id, 7);
+            }
+            other => panic!("expected the held run to fail, got {other:?}"),
+        }
+        // The instance drops its links when it ends: no second answer came.
+        drop(link);
+        assert!(matches!(
+            server.recv_timeout(Duration::from_secs(60)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+    }
+
     #[test]
     fn a_dynamic_import_resets_innocent_co_resident_runs() {
         sandbox::init_platform();
@@ -3364,17 +3630,13 @@ mod tests {
     #[test]
     fn an_abandoned_stream_hits_the_idle_deadline_and_cleans_up() {
         sandbox::init_platform();
-        sandbox::OUT_IDLE_OVERRIDE_MS.store(300, Ordering::Relaxed);
-        let _reset = scopeguard(|| {
-            sandbox::OUT_IDLE_OVERRIDE_MS.store(0, Ordering::Relaxed);
-        });
         let (link, server) = crate::link::channel_link();
         let handle = spawn_test(stream_prefix(), 0).expect("spawn instance");
         let counter = Arc::new(AtomicU32::new(0));
 
         let run = submit_session_job(
             &handle,
-            43,
+            sandbox::SHORT_IDLE_RUN,
             "streamHang",
             vec![],
             Arc::clone(&link),
@@ -3417,17 +3679,6 @@ mod tests {
             TestValue::Number(101.0),
             "finally ran via the cancel path"
         );
-    }
-
-    /// Tiny drop guard for test-global overrides.
-    fn scopeguard<F: FnMut()>(f: F) -> impl Drop {
-        struct G<F: FnMut()>(F);
-        impl<F: FnMut()> Drop for G<F> {
-            fn drop(&mut self) {
-                (self.0)();
-            }
-        }
-        G(f)
     }
 
     #[test]

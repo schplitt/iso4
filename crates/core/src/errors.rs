@@ -161,10 +161,10 @@ pub enum RunError {
     /// An innocent victim of a co-resident run's mid-JS interruption: a
     /// guard fired (CPU/memory) or a forced terminate landed while another
     /// run's turn was executing, so the shared instance can no longer be
-    /// trusted and every in-flight run on it fails. Carries the cause class
-    /// and the culprit's wire run id; the victim's own partial telemetry
-    /// (duration, CPU time, bridge records) rides the failure payload as
-    /// usual.
+    /// trusted and every other run on it without a result yet fails. Carries
+    /// the cause class and the culprit's wire run id; the victim's own partial
+    /// telemetry (duration, CPU time, bridge records) rides the failure payload
+    /// as usual.
     InstanceReset {
         cause: ResetCause,
         culprit_run_id: u32,

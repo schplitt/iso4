@@ -408,7 +408,7 @@ The **hard** line is enforced by:
   timing; one that lasts longer than about 10 ms fails. Garbage alone never
   fails: the check collects before it decides.
 
-Crossing it terminates, taints and fails co-residents with
+Crossing it terminates, taints and fails co-residents without a result yet with
 `ERR_INSTANCE_RESET`, so only a runaway allocation gets there. The **soft**
 line is checked in the registry when a run completes — the memory figure is
 already read there — and fails nothing: an instance above it at two
@@ -580,12 +580,13 @@ collection).
 The check and its collection run after the turn's guard is cleared. They count
 as wall time, not CPU time, so a finishing turn can report `wallTimeMs` above
 its limit by up to the collection time. The run whose turn ends over the line
-gets `ERR_MEMORY_LIMIT`, and its co-resident runs get `ERR_INSTANCE_RESET`. A
-cold start fails the same way, which does not break the prefix. A run whose
-Result already went out early (a `waitUntil` tail or an open stream) keeps its
-success Result while the instance resets, as with a guard kill in its tail: a
-tail still running is reported truncated, and a tail that finished in that
-turn keeps its own status.
+gets `ERR_MEMORY_LIMIT` if it was still working on its result, and its
+co-resident runs without a result yet get `ERR_INSTANCE_RESET`. A cold start
+fails the same way, which does not break the prefix. A run whose Result already
+went out early (a `waitUntil` tail or an open stream) keeps its success Result
+while the instance resets, as with a guard kill in its tail: a tail still
+running is reported truncated, and a tail that finished in that turn keeps its
+own status.
 
 One gap stays open. Live data between the old generation's limit and the hard
 line passes the turn check without a collection. V8's next collection, possibly
@@ -1859,7 +1860,8 @@ Documented up front so we don't drift into rebuilding secure-exec:
     terminated inside the call, so no `try`/`catch` or `.catch()` sees it.
     It applies wherever sandbox code runs, prefix included (`prepare()`
     rejects), and like any mid-turn kill it taints a warm instance;
-    co-resident runs fail with `ERR_INSTANCE_RESET`, cause `unsupported`.
+    co-resident runs without a result yet fail with `ERR_INSTANCE_RESET`,
+    cause `unsupported`.
     An `import()` whose arguments fail V8's own checks (`import('x', 5)`,
     a throwing `toString`) rejects catchably first and loads nothing.
 
@@ -2563,13 +2565,13 @@ suspended run's wall expiry, its connection dying, or an abort — soft aborts
 land at turn boundaries by construction (§14.7) and simply abandon the run,
 its continuations never execute again; only a HARD abort's mid-turn kill is
 a forced terminate and taints. Ordinary uncaught exceptions are clean
-completions. When a reset does happen, the interrupted
-run fails with its own classified error and every co-resident run in flight
-fails with `ERR_INSTANCE_RESET` (cause class + culprit run id; the class
-describes the culprit: `cpu`, `memory`, `wall`, `abort`, `internal`, or
-`unsupported` for a dynamic `import()`). The next
-call pays a cold start; never reuse a tainted instance; never evict a
-running one.
+completions. When a reset does happen, the interrupted run fails with its own
+classified error if it was still working on its result, and every co-resident
+run without a result yet fails with `ERR_INSTANCE_RESET` (cause class + culprit
+run id; the class describes the culprit: `cpu`, `memory`, `wall`, `abort`,
+`internal`, or `unsupported` for a dynamic `import()`). A run whose Result is
+already out keeps it; only its background work ends. The next call pays a cold
+start; never reuse a tainted instance; never evict a running one.
 
 **Heap caps: per prefix, per one-off, sandbox default (#77).**
 `createSandbox({ memoryMb })` (default 128 MB, workerd's number) is the
@@ -3007,12 +3009,13 @@ executing right now; if so it records the kill in the instance's reason
 cell (deterministic — V8's transient terminate flag alone is not: a
 microtask checkpoint consumes it silently, which used to leave the run
 parked forever) and terminates the executing JS. That IS a mid-JS
-interruption: the culprit's `Result` is `ERR_ABORTED` and the instance is
-reset — co-residents fail with `ERR_INSTANCE_RESET` (cause `abort`, the
-culprit's run id). A hard abort of a queued or suspended run degrades to
-the same clean abandon as soft, so firing it is never worse than a soft
-abort. Escalation policy belongs to the caller: fire `signal`, wait as long
-as you like, then fire `hardAbortSignal`.
+interruption: a culprit still working on its result gets `ERR_ABORTED`, and
+the instance is reset — co-residents without a result yet fail with
+`ERR_INSTANCE_RESET` (cause `abort`, the culprit's run id). A run whose Result
+is already out keeps it; only its background work ends. A hard abort of a
+queued or suspended run degrades to the same clean abandon as soft, so firing
+it is never worse than a soft abort. Escalation policy belongs to the caller:
+fire `signal`, wait as long as you like, then fire `hardAbortSignal`.
 
 **Remap and reuse**: the `ERR_ABORTED` result flows back through the
 router; `index.ts` sees a fired signal + the code and remaps it to

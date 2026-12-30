@@ -2629,9 +2629,9 @@ mod tests {
             Arc::new(NoopObserver),
             None,
             None,
-            Box::new(move |result, memory, torn_down| {
+            Box::new(move |result, memory, end| {
                 tx.send((result, memory, Instant::now())).ok();
-                if torn_down {
+                if end.torn_down {
                     on_freed.store(true, Ordering::SeqCst);
                     return None;
                 }

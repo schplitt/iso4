@@ -679,7 +679,7 @@ impl Engine {
 
         let engine = Arc::clone(self);
         let link = Arc::clone(&caller.link);
-        let on_done: sandbox::OnDone = Box::new(move |result, memory_bytes, torn_down| {
+        let on_done: sandbox::OnDone = Box::new(move |result, memory_bytes, end| {
             match &result {
                 Ok(output) => {
                     trace!("[iso4-v8] run succeeded in {:.3}ms", output.duration_ms)
@@ -694,14 +694,14 @@ impl Engine {
                 Ok(output) => (output.wall_time_ms, output.cpu_time_ms),
                 Err(failure) => (failure.wall_time_ms, failure.cpu_time_ms),
             };
-            let failed = result.is_err();
+            let failed = end.failed;
             let release = move || {
                 engine
                     .warm
                     .release_oneoff(failed, wall_time_ms, cpu_time_ms)
             };
             let msg = Some(sandbox::completion_message(&result, memory_bytes, false));
-            if torn_down {
+            if end.torn_down {
                 sandbox::finish_run(Some(&*link), run_id, msg, release);
                 return None;
             }
@@ -1395,10 +1395,13 @@ mod tests {
         (caller, host)
     }
 
-    fn recv(host: &Host) -> Outbound {
+    fn recv_addressed(host: &Host) -> (Addr, Outbound) {
         host.recv_timeout(std::time::Duration::from_secs(30))
             .expect("a message")
-            .1
+    }
+
+    fn recv(host: &Host) -> Outbound {
+        recv_addressed(host).1
     }
 
     fn call_id(host: &Host) -> u32 {
@@ -1848,5 +1851,275 @@ mod tests {
         assert_eq!(result_code(&hog).as_deref(), Some("ERR_CPU_TIMEOUT"));
         answer(&next, &next_host);
         assert_eq!(engine.warm.stats().warm_idle, 1);
+    }
+
+    // ── A run that ends itself after its Result ────────────────────────────
+
+    use crate::testval::TestValue;
+
+    /// Refuses the first Result, so the run holds it, and hands it to the
+    /// test; passes on the rest.
+    struct RefusesFirstResult {
+        refused: crossbeam_channel::Sender<(Addr, Outbound)>,
+        done: std::sync::atomic::AtomicBool,
+        inner: Arc<dyn HostLink>,
+    }
+
+    impl HostLink for RefusesFirstResult {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            if matches!(msg, Outbound::Result { .. }) && !self.done.swap(true, Ordering::SeqCst) {
+                self.refused.send((to, msg)).unwrap();
+                return Err(crate::link::LinkError::Closed("refused".to_string()));
+            }
+            self.inner.send(to, msg)
+        }
+    }
+
+    /// The next message, which must be the success of run 1 that announces
+    /// open `waitUntil` work and no open body.
+    fn read_early_result(host: &Host) {
+        match recv_addressed(host) {
+            (
+                Addr::Run(1),
+                Outbound::Result {
+                    completion:
+                        types::RunCompletion::Success(types::RunSuccessPayload {
+                            background_flags: 1,
+                            ..
+                        }),
+                },
+            ) => {}
+            other => panic!("expected the early Result of run 1, got {other:?}"),
+        }
+    }
+
+    /// The next message, which must be a call of run 1 to the host.
+    fn read_call_of_run_1(host: &Host) -> u32 {
+        match recv_addressed(host) {
+            (Addr::Run(1), Outbound::BridgeCall { call_id, .. }) => call_id,
+            other => panic!("expected a BridgeCall of run 1, got {other:?}"),
+        }
+    }
+
+    fn descriptor_key() -> String {
+        crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN])
+    }
+
+    /// A run under a 32 MiB cap whose `waitUntil` work calls the host. It
+    /// would keep a reply it can read, and never ends by itself.
+    fn run_with_background(engine: &Arc<Engine>, warm: bool, caller: Caller) -> RunHandle {
+        let heap = types::HeapLimits {
+            soft_memory_mb: 0,
+            hard_memory_mb: 32,
+        };
+        let work = "let kept\n\
+             const work = () => tool().then((r) => { kept = r; return new Promise(() => {}) })\n";
+        let globals = vec![types::HostGlobalDef::bridge("tool")];
+        // Far longer than a computer stands still between two steps of a test.
+        let limits = types::RunLimits {
+            wall_time_ms: 600_000,
+            grace_ms: 3_600_000,
+            ..Default::default()
+        };
+        let mut handle = None;
+        let mut register = |h| handle = Some(h);
+        if warm {
+            engine
+                .prepare(
+                    "p".to_string(),
+                    format!("{work}export function f() {{ waitUntil(work()); return 1 }}"),
+                    None,
+                    heap,
+                    globals.clone(),
+                    Vec::new(),
+                    [0; 16],
+                )
+                .expect("stored");
+            let req = types::PrefixRunRequest {
+                run_id: 1,
+                prefix_id: "p".to_string(),
+                hash: [0; 16],
+                limits,
+                globals,
+                import_rebinds: Vec::new(),
+                call: types::CallSpec {
+                    export_path: "f".to_string(),
+                    args_blob: crate::testval::to_blob(&TestValue::Array(Vec::new())),
+                },
+            };
+            engine.prefix_run(req, &caller, &mut register)
+        } else {
+            let req = types::RunRequest {
+                run_id: 1,
+                code: format!("{work}waitUntil(work())\nexport default 1"),
+                filename: None,
+                heap,
+                limits,
+                globals,
+                imports: Vec::new(),
+                call: None,
+            };
+            engine.run(req, &caller, &mut register)
+        }
+        .expect("admitted");
+        handle.expect("registered")
+    }
+
+    /// `events` end the run after its Result: a cancel for `open_body`, then
+    /// one RunComplete naming `error`, nothing else. A one-off ended this way
+    /// frees its place and is no clean completion.
+    fn ends_background_work_only(
+        error: &str,
+        open_body: Option<u32>,
+        events: impl Fn(u32) -> Vec<Inbound>,
+    ) {
+        crate::v8::init_platform();
+        let [warm, one_off] = [true, false].map(|warm| {
+            let engine = Arc::new(Engine::new(0, 0));
+            let (mut caller, host) = new_caller();
+            caller.brand_key = descriptor_key();
+            let handle = run_with_background(&engine, warm, caller);
+            let call_id = read_call_of_run_1(&host);
+            read_early_result(&host);
+            let running = engine.stats().oneoff_running;
+            for event in events(call_id) {
+                handle.deliver(event);
+            }
+            let mut sent = Vec::new();
+            // The run drops its link once it is over.
+            let end = loop {
+                match host.recv_timeout(std::time::Duration::from_secs(30)) {
+                    Ok((to, msg)) => {
+                        assert_eq!(to, Addr::Run(1));
+                        sent.push(match msg {
+                            Outbound::RunComplete { report } => {
+                                format!("RunComplete {:?} {:?}", report.status, report.error)
+                            }
+                            Outbound::StreamCancel { stream_id, .. } => {
+                                format!("StreamCancel {stream_id}")
+                            }
+                            other => format!("{other:?}"),
+                        });
+                    }
+                    Err(end) => break end,
+                }
+            };
+            assert_eq!(
+                end,
+                crossbeam_channel::RecvTimeoutError::Disconnected,
+                "warm: {warm}, {sent:?}"
+            );
+            // The one-off's isolate is gone, so its release is counted by now.
+            let places = (running, engine.stats().oneoff_running);
+            (sent, places, engine.warm.completions())
+        });
+        let mut expected: Vec<String> = open_body
+            .map(|id| format!("StreamCancel {id}"))
+            .into_iter()
+            .collect();
+        expected.push(format!(
+            "RunComplete Truncated {:?}",
+            Some(("Error", error))
+        ));
+        assert_eq!(
+            (warm.0, one_off),
+            (expected.clone(), (expected, (1, 0), 0)),
+            "(warm, (one-off, its place before and after, its clean completions))"
+        );
+    }
+
+    fn too_big() -> TestValue {
+        TestValue::Bytes(vec![1; 40 << 20])
+    }
+
+    #[test]
+    fn a_reply_over_the_cap_after_the_result_ends_background_work_only() {
+        ends_background_work_only("Memory limit exceeded", None, |call_id| {
+            vec![Inbound::BridgeResponse {
+                call_id,
+                result: Ok(Some(crate::testval::to_blob(&too_big()))),
+            }]
+        });
+    }
+
+    #[test]
+    fn error_fields_over_the_cap_after_the_result_end_background_work_only() {
+        ends_background_work_only("Memory limit exceeded", None, |call_id| {
+            let fields = TestValue::Object(vec![("b".to_string(), too_big())]);
+            vec![Inbound::BridgeResponse {
+                call_id,
+                result: Err(types::BridgeErrorPayload {
+                    name: "Error".to_string(),
+                    message: "big".to_string(),
+                    fields: Some(crate::testval::to_blob(&fields)),
+                }),
+            }]
+        });
+    }
+
+    #[test]
+    fn excess_stream_credit_after_the_result_ends_background_work_only() {
+        let error = "stream credit window violated by the host";
+        ends_background_work_only(error, Some(1), |call_id| {
+            let response = TestValue::Object(vec![
+                (
+                    descriptor_key(),
+                    TestValue::Number(f64::from(crate::webcodec::TAG_RESPONSE)),
+                ),
+                ("status".to_string(), TestValue::Number(200.0)),
+                ("statusText".to_string(), TestValue::String(String::new())),
+                ("headers".to_string(), TestValue::Array(Vec::new())),
+                ("body".to_string(), TestValue::Null),
+                ("bodyStream".to_string(), TestValue::Number(1.0)),
+            ]);
+            let cap = types::STREAM_CREDIT_WINDOW_BYTES + types::STREAM_CHUNK_MAX_BYTES;
+            vec![
+                Inbound::BridgeResponse {
+                    call_id,
+                    result: Ok(Some(crate::testval::to_blob(&response))),
+                },
+                Inbound::StreamChunk {
+                    stream_id: 1,
+                    data: vec![0; cap as usize + 1],
+                },
+            ]
+        });
+    }
+
+    #[test]
+    fn a_reply_over_the_cap_fails_a_run_whose_result_is_held() {
+        crate::v8::init_platform();
+        for warm in [true, false] {
+            let engine = Arc::new(Engine::new(0, 0));
+            let (mut caller, host) = new_caller();
+            let (refused, refusals) = crossbeam_channel::unbounded();
+            caller.link = Arc::new(RefusesFirstResult {
+                refused,
+                done: false.into(),
+                inner: caller.link,
+            });
+            let handle = run_with_background(&engine, warm, caller);
+            let call_id = read_call_of_run_1(&host);
+            read_early_result(&refusals);
+            handle.deliver(Inbound::BridgeResponse {
+                call_id,
+                result: Ok(Some(crate::testval::to_blob(&too_big()))),
+            });
+            match recv_addressed(&host) {
+                (
+                    Addr::Run(1),
+                    Outbound::Result {
+                        completion: types::RunCompletion::Failure(f),
+                    },
+                ) => assert_eq!(f.error.code, "ERR_MEMORY_LIMIT", "warm: {warm}"),
+                other => panic!("expected run 1 to fail, got {other:?}"),
+            }
+            // The run drops its link once it is over: no second answer came.
+            assert_eq!(
+                host.recv_timeout(std::time::Duration::from_secs(30)).err(),
+                Some(crossbeam_channel::RecvTimeoutError::Disconnected),
+                "warm: {warm}"
+            );
+        }
     }
 }
