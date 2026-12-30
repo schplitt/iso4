@@ -430,11 +430,9 @@ impl Sent {
         go
     }
 
-    /// The times of the run this observes, as it was answered. In every order,
-    /// give or take 20 ms, its duration ends during its last turn, its wall time is what its turns
-    /// and waits add up to and no longer than the time since its start, and no
-    /// wait counts past its wall limit. Read before an attempt can end without a
-    /// result.
+    /// Duration ends in the last turn and wall time matches the sum of turns
+    /// and waits, both within 1 ms. Allow 20 ms for wall time over elapsed
+    /// time and for waits counted past the limit. Check even on a retry.
     pub(crate) fn times(&self, duration_ms: f64, wall_ms: f64, limit_ms: u32) -> Times {
         let expired = self.gate_expired.load(Ordering::SeqCst);
         assert!(!expired, "the turn was not kept open");

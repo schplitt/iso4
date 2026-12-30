@@ -2797,7 +2797,9 @@ mod tests {
             let replied = times.turn_end(held.ended).map_or(due, |end| {
                 t0 + end.saturating_duration_since(times.turn_after(held.ended))
             });
-            held.check_counted(&times, &wait, replied.max(due) - times.start)
+            held.check_counted(&times, &wait, replied.max(due) - times.start)?;
+            times.check_counted_least(due - times.start);
+            Ok(())
         }
         until_in_order(attempt);
     }
@@ -2856,8 +2858,8 @@ mod tests {
             .and_then(|out| get_field(out, "default"));
         assert_eq!(value, Some(WireValue::Number(1.0)));
         if bg.status == GraceStatus::Settled {
-            // Right only when its first turn or the one of its result, which begins
-            // the grace, lasted so long that B came in time.
+            // Allow for slow first and result turns. A pause after billing A
+            // can also let B arrive in time, but this check misses that pause.
             let grace = t0 + Duration::from_millis(50);
             let own = host.observer().first_two_turns(grace);
             assert!(
@@ -3687,8 +3689,8 @@ mod tests {
         until_in_order(cut_off_a_turn_at_a_short_wall);
     }
 
-    /// Made again from 120 ms of reported CPU time or 150 ms of wall time on: a
-    /// cut-off that comes that late in all attempts fails, an earlier one passes.
+    /// Retry at 120 ms of reported CPU or wall time. If every cut-off is that
+    /// late, the test fails.
     fn cut_off_a_turn_at_a_short_wall() -> Attempt {
         let loops = loops(1, MAX_WAITING);
         let mut l = limits(30_000);
@@ -3709,7 +3711,7 @@ mod tests {
             "cut off after {} ms",
             failure.wall_time_ms
         );
-        let late = failure.cpu_time_ms >= 120.0 || failure.wall_time_ms >= 150.0;
+        let late = failure.cpu_time_ms >= 120.0 || failure.wall_time_ms >= 120.0;
         again_if(late, "the watchdog came late")
     }
 }

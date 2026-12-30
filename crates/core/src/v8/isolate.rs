@@ -2864,47 +2864,73 @@ mod tests {
 
     #[test]
     fn reported_cpu_stays_below_wall_when_cores_are_contended() {
-        // A run is charged its own work, not the time it shared cores: under
-        // oversubscription wall stretches while CPU does not.
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ready = Arc::new(std::sync::Barrier::new(cores * 4 + 1));
-        let load: Vec<_> = (0..cores * 4)
-            .map(|_| {
-                let s = Arc::clone(&stop);
-                let r = Arc::clone(&ready);
-                std::thread::spawn(move || {
-                    r.wait();
-                    let mut x = 0u64;
-                    while !s.load(Ordering::Relaxed) {
-                        x = x.wrapping_mul(2862933555777941757).wrapping_add(3);
-                    }
-                    x
-                })
-            })
-            .collect();
-        ready.wait();
+        use crate::cpuclock::ThreadClock;
+        use crate::link::{Addr, ConsoleStream, Observer};
+        use std::sync::OnceLock;
 
-        // ~70 ms of CPU, so the run spans many scheduler slices.
-        let out = run_code(
-            "let x = 0; for (let i = 0; i < 100_000_000; i++) x = (x + i) & 1048575; export default x",
-            "<test>",
-            Limits::default(),
-        );
-        stop.store(true, Ordering::Relaxed);
-        for t in load {
-            t.join().unwrap();
+        // Pause inside the metered turn, as if the OS took the core away.
+        #[derive(Default)]
+        struct Deschedule {
+            start: OnceLock<u64>,
+            spin: OnceLock<Duration>,
+        }
+        impl Observer for Deschedule {
+            fn console(&self, _: Addr, _: ConsoleStream, _: &str) {
+                let now = ThreadClock::current().read_ns();
+                if let Some(&start) = self.start.get() {
+                    let spin = Duration::from_nanos(now - start);
+                    self.spin.set(spin).unwrap();
+                    let sibling = std::thread::spawn(|| {
+                        let clock = ThreadClock::current();
+                        let before = clock.read_ns();
+                        let wall = std::time::Instant::now();
+                        let limit = Duration::from_millis(Limits::default().wall_time_ms.into());
+                        while clock.read_ns() - before < 100_000_000 {
+                            assert!(wall.elapsed() < limit, "sibling CPU clock stalled");
+                            std::hint::spin_loop();
+                        }
+                    });
+                    std::thread::sleep(spin.max(Duration::from_millis(100)));
+                    sibling.join().unwrap();
+                } else {
+                    self.start.set(now).unwrap();
+                }
+            }
         }
 
+        let observer = Arc::new(Deschedule::default());
+        let (out, _) = crate::v8::execute_with_io(
+            "console.log(0); let x = 0; for (let i = 0; i < 100_000_000; i++) x = (x + i) & 1048575; console.log(x); export default x",
+            Some("<test>"),
+            Limits::default(),
+            &[],
+            &[],
+            RunIo::None,
+            0,
+            Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+            observer.clone(),
+            None,
+            None,
+        );
         let out = out.expect("the spin must finish: starvation costs wall, not CPU");
-        // ~4x oversubscription puts this near 0.25; cpu tracking wall reads ~1.0.
+        assert!(
+            out.wall_time_ms >= 100.0,
+            "wall time must include the pause"
+        );
         assert!(
             out.cpu_time_ms < out.wall_time_ms * 0.8,
             "cpu {} ms vs wall {} ms — cpu is tracking wall, not the core",
             out.cpu_time_ms,
             out.wall_time_ms
+        );
+        // Allow for work outside the two logs, but exclude the sibling's 100 ms.
+        let spin_ms = observer.spin.get().unwrap().as_secs_f64() * 1_000.0;
+        assert!(
+            out.cpu_time_ms < spin_ms + 50.0,
+            "reported {} ms for {spin_ms} ms of work alongside another thread",
+            out.cpu_time_ms
         );
     }
 
