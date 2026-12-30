@@ -1,5 +1,9 @@
 /**
- * What a lost connection or a dead sandbox process turns into.
+ * `started` on every failed and aborted result, and what a lost connection
+ * or a dead sandbox process turns into.
+ *
+ * `started: false` promises that no sandbox code ran. A bridge call from the
+ * code's first line is the proof these tests use that it did.
  */
 
 import { Buffer } from 'node:buffer'
@@ -9,7 +13,7 @@ import { EventEmitter, once } from 'node:events'
 import { chmod, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import type { Socket } from 'node:net'
-import { tmpdir } from 'node:os'
+import { tmpdir, totalmem } from 'node:os'
 import { dirname, join } from 'node:path'
 import process from 'node:process'
 import { afterAll, beforeAll, describe, expect, onTestFinished, test, vi } from 'vitest'
@@ -313,12 +317,205 @@ function failedResult(runId: Uint8Array): Buffer {
   ]))
 }
 
+function sendStarted(socket: Socket, runId: Buffer): void {
+  socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Started, runId))
+}
+
+// The admission line lands far below what one more isolate needs.
+function noMemoryLeft(): SandboxOptions {
+  const limit = Math.min(process.constrainedMemory?.() || Number.POSITIVE_INFINITY, totalmem())
+  return { hostReserveMb: Math.floor(limit / (1024 * 1024)) - 50, memoryBudgetMb: 4096 }
+}
+
 /**
- * Runs that lose their process or its messages, and the code they get.
+ * Every place that builds a failed or aborted result, and what it says.
  */
-const outcomes: Record<string, { code: string, result: () => Promise<AnyResult> }> = {
+const outcomes: Record<string, { status: 'failed' | 'aborted', code: string, started: boolean, result: () => Promise<AnyResult> }> = {
+  'run(): a signal aborted at entry': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: false,
+    result: () => withSandbox({}, (sb) => sb.run({ code: 'export default 1', signal: AbortSignal.abort() })),
+  },
+  'run(): a hard abort signal aborted at entry': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: false,
+    result: () => withSandbox({}, (sb) => sb.run({ code: 'export default 1', hardAbortSignal: AbortSignal.abort() })),
+  },
+  'call(): a signal aborted at entry': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: false,
+    result: () => withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      return prefix.call({ export: 'default', signal: AbortSignal.abort() })
+    }),
+  },
+  'call(): a hard abort signal aborted at entry': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: false,
+    result: () => withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      return prefix.call({ export: 'default', hardAbortSignal: AbortSignal.abort() })
+    }),
+  },
+  'an abort while the run waits for a slot': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: false,
+    result: () => withSandbox({ maxConcurrentRuns: 1 }, async (sb) => {
+      const { passed, open } = gate()
+      const busy = sb.run({ code: 'await hold()', globals: { hold: () => passed } })
+      const controller = new AbortController()
+      const waiting = sb.run({ code: 'export default 1', signal: controller.signal })
+      const queued = (runs: number) => vi.waitFor(async () => {
+        expect((await sb.stats()).queueDepth).toBe(runs)
+      }, { timeout: 10_000, interval: 5 })
+      await queued(1)
+      controller.abort()
+      const result = await waiting
+      await queued(0)
+      open()
+      await busy
+      return result
+    }),
+  },
+  'a full queue': {
+    status: 'failed',
+    code: 'ERR_QUEUE_FULL',
+    started: false,
+    result: () => withSandbox({ maxConcurrentRuns: 1, maxQueuedRuns: 0 }, async (sb) => {
+      const { passed, open } = gate()
+      const busy = sb.run({ code: 'await hold()', globals: { hold: () => passed } })
+      const result = await sb.run({ code: 'export default 1' })
+      open()
+      await busy
+      return result
+    }),
+  },
+  'run(): memory full': {
+    status: 'failed',
+    code: 'ERR_CAPACITY_MEMORY',
+    started: false,
+    result: () => withSandbox(noMemoryLeft(), (sb) => sb.run({ code: 'export default 1' })),
+  },
+  'call(): memory full': {
+    status: 'failed',
+    code: 'ERR_CAPACITY_MEMORY',
+    started: false,
+    result: () => withSandbox(noMemoryLeft(), async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      return prefix.call({ export: 'default' })
+    }),
+  },
+  'CPU full': {
+    status: 'failed',
+    code: 'ERR_CAPACITY_CPU',
+    started: false,
+    result: () => withSandbox({ binaryPath: oneCore, maxConcurrentRuns: 4 }, async (sb) => {
+      const { passed, open } = gate()
+      const hard = new AbortController()
+      const spinning = sb.run({ code: SPIN_ALONE, globals: { mark: () => {}, looping: open }, limits: SPIN_LIMITS, hardAbortSignal: hard.signal })
+      await reached(passed, spinning)
+      const waiting = sb.run({ code: 'export default 1' })
+      // Taken after all: end what it waits for.
+      const giveUp = setTimeout(() => hard.abort(), 20_000)
+      try {
+        await activeRuns(sb, 2)
+        // Now it waits longer than the runtime allows before it refuses another.
+        await sleep(200)
+        return await sb.run({ code: 'export default 1' })
+      } finally {
+        clearTimeout(giveUp)
+        hard.abort()
+        await Promise.all([spinning, waiting])
+      }
+    }),
+  },
+  'an unknown prefix': {
+    status: 'failed',
+    code: 'ERR_PREFIX_UNKNOWN',
+    started: false,
+    result: () => withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' });
+      (prefix as unknown as { hash: Uint8Array }).hash = new Uint8Array(16)
+      return prefix.call({ export: 'default' })
+    }),
+  },
+  'code that does not compile': {
+    status: 'failed',
+    code: 'ERR_USER_CODE',
+    started: false,
+    result: () => withSandbox({}, (sb) => sb.run({ code: 'export default (' })),
+  },
+  'run(): a thrown error': {
+    status: 'failed',
+    code: 'ERR_USER_CODE',
+    started: true,
+    result: () => withSandbox({}, (sb) => sb.run({ code: 'throw new Error("no")' })),
+  },
+  'call(): a thrown error on a warm instance': {
+    status: 'failed',
+    code: 'ERR_USER_CODE',
+    started: true,
+    result: () => withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'let n = 0; export const ok = () => ++n; export const no = () => { throw new Error("after " + n) }' })
+      expect((await prefix.call({ export: 'ok' })).ok).toBe(true)
+      const result = await prefix.call({ export: 'no' })
+      expect(result).toMatchObject({ error: { message: 'after 1' } })
+      return result
+    }),
+  },
+  'a prefix that throws during the cold start': {
+    status: 'failed',
+    code: 'ERR_USER_CODE',
+    started: true,
+    result: () => withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'throw new Error("no"); export default () => 1' })
+      const result = await prefix.call({ export: 'default' })
+      expect(result).toMatchObject({ error: { stage: 'prefix' } })
+      return result
+    }),
+  },
+  'the CPU limit': {
+    status: 'failed',
+    code: 'ERR_CPU_TIMEOUT',
+    started: true,
+    result: () => withSandbox({}, (sb) => sb.run({ code: 'while (true) {}', limits: { cpuTimeMs: 50 } })),
+  },
+  'run(): an abort in the middle': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: true,
+    result: () => withSandbox({}, (sb) => {
+      const controller = new AbortController()
+      return sb.run({
+        code: 'await mark(); await new Promise(() => {})',
+        globals: { mark: () => controller.abort() },
+        signal: controller.signal,
+      })
+    }),
+  },
+  'call(): a hard abort in the middle': {
+    status: 'aborted',
+    code: 'ERR_ABORTED',
+    started: true,
+    result: () => withSandbox({}, async (sb) => {
+      const { passed, open } = gate()
+      const controller = new AbortController()
+      const prefix = await sb.prepare({ id: 'p', code: `export default async () => { ${SPIN} }`, globals: { mark: open } })
+      const result = prefix.call({ export: 'default', hardAbortSignal: controller.signal, limits: SPIN_LIMITS })
+      await passed
+      controller.abort()
+      return result
+    }),
+  },
   'a frame nobody asked for': {
+    status: 'failed',
     code: 'ERR_PROTOCOL_DESYNC',
+    started: true,
     result: () => withSandbox({}, async (sb) => {
       const stand = await reroute(sb, async (socket, reader) => {
         await readRun(reader)
@@ -330,7 +527,9 @@ const outcomes: Record<string, { code: string, result: () => Promise<AnyResult> 
     }),
   },
   'bytes the host cannot read': {
+    status: 'failed',
     code: 'ERR_PROTOCOL_DESYNC',
+    started: true,
     result: () => withSandbox({}, async (sb) => {
       const stand = await reroute(sb, async (socket, reader) => {
         await readRun(reader)
@@ -341,8 +540,10 @@ const outcomes: Record<string, { code: string, result: () => Promise<AnyResult> 
       return result
     }),
   },
-  'a connection the living process closed': {
+  'a connection the living process closed before Started': {
+    status: 'failed',
     code: 'ERR_CHILD_UNREACHABLE',
+    started: false,
     result: () => withSandbox({}, async (sb) => {
       const stand = await reroute(sb, async (socket, reader) => {
         await readRun(reader)
@@ -354,8 +555,24 @@ const outcomes: Record<string, { code: string, result: () => Promise<AnyResult> 
       return result
     }),
   },
+  'a connection the living process closed after Started': {
+    status: 'failed',
+    code: 'ERR_CHILD_UNREACHABLE',
+    started: true,
+    result: () => withSandbox({}, async (sb) => {
+      const stand = await reroute(sb, async (socket, reader) => {
+        sendStarted(socket, await readRun(reader))
+        socket.end()
+      })
+      const result = await sb.run({ code: 'export default 1' })
+      await stand.close()
+      return result
+    }),
+  },
   'run(): a dead process': {
+    status: 'failed',
     code: 'ERR_CHILD_CRASHED',
+    started: false,
     result: () => withSandbox({}, async (sb) => {
       expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
       await killed(sb)
@@ -363,7 +580,9 @@ const outcomes: Record<string, { code: string, result: () => Promise<AnyResult> 
     }),
   },
   'call(): a dead process': {
+    status: 'failed',
     code: 'ERR_CHILD_CRASHED',
+    started: false,
     result: () => withSandbox({}, async (sb) => {
       const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
       await killed(sb)
@@ -372,16 +591,30 @@ const outcomes: Record<string, { code: string, result: () => Promise<AnyResult> 
   },
 }
 
-describe('a run that loses its process or its messages', () => {
-  test.each(Object.entries(outcomes))('%s', async (_name, { code, result }) => {
-    expect(await result()).toMatchObject({ status: 'failed', ok: false, error: { code } })
+describe('started on every failed and aborted result', () => {
+  test.each(Object.entries(outcomes))('%s', async (_name, { status, code, started, result }) => {
+    const ended = await result()
+    expect(ended).toMatchObject({ status, ok: false, started, error: { code } })
+    if (code === 'ERR_QUEUE_FULL')
+      expect(ended).toMatchObject({ error: { name: 'Error' } })
+  })
+
+  test('a successful result has no started', async () => {
+    await withSandbox({}, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      for (const result of [await sb.run({ code: 'export default 1' }), await prefix.call({ export: 'default' })]) {
+        expect(result.ok).toBe(true)
+        expect(result).not.toHaveProperty('started')
+      }
+    })
   })
 })
 
 describe('a sandbox process that dies', () => {
-  const ROUNDS = 5
+  // Any single wrong `false` fails the test, so every round counts.
+  const ROUNDS = 25
 
-  test('fails the run it was in and one still waiting', async () => {
+  test('right after the first line ran: started is true, and false for a run still waiting', async () => {
     for (let round = 0; round < ROUNDS; round++) {
       await withSandbox({ binaryPath: oneCore, maxConcurrentRuns: 4 }, async (sb) => {
         const { passed, open } = gate()
@@ -397,7 +630,7 @@ describe('a sandbox process that dies', () => {
         })
         await passed
         internals(sb).proc.kill('SIGKILL')
-        expect(await running).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
+        expect(await running).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_CRASHED' } })
       })
       await withSandbox({ binaryPath: oneCore, maxConcurrentRuns: 4 }, async (sb) => {
         const { passed, open } = gate()
@@ -407,8 +640,8 @@ describe('a sandbox process that dies', () => {
         await activeRuns(sb, 2)
         await sleep(round % 5)
         internals(sb).proc.kill('SIGKILL')
-        expect(await running).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
-        expect(await waiting).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
+        expect(await running).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_CRASHED' } })
+        expect(await waiting).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CHILD_CRASHED' } })
       })
     }
   }, 120_000)
@@ -425,13 +658,13 @@ describe('a sandbox process that dies', () => {
         await activeRuns(sb, 2)
         await sleep(round % 5)
         internals(sb).proc.kill('SIGKILL')
-        expect(await running).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
-        expect(await waiting).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
+        expect(await running).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_CRASHED' } })
+        expect(await waiting).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CHILD_CRASHED' } })
       })
     }
   }, 120_000)
 
-  test('before it read the runs: the same', async () => {
+  test('before it read the run: started is false', async () => {
     for (let round = 0; round < ROUNDS; round++) {
       await withSandbox({}, async (sb) => {
         const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
@@ -445,9 +678,57 @@ describe('a sandbox process that dies', () => {
         await until(() => client.load === 2 && client.socket.writableLength === 0)
         proc.kill('SIGKILL')
         for (const run of runs)
-          expect(await run).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
+          expect(await run).toMatchObject({ status: 'failed', started: false, error: { code: 'ERR_CHILD_CRASHED' } })
       })
     }
+  }, 120_000)
+
+  test('at a random moment: a run whose first line was seen never says false', async () => {
+    let repeated = 0
+    let witnessed = 0
+    for (let round = 0; round < ROUNDS * 2;) {
+      const again = await withSandbox({}, async (sb) => {
+        expect((await sb.run({ code: 'export default 1' })).ok).toBe(true)
+        const seen = new Set<number>()
+        const first = gate()
+        const runs = [0, 1, 2, 3].map((n) => sb.run({
+          code: 'await mark(); await new Promise(() => {})',
+          globals: {
+            mark: () => {
+              seen.add(n)
+              first.open()
+            },
+          },
+        }))
+        // Half of the rounds from the first line seen on, whatever the machine's speed.
+        if (round % 2 === 1)
+          await Promise.race([first.passed, Promise.all(runs)])
+        await sleep(Math.random() * 8)
+        internals(sb).proc.kill('SIGKILL')
+        let refused = false
+        for (const [n, run] of runs.entries()) {
+          const result = await run
+          if (result.status === 'failed' && result.error.code === 'ERR_CAPACITY_CPU') {
+            expect(result.started).toBe(false)
+            expect(seen.has(n)).toBe(false)
+            refused = true
+            continue
+          }
+          expect(result).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_CRASHED' } })
+          if (seen.has(n)) {
+            witnessed++
+            expect(result).toMatchObject({ started: true })
+          }
+        }
+        return refused
+      })
+      // A busy machine may refuse a run before the kill: that round runs again.
+      if (!again)
+        round++
+      else
+        expect(++repeated).toBeLessThan(ROUNDS * 2)
+    }
+    expect(witnessed).toBeGreaterThan(0)
   }, 120_000)
 
   test('prepare() and readExports() still throw', async () => {
@@ -473,7 +754,90 @@ describe('a sandbox process that exits with a code', () => {
       await exit
       expect(await sb.run({ code: 'export default 1' })).toMatchObject({
         status: 'failed',
+        started: false,
         error: { code: 'ERR_CHILD_CRASHED', name: 'Error', message: expect.stringContaining('exit code 3') },
+      })
+    })
+  })
+})
+
+describe('a host that stops reading', () => {
+  /**
+   * Fills the only connection with output nobody reads, then lets `start` add runs behind it.
+   * @param sandbox
+   * @param start
+   */
+  async function behindUnreadOutput(sandbox: Sandbox, start: (resume: () => void) => Promise<void>): Promise<void> {
+    const marked = gate()
+    const go = gate()
+    const talker = sandbox.run({
+      code: `await mark(); for (let i = 0; i < 4; i++) say('x'.repeat(256 * 1024)); export default 1`,
+      globals: {
+        mark: async () => {
+          marked.open()
+          await go.passed
+        },
+        say: () => {},
+      },
+    })
+    await marked.passed
+    const open = (internals(sandbox).pool.connections as unknown as { connections: { client: { socket: Socket } }[] }).connections
+    expect(open).toHaveLength(1)
+    const { socket } = open[0]!.client
+    socket.pause()
+    go.open()
+    // All its output is made; then it fills the socket.
+    await activeRuns(sandbox, 0)
+    await sleep(200)
+    await start(() => socket.resume())
+    expect((await talker).ok).toBe(true)
+  }
+
+  test('an abort ends a waiting run with started: false, and dispose({ mode: \'abort\' }) a waiting call', async () => {
+    await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      let ran = 0
+      await behindUnreadOutput(sb, async (resume) => {
+        const abort = new AbortController()
+        const run = sb.run({ code: 'await mark()', globals: { mark: () => ran++ }, signal: abort.signal })
+        const call = prefix.call({ export: 'default' })
+        await activeRuns(sb, 2)
+        await sleep(200)
+        abort.abort()
+        await activeRuns(sb, 1)
+        // A hard abort without an answer closes the connection after 100 ms: that timer never fires here.
+        vi.useFakeTimers({ toFake: ['setTimeout'] })
+        let disposed: Promise<void>
+        try {
+          disposed = prefix.dispose({ mode: 'abort' })
+        } finally {
+          vi.useRealTimers()
+        }
+        await activeRuns(sb, 0)
+        resume()
+        expect(await run).toMatchObject({ status: 'aborted', started: false })
+        expect(await call).toMatchObject({ status: 'aborted', started: false })
+        await disposed
+      })
+      expect(ran).toBe(0)
+      await expectNextRun(sb)
+    })
+  })
+
+  test('a default dispose() lets a waiting call finish', async () => {
+    await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
+      const prefix = await sb.prepare({ id: 'p', code: 'export default () => 1' })
+      await behindUnreadOutput(sb, async (resume) => {
+        const call = prefix.call({ export: 'default' })
+        await activeRuns(sb, 1)
+        await sleep(200)
+        const disposed = prefix.dispose()
+        await sleep(200)
+        // Nothing has ended it, with or without a result.
+        expect((await sb.stats()).activeRuns).toBe(1)
+        resume()
+        expect(await call).toMatchObject({ ok: true, value: 1 })
+        await disposed
       })
     })
   })
@@ -502,8 +866,8 @@ describe('a connection lost while the process lives', () => {
       await paused(proc)
       hard.abort()
 
-      expect(await aborted).toMatchObject({ status: 'aborted', error: { code: 'ERR_ABORTED' } })
-      expect(await other).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_UNREACHABLE' } })
+      expect(await aborted).toMatchObject({ status: 'aborted', started: true, error: { code: 'ERR_ABORTED' } })
+      expect(await other).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_UNREACHABLE' } })
       expect(proc.exitCode).toBeNull()
       expect(proc.signalCode).toBeNull()
 
@@ -531,6 +895,7 @@ describe('a connection lost while the process lives', () => {
       expect(await aborted).toMatchObject({ status: 'aborted' })
       expect(await other).toMatchObject({
         status: 'failed',
+        started: true,
         error: { code: 'ERR_CHILD_UNREACHABLE', message: expect.stringContaining('an aborted run got no answer') },
       })
       expect(waited).not.toHaveBeenCalled()
@@ -541,7 +906,7 @@ describe('a connection lost while the process lives', () => {
   test.each([
     ['a teardown', 'ERR_CHILD_UNREACHABLE'],
     ['a desync', 'ERR_PROTOCOL_DESYNC'],
-  ])('%s ends every run of the connection, also one never sent', async (how, code) => {
+  ])('a run never sent before %s says false, one already sent says true', async (how, code) => {
     await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
       const sent = gate()
       const lose = gate()
@@ -566,10 +931,11 @@ describe('a connection lost while the process lives', () => {
       else
         lose.open()
 
-      expect(await first).toMatchObject({ error: { code: how === 'a teardown' ? 'ERR_ABORTED' : code } })
-      expect(await second).toMatchObject({ status: 'failed', error: { code } })
+      expect(await first).toMatchObject({ started: true, error: { code: how === 'a teardown' ? 'ERR_ABORTED' : code } })
+      expect(await second).toMatchObject({ status: 'failed', started: true, error: { code } })
+      // Partly sent; whether that counts as unsent depends on the Node version.
       expect(await large).toMatchObject({ status: 'failed', error: { code } })
-      expect(await behind).toMatchObject({ status: 'failed', error: { code } })
+      expect(await behind).toMatchObject({ status: 'failed', started: false, error: { code } })
       lose.open()
       await stand.close()
     })
@@ -594,7 +960,7 @@ describe('a connection lost while the process lives', () => {
       })
       const start = () => how === 'run()' ? sb.run({ code: 'export default 1' }) : prefix.call({ export: 'default' })
       for (const result of await Promise.all([start(), start()]))
-        expect(result).toMatchObject({ status: 'failed', error: { code: 'ERR_PROTOCOL_DESYNC' } })
+        expect(result).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_PROTOCOL_DESYNC' } })
       stand.restore()
       expect((await start()).ok).toBe(true)
       await stand.close()
@@ -630,7 +996,62 @@ describe('a connection lost while the process lives', () => {
       await vi.waitFor(() => expect((client as unknown as { runs: Map<number, unknown> }).runs.size).toBe(0), { timeout: 30_000, interval: 1 })
       written.open()
       for (const result of await Promise.all(runs))
-        expect(result).toMatchObject({ status: 'failed', error: { code: 'ERR_PROTOCOL_DESYNC' } })
+        expect(result).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_PROTOCOL_DESYNC' } })
+      await stand.close()
+    })
+  })
+
+  test('a peer that closes right after Started with input unread: the run may have started', async () => {
+    await withSandbox({ maxConcurrentRuns: 4 }, async (sb) => {
+      for (let round = 0; round < 20; round++) {
+        await dropConnections(sb)
+        const read = gate()
+        const lose = gate()
+        let peer!: Socket
+        const stand = await reroute(sb, async (socket, reader) => {
+          const runId = await readRun(reader)
+          peer = socket
+          socket.pause()
+          read.open()
+          await lose.passed
+          socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Started, runId), () => socket.destroy())
+        })
+        const run = sb.run({ code: 'export default 1' })
+        await read.passed
+        // Still unread when the peer closes, which a system may report as a reset.
+        // A paused socket still takes one piece. What comes after it stays unread;
+        // it is small, so the system takes all of it.
+        const { socket } = openConnections(sb)[0]!.client
+        const behind = [sb.run({ code: 'export default 2' })]
+        await vi.waitFor(() => expect(peer.readableLength).toBeGreaterThan(0), { timeout: 30_000, interval: 1 })
+        const before = socket.bytesWritten
+        behind.push(sb.run({ code: 'export default 3' }))
+        await vi.waitFor(() => {
+          expect(socket.bytesWritten).toBeGreaterThan(before)
+          expect(socket.writableLength).toBe(0)
+        }, { timeout: 30_000, interval: 1 })
+        expect(peer.bytesRead).toBeLessThan(socket.bytesWritten)
+        lose.open()
+        expect(await run).toMatchObject({ status: 'failed', started: true, error: { code: 'ERR_CHILD_UNREACHABLE' } })
+        for (const other of behind)
+          expect(await other).toMatchObject({ status: 'failed', error: { code: 'ERR_CHILD_UNREACHABLE' } })
+        stand.restore()
+        await stand.close()
+      }
+    })
+  }, 90_000)
+
+  test('Started for a run nobody sent is a desync', async () => {
+    await withSandbox({}, async (sb) => {
+      const stand = await reroute(sb, async (socket, reader) => {
+        await readRun(reader)
+        sendStarted(socket, Buffer.from([0, 0, 0x27, 0x0F]))
+      })
+      expect(await sb.run({ code: 'export default 1' })).toMatchObject({
+        status: 'failed',
+        started: true,
+        error: { code: 'ERR_PROTOCOL_DESYNC', message: expect.stringContaining('9999') },
+      })
       await stand.close()
     })
   })
@@ -681,6 +1102,7 @@ describe('a connection lost while the process lives', () => {
         status: 'fulfilled',
         value: {
           status: 'failed',
+          started: false,
           error: { code: 'ERR_CHILD_UNREACHABLE', message: expect.stringContaining('did not answer the handshake') },
         },
       })
@@ -700,6 +1122,7 @@ describe('a connection lost while the process lives', () => {
       await killed(sb)
       expect(await run).toMatchObject({
         status: 'failed',
+        started: false,
         error: { code: 'ERR_CHILD_CRASHED' },
       })
     })
@@ -744,7 +1167,7 @@ describe('a connection lost while the process lives', () => {
       await connecting.passed
       controller.abort('enough')
       fail.open()
-      expect(await run).toMatchObject({ status: 'aborted', reason: 'enough' })
+      expect(await run).toMatchObject({ status: 'aborted', started: false, reason: 'enough' })
     })
   })
 
@@ -782,6 +1205,7 @@ describe('a connection lost while the process lives', () => {
       await rename(socketPath, `${socketPath}.away`)
       expect(await sb.run({ code: 'export default 1' })).toMatchObject({
         status: 'failed',
+        started: false,
         error: { code: 'ERR_CHILD_UNREACHABLE', name: 'Error', message: expect.stringContaining('ENOENT') },
       })
       await expect(sb.prepare({ id: 'p', code: 'export default 1' })).rejects.toMatchObject({ code: 'ENOENT' })
@@ -818,7 +1242,7 @@ describe('a connection lost while the process lives', () => {
     await until(() => internals(sb).exit.pending.size === 1)
     expect(order).toEqual(['next'])
     await sb.dispose()
-    expect(await lost).toMatchObject({ error: { code: 'ERR_CHILD_UNREACHABLE' } })
+    expect(await lost).toMatchObject({ started: false, error: { code: 'ERR_CHILD_UNREACHABLE' } })
     await stand.close()
   })
 

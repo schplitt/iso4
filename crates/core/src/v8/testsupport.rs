@@ -355,8 +355,8 @@ fn ms_between(from: Instant, to: Instant) -> f64 {
     to.saturating_duration_since(from).as_secs_f64() * 1e3
 }
 
-/// When each message went out on a stamped link, read on the sending thread:
-/// a pause of the test's own thread does not move it.
+/// When each message but `Started` went out on a stamped link, read on the
+/// sending thread: a pause of the test's own thread does not move it.
 #[derive(Default)]
 pub(crate) struct Sent {
     messages: Mutex<Vec<Instant>>,
@@ -567,6 +567,9 @@ struct StampedLink {
 
 impl HostLink for StampedLink {
     fn send(&self, to: Addr, msg: Outbound) -> Result<(), LinkError> {
+        if matches!(msg, Outbound::Started) {
+            return self.link.send(to, msg);
+        }
         let mut messages = self.sent.messages.lock().unwrap();
         messages.push(Instant::now());
         let n = messages.len() - 1;

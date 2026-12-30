@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RuntimeIpcClient } from '../src/client'
+import { ConnectionLostError, HandshakeError, PeerLostError, ProtocolDesyncError, RuntimeIpcClient } from '../src/client'
 import {
   FrameReader,
   HelloStatus,
@@ -1360,6 +1360,27 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
   })
 })
 
+/**
+ * From now on each write of the client's socket ends only when the test says so.
+ * @param client
+ */
+function holdWrites(client: RuntimeIpcClient): { socket: Socket, batches: number[], end: (error?: Error) => void } {
+  const { socket } = client as unknown as { socket: Socket }
+  const held: ((error?: Error | null) => void)[] = []
+  // How many frames each write took.
+  const batches: number[] = []
+  socket._write = (_chunk, _encoding, done) => {
+    batches.push(1)
+    held.push(done)
+  }
+  // Several buffered frames go out as one batch.
+  socket._writev = (chunks, done) => {
+    batches.push(chunks.length)
+    held.push(done)
+  }
+  return { socket, batches, end: (error) => held.shift()!(error) }
+}
+
 describe('RuntimeIpcClient runs on a connection that ends', () => {
   /**
    * Connects to a runtime that reads and never answers.
@@ -1380,12 +1401,13 @@ describe('RuntimeIpcClient runs on a connection that ends', () => {
   /**
    * The silent runtime, and one run it has read.
    */
-  async function oneSentRun(): Promise<{ client: RuntimeIpcClient, socket: Socket, run: Promise<unknown> }> {
+  async function oneSentRun(): Promise<{ client: RuntimeIpcClient, socket: Socket, run: Promise<unknown>, progress: { started: boolean } }> {
     const { client, seen } = await connectSilent()
-    const run = client.runRawCode('1')
+    const progress = { started: false }
+    const run = client.runRawCode('1', { progress })
     run.catch(() => {})
     await vi.waitFor(() => expect(seen).toHaveLength(1))
-    return { client, socket: (client as unknown as { socket: Socket }).socket, run }
+    return { client, socket: (client as unknown as { socket: Socket }).socket, run, progress }
   }
 
   function socketError(code: string, syscall: string): Error {
@@ -1393,16 +1415,30 @@ describe('RuntimeIpcClient runs on a connection that ends', () => {
   }
 
   test.each([
-    ['ECONNRESET', 'read'],
-    ['EPIPE', 'write'],
-    ['EIO', 'read'],
-  ])('%s seen by a %s is a lost connection', async (code, syscall) => {
-    const { socket, run } = await oneSentRun()
+    ['ECONNRESET', 'read', true, false],
+    // A failed write can leave a Started unread.
+    ['ECONNRESET', 'write', true, true],
+    ['EPIPE', 'write', true, true],
+    ['EPIPE', 'read', true, true],
+    ['ECONNREFUSED', 'read', true, true],
+    ['EIO', 'read', false, true],
+  ])('%s seen by a %s: the peer ended it: %s, the run may have started: %s', async (code, syscall, byPeer, started) => {
+    const { socket, run, progress } = await oneSentRun()
     const cause = socketError(code, syscall)
     socket.destroy(cause)
     const error = await run.catch((e: unknown) => e)
     expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(error instanceof PeerLostError).toBe(byPeer)
     expect(error).toMatchObject({ code, message: `${syscall} ${code}`, cause })
+    expect(progress.started).toBe(started)
+  })
+
+  test('a reset with bytes still unread: the run may have started', async () => {
+    const { socket, run, progress } = await oneSentRun()
+    Object.defineProperty(socket, 'readableLength', { value: 9 })
+    socket.destroy(socketError('ECONNRESET', 'read'))
+    await expect(run).rejects.toThrow(PeerLostError)
+    expect(progress.started).toBe(true)
   })
 
   test('a socket error after dispose() stays as it is', async () => {
@@ -1414,7 +1450,7 @@ describe('RuntimeIpcClient runs on a connection that ends', () => {
     expect(await run.catch((e: unknown) => e)).toBe(error)
   })
 
-  test('a peer that ends the connection: the run is lost', async () => {
+  test('a peer that ends the connection: nothing it sent was missed', async () => {
     const socketPath = await listen(async (socket) => {
       const reader = new FrameReader()
       socket.on('data', (chunk) => reader.push(chunk))
@@ -1424,21 +1460,23 @@ describe('RuntimeIpcClient runs on a connection that ends', () => {
       socket.end()
     })
     const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
-    const error = await client.runRawCode('1').catch((e: unknown) => e)
-    expect(error).toBeInstanceOf(ConnectionLostError)
-    expect(error).toMatchObject({ message: 'socket ended' })
+    const progress = { started: false }
+    const error = await client.runRawCode('1', { progress }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(PeerLostError)
+    expect(error).toMatchObject({ message: 'socket ended', sawEverything: true })
     expect((client as unknown as { peerEnded: boolean }).peerEnded).toBe(true)
+    expect(progress.started).toBe(false)
   })
 
-  test('a connection nobody accepts is a lost one', async () => {
+  test('a connection nobody accepts was ended by the peer', async () => {
     const socketPath = await listen(() => {})
     const gone = `${socketPath}.gone`
     // The name stays behind without its listener.
     await link(socketPath, gone)
     await cleanupServer()
     const error = await RuntimeIpcClient.connect({ socketPath: gone, descriptorToken }).catch((e: unknown) => e)
-    expect(error).toBeInstanceOf(ConnectionLostError)
-    expect(error).toMatchObject({ code: 'ECONNREFUSED' })
+    expect(error).toBeInstanceOf(PeerLostError)
+    expect(error).toMatchObject({ code: 'ECONNREFUSED', sawEverything: false })
   })
 
   test('an open connection keeps one error listener and none for its connecting', async () => {
@@ -1449,34 +1487,33 @@ describe('RuntimeIpcClient runs on a connection that ends', () => {
     expect(listeners).toEqual([1, 0])
   })
 
-  test('a failed write is a lost connection, after dispose() only if the peer ended it', async () => {
+  test('a failed write is classed by who ended the connection', async () => {
     const { client, socket, run } = await oneSentRun()
     const lossOf = (error: Error) => (client as unknown as { lossOf: (error: Error) => Error }).lossOf(error)
     const destroyed = Object.assign(new Error('destroyed'), { code: 'ERR_STREAM_DESTROYED' })
-    expect(lossOf(destroyed)).toBeInstanceOf(ConnectionLostError)
+    const peerLost = (error: Error) => {
+      expect(error).toBeInstanceOf(PeerLostError)
+      expect(error).toMatchObject({ sawEverything: false })
+    }
+
+    peerLost(lossOf(socketError('EPIPE', 'write')))
+    const own = lossOf(destroyed)
+    expect(own).toBeInstanceOf(ConnectionLostError)
+    expect(own).not.toBeInstanceOf(PeerLostError)
+
+    // The first failure behind it was the peer's.
+    Object.defineProperty(socket, 'errored', { value: socketError('EPIPE', 'write'), configurable: true })
+    peerLost(lossOf(destroyed))
+    Object.defineProperty(socket, 'errored', { value: null })
+    const state = client as unknown as { peerEnded: boolean }
+    state.peerEnded = true
+    peerLost(lossOf(destroyed))
+    state.peerEnded = false
 
     await client.dispose()
     expect(await run.catch((e: unknown) => e)).toBeInstanceOf(Error)
     expect(lossOf(destroyed)).toBe(destroyed)
-    for (const code of ['EPIPE', 'ECONNRESET'])
-      expect(lossOf(socketError(code, 'write'))).toBeInstanceOf(ConnectionLostError)
-    // The first failure behind it was the peer's.
-    Object.defineProperty(socket, 'errored', { value: socketError('EPIPE', 'write'), configurable: true })
-    expect(lossOf(destroyed)).toBeInstanceOf(ConnectionLostError)
-    Object.defineProperty(socket, 'errored', { value: null })
-    expect(lossOf(destroyed)).toBe(destroyed);
-    (client as unknown as { peerEnded: boolean }).peerEnded = true
-    expect(lossOf(destroyed)).toBeInstanceOf(ConnectionLostError)
-  })
-
-  test('a request that cannot be written is a lost connection', async () => {
-    const { client } = await connectSilent()
-    const { socket } = client as unknown as { socket: Socket }
-    const cause = socketError('EIO', 'write')
-    socket._write = (_chunk, _encoding, done) => done(cause)
-    const error = await client.runRawCode('1').catch((e: unknown) => e)
-    expect(error).toBeInstanceOf(ConnectionLostError)
-    expect(error).toMatchObject({ code: 'EIO', cause })
+    peerLost(lossOf(socketError('EPIPE', 'write')))
   })
 
   test('a result that cannot be read ends the connection with its reason, before the next message is looked at', async () => {
@@ -1505,19 +1542,74 @@ describe('RuntimeIpcClient runs on a connection that ends', () => {
     await client.dispose()
   })
 
-  test('bytes that are no frame: the run fails with the reason', async () => {
+  test.each([
+    ['no frame is 0 bytes long', Buffer.alloc(4), /unreadable frame: .*frame length/, true],
+    [
+      'a Started that is too long',
+      encodeRustToTsFrame(RustToTsMessageTypes.Started, Buffer.from([0, 0, 0, 1, 0])),
+      /Started payload is 5 bytes, expected 4/,
+      false,
+    ],
+  ])('%s: the run fails with the reason', async (_what, bytes, message, hasCause) => {
     const socketPath = await listen(async (socket) => {
       const reader = new FrameReader()
       socket.on('data', (chunk) => reader.push(chunk))
       await reader.readFrame() // Authenticate
       writeHello(socket)
       await reader.readFrame() // Run
-      socket.write(Buffer.alloc(4)) // no frame is 0 bytes long
+      socket.write(bytes)
     })
     const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
     const error = await client.runRawCode('1').catch((e: unknown) => e) as Error
     expect(error).toBeInstanceOf(ProtocolDesyncError)
-    expect(error.message).toMatch(/unreadable frame: .*frame length/)
-    expect(error.cause).toBeInstanceOf(Error)
+    expect(error.message).toMatch(message)
+    expect(error.cause instanceof Error).toBe(hasCause)
+  })
+
+  test('a request still buffered when the socket is destroyed has not started', async () => {
+    const { client } = await connectSilent()
+    const { socket, end } = holdWrites(client)
+    const progress = [{ started: false }, { started: false }]
+    const runs = Promise.allSettled(progress.map((p) => client.runRawCode('1', { progress: p })))
+    socket.destroy()
+    // The write before it still gets out.
+    end()
+    expect((await runs).map((run) => run.status)).toEqual(['rejected', 'rejected'])
+    expect(progress).toEqual([{ started: true }, { started: false }])
+  })
+
+  test.each([
+    ['in a batch with others', 3],
+    ['alone behind another', 2],
+  ])('a request that was buffered and failed %s may have started', async (_how, sent) => {
+    const { client } = await connectSilent()
+    const { batches, end } = holdWrites(client)
+    const progress = Array.from({ length: sent }, () => ({ started: false }))
+    const runs = Promise.allSettled(progress.map((p) => client.runRawCode('1', { progress: p })))
+    end()
+    // The others go out once the first is done, all in one write.
+    await vi.waitFor(() => end(socketError('EIO', 'write')))
+    expect((await runs).map((run) => run.status)).toEqual(progress.map(() => 'rejected'))
+    expect(batches).toEqual([1, sent - 1])
+    expect(progress).toEqual(progress.map(() => ({ started: true })))
+  })
+
+  test('a request that failed alone has not started', async () => {
+    const { client } = await connectSilent()
+    const { socket } = client as unknown as { socket: Socket }
+    socket._write = (_chunk, _encoding, done) => done()
+    const first = client.runRawCode('1').catch((e: unknown) => e)
+    // The write is over, and what waits for it hears of that a moment later.
+    expect(socket.writableLength).toBe(0)
+    const { end } = holdWrites(client)
+    const progress = { started: false }
+    const second = client.runRawCode('1', { progress })
+    await new Promise((resolve) => {
+      setImmediate(resolve)
+    })
+    end(socketError('EIO', 'write'))
+    await expect(second).rejects.toThrow(ConnectionLostError)
+    expect(progress.started).toBe(false)
+    expect(await first).toBeInstanceOf(ConnectionLostError)
   })
 })

@@ -73,7 +73,8 @@ can read; access control is that directory, not a token.
   count.
 - `--max-waiting <n>` (n >= 1): at most n fresh runs (one-offs, new instances,
   calls joining or reusing one) wait for their first turn on a core; the next
-  is refused with `ERR_CAPACITY_CPU`. Absent: 1024.
+  is refused with `ERR_CAPACITY_CPU`. A one-off set aside until its `Started`
+  is out takes its place back, so one more per core can wait. Absent: 1024.
 - `--tick-ms <n>` (n >= 1): how often a supervisor peer gets a `StatsPush`.
   Absent: 250.
 - `--node-pid <pid>`: check once a second whether that pid is gone (exited,

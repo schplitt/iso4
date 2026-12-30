@@ -456,7 +456,7 @@ array, so an oversized batch turns a per-event cost into a per-run timeout.
 ```ts
 type RunResult =
   | { ok: true, exports: SandboxExports, skippedExports: string[], stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
-  | { ok: false, error: RunError, stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
+  | { ok: false, started: boolean, error: RunError, stdout: string[], stderr: string[], durationMs: number, cpuTimeMs: number, bridgeCalls: BridgeCallEntry[] }
 
 // prefix.call() / run({ code, call }) resolve to a CallResult instead:
 // the success arm carries `value` (the function's return value) in place of
@@ -495,11 +495,23 @@ interface RunError {
 `run()` never throws for sandboxed failures. `ok: false` with an error code is
 the normal failure path.
 
-A sandbox process that dies is a failed result too, not a thrown error. The
-run's code may have run already, wholly or in part:
+`started` says whether a failed or aborted run can be repeated. `false` is a
+promise that no sandbox code ran for it. Prefix code counts when this run was
+the one that started the instance. If it is not certain, it is `true`:
 
-- `ERR_CHILD_CRASHED`: the process was seen to exit. `sandbox.alive` is `false`;
-  later runs need a new sandbox.
+```ts
+let result = await sandbox.run({ code })
+if (result.status === 'failed' && !result.started)
+  result = await sandbox.run({ code }) // nothing ran the first time
+```
+
+The time limits do not count what a run waits in line, or for the message that
+its code is about to start, and an abort ends that wait.
+
+A sandbox process that dies is a failed result too, not a thrown error:
+
+- `ERR_CHILD_CRASHED`: the process was seen to exit. `sandbox.alive` is `false`, so
+  repeat the run on a new sandbox.
 - `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
   the process was not seen to exit. The next run uses another connection.
 

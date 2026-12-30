@@ -114,6 +114,7 @@ describe('typed frame codec', () => {
     expect(parseRustToTsMessageType(0x03)).toBe(RustToTsMessageTypes.PrecompileResult)
     expect(parseRustToTsMessageType(0x0C)).toBe(RustToTsMessageTypes.DisposePrefixResult)
     expect(parseRustToTsMessageType(0x0D)).toBe(RustToTsMessageTypes.ListPrefixesResult)
+    expect(parseRustToTsMessageType(0x10)).toBe(RustToTsMessageTypes.Started)
   })
 })
 

@@ -1337,6 +1337,7 @@ mod tests {
             },
             epilogue: None,
             release: None,
+            announced: false,
             ctl_slot: None,
             place: None,
         }
@@ -2963,7 +2964,7 @@ mod tests {
         link: Arc<dyn HostLink>,
         counter: &Arc<AtomicU32>,
         limits: sandbox::Limits,
-        ctl_slot: Option<Arc<std::sync::OnceLock<sandbox::GuardCtl>>>,
+        ctl_slot: Option<sandbox::CtlSlot>,
     ) -> SessionRun {
         submit_observed(
             handle,
@@ -2991,7 +2992,7 @@ mod tests {
         link: Arc<dyn HostLink>,
         counter: &Arc<AtomicU32>,
         limits: sandbox::Limits,
-        ctl_slot: Option<Arc<std::sync::OnceLock<sandbox::GuardCtl>>>,
+        ctl_slot: Option<sandbox::CtlSlot>,
         observer: Arc<dyn crate::link::Observer>,
     ) -> SessionRun {
         let token = sandbox::alloc_run_token();
@@ -3018,6 +3019,7 @@ mod tests {
                 otx.send(outcome).ok();
             })),
             ctl_slot,
+            announced: false,
             place: None,
         });
         handle
@@ -3611,7 +3613,7 @@ mod tests {
         let _ = read_bridge_call(&server);
 
         // The culprit: its continuation after the bridge response spins.
-        let ctl_slot = Arc::new(std::sync::OnceLock::new());
+        let ctl_slot = sandbox::CtlSlot::default();
         let culprit = submit_session_job_with_ctl(
             &handle,
             11,
@@ -3627,9 +3629,10 @@ mod tests {
 
         // Kill the culprit once its turn is really executing (the spin).
         let ctl = ctl_slot
-            .get()
-            .expect("dispatch filled the ctl slot")
-            .clone();
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("dispatch filled the ctl slot");
         let mut killed = false;
         for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(10));

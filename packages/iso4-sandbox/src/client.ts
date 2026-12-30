@@ -78,6 +78,14 @@ export interface RunIdCounter {
   last: number
 }
 
+/**
+ * What the host knows about one run, kept by the caller so it survives a
+ * throw. `started: false` is a promise that no sandbox code ran for the run.
+ */
+export interface RunProgress {
+  started: boolean
+}
+
 export interface RawRunResult {
   result: Uint8Array
   /**
@@ -233,9 +241,24 @@ export class ConnectionLostError extends Error {
   }
 }
 
-type SocketError = Error & { code?: string }
+/**
+ * The other side ended the connection: the process died, or closed the socket.
+ */
+export class PeerLostError extends ConnectionLostError {
+  /**
+   * Every whole frame the peer sent was read before the connection ended.
+   */
+  readonly sawEverything: boolean
 
-const PEER_LOST_CODES: ReadonlySet<string | undefined> = new Set(['EPIPE', 'ECONNRESET'])
+  constructor(from: Error & { code?: string }, sawEverything: boolean) {
+    super(from)
+    this.sawEverything = sawEverything
+  }
+}
+
+type SocketError = Error & { code?: string, syscall?: string }
+
+const PEER_LOST_CODES: ReadonlySet<string | undefined> = new Set(['EPIPE', 'ECONNRESET', 'ECONNREFUSED'])
 
 /**
  * Per-run routing state, keyed by `runId` in {@link RuntimeIpcClient.runs}.
@@ -246,6 +269,7 @@ const PEER_LOST_CODES: ReadonlySet<string | undefined> = new Set(['EPIPE', 'ECON
  */
 interface RunEntry {
   readResult: ReadResult | undefined
+  progress: RunProgress
   dispatcher: BridgeCallDispatcher | undefined
   streams: StreamSourceRegistry | undefined
   /**
@@ -301,6 +325,10 @@ export class RuntimeIpcClient {
    * The peer closed its end of the socket.
    */
   private peerEnded = false
+  /**
+   * Writes the socket took in full.
+   */
+  private writesDone = 0
 
   /**
    * Runs in flight on this connection, keyed by run id — the router's only
@@ -385,12 +413,20 @@ export class RuntimeIpcClient {
     // (the peer-close path never goes through `abortConnection`).
     socket.once('error', (error: SocketError) => {
       this.broken = true
-      this.reader.close(this.disposed ? error : new ConnectionLostError(error))
+      // A read reports the peer's reset only after the last byte it sent; a
+      // failed write can leave bytes unread.
+      const sawEverything = error.code === 'ECONNRESET' && error.syscall === 'read' && socket.readableLength === 0
+      if (this.disposed)
+        this.reader.close(error)
+      else if (PEER_LOST_CODES.has(error.code))
+        this.reader.close(new PeerLostError(error, sawEverything))
+      else
+        this.reader.close(new ConnectionLostError(error))
     })
     socket.once('end', () => {
       this.broken = true
       this.peerEnded = true
-      this.reader.close(new ConnectionLostError(new Error('socket ended')))
+      this.reader.close(new PeerLostError(new Error('socket ended'), true))
     })
     socket.once('close', () => {
       this.broken = true
@@ -582,6 +618,7 @@ export class RuntimeIpcClient {
       hardAbortSignal?: AbortSignal
       call?: CallPayload
       streams?: StreamSourceRegistry
+      progress?: RunProgress
       readResult?: ReadResult
     },
   ): Promise<RawRunResult> {
@@ -608,6 +645,7 @@ export class RuntimeIpcClient {
       options?.signal,
       options?.hardAbortSignal,
       options?.streams,
+      options?.progress,
       options?.readResult,
     )
   }
@@ -625,6 +663,7 @@ export class RuntimeIpcClient {
       hardAbortSignal?: AbortSignal
       call: CallPayload
       streams?: StreamSourceRegistry
+      progress?: RunProgress
       readResult?: ReadResult
     },
   ): Promise<RawRunResult> {
@@ -650,6 +689,7 @@ export class RuntimeIpcClient {
       options.signal,
       options.hardAbortSignal,
       options.streams,
+      options.progress,
       options.readResult,
     )
   }
@@ -690,6 +730,7 @@ export class RuntimeIpcClient {
    * @param signal
    * @param hardAbortSignal
    * @param streams
+   * @param progress updated as the run goes, final once this settles
    * @param readResult reads the result before the next frame is routed; what it throws ends the connection
    */
   private async executeRun(
@@ -699,10 +740,12 @@ export class RuntimeIpcClient {
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
     streams?: StreamSourceRegistry,
+    progress: RunProgress = { started: false },
     readResult?: ReadResult,
   ): Promise<RawRunResult> {
     const entry: RunEntry = {
       readResult,
+      progress,
       dispatcher,
       streams,
       outStreams: new OutboundStreamRegistry({
@@ -780,8 +823,20 @@ export class RuntimeIpcClient {
     }
     this.runs.set(runId, entry)
 
+    // Buffered frames go out in one batch once the write before them is done,
+    // and a failed batch does not say which of its frames got out. A frame
+    // that failed alone, or before that batch was handed over, never did.
+    const alone = this.socket.writableLength === 0
+    const writesDone = this.writesDone
+    let unsent = false
     try {
-      await this.write(frame)
+      try {
+        await this.write(frame)
+      } catch (error) {
+        unsent = alone || this.writesDone === writesDone
+          || (error as { code?: string }).code === 'ERR_STREAM_DESTROYED'
+        throw error
+      }
       // The frame carrying stream handles is on the wire; start their pumps.
       this.activateStreams(streams, runId)
       // If a signal aborted between the run-entry check in index.ts and
@@ -803,6 +858,10 @@ export class RuntimeIpcClient {
     try {
       return await settled
     } catch (error) {
+      // No frame said the run started. That proves it did not only if the run
+      // was never sent or nothing the peer sent was missed.
+      if (!unsent && !(error instanceof PeerLostError && error.sawEverything))
+        progress.started = true
       // Teardown rejections arrive here as whatever closed the connection.
       // Translate any error observed once a signal has fired into a
       // distinguishable abort — carrying the abort reason — so the caller
@@ -1066,6 +1125,18 @@ export class RuntimeIpcClient {
 
       case RustToTsMessageTypes.Log:
         return undefined
+
+      case RustToTsMessageTypes.Started: {
+        if (frame.payload.byteLength !== 4)
+          throw new ProtocolDesyncError(`Started payload is ${frame.payload.byteLength} bytes, expected 4`)
+        // Both frames lead with the run id, so the Result peek serves here too.
+        const runId = peekRunCompletionRunId(frame.payload)!
+        const entry = this.runs.get(runId)
+        if (entry === undefined)
+          throw new ProtocolDesyncError(`Started carries runId ${runId} but no run with that id is in flight on this connection`)
+        entry.progress.started = true
+        return undefined
+      }
 
       case RustToTsMessageTypes.PrecompileResult:
       case RustToTsMessageTypes.DisposePrefixResult: {
@@ -1598,15 +1669,17 @@ export class RuntimeIpcClient {
   }
 
   /**
-   * A failed write's error. After `dispose()` an error of our own side stays as
-   * it is; a connection the peer had ended before is lost all the same.
+   * A failed write's error, classed by who ended the connection. Frames the
+   * peer sent may still be unread. After `dispose()` an error of our own side stays as it is.
    * @param error what the socket reported
    */
   private lossOf(error: SocketError): Error {
     // A write behind the first failure only says the socket is destroyed.
     const errored = this.socket.errored as SocketError | null
     const lost = this.peerEnded || PEER_LOST_CODES.has(error.code) || PEER_LOST_CODES.has(errored?.code)
-    return this.disposed && !lost ? error : new ConnectionLostError(error)
+    if (lost)
+      return new PeerLostError(error, false)
+    return this.disposed ? error : new ConnectionLostError(error)
   }
 
   private async write(frame: Buffer): Promise<void> {
@@ -1616,6 +1689,7 @@ export class RuntimeIpcClient {
           reject(this.lossOf(error))
           return
         }
+        this.writesDone++
         resolve()
       })
     })
@@ -1660,7 +1734,7 @@ function connectSocket(socketPath: string): Promise<Socket> {
     const socket = createConnection(socketPath)
 
     const fail = (error: SocketError): void => {
-      reject(new ConnectionLostError(error))
+      reject(PEER_LOST_CODES.has(error.code) ? new PeerLostError(error, false) : new ConnectionLostError(error))
     }
     socket.once('connect', () => {
       socket.off('error', fail)

@@ -1320,6 +1320,7 @@ wall), the run **fails**:
 {
   status: "failed",
   ok: false,
+  started: true,  // see below
   error: {
     name: "TypeError",
     message: "Cannot read property 'x' of undefined",
@@ -1352,6 +1353,7 @@ to `AbortController.abort(reason)`:
 {
   status: "aborted",
   ok: false,
+  started,  // see below
   error: { code: "ERR_ABORTED", name: "AbortError", message: "run was aborted" },
   reason,   // the value passed to abort(reason), or undefined
   stdout, stderr, durationMs,
@@ -1360,16 +1362,23 @@ to `AbortController.abort(reason)`:
 }
 ```
 
+Failed and aborted results carry **`started`**. `false` is a promise: no
+sandbox code ran for this run, prefix code on its cold start included, so
+repeating it is safe. When that is not certain it is `true`; a wrong `false`
+would run side effects twice, a careful `true` only costs a repeat. One field
+covers refused, aborted and crashed runs, so a caller needs one check instead
+of a list of codes. The runtime says when the first code is about to run
+(`Started`, `docs/protocol.md` §5.13), and runs that code only once the message
+has left the process. A completed result has no such field.
+
 **When the process or its connection is lost**, the run fails too:
 
-- `ERR_CHILD_CRASHED`: the host saw the process exit. `alive` is `false`;
-  later runs need a new sandbox.
+- `ERR_CHILD_CRASHED`: the host saw the process exit. `alive` is `false`; a
+  repeat needs a new sandbox.
 - `ERR_CHILD_UNREACHABLE`: the connection was lost or could not be opened, and
   no exit was seen within 500 ms (no wait when the host itself closed a
   connection that still worked). That connection is given up; the next run uses
   another one, opened when none has room.
-
-Neither says whether code of the run ran.
 
 The result is _always_ an object; `status` (or the `ok` alias) discriminates.
 The rule for throwing: only for mistakes the developer can fix in their own
@@ -1669,6 +1678,15 @@ memory reservation until a core tears that isolate down. A parked run whose
 wall limit passed during the wait answers `ERR_WALL_TIMEOUT` instead, unless
 a timer or message came due first: then it answers the abort's own error,
 its wall counted to that item.
+
+A run whose `Started` message (§5.2) queues behind other output of a slow
+host is set aside: it leaves its core, is no turn, and has its first turn once
+the message is out. Until then it keeps its place and its memory; a one-off
+takes its place back when it is set aside, so the count can pass the cap by
+one per core. Compiling may happen again then. Its limits do not count the wait, which has no
+limit of its own while the host keeps reading. Only an abort, a lost connection or
+the end of its instance ends it; a default `dispose()`, a revoke or a drain
+does not.
 
 A run that had to queue reports the wait on its own result as
 `queueWaitMs`; a run admitted straight away carries no such field, and the

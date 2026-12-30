@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto'
 import type { ChildProcess } from 'node:child_process'
 
 import { resolveRuntimeBinary } from './binary'
-import type { ReadResult, RunIdCounter } from './client'
+import type { ReadResult, RunIdCounter, RunProgress } from './client'
 import { ConnectionLostError, HandshakeTimeoutError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from './client'
 
 import { QueueFullError, RunPool } from './pool'
@@ -633,18 +633,20 @@ function heapCapsForWire(
  * @param error the pool's refusal, carrying the bound in its message
  */
 function queueFullResult(error: QueueFullError): RunFailure {
-  return hostFailure({ code: 'ERR_QUEUE_FULL', name: 'Error', message: error.message })
+  return hostFailure({ code: 'ERR_QUEUE_FULL', name: 'Error', message: error.message }, false)
 }
 
 /**
  * A failed result the host builds itself. The runtime reported nothing for
  * the run, so there is no telemetry to carry.
  * @param error
+ * @param started see {@link RunFailure.started}
  */
-function hostFailure(error: RunError): RunFailure {
+function hostFailure(error: RunError, started: boolean): RunFailure {
   return {
     status: 'failed',
     ok: false,
+    started,
     error,
     stdout: [],
     stderr: [],
@@ -739,27 +741,29 @@ class ExitWatch {
  * The result for what `run()` or `call()` caught, or `undefined` when the
  * error is one to throw.
  * @param error
+ * @param progress what the client learned about the run
  * @param exit
  * @param connection the connection the run was sent on, if it got that far
  * @param signals the run's abort signals
  */
 async function resultForError(
   error: unknown,
+  progress: RunProgress,
   exit: ExitWatch,
   connection: object | undefined,
   signals: (AbortSignal | undefined)[],
 ): Promise<RunFailure | RunAborted | undefined> {
   if (error instanceof RunAbortedError)
-    return abortedResult(error.reason)
+    return abortedResult(error.reason, progress.started)
   if (error instanceof QueueFullError)
     return queueFullResult(error)
   if (error instanceof ProtocolDesyncError)
-    return hostFailure({ code: 'ERR_PROTOCOL_DESYNC', name: error.name, message: error.message })
+    return hostFailure({ code: 'ERR_PROTOCOL_DESYNC', name: error.name, message: error.message }, progress.started)
   if (error instanceof ConnectionLostError || error instanceof HandshakeTimeoutError) {
     // The client answers for an abort once it has the run.
     const aborted = connection === undefined ? signals.find((signal) => signal?.aborted) : undefined
     if (aborted !== undefined)
-      return abortedResult(aborted.reason)
+      return abortedResult(aborted.reason, progress.started)
     const crashed = error instanceof ConnectionLostError && error.givenUp
       ? exit.exited
       : await exit.exitedAfterLoss(connection ?? error)
@@ -773,7 +777,7 @@ async function resultForError(
           code: 'ERR_CHILD_UNREACHABLE',
           name: 'Error',
           message: `the connection to the sandbox process failed: ${error.message}`,
-        })
+        }, progress.started)
   }
   return undefined
 }
@@ -841,12 +845,14 @@ function thrownRunError<C extends string>(error: Pick<RunError, 'name' | 'messag
  * The result of an aborted run. `error` always carries `ERR_ABORTED`; the
  * telemetry is zero unless the runtime answered.
  * @param reason whatever was passed to `abort(reason)`
+ * @param started see {@link RunAborted.started}
  * @param from the runtime's `ERR_ABORTED` answer, when there was one
  */
-function abortedResult(reason: unknown, from?: RunResult | CallResult): RunAborted {
+function abortedResult(reason: unknown, started: boolean, from?: RunResult | CallResult): RunAborted {
   return {
     status: 'aborted',
     ok: false,
+    started,
     error: { code: 'ERR_ABORTED', name: 'AbortError', message: 'run was aborted' },
     reason,
     stdout: from?.stdout ?? [],
@@ -944,10 +950,10 @@ class SandboxImpl implements Sandbox {
   async run(options: RunOptions): Promise<RunResult>
   async run(options: RunOptions & Partial<RunCallOptions>): Promise<RunResult | CallResult> {
     if (options.signal?.aborted) {
-      return abortedResult(options.signal.reason)
+      return abortedResult(options.signal.reason, false)
     }
     if (options.hardAbortSignal?.aborted) {
-      return abortedResult(options.hardAbortSignal.reason)
+      return abortedResult(options.hardAbortSignal.reason, false)
     }
     validateLimits(options.limits)
     // A one-off run always gets a fresh isolate, so its own cap is legal:
@@ -978,6 +984,7 @@ class SandboxImpl implements Sandbox {
     // Per-run stream registry: bodies that outgrow the probe cross as
     // stream handles pumped under flow control instead of inline bytes.
     const streams = new StreamSourceRegistry()
+    const progress: RunProgress = { started: false }
     let connection: RuntimeIpcClient | undefined
     try {
       const call = options.call === undefined
@@ -993,8 +1000,8 @@ class SandboxImpl implements Sandbox {
         // streamed hydrates through the run's outbound registry into
         // a real ReadableStream.
         const reply = replyReader((raw) => call === undefined
-          ? decodeRunCompletionPayload(raw.result, undefined, raw.droppedCallIds).result
-          : decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds).result)
+          ? decodeRunCompletionPayload(raw.result, undefined, raw.droppedCallIds, progress.started).result
+          : decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds, progress.started).result)
         // Every global is installed natively by the runtime, so user code
         // always starts at line 1.
         const raw = await client.runRawCode(options.code, {
@@ -1009,6 +1016,7 @@ class SandboxImpl implements Sandbox {
           hardAbortSignal: options.hardAbortSignal,
           call,
           streams,
+          progress,
           readResult: reply.readResult,
         })
         const decoded = reply.take()
@@ -1025,9 +1033,9 @@ class SandboxImpl implements Sandbox {
         // telemetry Rust reported.
         if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
           if (options.signal?.aborted)
-            return abortedResult(options.signal.reason, decoded)
+            return abortedResult(options.signal.reason, progress.started, decoded)
           if (options.hardAbortSignal?.aborted)
-            return abortedResult(options.hardAbortSignal.reason, decoded)
+            return abortedResult(options.hardAbortSignal.reason, progress.started, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
       }, options.signal, options.hardAbortSignal)
@@ -1036,7 +1044,7 @@ class SandboxImpl implements Sandbox {
       // sources anymore; release them (idempotent with the client's own
       // terminal cleanup on the success paths).
       streams.releaseAll()
-      const result = await resultForError(error, this.exit, connection, [options.signal, options.hardAbortSignal])
+      const result = await resultForError(error, progress, this.exit, connection, [options.signal, options.hardAbortSignal])
       if (result === undefined)
         throw error
       return result
@@ -1357,10 +1365,10 @@ implements Prefix<G, M> {
       throw this.brokenError()
 
     if (options.signal?.aborted) {
-      return abortedResult(options.signal.reason)
+      return abortedResult(options.signal.reason, false)
     }
     if (options.hardAbortSignal?.aborted) {
-      return abortedResult(options.hardAbortSignal.reason)
+      return abortedResult(options.hardAbortSignal.reason, false)
     }
     validateLimits(options.limits)
     if (options.limits !== undefined && 'memoryMb' in options.limits) {
@@ -1390,6 +1398,7 @@ implements Prefix<G, M> {
       throw e
     }
     const streams = new StreamSourceRegistry()
+    const progress: RunProgress = { started: false }
     let connection: RuntimeIpcClient | undefined
     const open = { controller: new AbortController(), sent: false }
     this.openCalls.add(open)
@@ -1415,7 +1424,7 @@ implements Prefix<G, M> {
         open.sent = true
         // The value blob is the function's return value. Streamed result
         // bodies hydrate through the run's outbound registry.
-        const reply = replyReader((raw) => decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds))
+        const reply = replyReader((raw) => decodeRunCompletionPayload(raw.result, 'call', raw.droppedCallIds, progress.started))
         const raw = await client.prefixRun({
           prefixId: this.id,
           hash: this.hash,
@@ -1428,6 +1437,7 @@ implements Prefix<G, M> {
           hardAbortSignal,
           call,
           streams,
+          progress,
           readResult: reply.readResult,
         })
         const completion = reply.take()
@@ -1451,9 +1461,9 @@ implements Prefix<G, M> {
         // to `status: 'aborted'`, preserving the runtime's telemetry.
         if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
           if (options.signal?.aborted)
-            return abortedResult(options.signal.reason, decoded)
+            return abortedResult(options.signal.reason, progress.started, decoded)
           if (hardAbortSignal.aborted)
-            return abortedResult(hardAbortSignal.reason, decoded)
+            return abortedResult(hardAbortSignal.reason, progress.started, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
       }, options.signal, hardAbortSignal)
@@ -1462,7 +1472,7 @@ implements Prefix<G, M> {
       // Disposed before the send: the same refusal as a call after dispose.
       if (!open.sent && open.controller.signal.aborted)
         throw open.controller.signal.reason
-      const result = await resultForError(error, this.exit, connection, [options.signal, hardAbortSignal])
+      const result = await resultForError(error, progress, this.exit, connection, [options.signal, hardAbortSignal])
       if (result === undefined)
         throw error
       return result

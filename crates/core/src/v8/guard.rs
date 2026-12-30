@@ -76,6 +76,10 @@ pub struct GuardCtl {
     shared: Arc<GuardShared>,
 }
 
+/// Where a run's handle finds the guard of the isolate it runs in. Filled
+/// once that isolate exists; a run started again gets another one.
+pub type CtlSlot = Arc<Mutex<Option<GuardCtl>>>;
+
 impl GuardCtl {
     /// Terminate execution iff `token`'s turn is executing right now — the
     /// HARD abort's mid-turn kill (soft aborts never call this: they ride
