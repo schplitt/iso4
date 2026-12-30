@@ -85,7 +85,8 @@ a connection at once, one still serializing its arguments once they have
 been read. Calls already running finish, or, with `mode: 'abort'`, are
 hard-aborted as if their `hardAbortSignal` fired and resolve with
 `status: 'aborted'` (`reason` is the `ERR_PREFIX_DISPOSED` error); the
-`waitUntil` work of calls that already returned is cut too. `dispose()`
+`waitUntil` work of calls that already returned, or rejected because Node
+could not rebuild their value, is cut too. `dispose()`
 does not wait for running calls; `await using` disposes gracefully.
 
 ```ts

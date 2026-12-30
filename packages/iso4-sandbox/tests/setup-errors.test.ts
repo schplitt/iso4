@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import { RuntimeIpcClient } from '../src/client.js'
 import { createSandbox } from '../src/index.js'
 import { RunPool } from '../src/pool.js'
-import type { Prefix, Sandbox } from '../src/types.js'
+import type { CallResult, Prefix, Sandbox } from '../src/types.js'
 
 let sandbox: Sandbox
 let prefix: Prefix<any, any>
@@ -361,6 +361,28 @@ describe('dispose modes', () => {
       expect(await result.waitUntil).toMatchObject({ status: 'settled' })
     }
     await disposing
+  })
+
+  test('abort leaves the streamed body of a call that already returned', async () => {
+    const p = await narrow.prepare({
+      id: crypto.randomUUID(),
+      code: `export default () => new Response((async function* () {
+        for (let i = 0; i < 100; i++) yield new Uint8Array(64 * 1024)
+      })())`,
+    })
+    // The calls before it may still wait for a core, and new ones are refused then.
+    let result = await callOn(p) as CallResult
+    const giveUp = performance.now() + 10_000
+    while (result.status === 'failed' && result.error.code === 'ERR_CAPACITY_CPU' && performance.now() < giveUp) {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 5)
+      })
+      result = await callOn(p) as CallResult
+    }
+    expect(result.status).toBe('completed')
+    await p.dispose({ mode: 'abort' })
+    const { value } = result as unknown as { value: Response }
+    expect((await value.arrayBuffer()).byteLength).toBe(100 * 64 * 1024)
   })
 
   test('the caller\'s own signals still work, queued and running', async () => {

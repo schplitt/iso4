@@ -742,7 +742,8 @@ export class RuntimeIpcClient {
       else if (signal?.aborted)
         beginSoftAbort()
     } catch (error) {
-      if (this.runs.delete(runId)) {
+      // An answered run stays: the lost connection ends its background work.
+      if (entry.epilogue === undefined && this.runs.delete(runId)) {
         entry.detachAbort()
         entry.reject(error instanceof Error ? error : new Error(String(error)))
       }
@@ -1471,11 +1472,7 @@ export class RuntimeIpcClient {
             // their pumps.
             this.activateStreams(streams, runId)
           } else {
-            // The run completed while this handler was in flight: its
-            // registry was already released at the final frame, so anything
-            // the serialization above just registered would sit locked
-            // forever — the runtime discards the late response, and nothing
-            // will ever pump or cancel the source. Release it now.
+            // The run is over: nothing will pump the bodies the answer carries.
             streams?.releaseAll()
           }
         },
