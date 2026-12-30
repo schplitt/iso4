@@ -129,10 +129,10 @@ fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
 /// A `Run` frame (run id 1) with no key or filename, default limits but
 /// `memory_mb`, no globals, imports or call.
 fn send_run(stream: &mut UnixStream, code: &str, memory_mb: Option<u32>) {
-    send_run_id(stream, 1, code, memory_mb);
+    send_run_id(stream, 1, code, memory_mb, false);
 }
 
-fn send_run_id(stream: &mut UnixStream, run_id: u32, code: &str, memory_mb: Option<u32>) {
+fn send_run_id(sock: &mut UnixStream, run_id: u32, code: &str, memory_mb: Option<u32>, tool: bool) {
     let mut p = run_id.to_be_bytes().to_vec();
     p.push(0);
     p.extend_from_slice(&(code.len() as u32).to_be_bytes());
@@ -146,10 +146,16 @@ fn send_run_id(stream: &mut UnixStream, run_id: u32, code: &str, memory_mb: Opti
         None => p.push(0),
     }
     p.extend_from_slice(&[0u8; 9]);
-    p.extend_from_slice(&0u32.to_be_bytes());
+    p.extend_from_slice(&u32::from(tool).to_be_bytes());
+    if tool {
+        p.push(0); // bridge
+        p.extend_from_slice(&4u32.to_be_bytes());
+        p.extend_from_slice(b"tool");
+        p.push(1); // enumerable
+    }
     p.extend_from_slice(&0u32.to_be_bytes());
     p.push(0);
-    stream.write_all(&frame(0x02, &p)).unwrap();
+    sock.write_all(&frame(0x02, &p)).unwrap();
 }
 
 fn read_stderr(child: &mut Child) -> String {
@@ -249,26 +255,38 @@ fn cores_floors_and_caps_the_first_allowance() {
 
 #[test]
 fn max_waiting_caps_the_runs_waiting_for_a_core() {
-    let (_spawned, mut stream) = spawn(&["--cores", "1", "--max-waiting", "1"]);
-    authenticate(&mut stream);
-    // The spinner holds the only core for its 5 s CPU limit; the others wait.
-    send_run_id(&mut stream, 1, "for (;;) {}", None);
-    send_run_id(&mut stream, 2, "export default 1", None);
-    send_run_id(&mut stream, 3, "export default 1", None);
-    for _ in 0..3 {
-        let body = loop {
-            let body = read_frame(&mut stream);
-            if body[0] == 0x02 {
-                break body;
-            }
+    for attempt in 1..=3 {
+        let (_spawned, mut stream) = spawn(&["--cores", "1", "--max-waiting", "1"]);
+        authenticate(&mut stream);
+        send_run_id(&mut stream, 1, "tool(); for (;;) {}", None, true);
+        let call = read_frame(&mut stream);
+        assert_eq!(call[..5], [0x01, 0, 0, 0, 1], "run 1 holds the core");
+
+        let sent = Instant::now();
+        send_run_id(&mut stream, 2, "export default 1", None, false);
+        send_run_id(&mut stream, 3, "export default 1", None, false);
+        let body = read_frame(&mut stream);
+        let elapsed = sent.elapsed();
+        assert_eq!(body[..5], [0x02, 0, 0, 0, 3], "expected run 3's result");
+        assert_eq!(body[9..12], [0, 0, 1], "run 3 must fail");
+        let mut fields = &body[12..];
+        let mut string = || {
+            let len = u32::from_be_bytes(fields.split_off(..4).unwrap().try_into().unwrap());
+            std::str::from_utf8(fields.split_off(..len as usize).unwrap()).unwrap()
         };
-        let text = String::from_utf8_lossy(&body);
-        if text.contains("ERR_CAPACITY_CPU") {
-            assert!(text.contains("1 runs already wait for a CPU"), "{text}");
-            return;
+        assert_eq!(string(), "ERR_CAPACITY_CPU");
+        let _name = string();
+        let text = string();
+        // Age takes precedence over count only once the queue is old enough.
+        if text == "the oldest waiting turn has waited over 20ms for a CPU; nothing ran, retry when load falls" {
+            assert!(elapsed >= Duration::from_millis(20), "{elapsed:?}: {text}");
+            assert!(attempt < 3, "age masked the count cap in all three attempts");
+            continue;
         }
+        let expected = "1 runs already wait for a CPU; nothing ran, retry when load falls";
+        assert_eq!(text, expected);
+        return;
     }
-    panic!("expected a run to be refused at the configured cap");
 }
 
 /// A throwaway process standing in for Node; killed and reaped on drop.
