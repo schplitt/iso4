@@ -1897,7 +1897,8 @@ iso4/
     server/                         ← iso4-server (bin iso4-v8): socket frontend for Node
       src/
     pool/                           ← iso4-pool (lib, no V8): the pool supervisor's logic (§17)
-    storage/                        ← iso4-storage (lib, no V8): the files of databases (§18)
+    storage/                        ← iso4-storage (lib, no SQLite, no V8): the files of databases (§18)
+    sqlite/                         ← iso4-sqlite (lib, no V8): SQLite on a storage session (§18)
   scripts/
     prepare-v8.ts                   ← unpacks + patches the v8 crate into crates/vendor
     build-native.ts                 ← cargo build + copy the binary into the platform package
@@ -1905,8 +1906,8 @@ iso4/
 
 Dependency direction: `server` depends on `core`, `wire` and `types`; `core`
 depends on `types`; `wire` depends on `types`; `types` depends on nothing in
-the repository; `pool` never depends on `core`; `storage` depends on
-nothing in the repository. What each crate owns:
+the repository; `pool` never depends on `core`; `sqlite` depends on
+`storage`, which depends on nothing in the repository. What each crate owns:
 
 - `iso4-core` owns isolates, limits, the turn loop, the warm registry, the
   prefix store, web globals, console, the value codec, the memory meter, the
@@ -1923,6 +1924,8 @@ nothing in the repository. What each crate owns:
   records on disk (§17). It never links V8.
 - `iso4-storage` owns the files of databases and the check of every save
   (§18). It knows pages, not SQL.
+- `iso4-sqlite` owns SQLite and its file layer (§18). It opens no
+  database, journal or temporary file itself.
 - The bridge is the `HostLink` trait (`core/src/link.rs`); frontends decide
   who answers a call.
 
@@ -3334,11 +3337,13 @@ are the pool directory helpers and the memory decider.
 
 ---
 
-## 18. Databases (`iso4-storage`)
+## 18. Databases (`iso4-storage`, `iso4-sqlite`)
 
-A library; the runtime does not use it yet. `iso4-storage` holds the files of databases
-and checks every save. It knows pages of 4096 bytes, not SQL. Pages are read and saved
-through a `Session`.
+Two libraries; the runtime uses neither yet. SQLite opens no database, journal
+or temporary file itself. It gets its pages through a file layer (a custom
+VFS) in `iso4-sqlite`, and the other side of that layer, `iso4-storage`, holds
+the files and checks every save. It knows pages of 4096 bytes, not SQL. The
+two meet at `Session`: read a page, save a set of pages.
 
 ### 18.1 Stores and owners
 
@@ -3400,13 +3405,13 @@ What stands in the log besides the saves:
    They are checked on the way too. If it is damaged by now, this save fails. If it
    still is at the next opening, that refuses the store if it can read the start of the
    new record. The pages of this save are read from the log as long as they wait; which
-   ones they are is in memory, for at most 4 MB of pages.
-4. Once the log has more than 4 MB of records: check this save again too. If that finds
+   ones they are is in memory, for at most 4 MiB of pages.
+4. Once the log has more than 4 MiB of records: check this save again too. If that finds
    damage, the save fails and gets no mark. Otherwise write a mark behind it and flush
    the log, write its pages to `pages` too, checked once more on the way, flush `pages`,
    write the new slot to one place, flush the log, write it to the other place, flush
    again, and start over at the front of the log. If the file is longer than its front
-   (four blocks) and 4 MB, cut it to that. Write the done sign.
+   (four blocks) and 4 MiB, cut it to that. Write the done sign.
 5. Answer.
 
 **Opening a store** checks `log` and `pages` before it repairs them. What it copies is
@@ -3414,9 +3419,9 @@ checked once more on the way. One rule holds for the repair: every record that i
 needed is in the old log or the new one, until its pages are flushed.
 
 If both slots are the same, the done sign names the last save, that save has its mark
-(or there is none since the slot), and no readable start of a further record follows,
-nothing has to be repaired. Then neither `log` nor `pages` is written, and only a
-left-over `log.new` is removed.
+(or there is none since the slot), and no readable start of a further record of this
+store and round follows, nothing has to be repaired. Then neither `log` nor `pages` is
+written, and only a left-over `log.new` is removed.
 
 Otherwise, always the same way:
 
@@ -3429,7 +3434,7 @@ Otherwise, always the same way:
    is not touched.
 4. If there are such saves, copy them from the new log to `pages`, set its length
    after each, and flush it.
-5. If the log has more than 4 MB of records, start it over as in step 4 of a save, from
+5. If the log has more than 4 MiB of records, start it over as in step 4 of a save, from
    the new slot on: the mark is there already, and `pages` is flushed. Otherwise just
    write the done sign.
 
@@ -3516,10 +3521,85 @@ all in it.
 and 4 a write or flush can still fail; the save then exists although it was answered
 with an error, unless its record is damaged.
 
-Opening a store with something to repair needs free room, for example after a
-crash. The new log takes at most 4 MB of saves, one more save, and five blocks of 4096
-bytes for its front and the mark. `pages` can need room too, at most for the pages of
-those saves, and the file system for its own use. Without it opening fails with an
-error of its own, `DiskFull`. It loses no confirmed save, but files may have changed.
-Trying again starts by removing the unfinished new log, so what is left over does not
-add up.
+Opening a store with something to repair needs free room, for example after a crash. The
+new log takes at most 4 MiB of records, one more save, and five blocks of 4096 bytes for
+its front and the mark. `pages` can need room too, and the file system for its own use.
+If the system reports a full disk or a used-up quota, opening fails with an error of its
+own, `DiskFull`. It loses no confirmed save, but files may have changed. Trying again
+starts by removing the unfinished new log, so what is left over does not add up.
+
+### 18.4 SQLite
+
+- SQLite (through rusqlite) sends a write commit of the main database as one save if
+  pages or a new size wait in the file layer (one exception is named at `cache_spill`
+  below). This holds also with `PRAGMA synchronous=OFF`. Writes wait in the file layer
+  until then, in memory and without a limit, so one large transaction can use up the
+  memory of the process. This needs a limit before SQL of strangers runs. The save goes
+  out at `SQLITE_FCNTL_COMMIT_PHASETWO`: after the file got its final size, and never
+  for a rollback. If it fails, the statement that commits reports the error once it is
+  run to its end. One that returns rows while it writes, as with `RETURNING`, can look
+  successful before that. After it is reset or dropped, `Database::failure` shows an
+  error of the storage, but no other. rusqlite's `execute_batch` takes only one step of
+  each statement.
+- At first the journal and temporary data are in memory and SQLite's locking mode is
+  exclusive, which protects nothing: `iso4-storage` decides which session may save. SQL
+  can change all three; what then needs a journal file or a temporary file fails. It
+  cannot turn the journal off (`SQLITE_DBCONFIG_DEFENSIVE`): a rollback could then not
+  take back pages written early. `PRAGMA journal_mode=WAL` for the main database fails
+  at once. The layer offers no mapped files, no WAL and no second file, so `ATTACH` of a
+  file and `VACUUM INTO` a file fail.
+- **SQLite is set up once per process, by `set_up`, before the first database opens
+  through this crate.** It sets the settings for the whole process that the crate relies
+  on and can set itself, starts SQLite, and puts our file layer in the place of SQLite's
+  own. Names with parameters are off: `ATTACH 'file:x?mode=memory&cache=shared'` would
+  share an in-memory database between all connections of the process that attach it. The
+  settings are set even where they are SQLite's default, because a shutdown keeps some
+  of what an earlier user has set. What else stays must not break what the crate relies
+  on. Loading extensions from files is refused.
+- **In the sandbox process, the builder promises that native SQLite has never been used
+  before `iso4-sqlite` sets it up, even if an earlier user would have shut it down.**
+  The library cannot detect an earlier use followed by shutdown.
+- **SQLite belongs to `iso4-sqlite` in a process that uses it.** Outside that sandbox
+  obligation, the standalone library can handle an earlier user that shut SQLite down
+  under the conditions below. Nothing in the crate
+  can hold other code there to that, so `set_up` is `unsafe`, and whoever builds the
+  process promises it, also for other libraries that call the same SQLite: no other
+  thread calls SQLite during the setup, an earlier use is over, and after success nobody
+  else uses SQLite, shuts it down, registers a file layer or changes its settings. If
+  SQLite still runs, `set_up` fails and changes none of its settings or file layers, and
+  the earlier user may use it again; SQLite may call a log function that this user set.
+  After any other error nobody uses SQLite in the process any more, as some settings may
+  be changed. A failed setup stays failed. `Database::open` sets nothing up: without a
+  successful setup it fails. The raw connection of a database is private; the feature
+  `connection`, meant for tests, gives it out.
+- SQLite itself opens no database, journal or temporary file. The C library can still
+  read files of the system: for `localtime` and `utc` in date functions the time zone
+  files that the process is set to, so SQL can learn the time zone of the server, and
+  glibc on Linux also `/proc/sys/vm/overcommit_memory`.
+- SQL reaches no other database through a setting of the process. `PRAGMA
+  soft_heap_limit`, `hard_heap_limit`, `temp_store_directory` and `data_store_directory`
+  are refused, also when only read. So are the functions `sqlite_log`, which writes to
+  the log of the process, and `fts3_tokenizer`, which takes addresses of native code.
+  The check is SQLite's authorizer, set before the first statement; the crate never
+  takes it off. A connection has room for only one, and a second one replaces it without
+  an error: new rules go into the same function, after this check.
+- The databases of a process still share its memory and SQLite's source of random
+  numbers. If the system gives none when SQLite first needs them, `random()` can be
+  predicted, and no error says so. A clock before 1970 reads as 1970.
+- The page size of the stored database is 4096. `PRAGMA page_size` with another one for
+  the main database fails at once. Set through `temp` or an attached database in memory,
+  it can make `VACUUM` fail, until `PRAGMA page_size=4096`. A write of a first page that
+  names another page size or WAL mode is refused too.
+- `cache_spill` is off, but SQL can turn it on. A large transaction can then write pages
+  before it commits. After a rollback the restored pages can wait in memory, about 4 KB
+  each, until a later write commit of the main database or until the connection closes.
+  If that commit is an empty write transaction (`BEGIN IMMEDIATE; COMMIT`), it still is
+  one save. The rows stay as they were; an empty store gets its first page. As after any
+  save, another connection is refused at its next read from storage or save and must be
+  opened anew. Only after `PRAGMA journal_mode=PERSIST`, while the locking mode is
+  exclusive, SQLite sends nothing for an empty write transaction: the pages wait on, and
+  no row changes.
+- After the first storage error nothing more is read from storage or saved.
+  Pages in SQLite's cache may still answer, so drop the connection. A commit that failed
+  may have saved the whole change (§18.3): open again and look before trying again.
+  `Database::failure` tells the reason, since SQLite only reports an I/O error.
