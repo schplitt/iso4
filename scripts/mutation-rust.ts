@@ -18,7 +18,7 @@ import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
 
 // The crates it checks, with the seconds one change takes on a standard runner. They only decide the number of jobs.
-export const PARTS: Record<string, number> = { wire: 5, pool: 60, core: 60, server: 30, sqlite: 60, storage: 40 }
+export const PARTS: Record<string, number> = { 'wire': 5, 'pool': 60, 'core': 60, 'server': 30, 'sqlite': 60, 'storage': 40, 'storage-link': 30, 'storage-server': 60 }
 const MAX_JOBS = 6
 // What one of them can spend on changes, of the 39 minutes the workflow gives it.
 const SECONDS_PER_JOB = 30 * 60

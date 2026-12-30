@@ -3337,13 +3337,15 @@ are the pool directory helpers and the memory decider.
 
 ---
 
-## 18. Databases (`iso4-storage`, `iso4-sqlite`)
+## 18. Databases (`iso4-storage`, `iso4-storage-link`, `iso4-storage-server`, `iso4-sqlite`)
 
-Two libraries; the runtime uses neither yet. SQLite opens no database, journal
-or temporary file itself. It gets its pages through a file layer (a custom
-VFS) in `iso4-sqlite`, and the other side of that layer, `iso4-storage`, holds
-the files and checks every save. It knows pages of 4096 bytes, not SQL. The
-two meet at `Session`: read a page, save a set of pages.
+Only tests and benchmarks use these crates so far. SQLite runs in the sandbox process
+and opens no database, journal or temporary file itself. It gets its pages through a file layer (a custom VFS) in
+`iso4-sqlite`. The files are held by a process of their own, the storage program
+`iso4-storage-server`, which checks every save with the library `iso4-storage`.
+Both sides talk through `iso4-storage-link` (§18.5). They meet at the trait
+`OpenStore`: read a page, save a set of pages. A session of `iso4-storage` in
+the same process has it too, which the tests use.
 
 ### 18.1 Stores and owners
 
@@ -3376,8 +3378,8 @@ and its directory. A deletion looks at the owner file only.
 | File    | Holds                                                                  | Written                                                                                                                                     |
 | ------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `owner` | owner number, deleted or not, checksum                                 | only as a whole: new file, flush, rename, flush the directory                                                                               |
-| `pages` | a 4096-byte head, then the database's pages of 4096 bytes              | longer before a save that needs it; its pages, and shorter, after the next save or a mark; flushed when the log starts over and by a repair |
-| `log`   | a head, two slots, the done sign, then one checksummed record per save | one flush per save, three more when it starts over                                                                                          |
+| `pages` | a 4096-byte head, then the database's pages of 4096 bytes              | longer before a save that needs it; its pages, and shorter, after the next save or a mark; flushed when the log starts over and by a repair that copies saves |
+| `log`   | a head, two slots, the done sign, then one checksummed record per save | one flush per save plus intermediate flushes for large saves, three more when it starts over                                                                                          |
 
 A single page has no checksum. Reading one does not check what it holds, whether it
 comes from `pages` or, while the last save waits there, from the log.
@@ -3395,11 +3397,13 @@ What stands in the log besides the saves:
 
 ### 18.3 Order of a save
 
-1. Check the save. If the database grows and `pages` is too short for it and one more
+1. Check the save. Write a large save to the log as it arrives, in pieces of 256 KiB,
+   holding back its first block. Flush every 4 MiB so other stores need not wait for a
+   single large flush. If the database grows and `pages` is too short for it and one more
    block, make it longer, so a length the file system refuses fails before the save
    exists. Where files can have holes this takes hardly any room on disk.
-2. Write the record to the log and flush the log. From here on the save
-   counts.
+2. Reserve space for the mark too. Write the first block with the checksum (the whole
+   record for a small save) and flush the log. From here on the save counts.
 3. If the pages of the save before this one still wait in the log: check its checksum
    again, as it may have waited for long, and write them to `pages`, without a flush.
    They are checked on the way too. If it is damaged by now, this save fails. If it
@@ -3414,14 +3418,21 @@ What stands in the log besides the saves:
    (four blocks) and 4 MiB, cut it to that. Write the done sign.
 5. Answer.
 
+One large save arrives per store at a time. A second waits. A small one can overtake
+it, so that the large one then follows the wrong save and is refused. When the sender
+goes away or the owner changes, the unfinished pieces are cut off. Opening gives back
+excess space left by a crash. While copying a large save to `pages`, the storage program
+flushes every 4 MiB too. It checks each block of page numbers against the checksum it
+kept for that block before using those numbers.
+
 **Opening a store** checks `log` and `pages` before it repairs them. What it copies is
 checked once more on the way. One rule holds for the repair: every record that is still
 needed is in the old log or the new one, until its pages are flushed.
 
 If both slots are the same, the done sign names the last save, that save has its mark
 (or there is none since the slot), and no readable start of a further record of this
-store and round follows, nothing has to be repaired. Then neither `log` nor `pages` is
-written, and only a left-over `log.new` is removed.
+store and round follows, nothing has to be repaired. Opening only removes a left-over
+`log.new` and cuts off excess space if an unfinished save grew the log past its limit.
 
 Otherwise, always the same way:
 
@@ -3456,8 +3467,8 @@ earlier save, and `pages` may already hold pages of a later one: a mix.
 One case looks like damage and is none. The program that uses the library can read the
 file of the log. If it saves a block that starts a record in the present round of the
 log as a page of the same store, and a crash cuts off exactly that save but leaves this
-page whole, opening can take the page for the start of a later record. It then refuses
-the store as damaged, each time, and changes nothing. No confirmed save is lost: all are
+page with its first 60 bytes intact, opening can take the page for the start of a later
+record. It then refuses the store as damaged, each time, and changes nothing. No confirmed save is lost: all are
 still in `log` and `pages`. Whoever knows where the cut-off record starts can cut the
 log there by hand, and the store opens again. That is no repair for this error in
 general: nothing tells this case from real damage, where the same cut could drop
@@ -3493,8 +3504,9 @@ damaged slot loses nothing: the other says the same, or the records it needs are
 still there. This is about wrong bytes. While the drive cannot read a slot at all,
 opening fails with the drive's error and loses nothing.
 
-After any failed write or flush of a save all sessions of the store are refused for
-good; it never flushes once more and goes on. Only a new session works, once the store
+A failed write of an incoming piece can be repeated before the record gets its first
+block. After any other failed write or a failed flush of a save, all sessions of the
+store are refused for good. Only a new session works, once the store
 was loaded from disk again. The old ones stay refused also then: a lost save's number
 can be used again, and they may know the lost one. Claiming and deleting do not need a
 session. A save answered with an error may exist, whole, at the next opening. Once it
@@ -3571,7 +3583,8 @@ starts by removing the unfinished new log, so what is left over does not add up.
   After any other error nobody uses SQLite in the process any more, as some settings may
   be changed. A failed setup stays failed. `Database::open` sets nothing up: without a
   successful setup it fails. The raw connection of a database is private; the feature
-  `connection`, meant for tests, gives it out.
+  `connection`, meant for tests, gives it out. The same feature supplies `Database::run`,
+  which reports a storage failure even when SQLite hid the error on statement reset.
 - SQLite itself opens no database, journal or temporary file. The C library can still
   read files of the system: for `localtime` and `utc` in date functions the time zone
   files that the process is set to, so SQL can learn the time zone of the server, and
@@ -3603,3 +3616,86 @@ starts by removing the unfinished new log, so what is left over does not add up.
   Pages in SQLite's cache may still answer, so drop the connection. A commit that failed
   may have saved the whole change (§18.3): open again and look before trying again.
   `Database::failure` tells the reason, since SQLite only reports an I/O error.
+
+### 18.5 The storage program
+
+`iso4-storage-server --data <dir> --control <path>` is the only process that
+opens the files. `<path>` must not exist. All its files and sockets are closed on
+exec.
+
+**Who connects.** The locked sandbox process (§1.2) can take connections but
+cannot make one, so the storage program connects to it. The sandbox process binds
+an `Endpoint` in its own directory before its filter for system calls. Whoever
+starts sandbox processes then attaches it on the control socket: a name that is
+unique for this start, the process number and start time, the path of the
+endpoint, and the workers it may use. After each connect the storage program asks
+the kernel for the process at the other end (`SO_PEERCRED`) and compares it with
+that number and start time; the path alone proves nothing. Outside Linux there is
+no such check, as there is no sandbox lock.
+
+**Who may do what.** The control socket creates workers and stores, claims,
+deletes and attaches. It must lie in a directory that is closed to other users;
+on Linux a sandbox process cannot connect to it, or to anything (§1.2). Elsewhere
+only that directory protects it. On its own connections a sandbox process can only
+open a store of its workers, read and save. The storage program knows from the
+connection whose it is; nothing in a request can change that. The owner number is
+checked against the store only. A sandbox process that was replaced but is still
+attached can guess the new number and go on, among its own workers.
+
+**Messages.** Four bytes of length, one byte of type that counts into the length,
+the content; all numbers are little-endian. The asking side sends the version,
+`i4s1`, first on every connection. A control connection carries one request.
+
+| Type | Request     | Content                                                           | Answer              |
+| ---- | ----------- | ----------------------------------------------------------------- | ------------------- |
+| 0x01 | open        | worker, store (16 bytes each), owner number (8)                   | last save (8), size in pages (4) |
+| 0x02 | read        | page (4)                                                          | the page            |
+| 0x03 | save        | store, owner number, last save, size, number of pages (4)         | number of the save  |
+| 0x10 | create worker | none                                                            | worker              |
+| 0x11 | create store | worker                                                           | store               |
+| 0x12 | claim       | worker, store                                                     | owner number        |
+| 0x13 | delete store | worker, store                                                    | none                |
+| 0x14 | attach      | process number (4), start time (8), name, path (each with a length of 4), workers | none |
+
+The number of every page (4 bytes each) and then every page follow a save,
+outside its length. An answer has the type of its request plus 0x80, attach
+that of delete store, 0x93. Any request can also be answered with type 0xff, an
+error and its reason. Storage error 14 carries `DiskFull` without further fields.
+Something that is no message ends the connection.
+
+**Connections.** Each open store has one, with one request at a time. The storage
+program always keeps one unused connection at every attached process and makes
+the next once that is taken.
+
+**A lost connection** ends the open store, on both sides. Nothing connects again
+by itself: the sandbox process opens the store again, which waits for a storage
+program that is starting, and learns the number of the last save. A save whose
+bytes were not all sent does not exist. One that was sent and not answered is
+reported as `Unconfirmed` with its number. It exists if the store, opened again, is
+at that number and nobody else saved since: with another session of the owner, or a
+new owner, the number may be theirs. The save can also still be under way. So a process
+that has such a save closes only its own half of the connection, and opens the store
+again only once the storage program has closed the other half, which it does after its
+last save there. Then an earlier number means that the save does not exist.
+The storage program remembers no attached process, so after it restarts they have
+to be attached again.
+
+**Time.** The caller sets a point in time (`Deadline`) for all that its open
+stores do: waiting for a connection, sending, waiting for the answer. After it
+the open store is dead, so that a late answer is never taken for another one. Whoever
+waits looks at that point every 100 ms, so it can also be moved to end a wait.
+
+**One process against the others.** Each connection has a thread, and none waits
+for a process while it holds something another one needs. A process has at most 64
+stores open. The next open waits up to 100 ms for a place that is just being
+freed and is then refused. 4 of its requests are worked on at once. A process start
+has these places once, also when it is attached under several names. A message
+that has begun must arrive within 10 seconds, of a save every piece; otherwise
+the connection ends. A connect to a process has the same limit.
+So a save may arrive as slowly as one piece of 256 KB every 10 seconds. It holds
+its room on disk that long, and another large save of the same store waits for it.
+A save that waits for its turn keeps its open place until its turn or a claim,
+also if its sender has gone; only its own process feels that.
+What stays shared is the disk: its speed, and its room, which has no limit per
+process yet. The processor is shared too: a process that opens and closes without
+end keeps it busy.

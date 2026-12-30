@@ -8,17 +8,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::disk::{self, File};
 use crate::error::{Error, Refusal};
 use crate::format::{
-    check_head, damaged, head, u32_at, Block, Done, Ids, Kind, Owner, Record, RecordSum, Salt,
-    Slot, BLOCK, DONE, FRONT, OWNER_FILE, VERSION,
+    block_sum, check_head, damaged, head, u32_at, Block, Done, Ids, Kind, Owner, Record, RecordSum,
+    Salt, Slot, BLOCK, DONE, FRONT, OWNER_FILE, RECORD_HEAD, SUM, VERSION,
 };
-use crate::{Page, StoreId};
+use crate::Page;
 
 /// Past this many bytes of records the log starts over.
-fn log_limit() -> u64 {
+pub(crate) fn log_limit() -> u64 {
     BLOCK as u64 * if small() { 16 } else { 1024 }
 }
 
-/// Tests that fail every single write need that to happen after few of them.
+/// Piece buffer limit in bytes, in whole blocks. A save can also keep its first
+/// block. Only records that fit in an empty log keep validated page numbers.
+pub fn piece_len() -> usize {
+    BLOCK * if small() { 4 } else { 64 }
+}
+
+/// A large save is flushed each time it wrote this much: one flush of all of it
+/// would keep every other store on the disk waiting.
+pub fn flush_len() -> usize {
+    BLOCK * if small() { 8 } else { 1024 }
+}
+
+/// Tests that fail every single write need all of this to happen after few.
 fn small() -> bool {
     #[cfg(feature = "faults")]
     return crate::faults::small_sizes();
@@ -26,21 +38,7 @@ fn small() -> bool {
     false
 }
 
-/// A set of pages that becomes the new state of a store, whole or not at all.
-#[derive(Debug)]
-pub struct Save<'a> {
-    pub store: StoreId,
-    pub owner: u64,
-    /// The number of the save this one follows.
-    pub last: u64,
-    /// The size of the database after the save, in pages.
-    pub size: u32,
-    /// Page numbers start at 1.
-    pub pages: Vec<(u32, &'a Page)>,
-}
-
-/// A loaded store. After any error from a method that writes it must be
-/// dropped and loaded again: what reached the disk is then unknown.
+/// A failed commit or flush requires reloading. An uncommitted piece can be retried.
 #[derive(Debug)]
 pub struct Store {
     ids: Ids,
@@ -245,6 +243,9 @@ impl Store {
             waiting: None,
         };
         if found.clean {
+            if store.log.len()? > FRONT + log_limit() {
+                store.log.set_len(store.end)?;
+            }
             disk::remove_file(&dir.join("log.new"))?;
         } else {
             let (last, size) = state(found.done);
@@ -284,7 +285,7 @@ impl Store {
         self.end = made.end;
         self.log_len_unsure = false;
         for (at, record) in &made.records {
-            self.replay(*at, record, &self.whole_head(*at)?)?;
+            self.replay(*at, record, &self.checked(*at)?)?;
             self.pages.set_len_anew(pages_len(record.size))?;
         }
         if !made.records.is_empty() {
@@ -336,57 +337,81 @@ impl Store {
         at: u64,
         slot: &Slot,
     ) -> io::Result<()> {
-        let mut head = vec![0; record.head_len()];
-        self.log.read(&mut head, from)?;
-        let mut old = RecordSum::new(&head);
-        Record::move_head(&mut head, slot);
-        let mut new = RecordSum::new(&head);
-        let mut page = [0; BLOCK];
-        for offset in (head.len() as u64..record.len()).step_by(BLOCK) {
-            self.log.read(&mut page, from + offset)?;
-            old.add(&page);
-            new.add(&page);
-            to.write(&page, at + offset)?;
+        let mut start = [0; BLOCK];
+        self.log.read(&mut start, from)?;
+        let mut old = RecordSum::new(&start);
+        let mut moved = start;
+        Record::move_head(&mut moved, slot);
+        let mut new = RecordSum::new(&moved);
+        let mut block = [0; BLOCK];
+        for offset in (BLOCK as u64..record.len()).step_by(BLOCK) {
+            self.log.read(&mut block, from + offset)?;
+            old.add(&block);
+            new.add(&block);
+            to.write(&block, at + offset)?;
         }
-        if !old.matches() {
+        if !old.matches(&start) {
             return Err(damaged_since());
         }
-        new.seal(&mut head);
-        to.write(&head, at)
+        new.put_into(&mut moved);
+        to.write(&moved, at)
     }
 
-    /// Copies the pages of a record in the log to `pages`. They are checked on the
-    /// way, with the head that was found whole: if one was damaged since, this
-    /// fails, and the next opening copies them again or refuses the store.
-    fn replay(&self, at: u64, record: &Record, head: &[u8]) -> io::Result<()> {
-        let mut sum = RecordSum::new(head);
-        let mut from = at + head.len() as u64;
-        for no in record.page_numbers(head) {
-            let mut page = [0; BLOCK];
-            self.log.read(&mut page, from)?;
+    /// Copies the pages of a record in the log to `pages`. If one was damaged
+    /// since `checked`, this fails, and the next opening copies them again or
+    /// refuses the store. No page goes to a place that is not in the record.
+    fn replay(&self, at: u64, record: &Record, checked: &Checked) -> io::Result<()> {
+        let mut sum = checked.head.clone();
+        let start = self.number_block(at, 0, checked)?;
+        let mut numbers = start;
+        let mut number_at = RECORD_HEAD;
+        let mut page = [0; BLOCK];
+        let mut unflushed = 0;
+        for offset in (record.head_len()..record.len()).step_by(BLOCK) {
+            if number_at.is_multiple_of(BLOCK) {
+                numbers = self.number_block(at, number_at / BLOCK, checked)?;
+            }
+            self.log.read(&mut page, at + offset)?;
             sum.add(&page);
-            self.pages.write(&page, page_at(no))?;
-            from += BLOCK as u64;
+            self.pages
+                .write(&page, page_at(u32_at(&numbers, number_at % BLOCK)))?;
+            number_at += 4;
+            unflushed += BLOCK;
+            if unflushed >= flush_len() {
+                unflushed = 0;
+                self.pages.flush()?;
+            }
         }
-        if sum.matches() {
+        if sum.matches(&start) {
             Ok(())
         } else {
             Err(damaged_since())
         }
     }
 
-    /// The head of a record, up to its pages, if the record is still whole. In
-    /// `pages` nothing would show that it was damaged since it was written.
-    fn whole_head(&self, at: u64) -> io::Result<Vec<u8>> {
+    /// A block of a record's head, if it is still what `checked` saw.
+    fn number_block(&self, at: u64, no: usize, checked: &Checked) -> io::Result<Block> {
+        let mut block = [0; BLOCK];
+        self.log.read(&mut block, at + (no * BLOCK) as u64)?;
+        if checked.blocks.get(no) == Some(&block_sum(&block)) {
+            Ok(block)
+        } else {
+            Err(damaged_since())
+        }
+    }
+
+    /// Checks a record again before it is copied to `pages`, where nothing would
+    /// show that it was damaged since it was written.
+    fn checked(&self, at: u64) -> io::Result<Checked> {
         let len = self.log.len()?;
         let whole = whole_record(&self.log, at, len, self.ids, &self.slot)?;
-        whole.map(|(_, head)| head).ok_or_else(damaged_since)
+        whole.map(|(_, checked)| checked).ok_or_else(damaged_since)
     }
 
     /// Copies the last save to `pages`. Only once something behind it in the log
     /// is on disk.
-    fn apply(&self, save: &Waiting, head: &[u8]) -> io::Result<()> {
-        self.replay(save.at, &save.record, head)?;
+    fn apply(&self, save: &Waiting, checked: &Checked) -> io::Result<()> {
+        self.replay(save.at, &save.record, checked)?;
         if save.cuts {
             self.pages.set_len_anew(pages_len(save.record.size))?;
         }
@@ -397,7 +422,7 @@ impl Store {
     fn start_log_over(&mut self) -> io::Result<()> {
         if let Some(save) = self.waiting.take() {
             // If this finds damage, no mark goes behind it.
-            let head = self.whole_head(save.at)?;
+            let head = self.checked(save.at)?;
             self.log.write(&save.record.mark(), self.end)?;
             self.log.flush()?;
             self.apply(&save, &head)?;
@@ -449,67 +474,96 @@ impl Store {
         Ok(())
     }
 
-    /// Writes a save that passed every check.
-    pub fn save(&mut self, save: &Save<'_>) -> io::Result<()> {
-        // Never shrink here: the previous save still needs the pages, and opening needs
-        // one extra block.
-        let len = pages_len(save.size) + BLOCK as u64;
-        let grows = save.size > self.size;
-        if grows && self.pages.len()? < len {
-            self.pages.set_len(len)?;
-        }
-        let record = Record {
+    /// The record of the next save.
+    pub fn next(&self, size: u32, count: u32) -> Record {
+        Record {
             store: self.ids.store,
             owner: self.owner.number,
             number: self.last + 1,
             seq: self.slot.seq,
             salt: self.slot.salt,
-            size: save.size,
-            count: u32::try_from(save.pages.len()).map_err(io::Error::other)?,
-        };
-        let at = self.end;
-        // Also room for a mark, so that opening can write the log again.
-        let needed = at + record.len() + BLOCK as u64;
+            size,
+            count,
+        }
+    }
+
+    /// Whether `record` is still the next save, so that its pieces lie where
+    /// they belong.
+    pub fn is_next(&self, record: &Record) -> bool {
+        record.salt == self.slot.salt && record.number == self.last + 1
+    }
+
+    /// Writes a piece of the next save, `at` bytes into its record. Without the
+    /// start of the record it is no save.
+    pub fn write_piece(&self, piece: &[u8], at: u64) -> io::Result<()> {
+        self.log.write(piece, self.end + at)
+    }
+
+    /// Only for the sake of other stores; the save counts with a later flush.
+    pub fn flush_pieces(&self) -> io::Result<()> {
+        self.log.flush()
+    }
+
+    /// Gives back the room that pieces of an unfinished save took.
+    pub fn drop_pieces(&self) -> io::Result<()> {
+        self.log.set_len(self.end)
+    }
+
+    /// Reset an uncertain length before writing even the first piece.
+    pub fn prepare_log(&mut self) -> io::Result<()> {
         if self.log_len_unsure {
             // Without what is behind the end, the longer length is a real change.
-            self.log.set_len(at)?;
+            self.log.set_len(self.end)?;
             self.log_len_unsure = false;
         }
+        Ok(())
+    }
+
+    /// Makes the next save count. `start` is the start of its record, with the
+    /// checksum; the rest was written as pieces.
+    pub fn commit(&mut self, record: &Record, start: &[u8], numbers: &[u32]) -> io::Result<()> {
+        let len = pages_len(record.size) + BLOCK as u64;
+        let grows = record.size > self.size;
+        if grows && self.pages.len()? < len {
+            self.pages.set_len(len)?;
+        }
+        self.prepare_log()?;
+        // Reserve the mark before making the save visible, even after a crash.
+        let needed = self.end + record.len() + BLOCK as u64;
         if self.log.len()? < needed {
             self.log.set_len(needed)?;
         }
-        self.log.write(&record.encode(&save.pages), at)?;
+        self.log.write(start, self.end)?;
         self.log.flush()?;
         if let Some(before) = self.waiting.take() {
-            // If the waiting save stays damaged, opening refuses the store as long as
-            // the start of the new record can be read.
-            self.apply(&before, &self.whole_head(before.at)?)?;
+            // It may have waited for long. If it was damaged meanwhile, this save
+            // behind it makes opening refuse the store.
+            self.apply(&before, &self.checked(before.at)?)?;
             if grows && before.cuts {
                 self.pages.set_len(len)?;
             }
         }
-        self.end += record.len();
-        let full = self.end - FRONT > log_limit();
-        let mut places = HashMap::new();
-        if !full {
-            let first = at + record.head_len() as u64;
-            // If the save has a page twice, the later one counts, as in `replay`.
-            places.extend(
-                (first..)
-                    .step_by(BLOCK)
-                    .zip(&save.pages)
-                    .map(|(at, (no, _))| (*no, at)),
-            );
-        }
-        self.waiting = Some(Waiting {
+        let at = self.end;
+        let mut save = Waiting {
             at,
-            record,
-            cuts: save.size < self.size,
-            places,
-        });
+            record: *record,
+            cuts: record.size < self.size,
+            places: HashMap::new(),
+        };
+        self.end += record.len();
         self.last = record.number;
-        self.size = save.size;
-        if full {
+        self.size = record.size;
+        let over = self.end - FRONT > log_limit();
+        if !over {
+            // As in replay, a later copy of a page wins.
+            let first = at + record.head_len();
+            save.places.reserve(numbers.len());
+            for (i, &page) in numbers.iter().enumerate() {
+                save.places.insert(page, first + (i * BLOCK) as u64);
+            }
+        }
+        self.waiting = Some(save);
+        if over {
             self.start_log_over()?;
         }
         Ok(())
@@ -605,15 +659,22 @@ fn damaged_since() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "a save was damaged in the log")
 }
 
-/// The record at `at` and its head if it belongs to `slot` and its checksum is
-/// right.
+/// What the check of a record saw, small enough to keep for a large one.
+struct Checked {
+    /// The checksum of each block before the pages.
+    blocks: Vec<[u8; SUM]>,
+    /// The checksum of the record up to its pages.
+    head: RecordSum,
+}
+
+/// The record at `at` if it belongs to `slot` and its checksum is right.
 fn whole_record(
     log: &File,
     at: u64,
     len: u64,
     ids: Ids,
     slot: &Slot,
-) -> io::Result<Option<(Record, Vec<u8>)>> {
+) -> io::Result<Option<(Record, Checked)>> {
     if at + BLOCK as u64 > len {
         return Ok(None);
     }
@@ -625,32 +686,40 @@ fn whole_record(
     if !record.follows(slot) || at + record.len() > len {
         return Ok(None);
     }
-    // Block by block: a damaged count could ask for more memory than there is.
-    let mut head = Vec::new();
-    loop {
-        if !record.numbers_fit(&block, head.len()) {
+    if !record.numbers_fit(&block, 0) {
+        return Ok(None);
+    }
+    let mut sum = RecordSum::new(&block);
+    let mut blocks = vec![block_sum(&block)];
+    let mut from = at + BLOCK as u64;
+    let mut more = [0; BLOCK];
+    while from < at + record.head_len() {
+        log.read(&mut more, from)?;
+        if !record.numbers_fit(&more, (from - at) as usize) {
             return Ok(None);
         }
-        head.extend(block);
-        if head.len() == record.head_len() {
-            break;
-        }
-        log.read(&mut block, at + head.len() as u64)?;
-    }
-    let mut sum = RecordSum::new(&head);
-    let mut from = at + head.len() as u64;
-    for _ in 0..record.count {
-        log.read(&mut block, from)?;
-        sum.add(&block);
+        sum.add(&more);
+        blocks.push(block_sum(&more));
         from += BLOCK as u64;
     }
-    Ok(sum.matches().then_some((record, head)))
+    let head = sum.clone();
+    let end = at + record.len();
+    let mut piece = vec![0; piece_len().min((end - from) as usize)];
+    while from < end {
+        let len = piece.len().min((end - from) as usize);
+        log.read(&mut piece[..len], from)?;
+        sum.add(&piece[..len]);
+        from += len as u64;
+    }
+    Ok(sum
+        .matches(&block)
+        .then_some((record, Checked { blocks, head })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Storage;
+    use crate::{Save, Storage, StoreId};
 
     /// The places kept in memory for the pages of the last save are bounded, however
     /// large it is.
@@ -686,8 +755,8 @@ mod tests {
                     pages: (1..=count).map(|no| (no, &[7; BLOCK])).collect(),
                 })
                 .unwrap();
-            let state = session.shared.lock().unwrap();
-            let state = state.as_ref().unwrap();
+            let state = session.shared.lock();
+            let state = state.store.as_ref().unwrap();
             let waiting = state.waiting.as_ref();
             assert_eq!(waiting.map_or(0, |save| save.places.len()), places as usize);
             if places == 0 {
@@ -726,7 +795,7 @@ mod tests {
             count: 1,
         };
         let counts = |record: Record, tag: &[u8; 4]| {
-            let mut bytes = record.encode(&[(1, &[7; BLOCK])]);
+            let mut bytes = record.test_record(&[(1, &[7; BLOCK])]);
             bytes[..4].copy_from_slice(tag);
             // The checksum counts itself as zeros.
             bytes[68..100].fill(0);
@@ -773,7 +842,7 @@ mod tests {
             size: 2,
             count: 2,
         };
-        let mut bytes = record.encode(&[(1, &[7; BLOCK]), (2, &[8; BLOCK])]);
+        let mut bytes = record.test_record(&[(1, &[7; BLOCK]), (2, &[8; BLOCK])]);
         let count = 1_u32 << 26;
         let len = Record { count, ..record }.len();
         log.write(&bytes, 0).unwrap();

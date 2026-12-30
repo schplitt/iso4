@@ -13,7 +13,7 @@ use std::fmt;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use iso4_storage::Session;
+use iso4_storage::OpenStore;
 use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags};
 
@@ -61,14 +61,14 @@ pub struct Database {
 impl Database {
     /// Opens the database of `session`. Only after [`set_up`] has succeeded; it never
     /// sets anything up itself.
-    pub fn open(session: Session) -> Result<Self, Error> {
+    pub fn open(session: impl OpenStore + 'static) -> Result<Self, Error> {
         match setup::result() {
             None => return Err(Error::NotSetUp),
             Some(Err(e)) => return Err(Error::Setup(e)),
             Some(Ok(())) => {}
         }
         let failure = Arc::new(OnceLock::new());
-        let file = vfs::File::new(session, Arc::clone(&failure));
+        let file = vfs::File::new(Box::new(session), Arc::clone(&failure));
         let opened = vfs::with_file(file, || {
             Connection::open_with_flags_and_vfs(
                 "main",
@@ -88,6 +88,27 @@ impl Database {
                 .and_then(OnceLock::into_inner)
                 .map_or(e, Error::Storage)),
         }
+    }
+
+    #[cfg(feature = "connection")]
+    /// Runs SQL. Fails whenever storage has failed, also if SQLite reports
+    /// nothing: a statement with `RETURNING` that is not read to its end saves
+    /// when it is dropped, and nobody sees the error of that.
+    ///
+    /// If [`Database::failure`] is set after an error, the commit may exist all
+    /// the same.
+    pub fn run<T>(
+        &self,
+        sql: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let done = sql(&self.connection)?;
+        if self.failure.get().is_some() {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_IOERR),
+                Some("storage failed".into()),
+            ));
+        }
+        Ok(done)
     }
 
     /// The storage failure that ended this database, if one did: SQLite only
