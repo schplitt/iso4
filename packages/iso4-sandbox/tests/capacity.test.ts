@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import os, { totalmem } from 'node:os'
 import process from 'node:process'
-import { describe, expect, test, vi } from 'vitest'
+import { describe, expect, onTestFinished, test, vi } from 'vitest'
 import { createSandbox } from '../src/index.js'
 
 const COUNTER = 'let n = 0\nexport function bump() { return ++n }'
@@ -356,20 +356,26 @@ describe('saturation queues FIFO', () => {
     // Queue bound 0: the one slot is busy, so the next caller is refused
     // immediately as a failed result — nothing ran, telemetry is zero.
     await using single = await createSandbox({ maxConcurrentRuns: 1, maxQueuedRuns: 0 })
-    await using prefix = await single.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep } })
+    const holding = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    onTestFinished(release.resolve)
+    const hold = async (ms: number): Promise<void> => {
+      if (ms === 0)
+        return
+      holding.resolve()
+      await release.promise
+    }
+    await using prefix = await single.prepare({ id: crypto.randomUUID(), code: SLOW, globals: { hostSleep: hold } })
 
-    const busy = prefix.call({
-      export: 'slow',
-      args: [300],
-      limits: { cpuTimeMs: 5_000 },
-    })
-    await sleep(50)
+    const busy = prefix.call({ export: 'slow', args: [1], limits: { cpuTimeMs: 5_000 } })
+    await Promise.race([holding.promise, busy])
 
     const shed = await prefix.call({ export: 'slow', args: [0] })
     expect(shed.ok).toBe(false)
     if (!shed.ok) {
       expect(shed.status).toBe('failed')
       expect(shed.error.code).toBe('ERR_QUEUE_FULL')
+      expect(shed.error.name).toBe('Error')
       expect(shed.error.message).toContain('maxQueuedRuns')
       expect(shed.durationMs).toBe(0)
       // Refused at the bound, so it never waited either.
@@ -377,6 +383,7 @@ describe('saturation queues FIFO', () => {
     }
 
     // The busy run is untouched, and a freed slot admits again.
+    release.resolve()
     const first = await busy
     expect(first.ok).toBe(true)
     const after = await prefix.call({ export: 'slow', args: [0] })

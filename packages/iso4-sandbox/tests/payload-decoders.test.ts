@@ -602,6 +602,53 @@ describe('decodeRunCompletionPayload — errors', () => {
     const buf = encodeCompletionPayload(0, { ok: true, exports: [1, 2, 3] })
     expect(() => decodeRunCompletionPayload(buf)).toThrow(/exports must decode to an object/)
   })
+
+  test.each([
+    ['a failure behind a success', { ok: true, exports: {} }, -1, [1, 2]],
+    ['a success before a failure', { ok: false, code: 'E', name: 'N', message: 'm' }, 9, [1, 2]],
+    ['a stack', { ok: false, code: 'E', name: 'N', message: 'm' }, 26, [2]],
+    ['fields', { ok: false, code: 'E', name: 'N', message: 'm' }, 27, [2]],
+    ['a stack of the cause', { ok: false, code: 'E', name: 'N', message: 'm', cause: { code: 'E', name: 'N', message: 'm' } }, 46, [2]],
+  ] as const)('a marker for %s that is not allowed', (_what, spec, at, marks) => {
+    const payload = encodeCompletionPayload(0, spec)
+    const place = at < 0 ? payload.length + at : at
+    expect(payload[place]).toBe(0)
+    expect(() => decodeRunCompletionPayload(payload)).not.toThrow()
+    for (const mark of marks) {
+      payload[place] = mark
+      expect(() => decodeRunCompletionPayload(payload)).toThrow(/present byte|invalid bool byte/)
+    }
+  })
+
+  test.each([
+    ['success', { ok: true, exports: {}, memoryBytes: 1 }, 11],
+    ['failure', { ok: false, code: 'E', name: 'N', message: 'm', memoryBytes: 1 }, 9],
+  ] as const)('a marker for the memory of a %s that is not allowed', (_what, spec, fromEnd) => {
+    const payload = encodeCompletionPayload(0, spec)
+    expect(payload[payload.length - fromEnd]).toBe(1)
+    expect(decodeRunCompletionPayload(payload).result).toMatchObject({ memoryBytes: 1 })
+    payload[payload.length - fromEnd] = 2
+    expect(() => decodeRunCompletionPayload(payload)).toThrow(/invalid bool byte/)
+  })
+
+  test('a string that is no UTF-8', () => {
+    const payload = encodeCompletionPayload(0, { ok: false, code: 'E', name: 'N', message: 'm' })
+    payload[payload.indexOf('m')] = 0xFF
+    expect(() => decodeRunCompletionPayload(payload)).toThrow(new PayloadDecodeError('invalid UTF-8 in a string'))
+  })
+
+  test.each(['exports', 'call', 'fields'] as const)('a value that cannot be rebuilt (%s) does not hide an unreadable rest', (kind) => {
+    const whole = kind === 'fields'
+      ? encodeCompletionPayload(0, { ok: false, code: 'ERR_RUNTIME', name: 'Error', message: 'no', fields: { a: 1 } })
+      : encodeCompletionPayload(0, { ok: true, exports: { a: 1 } })
+    // The first byte of the value: no format version starts like this.
+    whole[whole.indexOf(serializeValue({ a: 1 }))] = 0
+    const read = (buf: Uint8Array) => () => kind === 'call' ? decodeRunCompletionPayload(buf, 'call') : decodeRunCompletionPayload(buf)
+    expect(read(whole)).toThrow()
+    expect(read(whole)).not.toThrow(PayloadDecodeError)
+    expect(read(whole.subarray(0, -1))).toThrow(PayloadDecodeError)
+    expect(read(Buffer.concat([whole, Buffer.from([0])]))).toThrow(PayloadDecodeError)
+  })
 })
 
 // ── decodePrecompileResultPayload ──────────────────────────────────────────

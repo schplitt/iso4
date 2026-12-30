@@ -106,6 +106,31 @@ export interface RawRunResult {
 }
 
 /**
+ * Reads a run's `Result` before the next frame is routed. Throws only a
+ * {@link PayloadDecodeError}, which ends the connection as a desync.
+ */
+/**
+ * What became of one run or call on its way to the runtime.
+ */
+export interface RunAttempt {
+  /**
+   * How long it waited for a slot; `undefined` when one was free.
+   */
+  queueWaitMs?: number | undefined
+  /**
+   * The connection it was given.
+   */
+  client?: RuntimeIpcClient
+  /**
+   * Why it got no answer. Only the pool and the connection set it: an error of
+   * the caller's code may have the same class, such as another sandbox's loss.
+   */
+  lost?: unknown
+}
+
+export type ReadResult = (raw: Pick<RawRunResult, 'result' | 'outStreams' | 'droppedCallIds'>) => void
+
+/**
  * Dispatches a bridge call to the host-configured handler. Global calls
  * (`targetKind = 0`) resolve by `exportName` against the per-run globals
  * map; host-import calls (`targetKind = 1`) arrive with their specifier and
@@ -144,9 +169,10 @@ const HELLO_TIMEOUT_MS = 5_000
 function NOOP(): void {}
 
 /**
- * Thrown out of `createSandbox()` when the connection handshake fails:
- * another runtime version (`code` `ERR_VERSION_MISMATCH`) or a V8
- * serialization format this Node cannot read. Internal — `@iso4/sandbox`
+ * Thrown when the connection handshake fails: no answer in time, a refusal,
+ * an answer that is no greeting, another
+ * runtime version (`code` `ERR_VERSION_MISMATCH`) or a V8 serialization
+ * format this Node cannot read. Internal — `@iso4/sandbox`
  * does not export this type; it reaches callers as a plain `Error` with
  * `name = 'Iso4HandshakeError'`.
  */
@@ -160,6 +186,12 @@ export class HandshakeError extends Error {
       this.code = code
   }
 }
+
+/**
+ * The runtime did not answer the handshake in time. Unlike the
+ * other handshake failures this is one of the connection, not of the two sides.
+ */
+export class HandshakeTimeoutError extends HandshakeError {}
 
 /**
  * Thrown out of a run when a hard abort did not produce a Result within
@@ -186,22 +218,45 @@ export class RunAbortedError extends Error {
 /**
  * Thrown when a frame arrives that cannot belong to any run in flight on this
  * connection: a `Result` or `RunComplete` carrying a run id nothing here is
- * waiting on, or a frame type with no place in the protocol. Either way the
- * two sides have lost agreement about what this connection is doing, so
+ * waiting on, a frame type with no place in the protocol, or bytes that do
+ * not decode. Either way the two sides have lost agreement about what this connection is doing, so
  * nothing it delivers from now on can be attributed with confidence.
  *
  * The connection is torn down before this propagates — every run in flight on
  * it fails with this error — because a peer that is mid-run on someone else's
  * frames must never be handed to the next caller. `index.ts` catches this and
- * synthesizes the `ERR_PROTOCOL_DESYNC` `RunResult` — a displaced run never
- * executed, so there is no partial telemetry to report.
+ * synthesizes the `ERR_PROTOCOL_DESYNC` `RunResult`.
  */
 export class ProtocolDesyncError extends Error {
-  constructor(message: string) {
-    super(`[@iso4/sandbox] ${message}`)
+  constructor(message: string, options?: ErrorOptions) {
+    super(`[@iso4/sandbox] ${message}`, options)
     this.name = 'Iso4ProtocolDesyncError'
   }
 }
+
+/**
+ * The connection to the runtime failed: it could not be opened, its socket
+ * broke, or this side gave it up. Keeps the `message` of the error behind it
+ * and its fields, such as `code` and `syscall`. Not used for {@link RuntimeIpcClient.dispose}.
+ */
+export class ConnectionLostError extends Error {
+  readonly code: string | undefined
+  /**
+   * This side closed a connection that still worked.
+   */
+  readonly givenUp: boolean
+
+  constructor(from: Error & { code?: string }, givenUp = false) {
+    super(from.message, { cause: from })
+    this.code = from.code
+    Object.assign(this, from)
+    this.givenUp = givenUp
+  }
+}
+
+type SocketError = Error & { code?: string }
+
+const PEER_LOST_CODES: ReadonlySet<string | undefined> = new Set(['EPIPE', 'ECONNRESET'])
 
 /**
  * Per-run routing state, keyed by `runId` in {@link RuntimeIpcClient.runs}.
@@ -211,6 +266,7 @@ export class ProtocolDesyncError extends Error {
  * flight on one connection and every frame finds its owner by run id alone.
  */
 interface RunEntry {
+  readResult: ReadResult | undefined
   dispatcher: BridgeCallDispatcher | undefined
   streams: StreamSourceRegistry | undefined
   /**
@@ -262,6 +318,10 @@ export class RuntimeIpcClient {
    * the connection registry checks `usable` and drops it instead.
    */
   private broken = false
+  /**
+   * The peer closed its end of the socket.
+   */
+  private peerEnded = false
 
   /**
    * Runs in flight on this connection, keyed by run id — the router's only
@@ -344,13 +404,14 @@ export class RuntimeIpcClient {
     // observes the close and fails everything in flight. Without the flag the
     // pool reads `usable === true` off a dead socket and recycles it forever
     // (the peer-close path never goes through `abortConnection`).
-    socket.once('error', (error: Error) => {
+    socket.once('error', (error: SocketError) => {
       this.broken = true
-      this.reader.close(error)
+      this.reader.close(this.disposed ? error : new ConnectionLostError(error))
     })
     socket.once('end', () => {
       this.broken = true
-      this.reader.close(new Error('socket ended'))
+      this.peerEnded = true
+      this.reader.close(new ConnectionLostError(new Error('socket ended')))
     })
     socket.once('close', () => {
       this.broken = true
@@ -414,7 +475,10 @@ export class RuntimeIpcClient {
       // A failed handshake is not an orderly close: end without `Close`.
       client.broken = true
       await client.dispose()
-      throw error
+      if (error instanceof HandshakeError || error instanceof ConnectionLostError)
+        throw error
+      // Such as a first frame that cannot be read.
+      throw new ConnectionLostError(error as Error)
     }
 
     client.routeFrames()
@@ -424,11 +488,10 @@ export class RuntimeIpcClient {
   /**
    * Read and validate the runtime's `Hello` frame.
    *
-   * Three ways this fails, all fatal and all reported with the same actionable
-   * remedy — the host package and the native binary are released in lockstep
-   * (`docs/protocol.md` §8), so a mismatch means they are out of sync:
-   * the runtime reports a bad status, the frame never arrives, or the
-   * runtime's own probe cannot be read by this Node.
+   * It fails when the runtime refuses, when the first frame is no greeting or
+   * never comes, and when the two sides do not fit: the host package and the
+   * native binary are released in lockstep (`docs/protocol.md` §8), so another
+   * version or a probe this Node cannot read means they are out of sync.
    */
   private async awaitHello(): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -436,7 +499,7 @@ export class RuntimeIpcClient {
       this.reader.readRustToTsFrame(),
       new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
-          reject(new HandshakeError(
+          reject(new HandshakeTimeoutError(
             `V8 runtime did not answer the handshake within ${HELLO_TIMEOUT_MS}ms`,
           ))
         }, HELLO_TIMEOUT_MS)
@@ -539,6 +602,8 @@ export class RuntimeIpcClient {
       hardAbortSignal?: AbortSignal
       call?: CallPayload
       streams?: StreamSourceRegistry
+      readResult?: ReadResult
+      attempt?: RunAttempt
     },
   ): Promise<RawRunResult> {
     if (this.disposed)
@@ -564,6 +629,8 @@ export class RuntimeIpcClient {
       options?.signal,
       options?.hardAbortSignal,
       options?.streams,
+      options?.readResult,
+      options?.attempt,
     )
   }
 
@@ -580,6 +647,8 @@ export class RuntimeIpcClient {
       hardAbortSignal?: AbortSignal
       call: CallPayload
       streams?: StreamSourceRegistry
+      readResult?: ReadResult
+      attempt?: RunAttempt
     },
   ): Promise<RawRunResult> {
     if (this.disposed)
@@ -604,6 +673,8 @@ export class RuntimeIpcClient {
       options.signal,
       options.hardAbortSignal,
       options.streams,
+      options.readResult,
+      options.attempt,
     )
   }
 
@@ -643,6 +714,8 @@ export class RuntimeIpcClient {
    * @param signal
    * @param hardAbortSignal
    * @param streams
+   * @param readResult reads the result before the next frame is routed; what it throws ends the connection
+   * @param attempt told why the run got no result
    */
   private async executeRun(
     runId: number,
@@ -651,8 +724,11 @@ export class RuntimeIpcClient {
     signal?: AbortSignal,
     hardAbortSignal?: AbortSignal,
     streams?: StreamSourceRegistry,
+    readResult?: ReadResult,
+    attempt: RunAttempt = {},
   ): Promise<RawRunResult> {
     const entry: RunEntry = {
+      readResult,
       dispatcher,
       streams,
       outStreams: new OutboundStreamRegistry({
@@ -677,7 +753,13 @@ export class RuntimeIpcClient {
     }
     const settled = new Promise<RawRunResult>((resolve, reject) => {
       entry.resolve = resolve
-      entry.reject = reject
+      // A signal that had fired by now makes it an abort; a later one must not
+      // rename how the run ended.
+      entry.reject = (error) => {
+        const aborted = [signal, hardAbortSignal].find((s) => s?.aborted)
+        attempt.lost = aborted === undefined ? error : new RunAbortedError(aborted.reason)
+        reject(attempt.lost)
+      }
     })
     // A teardown can reject `settled` during the request write below, before
     // the `await settled` handler is attached — keep that window from
@@ -708,7 +790,9 @@ export class RuntimeIpcClient {
       })
       if (graceTimer === undefined) {
         graceTimer = setTimeout(() => {
-          this.abortConnection()
+          this.abortConnection(new ConnectionLostError(new Error(
+            '[@iso4/sandbox] connection torn down: an aborted run got no answer from the runtime',
+          ), true))
         }, TERMINATE_GRACE_MS)
         // Don't let the grace timer alone keep the event loop alive.
         graceTimer.unref?.()
@@ -748,19 +832,7 @@ export class RuntimeIpcClient {
       }
     }
 
-    try {
-      return await settled
-    } catch (error) {
-      // Teardown rejections arrive here as whatever closed the connection.
-      // Translate any error observed once a signal has fired into a
-      // distinguishable abort — carrying the abort reason — so the caller
-      // resolves an aborted RunResult.
-      if (signal?.aborted)
-        throw new RunAbortedError(signal.reason)
-      if (hardAbortSignal?.aborted)
-        throw new RunAbortedError(hardAbortSignal.reason)
-      throw error
-    }
+    return settled
   }
 
   private nextRequestId = 0
@@ -910,18 +982,18 @@ export class RuntimeIpcClient {
 
   /**
    * Tear down the connection in response to an in-flight abort the runtime
-   * did not answer. Idempotent. Marks the client `broken` (so the pool
-   * replaces it), closes the frame reader (which stops the router — it fails
+   * did not answer, or to a bridge answer that could not be sent. Idempotent.
+   * Marks the client `broken` (so the pool replaces it), closes the frame reader (which stops the router — it fails
    * every run and control request still in flight), and destroys the socket
    * (so the Rust session sees EOF and drops its isolates).
+   * @param reason
    */
-  private abortConnection(): void {
-    if (this.broken)
+  private abortConnection(reason: Error): void {
+    // `dispose()` ends the connection itself, and its runs throw.
+    if (this.broken || this.disposed)
       return
     this.broken = true
-    this.reader.close(new Error(
-      '[@iso4/sandbox] connection torn down: an aborted run got no answer from the runtime',
-    ))
+    this.reader.close(reason)
     this.socket.destroy()
   }
 
@@ -956,11 +1028,29 @@ export class RuntimeIpcClient {
         }
       } catch (error) {
         this.broken = true
-        const failure = error instanceof Error ? error : new Error(String(error))
+        // Whatever ended the connection already has its class; anything else,
+        // such as bytes this side could not read, counts as a desync.
+        const failure = this.disposed || error instanceof ConnectionLostError || error instanceof ProtocolDesyncError
+          ? error as Error
+          : new ProtocolDesyncError(
+              `unreadable frame: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            )
         this.reader.close(failure)
         this.socket.destroy()
+        // Every run ends before anything is released: the `cancel()` of a stream
+        // the caller passed in may abort this run or another one.
         for (const [, entry] of this.runs) {
           entry.detachAbort()
+          if (entry.epilogue !== undefined) {
+            // The run's value was already delivered; the caller synthesizes a
+            // truncated waitUntil report from `undefined`.
+            entry.epilogue(undefined)
+          } else {
+            entry.reject(failure)
+          }
+        }
+        for (const [, entry] of this.runs) {
           // Nothing will pump these sources anymore. Grace-phase runs need
           // this here: their caller already resolved at the Result, so no
           // caller-side catch releases the registry, and an idle source
@@ -969,13 +1059,6 @@ export class RuntimeIpcClient {
           // And nothing will deliver outbound chunks: error any consumer
           // still reading a streamed result body.
           entry.outStreams.failAll(failure)
-          if (entry.epilogue !== undefined) {
-            // The run's value was already delivered; the caller synthesizes a
-            // truncated waitUntil report from `undefined`.
-            entry.epilogue(undefined)
-          } else {
-            entry.reject(failure)
-          }
         }
         this.runs.clear()
         this.graceRuns = 0
@@ -1121,9 +1204,6 @@ export class RuntimeIpcClient {
    * @param payload
    */
   private routeResult(payload: Uint8Array): void {
-    // Every completion carries the runtime's current allowance; applying it
-    // here keeps the host at most one run behind, with no poll.
-    this.onSlotAllowance?.(peekRunCompletionSlotAllowance(payload))
     const runId = peekRunCompletionRunId(payload)
     const entry = runId === undefined ? undefined : this.runs.get(runId)
     if (runId === undefined || entry === undefined || entry.epilogue !== undefined) {
@@ -1133,6 +1213,20 @@ export class RuntimeIpcClient {
         + 'answering a run this client does not know',
       )
     }
+    try {
+      entry.readResult?.({
+        result: payload,
+        outStreams: entry.outStreams,
+        ...(entry.droppedCallIds && { droppedCallIds: entry.droppedCallIds }),
+      })
+    } catch (error) {
+      throw new ProtocolDesyncError(`unreadable result: ${(error as Error).message}`, { cause: error })
+    }
+    // Every completion carries the runtime's current allowance; applying it
+    // here keeps the host at most one run behind, with no poll.
+    this.onSlotAllowance?.(peekRunCompletionSlotAllowance(payload))
+    // It holds the value, which background work must not keep.
+    entry.readResult = undefined
     entry.detachAbort()
     entry.detachAbort = NOOP
 
@@ -1501,38 +1595,51 @@ export class RuntimeIpcClient {
         // Safe to send late. This handler is orphaned when the run
         // completes without it, and Rust discards responses for callIds it
         // no longer knows.
-        try {
-          await this.write(
-            encodeTsToRustFrame(
-              TsToRustMessageTypes.BridgeResponse,
-              encodeBridgeResponsePayload(
-                frameRunId,
-                callId,
-                false,
-                undefined,
-                bridgeErrorPayloadFromUnknown(err),
-              ),
-            ),
-          )
-        } catch {
-          // The connection cannot even carry the failure. Tear it down so
-          // the run fails fast instead of waiting out the wall clock — but
-          // only while the run is still routing here: by now it may have
-          // completed and the connection be serving someone else, and
-          // killing a healthy connection under a different caller would
-          // turn this into the very cross-run fault this branch closes.
+        // The connection cannot even carry the failure. Tear it down so
+        // the run fails fast instead of waiting out the wall clock — but
+        // only while the run is still routing here: by now it may have
+        // completed and the connection be serving someone else, and
+        // killing a healthy connection under a different caller would
+        // turn this into the very cross-run fault this branch closes.
+        const tearDown = (lost: Error): void => {
           if (this.runs.has(frameRunId))
-            this.abortConnection()
+            this.abortConnection(lost)
         }
+        let failure: Buffer
+        try {
+          failure = encodeTsToRustFrame(
+            TsToRustMessageTypes.BridgeResponse,
+            encodeBridgeResponsePayload(frameRunId, callId, false, undefined, bridgeErrorPayloadFromUnknown(err)),
+          )
+        } catch (cause) {
+          tearDown(new ConnectionLostError(new Error(
+            '[@iso4/sandbox] connection torn down: the answer of a host function could not be sent',
+            { cause },
+          ), true))
+          return
+        }
+        await this.write(failure).catch(tearDown)
       })
     }
+  }
+
+  /**
+   * A failed write's error. After `dispose()` an error of our own side stays as
+   * it is; a connection the peer had ended before is lost all the same.
+   * @param error what the socket reported
+   */
+  private lossOf(error: SocketError): Error {
+    // A write behind the first failure only says the socket is destroyed.
+    const errored = this.socket.errored as SocketError | null
+    const lost = this.peerEnded || PEER_LOST_CODES.has(error.code) || PEER_LOST_CODES.has(errored?.code)
+    return this.disposed && !lost ? error : new ConnectionLostError(error)
   }
 
   private async write(frame: Buffer): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       this.socket.write(frame, (error?: Error | null) => {
         if (error) {
-          reject(error)
+          reject(this.lossOf(error))
           return
         }
         resolve()
@@ -1578,10 +1685,13 @@ function connectSocket(socketPath: string): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(socketPath)
 
+    const fail = (error: SocketError): void => {
+      reject(new ConnectionLostError(error))
+    }
     socket.once('connect', () => {
-      socket.off('error', reject)
+      socket.off('error', fail)
       resolve(socket)
     })
-    socket.once('error', reject)
+    socket.once('error', fail)
   })
 }

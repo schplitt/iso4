@@ -1,10 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { link, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:net'
 import type { Server, Socket } from 'node:net'
 import { afterEach, describe, expect, test, vi } from 'vitest'
-import { HandshakeError, RuntimeIpcClient } from '../src/client'
+import { ConnectionLostError, HandshakeError, ProtocolDesyncError, RunAbortedError, RuntimeIpcClient } from '../src/client'
 import {
   FrameReader,
   HelloStatus,
@@ -20,19 +20,30 @@ import { serializationProbe, serializeValue } from '../src/v8-codec'
 import { DESCRIPTOR_TOKEN_LEN, StreamSourceRegistry } from '../src/web-codec'
 import { Buffer } from 'node:buffer'
 
+// Longer than what a test waits for on a busy machine.
+vi.setConfig({ testTimeout: 40_000 })
+
 let server: Server | undefined
 let dir: string | undefined
 const handled: Promise<void>[] = []
+const accepted: Socket[] = []
 
-async function cleanup(): Promise<void> {
+async function cleanupServer(): Promise<void> {
   await new Promise<void>((resolve) => {
     if (!server) {
       resolve()
       return
     }
     server.close(() => resolve())
+    // A test that failed early left its client connected.
+    for (const socket of accepted.splice(0))
+      socket.destroy()
   })
   server = undefined
+}
+
+async function cleanup(): Promise<void> {
+  await cleanupServer()
 
   if (dir) {
     await rm(dir, { force: true, recursive: true })
@@ -52,6 +63,7 @@ async function listen(
   dir = await mkdtemp(join(tmpdir(), 'iso4-client-test-'))
   const socketPath = join(dir, 'runtime.sock')
   server = createServer((socket) => {
+    accepted.push(socket)
     handled.push((async () => handler(socket))())
   })
 
@@ -170,6 +182,31 @@ async function framesUntilEnd(socket: Socket, reader: FrameReader): Promise<numb
   }
 }
 
+/**
+ * Calls `on` with every frame the client sends, until the socket ends.
+ * @param socket
+ * @param reader
+ * @param on
+ */
+async function eachFrame(socket: Socket, reader: FrameReader, on: (frame: Awaited<ReturnType<FrameReader['readFrame']>>) => void): Promise<void> {
+  let ended = false
+  const end = () => {
+    ended = true
+    reader.close()
+  }
+  socket.once('end', end)
+  socket.once('close', end)
+  for (;;) {
+    const frame = await reader.readFrame().catch((error: unknown) => {
+      if (!ended)
+        throw error
+    })
+    if (frame === undefined)
+      return
+    on(frame)
+  }
+}
+
 describe('RuntimeIpcClient', () => {
   test('connects, authenticates, sends Run, and receives Result', async () => {
     const socketPath = await listen(async (socket) => {
@@ -259,6 +296,18 @@ describe('RuntimeIpcClient', () => {
     await client.dispose()
 
     expect(await sent).toEqual([TsToRustMessageTypes.Close])
+  })
+
+  test('a first frame that cannot be read is a lost connection', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      socket.write(Buffer.alloc(4)) // no frame is 0 bytes long
+    })
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect((error as Error).message).toMatch(/frame length/)
   })
 
   test('a connection torn down after an unanswered hard abort ends without Close', async () => {
@@ -1316,5 +1365,288 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
     )
     expect(client.usable).toBe(false)
     await client.dispose()
+  })
+})
+
+describe('RuntimeIpcClient runs on a connection that ends', () => {
+  /**
+   * Connects to a runtime that reads and never answers.
+   */
+  async function connectSilent(): Promise<{ client: RuntimeIpcClient, seen: number[] }> {
+    const seen: number[] = []
+    const socketPath = await listen(async (socket) => {
+      socket.on('error', () => {})
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      const gone = (): void => reader.close()
+      socket.once('close', gone)
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await eachFrame(socket, reader, (frame) => seen.push(frame.messageType))
+    })
+    return { client: await RuntimeIpcClient.connect({ socketPath, descriptorToken }), seen }
+  }
+
+  /**
+   * The silent runtime, and one run it has read.
+   */
+  async function oneSentRun(): Promise<{ client: RuntimeIpcClient, socket: Socket, run: Promise<unknown> }> {
+    const { client, seen } = await connectSilent()
+    const run = client.runRawCode('1')
+    run.catch(() => {})
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 10_000 })
+    return { client, socket: (client as unknown as { socket: Socket }).socket, run }
+  }
+
+  function socketError(code: string, syscall: string): Error {
+    return Object.assign(new Error(`${syscall} ${code}`), { code, syscall })
+  }
+
+  test.each([
+    ['ECONNRESET', 'read'],
+    ['EPIPE', 'write'],
+    ['EIO', 'read'],
+  ])('%s seen by a %s is a lost connection', async (code, syscall) => {
+    const { socket, run } = await oneSentRun()
+    const cause = socketError(code, syscall)
+    socket.destroy(cause)
+    const error = await run.catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(error).toMatchObject({ code, message: `${syscall} ${code}`, syscall, cause })
+  })
+
+  test('a socket error after dispose() stays as it is', async () => {
+    const { client, socket, run } = await oneSentRun()
+    const error = socketError('EPIPE', 'write')
+    const disposed = client.dispose()
+    socket.emit('error', error)
+    await disposed
+    expect(await run.catch((e: unknown) => e)).toBe(error)
+  })
+
+  test('a hard abort whose time runs out during dispose() does not turn the other runs into lost ones', async () => {
+    const { client, seen } = await connectSilent()
+    const hard = new AbortController()
+    const aborted = client.runRawCode('1', { hardAbortSignal: hard.signal }).catch((e: unknown) => e)
+    const other = client.runRawCode('1').catch((e: unknown) => e)
+    await vi.waitFor(() => expect(seen).toHaveLength(2), { timeout: 10_000 })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      hard.abort()
+      const disposed = client.dispose()
+      // Before Node reports the socket as closed.
+      vi.advanceTimersByTime(10_000)
+      expect(await aborted).toBeInstanceOf(RunAbortedError)
+      const error = await other
+      expect(error).toBeInstanceOf(Error)
+      expect(error).not.toBeInstanceOf(ConnectionLostError)
+      await disposed
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test.each(['signal', 'hardAbortSignal'] as const)('a %s that fires after the run failed does not make it an aborted one', async (by) => {
+    const { client, seen } = await connectSilent()
+    const { socket, reader, runs } = client as unknown as { socket: Socket, reader: FrameReader, runs: Map<number, unknown> }
+    // The run hears that its request went out only when the test says so.
+    const write = socket.write.bind(socket)
+    let written!: () => void
+    socket.write = ((frame: Buffer, done: (error?: Error | null) => void) =>
+      write(frame, (error) => {
+        written = () => done(error)
+      })) as Socket['write']
+    const controller = new AbortController()
+    const run = client.runRawCode('1', { [by]: controller.signal }).catch((e: unknown) => e)
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 10_000 })
+    await vi.waitFor(() => expect(written).toBeDefined(), { timeout: 10_000 })
+    const desync = new ProtocolDesyncError('no frame')
+    reader.close(desync)
+    await vi.waitFor(() => expect(runs.size).toBe(0), { timeout: 10_000 })
+    controller.abort('too late')
+    written()
+    expect(await run).toBe(desync)
+    await client.dispose()
+  })
+
+  test('a release that aborts the runs of a lost connection does not make them aborted ones', async () => {
+    const { client, seen } = await connectSilent()
+    const controller = new AbortController()
+    const { signal } = controller
+    // As the `cancel()` of a stream the caller passed in may do.
+    const streams = new StreamSourceRegistry()
+    streams.releaseAll = () => controller.abort('mine')
+    const runs = [{ streams, signal }, { signal }].map((options) => client.runRawCode('1', options).catch((e: unknown) => e))
+    await vi.waitFor(() => expect(seen).toHaveLength(2), { timeout: 10_000 })
+    const { socket } = client as unknown as { socket: Socket }
+    socket.destroy(socketError('EPIPE', 'write'))
+    for (const error of await Promise.all(runs))
+      expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(signal.aborted).toBe(true)
+  })
+
+  test.each([
+    ['of a run nobody waits for', 7, false],
+    ['that cannot be read', 1, false],
+    ['that can be read', 1, true],
+  ] as const)('the allowance of a result %s', async (_what, runId, readable) => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await reader.readFrame() // Run
+      const result = resultPayload(runId, 'answer')
+      result.writeUInt32BE(12, 4)
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, result))
+    })
+    const allowances: number[] = []
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken, onSlotAllowance: (n) => allowances.push(n) })
+    const outcome = await client.runRawCode('1', {
+      readResult: () => {
+        if (!readable)
+          throw new Error('short')
+      },
+    }).catch((e: unknown) => e)
+    expect(outcome instanceof ProtocolDesyncError).toBe(!readable)
+    expect(outcome instanceof Error).toBe(!readable)
+    expect(allowances).toEqual(readable ? [12] : [])
+    await client.dispose()
+  })
+
+  test('a peer that ends the connection: the run is lost', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await reader.readFrame() // Run
+      socket.end()
+    })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const error = await client.runRawCode('1').catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(error).toMatchObject({ message: 'socket ended' })
+    expect((client as unknown as { peerEnded: boolean }).peerEnded).toBe(true)
+  })
+
+  test('a connection nobody accepts is a lost one', async () => {
+    const socketPath = await listen(() => {})
+    const gone = `${socketPath}.gone`
+    // The name stays behind without its listener.
+    await link(socketPath, gone)
+    await cleanupServer()
+    const error = await RuntimeIpcClient.connect({ socketPath: gone, descriptorToken }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(error).toMatchObject({ code: 'ECONNREFUSED' })
+  })
+
+  test('an open connection keeps one error listener and none for its connecting', async () => {
+    const { client } = await connectSilent()
+    const { socket } = client as unknown as { socket: Socket }
+    const listeners = [socket.listenerCount('error'), socket.listenerCount('connect')]
+    await client.dispose()
+    expect(listeners).toEqual([1, 0])
+  })
+
+  test('the error of a failed write counts as a lost connection, after dispose() only if the peer ended it', async () => {
+    const { client, socket, run } = await oneSentRun()
+    const lossOf = (error: Error) => (client as unknown as { lossOf: (error: Error) => Error }).lossOf(error)
+    const destroyed = Object.assign(new Error('destroyed'), { code: 'ERR_STREAM_DESTROYED' })
+    expect(lossOf(destroyed)).toBeInstanceOf(ConnectionLostError)
+
+    await client.dispose()
+    expect(await run.catch((e: unknown) => e)).toBeInstanceOf(Error)
+    expect(lossOf(destroyed)).toBe(destroyed)
+    for (const code of ['EPIPE', 'ECONNRESET'])
+      expect(lossOf(socketError(code, 'write'))).toBeInstanceOf(ConnectionLostError)
+    // The first failure behind it was the peer's.
+    Object.defineProperty(socket, 'errored', { value: socketError('EPIPE', 'write'), configurable: true })
+    expect(lossOf(destroyed)).toBeInstanceOf(ConnectionLostError)
+    Object.defineProperty(socket, 'errored', { value: null })
+    expect(lossOf(destroyed)).toBe(destroyed);
+    (client as unknown as { peerEnded: boolean }).peerEnded = true
+    expect(lossOf(destroyed)).toBeInstanceOf(ConnectionLostError)
+  })
+
+  test('a request that cannot be written is a lost connection', async () => {
+    const { client } = await connectSilent()
+    const { socket } = client as unknown as { socket: Socket }
+    const cause = socketError('EIO', 'write')
+    socket._write = (_chunk, _encoding, done) => done(cause)
+    const error = await client.runRawCode('1').catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(error).toMatchObject({ code: 'EIO', cause })
+  })
+
+  test('a result that cannot be read ends the connection with its reason, before the next message is looked at', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await reader.readFrame()
+      await reader.readFrame()
+      const result = (runId: number) => encodeRustToTsFrame(RustToTsMessageTypes.Result, backgroundResultPayload(runId))
+      socket.write(Buffer.concat([result(1), result(2)]))
+    })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const cause = new Error('short')
+    const second = vi.fn()
+    const runs = [() => {
+      throw cause
+    }, second].map((readResult) => client.runRawCode('1', { readResult }).catch((e: unknown) => e))
+    const [error, other] = await Promise.all(runs)
+    expect(error).toBeInstanceOf(ProtocolDesyncError)
+    expect(error).toMatchObject({ message: '[@iso4/sandbox] unreadable result: short', cause })
+    expect(other).toBe(error)
+    expect(second).not.toHaveBeenCalled()
+    expect(client.usable).toBe(false)
+    await client.dispose()
+  })
+
+  test('a host function whose failure cannot be sent either: the run lost its connection', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await reader.readFrame() // Run
+      socket.write(encodeRustToTsFrame(RustToTsMessageTypes.BridgeCall, bridgeCallPayload(1, 1, 'odd')))
+    })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    // The value cannot be read, and what its error throws is longer than a frame may be.
+    const unreadable = Object.defineProperty(new Error('odd'), 'message', {
+      get: () => {
+        throw new Error('x'.repeat(65 * 1024 * 1024))
+      },
+    })
+    const value = Object.defineProperty({}, 'a', {
+      enumerable: true,
+      get: () => {
+        throw unreadable
+      },
+    })
+    const error = await client.runRawCode('1', { dispatch: { odd: async () => value } }).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ConnectionLostError)
+    expect(error).toMatchObject({ givenUp: true, message: expect.stringContaining('could not be sent') })
+    expect(((error as Error).cause as Error).cause).toMatchObject({ message: expect.stringContaining('length') })
+    expect(client.usable).toBe(false)
+  })
+
+  test('bytes that are no frame: the run fails with the reason', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await reader.readFrame() // Run
+      socket.write(Buffer.alloc(4)) // no frame is 0 bytes long
+    })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    const error = await client.runRawCode('1').catch((e: unknown) => e) as Error
+    expect(error).toBeInstanceOf(ProtocolDesyncError)
+    expect(error.message).toMatch(/unreadable frame: .*frame length/)
+    expect(error.cause).toBeInstanceOf(Error)
   })
 })
