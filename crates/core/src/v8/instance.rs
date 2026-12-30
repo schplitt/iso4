@@ -1072,6 +1072,9 @@ fn dispatch_job(
         alloc_run_token()
     };
     let start = std::time::Instant::now();
+    #[cfg(test)]
+    job.observer
+        .clock_read(crate::link::ClockRead::Start(start));
     let cpu_budget = Arc::new(CpuBudget::new());
     let bridge_log: Arc<Mutex<BridgeCallLog>> = Arc::new(Mutex::new(BridgeCallLog::default()));
 

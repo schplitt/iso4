@@ -127,14 +127,26 @@ mod tests {
     #[test]
     fn a_burning_thread_accrues_roughly_wall_time() {
         let clock = ThreadClock::current();
-        let before = clock.read_ns();
+        // Read between two readings of the thread's own clock.
+        let bracketed = || (self_ns(), clock.read_ns(), self_ns());
+        let (own_first, before, own_before) = bracketed();
         let wall = Instant::now();
         let mut x = 0u64;
-        while wall.elapsed() < Duration::from_millis(50) {
+        // A loaded machine may give those 50 ms almost no CPU: then on until 1 ms, for
+        // about a minute at most.
+        while wall.elapsed() < Duration::from_millis(50)
+            || (self_ns() - own_before < 1_000_000 && wall.elapsed() < Duration::from_secs(60))
+        {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
         }
         std::hint::black_box(x);
-        let burned = clock.read_ns() - before;
+        let (own_after, after, own_last) = bracketed();
+        let burned = after - before;
+        let (least, most) = (own_after - own_before, own_last - own_first);
+        assert!(
+            burned + 1_000_000 > least && burned < most + 1_000_000,
+            "{burned} ns, but the thread itself saw {least} to {most} ns"
+        );
         // Uncontended this is ~50 ms; a loaded CI box only lowers it.
         assert!(
             (1_000_000..=60_000_000).contains(&burned),

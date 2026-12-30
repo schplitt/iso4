@@ -648,6 +648,9 @@ impl OneoffRun {
     /// under its lock.
     fn first_turn(&mut self) -> Turned {
         let start = std::time::Instant::now();
+        #[cfg(test)]
+        self.observer
+            .clock_read(crate::link::ClockRead::Start(start));
         let cpu_budget = Arc::new(CpuBudget::new());
         let bridge_log: Arc<Mutex<BridgeCallLog>> = Arc::new(Mutex::new(BridgeCallLog::default()));
         let limits = self.limits;
@@ -1270,6 +1273,13 @@ impl RunState {
         unsafe { &*self.table.0 }
     }
 
+    #[cfg(test)]
+    fn tell(&self, read: crate::link::ClockRead) {
+        if let Some(run) = self.table().runs.borrow().get(&self.token) {
+            run.observer.clock_read(read);
+        }
+    }
+
     /// Snapshot the run's console buffers for a failure result.
     pub(super) fn fail(&self, error: RunError) -> FailureOutput {
         // SAFETY: `logs` points into the run's live table entry.
@@ -1347,9 +1357,13 @@ pub(super) fn enter_turn(rs: &mut RunState, woke_at: std::time::Instant) {
         RunPhase::Grace(g) => g.counted += wait,
         _ => rs.counted += wait,
     }
+    #[cfg(test)]
+    rs.tell(crate::link::ClockRead::Waited(wait));
     let now = std::time::Instant::now();
     rs.turn_began = (now, woke_at.max(from));
     rs.turn_entered = Some(now);
+    #[cfg(test)]
+    rs.tell(crate::link::ClockRead::Enter(now));
 }
 
 /// Fold the finished turn's execution into the phase's counted time and park.
@@ -1360,11 +1374,15 @@ pub(super) fn leave_turn(rs: &mut RunState) {
             RunPhase::Grace(g) => g.counted += exec,
             _ => rs.counted += exec,
         }
+        #[cfg(test)]
+        rs.tell(crate::link::ClockRead::Billed(exec));
     }
     let now = std::time::Instant::now();
     let (began, free_core) = rs.turn_began;
     rs.backlog_from = free_core + now.saturating_duration_since(began);
     rs.parked_at = now;
+    #[cfg(test)]
+    rs.tell(crate::link::ClockRead::Leave(now));
 }
 
 /// When a parked run's counted time grows by `remaining`: in the backlog
@@ -1419,6 +1437,16 @@ fn live_segment(rs: &RunState) -> Duration {
 /// The RUN phase's counted logic time as of now, for stamping a concluding
 /// result. Frozen once grace began — grace bills its own accumulator.
 pub(super) fn counted_wall_ms(rs: &RunState) -> f64 {
+    // The line below calls this one in tests, so that they see its reading.
+    #[cfg(test)]
+    let live_segment = |rs: &RunState| {
+        let live = live_segment(rs);
+        rs.tell(crate::link::ClockRead::Wall(
+            std::time::Instant::now(),
+            live,
+        ));
+        live
+    };
     match rs.phase {
         RunPhase::Grace(_) => dur_ms(rs.counted),
         _ => dur_ms(rs.counted + live_segment(rs)),
