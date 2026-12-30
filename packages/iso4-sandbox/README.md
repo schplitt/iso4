@@ -79,14 +79,21 @@ another handle to the same prefix; the runtime drops it when the last handle
 is disposed. Other code or other memory limits under a held id throw
 `ERR_PREFIX_ID_TAKEN`.
 
-`prefix.dispose()` ends the calls of that handle only. Calls not sent to
-the runtime yet reject with `ERR_PREFIX_DISPOSED`: one queued for a slot or
-a connection at once, one still serializing its arguments once they have
-been read. Calls already running finish, or, with `mode: 'abort'`, are
-hard-aborted as if their `hardAbortSignal` fired and resolve with
+`prefix.dispose()` ends the calls of that handle only. Calls that have no
+connection yet reject with `ERR_PREFIX_DISPOSED`: one queued for a slot at
+once, one that waits for a connection or still reads its arguments once that
+is over. The others, running or on their way to the runtime, finish, or,
+with `mode: 'abort'`, are hard-aborted as if their `hardAbortSignal` fired and resolve with
 `status: 'aborted'` (`reason` is the `ERR_PREFIX_DISPOSED` error); the
-`waitUntil` work of calls that already returned is cut too. `dispose()`
-does not wait for running calls; `await using` disposes gracefully.
+`waitUntil` work of calls that already returned is cut too. A hard abort in
+the middle of code also ends the other calls on the same warm instance
+(`ERR_INSTANCE_RESET`). A running call that is hard-aborted ends within about
+100 ms, later while Node itself is busy. If the sandbox process never answers
+the abort, the connection is closed, and other runs on it fail with
+`ERR_CHILD_UNREACHABLE`. `dispose()`
+does not wait for running calls to finish. On the last handle of an id it
+waits until those calls are sent or, on another connection, have started,
+unless they end first. `await using` disposes gracefully.
 
 ```ts
 await prefix.dispose() // graceful: running calls finish

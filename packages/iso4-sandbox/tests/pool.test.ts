@@ -448,6 +448,29 @@ describe('RunPool composition', () => {
     expect(seen[1]).toBeGreaterThanOrEqual(15)
   })
 
+  test('an aborted run keeps its slot until the runtime has answered it', async () => {
+    const pool = new RunPool(1, 1000, async () => fakeClient())
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    await expect(pool.withClient(async () => {
+      throw new RunAbortedError('why', answered)
+    })).rejects.toThrow(RunAbortedError)
+    const next = [hold(pool), hold(pool)]
+    const { slots } = pool as unknown as { slots: SlotPool }
+    expect(slots.queueDepth).toBe(2)
+    answer()
+    // One place comes back, not two.
+    await next[0]!.started
+    expect(slots.queueDepth).toBe(1)
+    next[0]!.release()
+    await next[1]!.started
+    expect(slots.queueDepth).toBe(0)
+    next[1]!.release()
+    await Promise.all(next.map((one) => one.done))
+  })
+
   test('concurrent runs below the cap share one connection', async () => {
     // The fakes never report load, so every run packs onto the first
     // connection — multiplexing, not one socket per run.

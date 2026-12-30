@@ -1540,9 +1540,10 @@ direction. Both tables start at `0x01`.
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
 | `0x0F` | `Drain`          | If no run is in flight, take no new ones and exit once every `drained` answer is out, or its connection failed, and no Node connection is left; supervisor role only, answered drained or busy; a Node peer is refused |
 | `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
+| `0x12` | `Piece`          | One piece of a large run message (§6.4); empty: the message is dropped |
 
-`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
-TS → Rust byte: `0x11`.
+`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). `0x11` is
+reserved. Next free TS → Rust byte: `0x13`.
 
 **Rust → TS**
 
@@ -1558,9 +1559,11 @@ TS → Rust byte: `0x11`.
 | `0x0D` | `ListPrefixesResult` | The held prefixes (id, hash, state, cap), or a refusal |
 | `0x0E` | `StatsPush`        | Every tick, to supervisor peers only: memory, isolates, runs, and the loop threads in a turn with their ages |
 | `0x0F` | `DrainResult`      | Answer to `Drain`: drained, busy, or refused                           |
+| `0x10` | `Started`          | A run's code is about to run (§5.2)                    |
+| `0x11` | `Piece`            | One piece of a large run message (§6.4)                |
 
 `0x07`–`0x0B` are `RunComplete` and the streaming frames (`docs/protocol.md`
-§2.2). Next free Rust → TS byte: `0x10`.
+§2.2). Next free Rust → TS byte: `0x12`.
 
 There is **no `StdioChunk` frame**: `console.*` output is buffered in the
 runtime and rides inside the `Result` frame, so a run's stdout/stderr arrive
@@ -1599,6 +1602,57 @@ Runtime (TypeScript)
       connection ──UDS──▶  same process,     routed by run id)
       ...opened when all are at the cap; count ≈ foreground concurrency / cap
 ```
+
+A large message need not hold up the other runs on its connection: a run
+message over 64 KiB travels in pieces of at most 64 KiB, and other runs'
+messages can go in between (`docs/protocol.md` §5.14). Its own run's later
+messages wait for it. Messages in pieces take turns, and those under way in
+one direction add up to at most 64 MiB, the size of the largest single
+message, so interleaving does not raise what a connection can make the child
+hold. A large message that waits for room there starts before every later one
+that needs room. The first piece does not reserve the entire message: the
+child's buffer grows with what arrived, by doubling, up to its size. Until a child is
+drained, a run that is still arriving counts as running: a `Drain` answers
+`busy`.
+`Precompile` is not split, but a large one counts in the 64 MiB.
+
+What the child holds for a connection that reads slowly is bounded. A message
+over 64 KiB is large; a `StreamChunk` is always small.
+
+- Everything together is at most 128 KiB less than 128 MiB: the messages under
+  way in pieces, each with its whole size until its last piece is out, a large
+  whole frame being written, and all messages waiting. The 128 KiB are for a
+  small frame being written, which is not counted.
+- Small messages wait in at most 16 MiB of it.
+- A large message gets in only if the total then stays 1 MiB below that
+  limit. So whatever large ones wait, small messages get in at once until
+  1 MiB of them waits, and up to their 16 MiB while the total allows it.
+- Large messages get in one after the other, in the order they came. Those
+  waiting and those under way, without the oldest under way, add up to at
+  most 16 MiB; a single one there may be larger.
+
+Past the limit, `Started` messages of a few bytes always get in. The rest of a
+whole frame that the socket took only in part goes back to the queue without
+asking for room, so the counts can pass their limits by the rest of that one
+frame.
+
+A side that takes nothing for 5 s loses the connection; any byte it takes in
+that time keeps it.
+
+- The runtime applies this to everything it sends, and to a message that waits
+  for room in its queue.
+- The host applies it while a `prepare()` or the last `dispose()` of a prefix
+  waits to send: for room, for a call before it, or for its own bytes. So
+  neither wait goes on forever. If the host was busy or asleep itself, it first
+  looks whether the socket took something. The kernel reports room only once
+  most of its own buffer is read, so a few bytes read there do not show.
+- Waiting for an answer has no limit of its own once everything is sent: a
+  slow answer and a missing one look the same. That wait ends with the answer,
+  with the connection, or with the process.
+
+Once a run is over and its id free, the host sends nothing more for it, however
+late a host function answers or a body is read: with 32-bit ids the same id can
+come again, and a late frame would land in the new run's message.
 
 When `prefix.call()` or `sandbox.run()` is called:
 
@@ -1733,11 +1787,14 @@ grow the number to at most 50x the larger of the current number and the core
 count, while shrinking is never capped.
 
 **The runtime grants, the host enforces.** Every `Result` frame carries the
-current number, so the host is at most one run behind for four bytes on a
-frame it already reads — no poll, no second channel. It is an allowance the
-host holds, not tickets it spends: the host admits while its in-flight
-count is below the number, and a completing run frees its own share with no
-message. Enforcement stays host-side because that is the last point where
+number of the moment it was made, or `0` for no change, so the host follows
+for four bytes on a frame it already reads — no poll, no second channel. On
+one connection a `Result` queued earlier cannot undo the number of one queued
+later. Results of two cores can still queue in the other order than their
+numbers were taken. It is an
+allowance the host holds, not tickets it spends: the host admits while its
+in-flight count is below the number, and a completing run frees its own share
+with no message. Enforcement stays host-side because that is the last point where
 saying "not yet" is free — nothing serialized, no connection held, and
 cancelling is dropping an entry from an array. (When several host threads
 share one child, the count has to become global and admission moves with
@@ -2187,15 +2244,20 @@ the same heap lines, returns another handle to the same prefix and
 compiles nothing. The client counts handles per id; each handle's
 `dispose()` gives up one, and the last one sends `DisposePrefix` and
 resolves when the runtime answers that the prefix is dropped. Before that,
-`dispose({ mode })` ends the handle's own calls: those not sent yet
-reject with `ERR_PREFIX_DISPOSED` (queued for a slot or a connection at
-once, still serializing once the arguments have been read); those running
-finish (`'graceful'`, the default) or get a hard `Terminate` like a fired
-`hardAbortSignal` (`'abort'`), which also cuts the `waitUntil` work of
-calls that already returned. A
+`dispose({ mode })` ends the handle's own calls: those without a connection
+yet reject with `ERR_PREFIX_DISPOSED` (queued for a slot at once, waiting for
+a connection or still reading the arguments once that is over); those that have
+one, their request sent or still waiting for room there, finish
+(`'graceful'`, the default) or end like a fired `hardAbortSignal`
+(`'abort'`), which also cuts the `waitUntil` work of calls that already
+returned. A
 later `dispose({ mode: 'abort' })` on a gracefully disposed handle still
 aborts what runs. Node only; the wire is unchanged. A `prepare()`
 of an id whose dispose is still unanswered waits for that answer first.
+The dispose never overtakes a call that got its connection before it:
+`DisposePrefix` goes out once the requests of the prefix's calls on the same
+connection are sent or dropped, and once its calls on other connections have
+started or ended, because two connections have no order between them.
 When the connection ends before the answer, the dispose is sent once more,
 only while the sandbox is still alive; a `Precompile` that still meets the old prefix is
 answered by the held-id rules.
@@ -2542,7 +2604,8 @@ run-tagged frame into an engine message before routing it. The engine
 never sees a frame or a socket: everything it sends (bridge calls, stream
 traffic, the run's result) goes through the `HostLink` trait, whose
 server-side impl is one serialized writer per connection, so concurrent
-runs never interleave mid-frame; console lines are also copied to an
+runs interleave between frames (a large message is several, §6.4), never
+inside one; console lines are also copied to an
 `Observer` as they happen (a no-op in the server today). Session dispatch
 never parks — when a run finishes, its release hook gives the instance
 back to the registry and then its completion goes out on the link. An
@@ -3047,28 +3110,49 @@ the same clean abandon as soft, so firing it is never worse than a soft
 abort. Escalation policy belongs to the caller: fire `signal`, wait as long
 as you like, then fire `hardAbortSignal`.
 
+**Abort while a large message is on its way** (§6.4). If the run's own `Run` or
+`PrefixRun` is not all sent, the client drops it instead of sending a
+`Terminate`, and the caller gets `aborted` with `started: false` at once. One
+that has begun ends with an empty piece: the runtime forgets it and answers
+nothing. For one still waiting nothing is sent. If a large answer for the run
+is under way, the `Terminate` goes out first and the empty piece after it.
+
 **Remap and reuse**: the `ERR_ABORTED` result flows back through the
 router; `index.ts` sees a fired signal + the code and remaps it to
-`status: 'aborted'` with the abort `reason`, keeping the telemetry. The
+`status: 'aborted'` with the abort `reason`, keeping the telemetry of an
+answer that came in time. The
 connection stays healthy and keeps serving — no reconnect. An orphaned
-bridge handler that resolves *after* the abort writes its `BridgeResponse`
-onto the (reused) connection, where it is discarded — the demux finds no
-route for the finished run, and the monotonic per-connection call-ID
-counter guarantees a stale callId never matches a later run's resolver.
+bridge handler that resolves *after* the abort writes a short
+`BridgeResponse` onto the (reused) connection while the run has no `Result`
+yet. The runtime discards it: the demux finds no route for the finished run,
+and the monotonic per-connection call-ID counter guarantees a stale callId
+never matches a later run's resolver. A large one is not sent, none is once an
+answer was dropped, and none after the run's end (§6.4).
 `BridgeCall` frames the run had already sent but the client has not yet
 dispatched when a signal fires are dropped without invoking the host handler —
 even when the run still concludes `ok` because it never awaited them. So
 `controller.abort()` from inside a bridge handler is a spoof-proof way to stop
 a run: handlers already running finish, nothing new starts.
 
-**Fallback (wedged-runtime caveat, hard aborts only)**: a hard abort always
-answers promptly, so if no result arrives within `TERMINATE_GRACE_MS`
-(~100 ms) the runtime cannot answer at all (wedged process, dead demux): TS
-closes the frame reader and destroys the socket. The `run()` promise
-resolves as aborted immediately with synthesized zeros, and the connection
-is marked unusable and dropped by the connection registry — capacity lives
-in the slot pool, so the next caller opens a fresh one. Other runs on that
-connection fail with `ERR_CHILD_UNREACHABLE` (§5.2).
+**Fallback (wedged-runtime caveat, hard aborts only)**: the runtime answers a
+hard abort promptly, but the answer can wait behind large messages of other
+runs. So two things are decided apart, both from the moment the client sends
+the `Terminate`:
+
+- **The caller** gets a result within about 100 ms (`TERMINATE_GRACE_MS`),
+  later while Node itself is busy: the run's own if that came first, otherwise
+  `aborted`, with synthesized zeros if no answer came by then. Its input
+  streams are released at that moment.
+- **The connection** stays open while bytes arrive on it, of whatever run.
+  It is closed once none arrived for 100 ms, and in any case 5 s after the
+  abort if the answer is still missing: the runtime is then taken for wedged.
+  If the host itself was busy, it first reads what already lies in the socket.
+
+Until the answer or the close, the aborted run keeps its place and its run
+id, and no new host call of it starts. A late answer is taken and thrown
+away. When the connection does close, the other runs on it are lost: they fail
+with `ERR_CHILD_UNREACHABLE` (§5.2). The connection registry drops it, and the
+next caller opens a fresh one.
 
 The `run()` promise resolves with `status: 'aborted'` (see §5.2) in all cases —
 carrying the value passed to `abort(reason)`, and retaining `error.code:

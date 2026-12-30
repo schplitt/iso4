@@ -1105,23 +1105,28 @@ export interface Prefix<
 
   /**
    * Release this handle. Subsequent call() calls on it reject with
-   * `ERR_PREFIX_DISPOSED`, and so do this handle's calls that were not sent
-   * to the runtime yet: one queued for a slot or a connection at once, one
-   * still serializing its arguments once they have been read. This
-   * handle's calls already running finish (`mode: 'graceful'`, the default)
-   * or are hard-aborted like a fired `hardAbortSignal` (`mode: 'abort'`):
+   * `ERR_PREFIX_DISPOSED`, and so do this handle's calls that have no
+   * connection yet: one queued for a slot at once, one that waits for a
+   * connection or still reads its arguments once that is over. This
+   * handle's other calls, running or on their way to the runtime, finish
+   * (`mode: 'graceful'`, the default) or are hard-aborted like a fired
+   * `hardAbortSignal` (`mode: 'abort'`):
    * they end with `status: 'aborted'` and the `ERR_PREFIX_DISPOSED` error
    * as `reason`, and the `waitUntil` work of calls that already returned is
-   * cut too. Other handles of the same id are untouched. `dispose()` does
-   * not wait for running calls.
+   * cut too. Calls of other handles of the same id go on, except those that
+   * share an instance with a call stopped in the middle of its code: they fail
+   * with `ERR_INSTANCE_RESET`. `dispose()` does not wait for running calls to
+   * finish.
    *
    * The runtime drops the prefix when the last handle
-   * to its id is disposed; that handle's `dispose()` resolves once the
-   * runtime confirmed it, or once the connection or the runtime ended
-   * first (the next `prepare()` of the id then disposes it again). It
-   * rejects only when the request could not be sent, such as after
-   * `sandbox.dispose()`. Idempotent, and works on a broken prefix too; a
-   * later `dispose({ mode: 'abort' })` still hard-aborts this handle's
+   * to its id is disposed. That handle's `dispose()` waits until those calls
+   * are sent or, on another connection, have started, unless they end first. It
+   * resolves once the runtime confirmed the drop. If the connection ends
+   * first, the drop is asked for once more while the runtime lives, and
+   * `dispose()` resolves however that ends. A connection whose runtime takes
+   * nothing for 5 s while `dispose()` waits to send is closed. It rejects only when the request could not be sent, such as
+   * after `sandbox.dispose()`. Idempotent, and works on a broken prefix too;
+   * a later `dispose({ mode: 'abort' })` still hard-aborts this handle's
    * calls that are still running.
    */
   dispose: (options?: PrefixDisposeOptions) => Promise<void>
@@ -1239,6 +1244,14 @@ export interface PrefixCallOptions<
    * queued or suspended it degrades to the same clean abandon as `signal`,
    * so firing it is never worse than a soft abort. Typical use: fire
    * `signal` first, then this after your own patience runs out.
+   *
+   * A run that is on its way to the sandbox process or running ends within
+   * about 100 ms, later while Node itself is busy: with `aborted`, unless its
+   * own result came first. Times, output and host calls are empty when the
+   * sandbox process has not answered by then. The run keeps its place until
+   * the answer is there. While that is missing, its connection is closed once
+   * nothing arrived on it for 100 ms, and at the latest 5 s after the abort:
+   * other runs on it then fail with `ERR_CHILD_UNREACHABLE`.
    */
   hardAbortSignal?: AbortSignal
 }
@@ -1303,6 +1316,14 @@ export interface RunOptions {
    * queued or suspended it degrades to the same clean abandon as `signal`,
    * so firing it is never worse than a soft abort. Typical use: fire
    * `signal` first, then this after your own patience runs out.
+   *
+   * A run that is on its way to the sandbox process or running ends within
+   * about 100 ms, later while Node itself is busy: with `aborted`, unless its
+   * own result came first. Times, output and host calls are empty when the
+   * sandbox process has not answered by then. The run keeps its place until
+   * the answer is there. While that is missing, its connection is closed once
+   * nothing arrived on it for 100 ms, and at the latest 5 s after the abort:
+   * other runs on it then fail with `ERR_CHILD_UNREACHABLE`.
    */
   hardAbortSignal?: AbortSignal
   filename?: string

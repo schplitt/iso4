@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'vitest'
 import {
+  DEFAULT_MAX_FRAME_LENGTH,
   FrameReader,
+  PIECED_RUST_TO_TS,
+  PIECED_TS_TO_RUST,
+  PIECE_DATA_BYTES,
+  PIECE_MAX_FRAME,
   VERSION,
   RustToTsMessageTypes,
   TsToRustMessageTypes,
@@ -10,6 +15,8 @@ import {
   decodeTsToRustFrame,
   encodeAuthenticatePayload,
   encodeFrame,
+  encodePieceHead,
+  peekRunCompletionSlotAllowance,
   encodeRustToTsFrame,
   encodeTsToRustFrame,
   parseRustToTsMessageType,
@@ -29,8 +36,20 @@ import {
 import { deserializeValue, serializationProbe, serializeValue } from '../src/v8-codec'
 
 import { Buffer } from 'node:buffer'
+import { readFileSync } from 'node:fs'
+import process from 'node:process'
 
 // ── Payload encoders ───────────────────────────────────────────────────────
+
+test('both languages split the same messages', () => {
+  const rust = readFileSync(new URL('../../../crates/wire/src/pieces.rs', import.meta.url), 'utf8')
+  const list = (name: string, types: Record<string, number>): (number | undefined)[] => {
+    const [, body] = new RegExp(`${name}: &\\[u8\\] = &\\[([^\\]]+)\\]`).exec(rust)!
+    return Array.from(body!.matchAll(/::(\w+) as u8/g), ([, type]) => types[type!])
+  }
+  expect(list('TS_TO_RUST_SPLIT', TsToRustMessageTypes)).toEqual([...PIECED_TS_TO_RUST])
+  expect(list('RUST_TO_TS_SPLIT', RustToTsMessageTypes)).toEqual([...PIECED_RUST_TO_TS])
+})
 
 describe('ipc frame codec', () => {
   test('frame roundtrip preserves type and payload', () => {
@@ -115,6 +134,8 @@ describe('typed frame codec', () => {
     expect(parseRustToTsMessageType(0x0C)).toBe(RustToTsMessageTypes.DisposePrefixResult)
     expect(parseRustToTsMessageType(0x0D)).toBe(RustToTsMessageTypes.ListPrefixesResult)
     expect(parseRustToTsMessageType(0x10)).toBe(RustToTsMessageTypes.Started)
+    expect(parseTsToRustMessageType(0x12)).toBe(TsToRustMessageTypes.Piece)
+    expect(parseRustToTsMessageType(0x11)).toBe(RustToTsMessageTypes.Piece)
   })
 })
 
@@ -220,6 +241,17 @@ describe('buffered frame reader', () => {
     }
   })
 
+  test('close hands out the whole frames left, then the error of the bytes behind them', async () => {
+    const reader = new FrameReader()
+    reader.push(Buffer.concat([
+      encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from('whole')),
+      Buffer.alloc(4), // no frame is 0 bytes long
+    ]))
+    reader.close(new Error('socket closed'))
+    expect(Buffer.from((await reader.readFrame()).payload).toString('utf8')).toBe('whole')
+    await expect(reader.readFrame()).rejects.toThrow(/frame length/)
+  })
+
   test('close settles pending reads even when the buffered prefix is unreadable', async () => {
     // close() drains buffered frames before rejecting. That drain re-reads the
     // same bad prefix and throws; that must not skip the rejection loop and
@@ -234,6 +266,348 @@ describe('buffered frame reader', () => {
 
     expect(() => reader.close(new Error('socket closed'))).not.toThrow()
     await expect(pending).rejects.toThrow()
+  })
+})
+
+describe('messages in pieces', () => {
+  function piece(runId: number, left: number, data: Uint8Array): Buffer {
+    return Buffer.concat([encodePieceHead(RustToTsMessageTypes.Piece, runId, left, data.byteLength), data])
+  }
+
+  /**
+   * Type byte, run id, then bytes that differ from place to place.
+   * @param total
+   * @param type
+   * @param runId
+   */
+  function message(total: number, type: number = RustToTsMessageTypes.Result, runId = 1): Buffer {
+    const body = Buffer.allocUnsafe(total)
+    for (let i = 0; i < total; i += 4099)
+      body.fill(i / 4099, i, Math.min(total, i + 4099))
+    body[0] = type
+    body.writeUInt32BE(runId, 1)
+    return body
+  }
+
+  function split(runId: number, body: Buffer): Buffer[] {
+    const frames: Buffer[] = []
+    for (let at = 0; at < body.byteLength; at += PIECE_DATA_BYTES)
+      frames.push(piece(runId, body.byteLength - at, body.subarray(at, at + PIECE_DATA_BYTES)))
+    return frames
+  }
+
+  /**
+   * Pieces are joined from a connection's second frame on.
+   */
+  async function readerPastFirstFrame(): Promise<FrameReader> {
+    const reader = new FrameReader()
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Hello, Buffer.of(0)))
+    expect((await reader.readFrame()).messageType).toBe(RustToTsMessageTypes.Hello)
+    return reader
+  }
+
+  test('a piece is u32 runId, u32 left, then data', () => {
+    expect(encodePieceHead(TsToRustMessageTypes.Piece, 7, 0x01020304, 5)).toEqual(
+      Buffer.from([0, 0, 0, 14, 0x12, 0, 0, 0, 7, 1, 2, 3, 4]),
+    )
+    expect(PIECE_MAX_FRAME).toBe(65536)
+    expect(PIECE_DATA_BYTES).toBe(65527)
+  })
+
+  test.each([
+    65537,
+    2 * PIECE_DATA_BYTES,
+    2 * PIECE_DATA_BYTES + 1,
+    DEFAULT_MAX_FRAME_LENGTH,
+  ])('a message of %i bytes is handed out whole and unchanged', async (total) => {
+    const reader = await readerPastFirstFrame()
+    const body = message(total)
+    const wire = Buffer.concat(split(1, body))
+    const read = reader.readRustToTsFrame()
+    // Odd steps, so heads and data are cut everywhere.
+    for (let at = 0; at < wire.byteLength; at += 60_001)
+      reader.push(wire.subarray(at, at + 60_001))
+    const frame = await read
+    expect(frame.messageType).toBe(RustToTsMessageTypes.Result)
+    expect(Buffer.compare(frame.payload, body.subarray(1))).toBe(0)
+  })
+
+  test('a result in pieces overtaken by one begun later brings no older slotAllowance', async () => {
+    function result(runId: number, allowance: number, total = 65537): Buffer {
+      const body = message(total, RustToTsMessageTypes.Result, runId)
+      body.writeUInt32BE(allowance, 5)
+      return body
+    }
+    async function allowances(wire: Buffer[], results: number): Promise<number[]> {
+      const reader = await readerPastFirstFrame()
+      reader.push(Buffer.concat(wire))
+      const seen: number[] = []
+      while (seen.length < results)
+        seen.push(peekRunCompletionSlotAllowance((await reader.readFrame()).payload))
+      return seen
+    }
+    const [a1, a2] = split(1, result(1, 16)) as [Buffer, Buffer]
+    const [b1, b2] = split(2, result(2, 4)) as [Buffer, Buffer]
+    const small = encodeRustToTsFrame(RustToTsMessageTypes.Result, result(3, 2, 20).subarray(1))
+    // A small one, or a large one, that began after it.
+    expect(await allowances([a1, small, a2], 2)).toEqual([2, 0])
+    expect(await allowances([a1, b1, b2, a2], 2)).toEqual([4, 0])
+    // In the order they began each brings its number.
+    expect(await allowances([a1, b1, a2, b2], 2)).toEqual([16, 4])
+    expect(await allowances([small, a1, a2], 2)).toEqual([2, 16])
+    // One that gives no opinion, small or large, leaves the other its number.
+    const none = encodeRustToTsFrame(RustToTsMessageTypes.Result, result(3, 0, 20).subarray(1))
+    const [n1, n2] = split(3, result(3, 0)) as [Buffer, Buffer]
+    expect(await allowances([a1, none, a2], 2)).toEqual([0, 16])
+    expect(await allowances([a1, n1, n2, a2], 2)).toEqual([0, 16])
+  })
+
+  test('a bridge call neither counts as a result nor loses a byte to one', async () => {
+    const result = message(65537, RustToTsMessageTypes.Result, 1)
+    const call = message(65537, RustToTsMessageTypes.BridgeCall, 2)
+    for (const body of [result, call])
+      body.writeUInt32BE(9, 5)
+    const [r1, r2] = split(1, result) as [Buffer, Buffer]
+    const [c1, c2] = split(2, call) as [Buffer, Buffer]
+    const shortCall = encodeRustToTsFrame(RustToTsMessageTypes.BridgeCall, message(20, RustToTsMessageTypes.BridgeCall, 3).subarray(1))
+    const shortResult = encodeRustToTsFrame(RustToTsMessageTypes.Result, message(20, RustToTsMessageTypes.Result, 3).subarray(1))
+    const last = async (...wire: Buffer[]): Promise<Buffer> => {
+      const reader = await readerPastFirstFrame()
+      reader.push(Buffer.concat(wire))
+      await reader.readFrame()
+      return Buffer.from((await reader.readFrame()).payload)
+    }
+    // Each began before the other one, which is out first.
+    expect((await last(r1, shortCall, r2)).equals(result.subarray(1))).toBe(true)
+    expect((await last(r1, c1, c2, r2)).equals(result.subarray(1))).toBe(true)
+    expect((await last(c1, shortResult, c2)).equals(call.subarray(1))).toBe(true)
+  })
+
+  test('a head that arrives one byte at a time is read right', async () => {
+    const reader = await readerPastFirstFrame()
+    const body = message(65537)
+    const wire = Buffer.concat(split(1, body))
+    for (let at = 0; at < 20; at++)
+      reader.push(wire.subarray(at, at + 1))
+    reader.push(wire.subarray(20))
+    expect(Buffer.compare((await reader.readFrame()).payload, body.subarray(1))).toBe(0)
+  })
+
+  test('a frame longer than a piece is still read whole', async () => {
+    const reader = new FrameReader()
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.alloc(200_000, 5)))
+    expect((await reader.readFrame()).payload.byteLength).toBe(200_000)
+  })
+
+  test('pieces of two runs and small frames mix', async () => {
+    const reader = await readerPastFirstFrame()
+    const [a, b] = [message(200_000), message(150_000, RustToTsMessageTypes.BridgeCall, 2)]
+    const [as, bs] = [split(1, a), split(2, b)]
+    const small = encodeRustToTsFrame(RustToTsMessageTypes.Started, Buffer.from([0, 0, 0, 3]))
+    reader.push(Buffer.concat([as[0]!, bs[0]!, small, as[1]!, bs[1]!, as[2]!, bs[2]!, as[3]!]))
+    expect((await reader.readFrame()).messageType).toBe(RustToTsMessageTypes.Started)
+    const second = await reader.readFrame()
+    expect(second.messageType).toBe(RustToTsMessageTypes.BridgeCall)
+    expect(Buffer.compare(second.payload, b.subarray(1))).toBe(0)
+    expect(Buffer.compare((await reader.readFrame()).payload, a.subarray(1))).toBe(0)
+  })
+
+  const full = message(PIECE_DATA_BYTES)
+  const corrupt: Record<string, { frames: () => Buffer[], says: RegExp }> = {
+    'a payload too short for its head': {
+      frames: () => [encodeFrame(RustToTsMessageTypes.Piece, Buffer.alloc(7))],
+      says: /at least 8/,
+    },
+    'an empty piece for nothing begun': { frames: () => [piece(1, 0, Buffer.alloc(0))], says: /0 bytes with 0 left/ },
+    'an empty piece for a message begun': {
+      frames: () => [piece(1, 70_000, full), piece(1, 0, Buffer.alloc(0))],
+      says: /says 0 bytes are left, expected 4473/,
+    },
+    'no data although bytes are left': {
+      frames: () => [piece(1, 70_000, full), piece(1, 4473, Buffer.alloc(0))],
+      says: /0 bytes with 4473 left/,
+    },
+    'a type that never travels in pieces': {
+      frames: () => [piece(1, 70_000, message(PIECE_DATA_BYTES, RustToTsMessageTypes.StreamChunk))],
+      says: /message type 0x0a cannot travel in pieces/,
+    },
+    'a message short enough for one frame': { frames: () => [piece(1, 65536, full)], says: /65536 bytes cannot/ },
+    'a message over the frame limit': {
+      frames: () => [piece(1, DEFAULT_MAX_FRAME_LENGTH + 1, full)],
+      says: /67108865 bytes cannot/,
+    },
+    'a left that skips ahead': {
+      frames: () => [piece(1, 200_000, full), piece(1, 200_000 - PIECE_DATA_BYTES - 1, full)],
+      says: /expected 134473/,
+    },
+    'more data than is left': {
+      frames: () => [piece(1, 70_000, full), piece(1, 4473, Buffer.alloc(4474))],
+      says: /4474 bytes with 4473 left/,
+    },
+    'a first piece that is not full': { frames: () => [piece(1, 70_000, Buffer.of(2))], says: /1 bytes with 70000 left/ },
+    'a middle piece that is not full': {
+      frames: () => [piece(1, 200_000, full), piece(1, 200_000 - PIECE_DATA_BYTES, Buffer.alloc(100))],
+      says: /100 bytes with 134473 left/,
+    },
+    'a piece longer than allowed': {
+      frames: () => [piece(1, 200_000, message(PIECE_DATA_BYTES + 1))],
+      says: /65528 bytes with 200000 left/,
+    },
+    'a last piece longer than allowed': {
+      frames: () => [piece(1, 2 * PIECE_DATA_BYTES + 1, full), piece(1, PIECE_DATA_BYTES + 1, message(PIECE_DATA_BYTES + 1))],
+      says: /65528 bytes with 65528 left/,
+    },
+    'a message of another run': { frames: () => [piece(2, 70_000, full)], says: /piece for run 2 carries a message of run 1/ },
+    'messages over the frame limit together': {
+      frames: () => [piece(1, 40 * 1024 * 1024, full), piece(2, 24 * 1024 * 1024 + 1, message(PIECE_DATA_BYTES, RustToTsMessageTypes.Result, 2))],
+      says: /exceed 67108864 bytes together/,
+    },
+  }
+
+  test.each(Object.entries(corrupt))('%s closes the reader, and nothing behind it is read', async (_name, { frames, says }) => {
+    const reader = await readerPastFirstFrame()
+    const read = reader.readFrame()
+    reader.push(Buffer.concat([...frames(), encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from('later'))]))
+    await expect(read).rejects.toThrow(says)
+    await expect(reader.readFrame()).rejects.toThrow(says)
+  })
+
+  test('a bad piece found while nobody waits closes the reader for later bytes too', async () => {
+    const reader = await readerPastFirstFrame()
+    reader.push(piece(1, 0, Buffer.alloc(0)))
+    await expect(reader.readRustToTsFrame()).rejects.toThrow(/0 bytes with 0 left/)
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from('later')))
+    await expect(reader.readRustToTsFrame()).rejects.toThrow(/0 bytes with 0 left/)
+  })
+
+  test.each([
+    'BridgeCall',
+    'Result',
+    'RunComplete',
+    'Started',
+    'StreamPull',
+    'StreamCancel',
+    'StreamChunk',
+    'StreamEnd',
+  ] as const)('a whole %s of a run between the pieces of its message closes the reader', async (name) => {
+    const reader = await readerPastFirstFrame()
+    const read = reader.readFrame()
+    const says = /for run 1 came between the pieces of another/
+    reader.push(piece(1, 70_000, full))
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes[name], Buffer.from([0, 0, 0, 1])))
+    await expect(read).rejects.toThrow(says)
+    await expect(reader.readFrame()).rejects.toThrow(says)
+    expect(held(reader)).toEqual([0, 0, 0])
+  })
+
+  test('other runs\' messages and replies with the same number as request id may come between pieces', async () => {
+    const reader = await readerPastFirstFrame()
+    const body = message(70_000)
+    const [first, last] = split(1, body)
+    const { DisposePrefixResult, PrecompileResult, Result, StatsResult } = RustToTsMessageTypes
+    const between = [
+      encodeRustToTsFrame(Result, Buffer.from([0, 0, 0, 2])),
+      ...[PrecompileResult, DisposePrefixResult, StatsResult].map((type) => encodeRustToTsFrame(type, Buffer.from([0, 0, 0, 1]))),
+    ]
+    reader.push(Buffer.concat([first!, ...between, last!]))
+    for (const type of [Result, PrecompileResult, DisposePrefixResult, StatsResult])
+      expect((await reader.readFrame()).messageType).toBe(type)
+    expect(Buffer.compare((await reader.readFrame()).payload, body.subarray(1))).toBe(0)
+  })
+
+  test('a message too short to name its run may come between pieces', async () => {
+    const reader = await readerPastFirstFrame()
+    const body = message(70_000)
+    const [first, last] = split(1, body)
+    const short = encodeRustToTsFrame(RustToTsMessageTypes.Started, Buffer.from([0, 0]))
+    // The frame behind it is 65536 bytes long: read on, the short one names run 1.
+    const long = encodeRustToTsFrame(RustToTsMessageTypes.StatsResult, Buffer.alloc(PIECE_MAX_FRAME - 1))
+    reader.push(Buffer.concat([first!, short, long, last!]))
+    expect((await reader.readFrame()).payload.byteLength).toBe(2)
+    expect((await reader.readFrame()).messageType).toBe(RustToTsMessageTypes.StatsResult)
+    expect(Buffer.compare((await reader.readFrame()).payload, body.subarray(1))).toBe(0)
+  })
+
+  /**
+   * What a reader still holds: messages begun, their announced sum, buffered bytes.
+   * @param reader
+   */
+  function held(reader: FrameReader): number[] {
+    const { pieced, piecedTotal, buffered } = reader as unknown as { pieced: Map<number, unknown>, piecedTotal: number, buffered: number }
+    return [pieced.size, piecedTotal, buffered]
+  }
+
+  test('closing frees half messages and still hands out everything that was complete', async () => {
+    const reader = await readerPastFirstFrame()
+    const [a, b] = [message(70_000), message(200_000, RustToTsMessageTypes.Result, 2)]
+    const [as, bs] = [split(1, a), split(2, b)]
+    const read = reader.readFrame()
+    reader.push(Buffer.concat([as[0]!, bs[0]!]))
+    expect(held(reader)).toEqual([2, 270_000, 0])
+    expect((reader as unknown as { chunks: unknown[] }).chunks).toEqual([])
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Started, Buffer.from([0, 0, 0, 3])))
+    expect((await read).messageType).toBe(RustToTsMessageTypes.Started)
+    // Buffered and unread at the close: a last piece, a whole frame, a cut one.
+    const small = encodeRustToTsFrame(RustToTsMessageTypes.Result, Buffer.from([0, 0, 0, 4]))
+    reader.push(Buffer.concat([as[1]!, small, bs[1]!.subarray(0, 100)]))
+    reader.close(new Error('gone'))
+    expect(held(reader)).toEqual([0, 0, 0])
+    expect(Buffer.compare((await reader.readFrame()).payload, a.subarray(1))).toBe(0)
+    expect([...(await reader.readFrame()).payload]).toEqual([0, 0, 0, 4])
+    await expect(reader.readFrame()).rejects.toThrow('gone')
+  })
+
+  test('a piece as the first frame is handed out as it is', async () => {
+    const reader = new FrameReader()
+    reader.push(piece(1, 70_000, message(PIECE_DATA_BYTES)))
+    const frame = await reader.readFrame()
+    expect(frame.messageType).toBe(RustToTsMessageTypes.Piece)
+    expect(frame.payload.byteLength).toBe(8 + PIECE_DATA_BYTES)
+  })
+
+  test('pieces behind the first frame are joined when the reader closes before the next read', async () => {
+    const reader = new FrameReader()
+    const first = reader.readFrame()
+    const body = message(70_000)
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Hello, Buffer.of(0)))
+    reader.push(Buffer.concat(split(1, body)))
+    reader.close(new Error('gone'))
+    expect((await first).messageType).toBe(RustToTsMessageTypes.Hello)
+    const frame = await reader.readFrame()
+    expect(frame.messageType).toBe(RustToTsMessageTypes.Result)
+    expect(Buffer.compare(frame.payload, body.subarray(1))).toBe(0)
+    await expect(reader.readFrame()).rejects.toThrow('gone')
+  })
+
+  test('messages that make up exactly the frame limit together are fine, and finished ones no longer count', async () => {
+    const reader = await readerPastFirstFrame()
+    const half = (runId: number): Buffer => message(DEFAULT_MAX_FRAME_LENGTH / 2, RustToTsMessageTypes.Result, runId)
+    const [a, b, c] = [split(1, half(1)), split(2, half(2)), split(3, half(3))]
+    reader.push(Buffer.concat([a[0]!, b[0]!, ...a.slice(1), c[0]!, ...b.slice(1), ...c.slice(1)]))
+    for (let runId = 1; runId <= 3; runId++)
+      expect(Buffer.compare((await reader.readFrame()).payload, half(runId).subarray(1))).toBe(0)
+  })
+
+  test('announcing 64 MiB reserves nothing', async () => {
+    const head = piece(1, DEFAULT_MAX_FRAME_LENGTH, full)
+    const before = process.memoryUsage().arrayBuffers
+    const reads: Promise<unknown>[] = []
+    const readers = await Promise.all(Array.from({ length: 20 }, async () => {
+      const reader = await readerPastFirstFrame()
+      reader.push(head)
+      reads.push(expect(reader.readFrame()).rejects.toThrow('gone'))
+      return reader
+    }))
+    expect(process.memoryUsage().arrayBuffers - before).toBeLessThan(8 * 1024 * 1024)
+    for (const reader of readers) {
+      expect(held(reader)).toEqual([1, DEFAULT_MAX_FRAME_LENGTH, 0])
+      const { pieced } = reader as unknown as { pieced: Map<number, { left: number, parts: Buffer[] }> }
+      expect(pieced.get(1)!.left).toBe(DEFAULT_MAX_FRAME_LENGTH - PIECE_DATA_BYTES)
+      const kept = pieced.get(1)!.parts.reduce((sum, part) => sum + part.byteLength, 0)
+      expect(kept).toBe(PIECE_DATA_BYTES)
+      reader.close(new Error('gone'))
+    }
+    await Promise.all(reads)
   })
 })
 

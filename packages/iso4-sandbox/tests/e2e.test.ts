@@ -19,12 +19,18 @@
 import { mkdtempDisposable, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, onTestFinished, test, vi } from 'vitest'
 import { resolveRuntimeBinary } from '../src/binary'
+import { RuntimeIpcClient } from '../src/client'
 import { createSandbox as createRuntime } from '../src/index'
+import { RustToTsMessageTypes } from '../src/ipc'
 import { RUNS_PER_CONNECTION } from '../src/pool'
 import type { HostExportData, Sandbox as Runtime } from '../src/types'
 import { expectConcurrentResults, expectIndependentRuns } from './independent-runs.js'
+
+interface Router {
+  routeFrame: (frame: { messageType: number }) => unknown
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared mock libraries (host-provided JS source strings)
@@ -2178,6 +2184,62 @@ describe('AbortSignal cancellation', () => {
     expect(co.error.code).toBe('ERR_INSTANCE_RESET')
     expect(co.error.resetCause).toBe('abort')
     expect(co.error.culpritRunId).toBeTypeOf('number')
+  }, 20_000)
+
+  test('a hard abort stops background code that never pauses, also after a soft one that came before the result', async () => {
+    const soft = new AbortController()
+    const hard = new AbortController()
+    // Holds the Result back until the loop is about to run and the soft abort is out.
+    const { routeFrame } = RuntimeIpcClient.prototype as unknown as Router
+    let release: (() => void) | undefined
+    let looping = false
+    const letGo = (): void => {
+      if (looping && release !== undefined) {
+        soft.abort()
+        release()
+      }
+    }
+    const route = vi.spyOn(RuntimeIpcClient.prototype as unknown as Router, 'routeFrame').mockImplementation(function (this: Router, frame) {
+      if (frame.messageType !== RustToTsMessageTypes.Result || release !== undefined)
+        return routeFrame.call(this, frame)
+      release = () => routeFrame.call(this, frame)
+      letGo()
+    })
+    onTestFinished(() => route.mockRestore())
+    const result = await runtime.run({
+      code: `
+        waitUntil(new Promise((resolve) => setTimeout(resolve, 0)).then(() => {
+          tell()
+          while (true) {}
+        }))
+        export default 1
+      `,
+      globals: {
+        tell: () => {
+          looping = true
+          letGo()
+        },
+      },
+      signal: soft.signal,
+      hardAbortSignal: hard.signal,
+      limits: { cpuTimeMs: 60_000, wallTimeMs: 60_000, graceMs: 60_000 },
+    })
+    expect(result).toMatchObject({ status: 'completed', exports: { default: 1 } })
+    if (result.status !== 'completed')
+      return
+    expect([looping, soft.signal.aborted]).toEqual([true, true])
+    // The soft abort cannot reach the loop.
+    const over = result.waitUntil!
+    const still = Symbol('still running')
+    expect(await Promise.race([over, new Promise((resolve) => {
+      setTimeout(resolve, 200, still)
+    })])).toBe(still)
+    hard.abort()
+    const report = await over
+    expect(report.status).toBe('truncated')
+    // The runtime's own report, not the one made up for a lost connection.
+    expect(report.wallTimeMs).toBeGreaterThan(0)
+    expect(report.error).toBeUndefined()
   }, 20_000)
 
   test('signal aborted on one run does not affect a subsequent run', async () => {

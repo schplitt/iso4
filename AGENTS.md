@@ -54,6 +54,7 @@ iso4/                              ← workspace root
         index.ts                   ← public re-exports + createSandbox
         types.ts                   ← canonical API types
         client.ts, pool.ts, ipc.ts ← IPC client, connection pool, frame codec
+        outbound.ts                ← sending side of a connection: turns of large messages
         utils.ts                   ← @iso4/sandbox/utils entry; re-exports names.ts
         names.ts                   ← name rules; imports nothing (no client/binary)
       tests/
@@ -123,6 +124,7 @@ iso4/                              ← workspace root
     wire/                          ← iso4-wire (lib, no V8, no sockets): the child's frame codec
       src/
         frame.rs                   ← envelope, message types, handshake, the payloads that need no V8
+        pieces.rs                  ← large run messages in pieces: the piece header, the receiver that joins them (no IO)
     pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
       src/
         lib.rs                     ← the export list
