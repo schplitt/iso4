@@ -909,11 +909,35 @@ mod tests {
         iso4_core::wire::probe().to_vec()
     }
 
+    /// How long a test waits for a frame: far longer than a slow machine takes.
+    const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// The host's and the runtime's end of a connection.
+    fn session_pair() -> (UnixStream, UnixStream) {
+        let (host, runtime) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(FRAME_DEADLINE)).unwrap();
+        (host, runtime)
+    }
+
+    /// The next frame, or the error of a connection that ended. Panics when
+    /// neither comes in time.
+    fn read_frame(host: &mut impl std::io::Read) -> std::io::Result<ipc::RustToTsFrame> {
+        ipc::read_rust_to_ts_frame(host).inspect_err(|e| {
+            assert!(
+                !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "the session sent no frame in time and stayed open"
+            );
+        })
+    }
+
     /// Both ends of a connection whose `Authenticate` already waits in the
     /// socket: a session's handshake clock runs from its start, and building
     /// the message may start V8 first.
     fn greeted_pair(payload: &[u8]) -> (UnixStream, UnixStream) {
-        let (mut host, runtime) = UnixStream::pair().unwrap();
+        let (mut host, runtime) = session_pair();
         ipc::write_ts_to_rust_frame(&mut host, ipc::TsToRustMessageType::Authenticate, payload)
             .unwrap();
         (host, runtime)
@@ -932,7 +956,7 @@ mod tests {
         let server =
             std::thread::spawn(move || handle_client(runtime, engine, child, Arc::default()));
 
-        let frame = ipc::read_rust_to_ts_frame(&mut host).ok();
+        let frame = read_frame(&mut host).ok();
         drop(host);
         server.join().unwrap();
         frame
@@ -943,7 +967,7 @@ mod tests {
     /// thread finishes — so a session that never ends fails the test instead of
     /// hanging the suite.
     fn spawn_session() -> (UnixStream, crossbeam_channel::Receiver<()>) {
-        let (host, runtime) = UnixStream::pair().unwrap();
+        let (host, runtime) = session_pair();
         (host, serve(runtime, None, Arc::default()))
     }
 
@@ -990,7 +1014,7 @@ mod tests {
         done.recv_timeout(HANDSHAKE_DEADLINE * 20)
             .expect("an oversized first frame was not refused");
         assert!(
-            ipc::read_rust_to_ts_frame(&mut host).is_err(),
+            read_frame(&mut host).is_err(),
             "an oversized first frame must not be answered"
         );
     }
@@ -1239,7 +1263,7 @@ mod tests {
             host_probe(),
         ));
         let done = serve(runtime, None, Arc::clone(conns));
-        let frame = ipc::read_rust_to_ts_frame(&mut host).expect("expected a Hello frame");
+        let frame = read_frame(&mut host).expect("expected a Hello frame");
         (host, frame.payload[0], done)
     }
 
@@ -1285,7 +1309,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the older supervisor's session ends");
         assert!(
-            ipc::read_rust_to_ts_frame(&mut older).is_err(),
+            read_frame(&mut older).is_err(),
             "the older supervisor's socket is closed"
         );
         assert!(
@@ -1849,7 +1873,7 @@ mod tests {
         done.recv_timeout(Duration::from_secs(5))
             .expect("a Close frame did not end the session");
         assert!(
-            ipc::read_rust_to_ts_frame(&mut host).is_err(),
+            read_frame(&mut host).is_err(),
             "the runtime closes its end after Close"
         );
     }
