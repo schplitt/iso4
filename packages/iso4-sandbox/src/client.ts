@@ -742,7 +742,8 @@ export class RuntimeIpcClient {
       else if (signal?.aborted)
         beginSoftAbort()
     } catch (error) {
-      if (this.runs.delete(runId)) {
+      // An answered run stays: the lost connection ends its background work.
+      if (entry.epilogue === undefined && this.runs.delete(runId)) {
         entry.detachAbort()
         entry.reject(error instanceof Error ? error : new Error(String(error)))
       }

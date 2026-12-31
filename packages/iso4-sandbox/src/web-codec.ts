@@ -177,7 +177,7 @@ interface OutboundState {
   buffered: Uint8Array[]
   ended?: { error?: string }
   cancelled: boolean
-  failed?: Error
+  failed: Error | undefined
   /**
    * Wakes the pending consumer pull when a chunk/end/failure arrives.
    */
@@ -195,6 +195,10 @@ interface OutboundState {
 export class OutboundStreamRegistry {
   private readonly states = new Map<number, OutboundState>()
   private readonly transport: OutboundStreamTransport
+  /**
+   * Set by {@link failAll}: a body attached later fails with it too.
+   */
+  private failure: Error | undefined
 
   constructor(transport: OutboundStreamTransport) {
     this.transport = transport
@@ -203,7 +207,7 @@ export class OutboundStreamRegistry {
   private state(streamId: number): OutboundState {
     let st = this.states.get(streamId)
     if (st === undefined) {
-      st = { buffered: [], cancelled: false }
+      st = { buffered: [], cancelled: false, failed: this.failure }
       this.states.set(streamId, st)
     }
     return st
@@ -240,6 +244,7 @@ export class OutboundStreamRegistry {
    * @param error
    */
   failAll(error: Error): void {
+    this.failure ??= error
     for (const st of this.states.values()) {
       if (st.ended === undefined && !st.cancelled && st.failed === undefined) {
         st.failed = error
