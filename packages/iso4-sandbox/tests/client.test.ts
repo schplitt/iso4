@@ -1,3 +1,4 @@
+import { getEventListeners } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -954,6 +955,92 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
   function payloadOf(frame: { payload: Uint8Array }): Buffer {
     return Buffer.from(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength)
   }
+
+  test.each(['escalate', 'both fired', 'settle', 'soft then settle', 'soft then disconnect'])('background cancellation handoff: %s', async (scenario) => {
+    const reader = new FrameReader()
+    let peer!: Socket
+    const socketPath = await listen((socket) => {
+      peer = socket
+      socket.on('data', (chunk) => reader.push(chunk))
+      socket.on('close', () => reader.close())
+    })
+    async function read(type: number, label: string): Promise<Buffer> {
+      const timer = setTimeout(() => reader.close(new Error(`Missing ${label}`)), 1_000)
+      try {
+        const frame = await reader.readFrame()
+        expect(frame.messageType).toBe(type)
+        return payloadOf(frame)
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    const connecting = RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    let client: RuntimeIpcClient | undefined
+    try {
+      await read(TsToRustMessageTypes.Authenticate, 'Authenticate')
+      writeHello(peer)
+      client = await connecting
+      const soft = new AbortController()
+      const hard = new AbortController()
+      const run = client.runRawCode('export default 1', { signal: soft.signal, hardAbortSignal: hard.signal })
+      const id = (await read(TsToRustMessageTypes.Run, 'Run')).readUInt32BE(0)
+      async function termination(mode: number, label: string): Promise<void> {
+        const payload = await read(TsToRustMessageTypes.Terminate, label)
+        expect(payload.readUInt32BE(0)).toBe(id)
+        expect(payload[4]).toBe(mode)
+      }
+
+      if (scenario !== 'settle') {
+        soft.abort()
+        await termination(0, 'foreground soft')
+      }
+      if (scenario === 'both fired') {
+        hard.abort()
+        await termination(1, 'foreground hard')
+      }
+      const result = backgroundResultPayload(id)
+      peer.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, result))
+      const raw = await run
+      expect(Buffer.from(raw.result)).toEqual(result)
+      expect(raw.graceWork).toBe(true)
+      if (scenario !== 'settle')
+        await termination(scenario === 'both fired' ? 1 : 0, 'background cancellation')
+      if (scenario === 'escalate') {
+        hard.abort()
+        await termination(1, 'background hard escalation')
+      }
+
+      expect(getEventListeners(soft.signal, 'abort')).toHaveLength(soft.signal.aborted ? 0 : 1)
+      expect(getEventListeners(hard.signal, 'abort')).toHaveLength(hard.signal.aborted ? 0 : 1)
+      if (scenario === 'soft then disconnect') {
+        peer.destroy()
+        expect(await raw.epilogue).toBeUndefined()
+      } else {
+        const complete = runCompletePayload(id)
+        if (scenario !== 'settle')
+          complete.writeUInt8(1, 4) // truncated
+        peer.write(encodeRustToTsFrame(RustToTsMessageTypes.RunComplete, complete))
+        expect(await raw.epilogue).toMatchObject({ runId: id, status: scenario === 'settle' ? 'settled' : 'truncated' })
+      }
+      expect(getEventListeners(soft.signal, 'abort')).toHaveLength(0)
+      expect(getEventListeners(hard.signal, 'abort')).toHaveLength(0)
+      expect(await run).toBe(raw)
+      expect(Buffer.from(raw.result)).toEqual(result)
+      if (scenario !== 'soft then disconnect') {
+        soft.abort()
+        hard.abort()
+        const next = client.runRawCode('export default 2')
+        const nextId = (await read(TsToRustMessageTypes.Run, 'next Run')).readUInt32BE(0)
+        const reply = resultPayload(nextId, 'ok')
+        peer.write(encodeRustToTsFrame(RustToTsMessageTypes.Result, reply))
+        expect(Buffer.from((await next).result)).toEqual(reply)
+      }
+    } finally {
+      peer?.destroy()
+      await (client ?? await connecting.catch(() => undefined))?.dispose()
+    }
+  })
 
   test('routes concurrent runs over one connection, Results out of order', async () => {
     const socketPath = await listen(async (socket) => {
