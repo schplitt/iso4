@@ -15,9 +15,11 @@ import {
   decodePrecompileResultPayload,
   encodeHelloPayload,
   encodeRustToTsFrame,
+  encodeStreamChunkPayload,
+  encodeStreamEndPayload,
 } from '../src/ipc'
 import { serializationProbe, serializeValue } from '../src/v8-codec'
-import { DESCRIPTOR_TOKEN_LEN, StreamSourceRegistry } from '../src/web-codec'
+import { DESCRIPTOR_TOKEN_LEN, OutboundStreamRegistry, StreamSourceRegistry } from '../src/web-codec'
 import { Buffer } from 'node:buffer'
 
 let server: Server | undefined
@@ -1316,5 +1318,163 @@ describe('RuntimeIpcClient run router (multiplexed)', () => {
     )
     expect(client.usable).toBe(false)
     await client.dispose()
+  })
+})
+
+/**
+ * From now on each write of the client's socket ends only when the test says so.
+ * @param client
+ */
+function holdWrites(client: RuntimeIpcClient): (error?: Error) => void {
+  const { socket } = client as unknown as { socket: Socket }
+  const held: ((error?: Error | null) => void)[] = []
+  socket._write = (_chunk, _encoding, done) => {
+    held.push(done)
+  }
+  // Several buffered frames go out as one batch.
+  socket._writev = (_chunks, done) => {
+    held.push(done)
+  }
+  return (error) => held.shift()!(error)
+}
+
+describe('RuntimeIpcClient runs on a connection that ends', () => {
+  /**
+   * Connects to a runtime that reads and never answers.
+   */
+  async function connectSilent(): Promise<RuntimeIpcClient> {
+    const socketPath = await listen(async (socket) => {
+      socket.on('error', () => {})
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+    })
+    return RuntimeIpcClient.connect({ socketPath, descriptorToken })
+  }
+
+  function socketError(code: string, syscall: string): Error {
+    return Object.assign(new Error(`${syscall} ${code}`), { code, syscall })
+  }
+
+  async function bounded<T>(pending: Promise<T>, operation: string): Promise<T> {
+    const deadline = Promise.withResolvers<never>()
+    const timer = setTimeout(() => deadline.reject(new Error(`Still waiting for ${operation}`)), 1000)
+    try {
+      return await Promise.race([pending, deadline.promise])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  let bodyClient: RuntimeIpcClient | undefined
+  afterEach(async () => {
+    await bodyClient?.dispose()
+    bodyClient = undefined
+  })
+
+  test('a request that failed ends its own run first', async () => {
+    const client = await connectSilent()
+    bodyClient = client
+    const { socket } = client as unknown as { socket: Socket }
+    socket._write = (_chunk, _encoding, done) => done()
+    const first = client.runRawCode('1').catch((e: unknown) => e)
+    // The write is over, and what waits for it hears of that a moment later.
+    expect(socket.writableLength).toBe(0)
+    const end = holdWrites(client)
+    const second = client.runRawCode('1')
+    // Only the first is left, before the lost connection clears everything.
+    const load = second.catch(() => client.load)
+    await new Promise((resolve) => {
+      setImmediate(resolve)
+    })
+    end(socketError('EIO', 'write'))
+    expect(await load).toBe(1)
+    await expect(second).rejects.toThrow('write EIO')
+    expect(await first).toMatchObject({ code: 'EIO' })
+  })
+
+  test('background work ends when the write of its answered request fails', async () => {
+    const client = await connectSilent()
+    bodyClient = client
+    const end = holdWrites(client)
+    const cancel = vi.fn()
+    const streams = new StreamSourceRegistry()
+    streams.register(new ReadableStream<Uint8Array>({ cancel }).getReader(), [])
+    const run = client.runRawCode('1', { streams })
+    const { reader, socket } = client as unknown as { reader: FrameReader, socket: Socket }
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Result, backgroundResultPayload(1)))
+    await new Promise((resolve) => {
+      setImmediate(resolve)
+    })
+    const closed = Promise.withResolvers<void>()
+    socket.once('close', () => closed.resolve())
+    end(socketError('EPIPE', 'write'))
+    const { epilogue, outStreams } = await run
+    await closed.promise
+    if (!epilogue)
+      throw new Error('Missing background epilogue')
+    await expect(bounded(epilogue, 'the epilogue after socket close')).resolves.toBeUndefined()
+    // The caller gets the body only now.
+    await expect(outStreams.attach(1).getReader().read()).rejects.toThrow('write EPIPE')
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(streams.sources.size).toBe(0)
+  })
+
+  test.each([
+    ['its connection ended', 'socket ended'],
+    ['its run was reported complete too early', 'the run completed before its body stream terminated'],
+  ])('a result body the caller gets after %s: what had arrived comes first', async (how, message) => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      await reader.readFrame() // Run
+      const chunk = (streamId: number, byte: number): Buffer =>
+        encodeRustToTsFrame(RustToTsMessageTypes.StreamChunk, encodeStreamChunkPayload(1, streamId, new Uint8Array([byte])))
+      socket.write(Buffer.concat([
+        encodeRustToTsFrame(RustToTsMessageTypes.Result, backgroundResultPayload(1)),
+        chunk(1, 1),
+        chunk(1, 2),
+        chunk(2, 3),
+        encodeRustToTsFrame(RustToTsMessageTypes.StreamEnd, encodeStreamEndPayload(1, 2)),
+        ...(how === 'its connection ended' ? [] : [encodeRustToTsFrame(RustToTsMessageTypes.RunComplete, runCompletePayload(1))]),
+      ]))
+      if (how === 'its connection ended')
+        socket.end()
+    })
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    bodyClient = client
+    const { epilogue, outStreams } = await client.runRawCode('1')
+    await epilogue
+    const cut = outStreams.attach(1).getReader()
+    expect(await bounded(cut.read(), 'the first buffered chunk')).toEqual({ done: false, value: new Uint8Array([1]) })
+    expect(await cut.read()).toEqual({ done: false, value: new Uint8Array([2]) })
+    await expect(cut.read()).rejects.toThrow(message)
+    expect(await new Response(outStreams.attach(2)).bytes()).toEqual(new Uint8Array([3]))
+    await expect(outStreams.attach(3).getReader().read()).rejects.toThrow(message)
+  })
+
+  test('a body first attached after failAll rejects its first read with the original error', async () => {
+    const streams = new OutboundStreamRegistry({ pull: vi.fn(), cancel: vi.fn() })
+    const failure = new Error('connection closed')
+    streams.failAll(failure)
+    const first = streams.attach(1).getReader().read()
+    await expect(bounded(first, 'the first read after failAll')).rejects.toBe(failure)
+  })
+
+  test('a result body the caller gets after its run was reported complete too early fails', async () => {
+    const client = await connectSilent()
+    bodyClient = client
+    const run = client.runRawCode('1')
+    const { reader } = client as unknown as { reader: FrameReader }
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.Result, backgroundResultPayload(1)))
+    reader.push(encodeRustToTsFrame(RustToTsMessageTypes.RunComplete, runCompletePayload(1)))
+    const { epilogue, outStreams } = await run
+    expect(await epilogue).toBeDefined()
+    const first = outStreams.attach(1).getReader().read()
+    await expect(bounded(first, 'the first read after RunComplete')).rejects.toThrow('the run completed before its body stream terminated')
+    expect(client.usable).toBe(true)
   })
 })
