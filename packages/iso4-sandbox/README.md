@@ -79,6 +79,24 @@ another handle to the same prefix; the runtime drops it when the last handle
 is disposed. Other code or other memory limits under a held id throw
 `ERR_PREFIX_ID_TAKEN`.
 
+`sandbox.run()` and `prefix.call()` check for cancellation at entry. After
+processing arguments and before queueing, each call takes its own copy of
+the `signal` and `hardAbortSignal` references. You can then reuse the options
+object. To stop the call, its streamed body or its background work, abort
+the original controller. A soft abort waits for the next yield. A result
+you already received stays unchanged. Unfinished `waitUntil` work cut
+short by cancellation reports `truncated`. Cutting only the stream leaves
+completed work’s status unchanged.
+
+Cancellation needs working Node listener registration and dispatch.
+A listener calling `stopImmediatePropagation()` is fine. If you break
+event delivery, an idle call may wait indefinitely until another check,
+a timeout or completion.
+
+An aborted result preserves the captured signal’s reason. If reading that
+reason throws, you get the default `AbortError`. An error during the initial
+check rejects only that call.
+
 `prefix.dispose()` ends the calls of that handle only. Calls not sent to
 the runtime yet reject with `ERR_PREFIX_DISPOSED`: one queued for a slot or
 a connection at once, one still serializing its arguments once they have
