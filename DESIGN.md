@@ -1492,6 +1492,14 @@ postgres and ssh-agent use: the filesystem is the ACL.
 `length` covers `type + payload` — so `length = 1` means type byte only,
 no payload.
 
+If the child closes an established connection before `Hello` (EOF, `EPIPE`
+or `ECONNRESET`), the Node client immediately tries one fresh connection
+unless the sandbox has been disposed of or Node has already observed the
+child’s exit when deciding whether to retry. If the child has stopped
+listening and the retry cannot connect, the caller gets the first error.
+Only `Authenticate` can be repeated.
+A refused reply or a five-second wait for `Hello` ends the handshake.
+
 ### 6.2 Message types
 
 Direction is always known from context (each side knows whether it is

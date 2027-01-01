@@ -89,6 +89,10 @@ export class SlotPool {
     this.maxQueued = maxQueued
   }
 
+  get isDisposed(): boolean {
+    return this.disposed
+  }
+
   /**
    * Runs admitted concurrently right now — `stats()` reports this as
    * `slotLimit`.
@@ -422,6 +426,10 @@ export class RunPool {
   constructor(maxConcurrentRuns: number, maxQueuedRuns: number, connect: ConnectFn) {
     this.slots = new SlotPool(maxConcurrentRuns, maxQueuedRuns)
     this.connections = new ConnectionRegistry(connect)
+  }
+
+  get isDisposed(): boolean {
+    return this.slots.isDisposed
   }
 
   get queueDepth(): number {

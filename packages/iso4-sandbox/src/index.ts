@@ -223,6 +223,7 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // lifetime — capacity is the slot pool's admission number, not a set of
     // sockets (see `pool.ts`). Nothing connects eagerly here except the
     // control connection below.
+    let sandbox: SandboxImpl | undefined
     let pool: RunPool
     // One counter for every connection to this child, so `run=N` names one run.
     const runIds: RunIdCounter = { last: 0 }
@@ -230,6 +231,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
       RuntimeIpcClient.connect({
         socketPath,
         descriptorToken,
+        isDisposed: () => pool.isDisposed,
+        canReconnect: () => sandbox?.alive !== false && proc.exitCode === null && proc.signalCode === null,
         runIds,
         // Every Result carries the runtime's current allowance; an explicit
         // maxConcurrentRuns pins the number and ignores it.
@@ -246,7 +249,8 @@ export async function createSandbox(options?: SandboxOptions): Promise<Sandbox> 
     // still fails here, at creation, instead of at the first run.
     const statsClient = await connectAtStartup(connect, socketPath, proc)
 
-    return new SandboxImpl(proc, pool, statsClient, socketPath, brandKey, options?.memoryMb)
+    sandbox = new SandboxImpl(proc, pool, statsClient, socketPath, brandKey, options?.memoryMb)
+    return sandbox
   } catch (error) {
     proc.kill()
     // The runtime leaves its socket directory behind, and nothing else will
