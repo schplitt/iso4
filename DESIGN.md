@@ -3336,7 +3336,8 @@ child from a busy one; the text is for people only. The push has its own thread 
 - **Child ids never repeat within a pool directory.** An id is
   `<incarnation>.<n>`: `Layout::next_incarnation` takes the next number
   recorded in the directory, and `Incarnation::next_child` counts `n` up
-  from 1 within it.
+  from 1 within it. On `--id` and in `Hello` it is one `u64`: the
+  incarnation in the upper 32 bits, `n` in the lower.
 - **No torn files.** The `incarnation` file is written to a temporary
   file, synced, renamed into place, and the directory synced, so a crash
   leaves the old contents or the new.
