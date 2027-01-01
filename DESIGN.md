@@ -727,9 +727,17 @@ not counted │ turn │ bridge│ runs'  │ turn │ timer │ turn │  Resul
   slot is reported beside them as `queueWaitMs` (§6.4).
 - The wall deadline fires in **arrival order**: an answer that reached the
   runtime while budget remained is always delivered, even when the loop only
-  processes it later; arrivals after the deadline can never delay it. Since
-  only own time erodes the budget, `durationMs` can exceed the `wallTimeMs`
-  limit on a busy instance — the run is never charged for the engine.
+  processes it later; arrivals after the deadline can never delay it. Time in
+  which the run could go on but no core was free does not count. What the
+  run asked for before and gets in that time still counts as a wait, from
+  the request to the arrival, and turns keep the order they really had.
+  Time the run really waits counts, also when it could only start waiting
+  late because the server was busy. An abort or a lost connection
+  that comes while the run waits for a core or has it adds no wait; one that
+  comes later adds the real wait since the run's last turn. It keeps its own
+  error unless the limit was reached first. Since only own time erodes the
+  budget, `durationMs` can exceed the `wallTimeMs` limit on a busy instance —
+  the run is never charged for the engine.
 - Timers are inputs due at T: under load they fire late, never early, and
   the delay is measured from the frozen clock's last sync, so CPU burned
   before `setTimeout` in the same turn shortens the real wait. Arrival
@@ -772,7 +780,9 @@ set (enforced as a loop deadline of the instance's turn loop, so a boundary
 stop is clean), plus a fresh CPU allotment sized like `cpuTimeMs` whose guard terminates a runaway continuation mid-turn — a
 taint on a warm instance, like any fired guard. `maxBridgeCalls` keeps
 counting on the run's counter through grace, so one run has one bridge
-budget. Grace wall and CPU time are metered separately and reported on the
+budget. The wall cap limits the grace phase's own logic time, by the same rule
+as the run's `wallTimeMs`: a wait for a core does not count. Grace wall and CPU
+time are metered separately and reported on the
 `RunComplete` frame; they are never billed to the run's own
 `durationMs`/`cpuTimeMs`. Zero disables the grace phase: registered work dies
 when the value settles. Cloudflare's `ctx.waitUntil` (30 s) is the model.

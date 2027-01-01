@@ -186,7 +186,8 @@ export interface ResourceLimits {
   /**
    * Wall budget in milliseconds for `waitUntil` background work after the
    * run's value has been delivered. One budget for the whole registered
-   * set, started when the result ships. Grace work additionally gets a fresh
+   * set, started when the result ships. Time the work waits for a processor
+   * does not count. Grace work additionally gets a fresh
    * CPU allotment sized like `cpuTimeMs`. `0` disables the grace phase
    * entirely: registered work dies when the value settles.
    * @default 30_000

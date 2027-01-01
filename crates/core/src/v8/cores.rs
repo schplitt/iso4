@@ -927,11 +927,13 @@ impl WarmEvents {
 
     /// For each Terminate or lost connection waiting for a run `live` accepts:
     /// drop that run's earlier messages, keep the end message, and return
-    /// it with its error, its arrival and the first earlier message's.
-    pub(super) fn take_before_end(
+    /// it with its error, its arrival and `arrival` of the first earlier
+    /// message.
+    pub(super) fn take_before_end<A>(
         &self,
         live: impl Fn(u64) -> bool,
-    ) -> Vec<(u64, RunError, Instant, Option<Instant>)> {
+        arrival: impl Fn(&RoutedEvent) -> A,
+    ) -> Vec<(u64, RunError, Instant, Option<A>)> {
         let mut head = self.head.borrow_mut();
         head.extend(self.rx.try_iter());
         let mut ended = Vec::new();
@@ -942,12 +944,12 @@ impl WarmEvents {
                 Some(error) => {
                     if !tokens.contains(&routed.token) && live(routed.token) {
                         tokens.insert(routed.token);
-                        let first = firsts.get(&routed.token).copied();
+                        let first = firsts.get(&routed.token).copied().map(&arrival);
                         ended.push((routed.token, error, routed.at, first));
                     }
                 }
                 None => {
-                    firsts.entry(routed.token).or_insert(routed.at);
+                    firsts.entry(routed.token).or_insert(routed);
                 }
             }
         }
@@ -1124,7 +1126,8 @@ mod tests {
         Attempt, Ended as Checked, Held, MayEnd, TestHost, Wait,
     };
     use crate::v8::{
-        init_platform, FailureOutput, GraceStatus, Limits, OneoffRun, Output, RunError, RunIo,
+        init_platform, FailureOutput, GraceReport, GraceStatus, Limits, OneoffRun, Output,
+        RunError, RunIo,
     };
 
     type Ended = (Result<Output, FailureOutput>, Option<u64>, Instant);
@@ -1889,6 +1892,7 @@ mod tests {
 
     // ── Warm instances on the loops ─────────────────────────────────────────
 
+    use crate::engine::RunHandle;
     use crate::link::{channel_link, Addr, HostLink};
     use crate::prefix::PrefixData;
     use crate::types::CallSpec;
@@ -1939,6 +1943,29 @@ mod tests {
         limits: Limits,
         observer: Arc<dyn Observer>,
     ) -> (u64, crossbeam_channel::Receiver<WarmEnded>) {
+        let (job, rx) = warm_job(run_id, export, args, link, limits, observer);
+        (submit_job(handle, job), rx)
+    }
+
+    /// Send `job` to its instance; returns the run's token.
+    fn submit_job(handle: &InstanceHandle, job: CallJob) -> u64 {
+        let token = job.token;
+        handle
+            .sender()
+            .send(RoutedEvent::new(token, RunEvent::Job(Box::new(job))))
+            .expect("the instance takes the job");
+        token
+    }
+
+    /// The job of [`warm_call_observed`], not sent yet.
+    fn warm_job(
+        run_id: u32,
+        export: &str,
+        args: Vec<WireValue>,
+        link: &Arc<dyn HostLink>,
+        limits: Limits,
+        observer: Arc<dyn Observer>,
+    ) -> (CallJob, crossbeam_channel::Receiver<WarmEnded>) {
         let token = crate::v8::alloc_run_token();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let job = CallJob {
@@ -1965,11 +1992,7 @@ mod tests {
             ctl_slot: None,
             place: None,
         };
-        handle
-            .sender()
-            .send(RoutedEvent::new(token, RunEvent::Job(Box::new(job))))
-            .expect("the instance takes the job");
-        (token, rx)
+        (job, rx)
     }
 
     /// Answers every `tool` call of a run with its run id until `results`
@@ -3432,7 +3455,7 @@ mod tests {
     }
 
     #[test]
-    fn an_abort_during_a_late_turn_past_the_wall_ends_with_the_wall_timeout() {
+    fn an_abort_during_a_late_turn_past_the_wall_ends_aborted() {
         until_in_order(abort_during_a_late_turn);
     }
 
@@ -3531,34 +3554,40 @@ mod tests {
             sending > parked + Duration::from_millis(1_000),
             "past the wall"
         );
+        let aborted = matches!(failure.error, RunError::Aborted);
         assert!(
-            matches!(failure.error, RunError::WallTimeout),
+            (aborted && whole) || matches!(failure.error, RunError::WallTimeout),
             "{:?}",
             failure.error
         );
-        // Cut off by the watchdog: only when the run's own time used up its wall.
+        // At its wall limit: only when the run's own time used that up.
         // Its reply arrived at `parked`, or in its first turn.
         let own = times.own(held.ended) + parked.saturating_duration_since(times.first_end);
         assert!(
-            whole || (own > Duration::from_millis(980) && failure.wall_time_ms > 980.0),
-            "cut off after {own:?}, wall {} ms",
+            aborted || (own > Duration::from_millis(980) && failure.wall_time_ms > 980.0),
+            "ended after {own:?}, wall {} ms",
             failure.wall_time_ms
         );
+        let from = parked.max(times.first_end);
         if !whole {
             // Until its reply arrived, all the same: that waited for the core.
-            let from = parked.max(times.first_end);
             held.check_uncounted(&times, &Wait { from, ..order })?;
             return Err("the watchdog cut the turn off".to_string());
         }
+        again_if(!aborted, "the run's own time used up its wall")?;
+        // The core wait did not count, only the turn after it.
+        let turn = left.map(|left| left - times.turn_after(held.ended));
+        let right = (from - times.start) + turn.unwrap_or_default();
         let wait = Wait {
+            from: held.began,
             resumed: host.sent_at(2),
             ..order
         };
-        held.check_at_wall(&times, &wait)
+        held.check_counted(&times, &wait, right)
     }
 
     #[test]
-    fn a_warm_abort_during_a_late_turn_past_the_wall_ends_with_the_wall_timeout() {
+    fn a_warm_abort_during_a_late_turn_past_the_wall_ends_aborted() {
         until_in_order(abort_during_a_late_warm_turn);
     }
 
@@ -3659,30 +3688,36 @@ mod tests {
             sending > parked + Duration::from_millis(1_000),
             "past the wall"
         );
+        let aborted = matches!(warm_error(&ended), RunError::Aborted);
         assert!(
-            matches!(warm_error(&ended), RunError::WallTimeout),
+            (aborted && whole) || matches!(warm_error(&ended), RunError::WallTimeout),
             "{:?}",
             warm_error(&ended)
         );
-        let wall = failure.wall_time_ms;
-        // Cut off by the watchdog: only when the run's own time used up its wall.
+        // At its wall limit: only when the run's own time used that up.
         // Its reply arrived at `parked`, or in its first turn.
         let own = times.own(held.ended) + parked.saturating_duration_since(times.first_end);
         assert!(
-            whole || (own > Duration::from_millis(980) && wall > 980.0),
-            "cut off after {own:?}, wall {wall} ms"
+            aborted || (own > Duration::from_millis(980) && failure.wall_time_ms > 980.0),
+            "ended after {own:?}, wall {} ms",
+            failure.wall_time_ms
         );
+        let from = parked.max(times.first_end);
         if !whole {
             // Until its reply arrived, all the same: that waited for the core.
-            let from = parked.max(times.first_end);
             held.check_uncounted(&times, &Wait { from, ..order })?;
             return Err("the watchdog cut the turn off".to_string());
         }
+        again_if(!aborted, "the run's own time used up its wall")?;
+        // The core wait did not count, only the turn after it.
+        let turn = left.map(|left| left - times.turn_after(held.ended));
+        let right = (from - times.start) + turn.unwrap_or_default();
         let wait = Wait {
+            from: held.began,
             resumed: stamps.at(2),
             ..order
         };
-        held.check_at_wall(&times, &wait)
+        held.check_counted(&times, &wait, right)
     }
 
     #[test]
@@ -3714,5 +3749,2180 @@ mod tests {
         );
         let late = failure.cpu_time_ms >= 120.0 || failure.wall_time_ms >= 120.0;
         again_if(late, "the watchdog came late")
+    }
+
+    // ── Answers to what a late turn asked for ─────────────────────────────
+
+    /// Wall limit of the runs below, and the longer wait for a core.
+    const CAP: Duration = Duration::from_millis(1_000);
+    const CORE_WAIT: Duration = Duration::from_millis(1_200);
+
+    /// Runs `on_send` inside the run's own turn: what it answers has arrived
+    /// before that turn can end.
+    struct TurnLink<F>(F, crossbeam_channel::Sender<(Addr, Outbound)>);
+
+    impl<F: Fn(&Outbound) + Send + Sync> HostLink for TurnLink<F> {
+        fn send(&self, to: Addr, msg: Outbound) -> Result<(), crate::link::LinkError> {
+            (self.0)(&msg);
+            self.1.send((to, msg)).ok();
+            Ok(())
+        }
+    }
+
+    /// A run whose one turn lasts until `in_turn` returns.
+    fn submit_holder(
+        loops: &Arc<Loops>,
+        in_turn: impl Fn() + Send + Sync + 'static,
+    ) -> crossbeam_channel::Receiver<Ended> {
+        let (out, _) = crossbeam_channel::unbounded();
+        let link = TurnLink(
+            move |msg: &Outbound| {
+                if matches!(msg, Outbound::BridgeCall { .. }) {
+                    in_turn();
+                }
+            },
+            out,
+        );
+        let (_, events) = crate::v8::oneoff_channel();
+        let io = RunIo::Channel {
+            events,
+            link: Arc::new(link),
+        };
+        submit(loops, "myTool()", limits(5_000), io)
+    }
+
+    /// Holds a core from its return until the sender is dropped.
+    fn hold_core(
+        loops: &Arc<Loops>,
+    ) -> (
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<Ended>,
+    ) {
+        let (release, released) = crossbeam_channel::bounded::<()>(0);
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let done = submit_holder(loops, move || {
+            held_tx.send(()).ok();
+            released.recv().ok();
+        });
+        held.recv_timeout(WAIT).expect("the holder has the core");
+        (release, done)
+    }
+
+    fn free_core(
+        held: (
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<Ended>,
+        ),
+    ) {
+        drop(held.0);
+        drop(held.1.recv_timeout(WAIT).expect("the holder ends"));
+    }
+
+    /// What the host does at the run's `n`th call (from 1) or at a pull, from
+    /// inside the turn; `send` puts a message to the run in its queue.
+    type InTurn = Box<dyn Fn(u32, &Outbound, &dyn Fn(Inbound)) + Send + Sync>;
+
+    type Feed = Arc<dyn Fn(Inbound) + Send + Sync>;
+
+    struct LateRun {
+        send: Feed,
+        host: crossbeam_channel::Receiver<(Addr, Outbound)>,
+        end: Box<dyn Fn() -> (Result<Output, FailureOutput>, Instant)>,
+        /// Stops the loops once the ended run left them.
+        stop: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl Drop for LateRun {
+        fn drop(&mut self) {
+            if let Some(stop) = self.stop.take() {
+                stop();
+            }
+        }
+    }
+
+    /// Queues a short run on the one core, once; [`Behind::check`] sees that
+    /// a run to be served before it ended before it.
+    struct Behind(
+        crossbeam_channel::Sender<crossbeam_channel::Receiver<Ended>>,
+        crossbeam_channel::Receiver<crossbeam_channel::Receiver<Ended>>,
+    );
+
+    impl Behind {
+        fn new() -> Self {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            Self(tx, rx)
+        }
+
+        /// Queues it now; also from inside a turn.
+        fn queue(&self, loops: &Arc<Loops>) {
+            let short = submit(loops, "export default 1", limits(5_000), RunIo::None);
+            self.0.send(short).ok();
+        }
+
+        /// The short run needs the core, so a run that parked instead of
+        /// ending at once ends after it.
+        fn check(&self, run_ended: Instant) {
+            let short = self.1.recv_timeout(WAIT).expect("a short run was queued");
+            let ended = short.recv_timeout(WAIT).expect("the short run ends");
+            assert!(run_ended <= ended.2, "the run did not end at once");
+            ok(ended);
+        }
+    }
+
+    impl LateRun {
+        fn call_id(&self) -> u32 {
+            loop {
+                if let (_, Outbound::BridgeCall { call_id, .. }) =
+                    self.host.recv_timeout(WAIT).expect("the run calls tool")
+                {
+                    return call_id;
+                }
+            }
+        }
+
+        /// Answer `call` at once, but give the run its core only after
+        /// [`CORE_WAIT`].
+        fn answer_late(&self, loops: &Arc<Loops>, call: u32) {
+            let held = hold_core(loops);
+            (self.send)(number(call));
+            std::thread::sleep(CORE_WAIT);
+            free_core(held);
+        }
+
+        /// Ended well, below the limit, after a core wait longer than it.
+        fn expect_delivered(&self) -> Instant {
+            let (result, at) = (self.end)();
+            check_delivered(result);
+            at
+        }
+
+        /// Ended well as [`LateRun::expect_delivered`] or, in `grace`, as
+        /// [`LateRun::expect_background_done`] wants it. An end at the limit
+        /// is right only after all of it: at most `used` until the core was
+        /// free at `freed`, and what came after.
+        fn delivered_in_time(&self, grace: bool, used: Duration, freed: Instant) -> Attempt {
+            let (result, ended) = (self.end)();
+            let cut = match &result {
+                Ok(out) => {
+                    (out.background.as_ref()).is_some_and(|bg| bg.status == GraceStatus::Truncated)
+                }
+                Err(failure) => matches!(failure.error, RunError::WallTimeout),
+            };
+            if cut && used + (ended - freed) >= CAP {
+                return Err("the machine used up the limit".to_string());
+            }
+            if grace {
+                check_background_done(&background_of(result));
+            } else {
+                check_delivered(result);
+            }
+            Ok(())
+        }
+
+        /// Ended at its limit, before the short run queued behind the item
+        /// that ends it.
+        fn expect_wall_timeout(&self, behind: &Behind) {
+            let (result, at) = (self.end)();
+            match result {
+                Err(f) => {
+                    assert!(matches!(f.error, RunError::WallTimeout), "{:?}", f.error);
+                    let (wall, cap) = (f.wall_time_ms, CAP.as_secs_f64() * 1e3);
+                    assert!(wall >= cap && wall < 2.0 * cap, "wall {wall} ms");
+                }
+                Ok(out) => panic!("ran on past its wall limit: {} ms", out.wall_time_ms),
+            }
+            behind.check(at);
+        }
+
+        /// The ended run made no call that the test has not taken.
+        fn expect_no_more_calls(&self) {
+            let mut sent = self.host.try_iter();
+            assert!(
+                !sent.any(|(_, msg)| matches!(msg, Outbound::BridgeCall { .. })),
+                "the run went on"
+            );
+        }
+
+        fn background(&self) -> (GraceReport, Instant) {
+            let (result, at) = (self.end)();
+            (background_of(result), at)
+        }
+
+        /// The background work ended well, below its limit, after a core wait
+        /// longer than it.
+        fn expect_background_done(&self) {
+            check_background_done(&self.background().0);
+        }
+
+        /// The background work was ended once its own time was used up.
+        fn expect_background_cut(&self) -> Instant {
+            let (bg, at) = self.background();
+            assert_eq!(bg.status, GraceStatus::Truncated, "{bg:?}");
+            assert!(bg.wall_time_ms >= CAP.as_secs_f64() * 1e3, "{bg:?}");
+            at
+        }
+    }
+
+    fn check_delivered(result: Result<Output, FailureOutput>) {
+        let out = result.unwrap_or_else(|f| {
+            panic!(
+                "{:?} after {} ms, {CORE_WAIT:?} or more of them without a core",
+                f.error, f.duration_ms
+            )
+        });
+        let cap = CAP.as_secs_f64() * 1e3;
+        assert!(out.wall_time_ms < cap, "wall {} ms", out.wall_time_ms);
+        assert!(
+            out.duration_ms - out.wall_time_ms > cap,
+            "wall {} ms, duration {} ms",
+            out.wall_time_ms,
+            out.duration_ms
+        );
+    }
+
+    fn background_of(result: Result<Output, FailureOutput>) -> GraceReport {
+        let out = result.unwrap_or_else(|f| panic!("{:?}", f.error));
+        out.background.expect("a grace phase")
+    }
+
+    fn check_background_done(bg: &GraceReport) {
+        assert_eq!(bg.status, GraceStatus::Settled, "{bg:?}");
+        let cap = CAP.as_secs_f64() * 1e3;
+        assert!(bg.wall_time_ms < cap, "{bg:?}");
+        assert!(bg.duration_ms - bg.wall_time_ms > cap, "{bg:?}");
+    }
+
+    /// V8's form of the number 1, without an isolate: hosts below answer on
+    /// the thread that runs the guest.
+    fn number(call_id: u32) -> Inbound {
+        static ONE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let one = ONE.get_or_init(|| crate::testval::to_blob(&WireValue::Number(1.0)));
+        Inbound::BridgeResponse {
+            call_id,
+            result: Ok(Some(one.clone())),
+        }
+    }
+
+    /// Start `body`, an async function body calling `tool()`, as a warm call
+    /// or as a one-off run.
+    fn late_run(loops: &Arc<Loops>, warm: bool, body: &str, in_turn: InTurn) -> LateRun {
+        let mut l = limits(5_000);
+        l.wall_time_ms = CAP.as_millis() as u32;
+        start_run(loops, warm, l, body, in_turn)
+    }
+
+    /// [`late_run`], with the limit on its background work instead.
+    fn late_background(loops: &Arc<Loops>, warm: bool, body: &str, in_turn: InTurn) -> LateRun {
+        let mut l = limits(5_000);
+        l.grace_ms = CAP.as_millis() as u32;
+        start_run(loops, warm, l, body, in_turn)
+    }
+
+    fn start_run(
+        loops: &Arc<Loops>,
+        warm: bool,
+        l: Limits,
+        body: &str,
+        in_turn: InTurn,
+    ) -> LateRun {
+        number(0);
+        let on = Arc::clone(loops);
+        let (out, host) = crossbeam_channel::unbounded();
+        let send: Arc<std::sync::OnceLock<Feed>> = Arc::default();
+        let calls = AtomicU32::new(0);
+        let to_run = Arc::clone(&send);
+        let link: Arc<dyn HostLink> = Arc::new(TurnLink(
+            move |msg: &Outbound| {
+                let nth = match msg {
+                    Outbound::BridgeCall { .. } => calls.fetch_add(1, Ordering::SeqCst) + 1,
+                    _ => calls.load(Ordering::SeqCst),
+                };
+                in_turn(nth, msg, &|inbound| {
+                    to_run.get().expect("the run was started")(inbound)
+                });
+            },
+            out,
+        ));
+        let key =
+            crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
+        let ctl = Arc::default();
+        if warm {
+            let code = format!("export async function t() {{ {body} }}");
+            let handle = spawn_warm(loops, code, 0);
+            let (mut job, done) = warm_job(1, "t", Vec::new(), &link, l, Arc::new(NoopObserver));
+            job.ctl_slot = Some(Arc::clone(&ctl));
+            let to = RunHandle::for_test(job.token, Err(handle.sender()), ctl);
+            let feed: Feed = Arc::new(move |msg| to.deliver(msg));
+            send.set(Arc::clone(&feed)).ok();
+            submit_job(&handle, job);
+            return LateRun {
+                send: feed,
+                host,
+                end: Box::new(move || {
+                    let ended = done.recv_timeout(WAIT).expect("the call ends");
+                    (ended.0.result, ended.2)
+                }),
+                stop: Some(Box::new(move || stop_with(&on, handle))),
+            };
+        }
+        let (events_tx, events) = crate::v8::oneoff_channel();
+        let token = crate::v8::alloc_run_token();
+        let to = RunHandle::for_test(token, Ok(events_tx), Arc::clone(&ctl));
+        let feed: Feed = Arc::new(move |msg| to.deliver(msg));
+        send.set(Arc::clone(&feed)).ok();
+        let (tx, done) = crossbeam_channel::bounded(1);
+        loops
+            .reserve()
+            .expect("room for one more run")
+            .submit(OneoffRun::new(
+                format!("export default await (async () => {{ {body} }})()"),
+                "<iso4>".to_string(),
+                l,
+                vec![HostGlobalDef::bridge("tool")],
+                Vec::new(),
+                RunIo::Channel { events, link },
+                token,
+                Arc::new(AtomicU32::new(0)),
+                None,
+                Some(ctl),
+                Arc::new(NoopObserver),
+                Some(EpilogueSpec {
+                    run_id: 1,
+                    report_memory: false,
+                }),
+                Some(key),
+                Box::new(move |result, _, _| {
+                    tx.send((result, Instant::now())).ok();
+                    None
+                }),
+            ));
+        LateRun {
+            send: feed,
+            host,
+            end: Box::new(move || done.recv_timeout(WAIT).expect("the run ends")),
+            stop: Some(Box::new(move || on.stop_idle())),
+        }
+    }
+
+    /// Answers the calls `from..` in the turn that makes them.
+    fn answers_from(from: u32) -> InTurn {
+        Box::new(move |nth, msg, send| {
+            if let Outbound::BridgeCall { call_id, .. } = msg {
+                if nth >= from {
+                    send(number(*call_id));
+                }
+            }
+        })
+    }
+
+    fn an_answer_to_a_late_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); return await tool();",
+            answers_from(2),
+        );
+        run.answer_late(&loops, run.call_id());
+        run.expect_delivered();
+    }
+
+    #[test]
+    fn an_answer_that_came_during_the_late_turn_that_asked_is_delivered() {
+        an_answer_to_a_late_turn(false);
+    }
+
+    #[test]
+    fn a_warm_answer_that_came_during_the_late_turn_that_asked_is_delivered() {
+        an_answer_to_a_late_turn(true);
+    }
+
+    fn a_chain_of_late_turns(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); await tool(); return await tool();",
+            answers_from(2),
+        );
+        run.answer_late(&loops, run.call_id());
+        run.expect_delivered();
+    }
+
+    #[test]
+    fn answers_to_two_late_turns_in_a_row_are_delivered() {
+        a_chain_of_late_turns(false);
+    }
+
+    #[test]
+    fn warm_answers_to_two_late_turns_in_a_row_are_delivered() {
+        a_chain_of_late_turns(true);
+    }
+
+    fn a_timer_of_a_late_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); const due = new Promise(r => setTimeout(r, 20)); tool(); \
+             await due; return 1;",
+            // The second call comes after setTimeout: the turn outlasts it.
+            Box::new(move |nth, msg, _| {
+                if nth == 2 && matches!(msg, Outbound::BridgeCall { .. }) {
+                    std::thread::sleep(Duration::from_millis(40));
+                    in_turn.queue(&on);
+                }
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        behind.check(run.expect_delivered());
+    }
+
+    #[test]
+    fn a_timer_set_and_due_in_a_late_turn_fires() {
+        a_timer_of_a_late_turn(false);
+    }
+
+    #[test]
+    fn a_warm_timer_set_and_due_in_a_late_turn_fires() {
+        a_timer_of_a_late_turn(true);
+    }
+
+    /// A Response whose body the host streams as stream 7.
+    fn streamed_response() -> Vec<u8> {
+        let key =
+            crate::webcodec::brand_key_for_token(&[0xab; crate::webcodec::DESCRIPTOR_TOKEN_LEN]);
+        crate::testval::to_blob(&WireValue::Object(vec![
+            (
+                key,
+                WireValue::Number(f64::from(crate::webcodec::TAG_RESPONSE)),
+            ),
+            ("status".to_string(), WireValue::Number(200.0)),
+            ("statusText".to_string(), WireValue::String(String::new())),
+            ("headers".to_string(), WireValue::Array(Vec::new())),
+            ("body".to_string(), WireValue::Null),
+            ("bodyStream".to_string(), WireValue::Number(7.0)),
+        ]))
+    }
+
+    fn chunk(len: usize) -> Inbound {
+        Inbound::StreamChunk {
+            stream_id: 7,
+            data: vec![1; len],
+        }
+    }
+
+    const BODY_END: Inbound = Inbound::StreamEnd {
+        stream_id: 7,
+        error: None,
+    };
+
+    fn a_body_a_late_turn_asked_for(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let response = streamed_response();
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); const text = await (await tool()).text(); \
+             if (text.length !== 6) throw new Error(text); return 1;",
+            Box::new(move |nth, msg, send| {
+                if let (2, Outbound::BridgeCall { call_id, .. }) = (nth, msg) {
+                    send(Inbound::BridgeResponse {
+                        call_id: *call_id,
+                        result: Ok(Some(response.clone())),
+                    });
+                    send(chunk(3));
+                    send(chunk(3));
+                    send(BODY_END);
+                }
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        run.expect_delivered();
+    }
+
+    #[test]
+    fn a_body_that_came_during_the_late_turn_that_asked_is_delivered() {
+        a_body_a_late_turn_asked_for(false);
+    }
+
+    #[test]
+    fn a_warm_body_that_came_during_the_late_turn_that_asked_is_delivered() {
+        a_body_a_late_turn_asked_for(true);
+    }
+
+    /// The guest cancels a body it asked for in the late turn; what the host
+    /// had already sent of it is dropped.
+    fn a_cancelled_body_a_late_turn_asked_for(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let response = streamed_response();
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); const res = await tool(); res.body.cancel(); await tool(); return 1;",
+            Box::new(move |nth, msg, send| match (nth, msg) {
+                (2, Outbound::BridgeCall { call_id, .. }) => {
+                    send(Inbound::BridgeResponse {
+                        call_id: *call_id,
+                        result: Ok(Some(response.clone())),
+                    });
+                    send(chunk(3));
+                    send(chunk(3));
+                    send(BODY_END);
+                }
+                (3, Outbound::BridgeCall { call_id, .. }) => send(number(*call_id)),
+                _ => {}
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        run.expect_delivered();
+    }
+
+    #[test]
+    fn a_body_cancelled_in_the_late_turn_that_asked_does_not_end_the_run() {
+        a_cancelled_body_a_late_turn_asked_for(false);
+    }
+
+    #[test]
+    fn a_warm_body_cancelled_in_the_late_turn_that_asked_does_not_end_the_run() {
+        a_cancelled_body_a_late_turn_asked_for(true);
+    }
+
+    /// Asked for and cancelled before the core wait; the host took longer than
+    /// the limit for the chunk.
+    fn an_old_cancelled_body_in_a_late_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let response = streamed_response();
+        let run = late_run(
+            &loops,
+            warm,
+            "const res = await tool(); res.body.cancel(); await tool(); await tool(); tool(); \
+             return 1;",
+            Box::new(move |nth, msg, send| match (nth, msg) {
+                (1, Outbound::BridgeCall { call_id, .. }) => send(Inbound::BridgeResponse {
+                    call_id: *call_id,
+                    result: Ok(Some(response.clone())),
+                }),
+                (3, Outbound::BridgeCall { call_id, .. }) => {
+                    send(chunk(3));
+                    send(number(*call_id));
+                    in_turn.queue(&on);
+                }
+                _ => {}
+            }),
+        );
+        run.call_id();
+        run.answer_late(&loops, run.call_id());
+        run.expect_wall_timeout(&behind);
+        run.call_id();
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn a_chunk_of_a_body_cancelled_before_the_core_wait_still_ends_the_run() {
+        an_old_cancelled_body_in_a_late_turn(false);
+    }
+
+    #[test]
+    fn a_warm_chunk_of_a_body_cancelled_before_the_core_wait_still_ends_the_run() {
+        an_old_cancelled_body_in_a_late_turn(true);
+    }
+
+    /// The window is full before the core wait; the late turn reads it, and
+    /// the host sends on under the credit of those reads.
+    fn a_chunk_a_late_turn_made_room_for(warm: bool) {
+        const CHUNK: usize = crate::types::STREAM_CHUNK_MAX_BYTES as usize;
+        const FULL: usize = crate::types::STREAM_CREDIT_WINDOW_BYTES as usize / CHUNK;
+        let loops = loops(1, MAX_WAITING);
+        let pulls = AtomicU32::new(0);
+        let run = late_run(
+            &loops,
+            warm,
+            "const res = await tool(); await tool(); await tool(); let n = 0; \
+             for await (const c of res.body) n += c.length; \
+             if (n !== 5 * 65536) throw new Error('read ' + n); return 1;",
+            Box::new(move |_, msg, send| {
+                if matches!(msg, Outbound::StreamPull { .. }) {
+                    match pulls.fetch_add(1, Ordering::SeqCst) {
+                        0 => send(chunk(CHUNK)),
+                        1 => send(BODY_END),
+                        _ => {}
+                    }
+                }
+            }),
+        );
+        (run.send)(Inbound::BridgeResponse {
+            call_id: run.call_id(),
+            result: Ok(Some(streamed_response())),
+        });
+        let second = run.call_id();
+        for _ in 0..FULL {
+            (run.send)(chunk(CHUNK));
+        }
+        (run.send)(number(second));
+        // The third call: the run has taken the chunks.
+        run.answer_late(&loops, run.call_id());
+        run.expect_delivered();
+    }
+
+    #[test]
+    fn a_chunk_sent_under_a_late_turns_credit_is_delivered() {
+        a_chunk_a_late_turn_made_room_for(false);
+    }
+
+    #[test]
+    fn a_warm_chunk_sent_under_a_late_turns_credit_is_delivered() {
+        a_chunk_a_late_turn_made_room_for(true);
+    }
+
+    /// Asked for before the core wait: the host took longer than the limit.
+    /// An answer to the late turn that came behind it changes nothing.
+    fn an_old_answer_in_a_late_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let run = late_run(
+            &loops,
+            warm,
+            "const old = tool(), first = tool(); await first; const x = tool(); \
+             await x; tool(); await old; return 1;",
+            Box::new(move |nth, msg, send| {
+                if let (3, Outbound::BridgeCall { call_id, .. }) = (nth, msg) {
+                    send(number(call_id - 2));
+                    send(number(*call_id));
+                    in_turn.queue(&on);
+                }
+            }),
+        );
+        run.call_id();
+        run.answer_late(&loops, run.call_id());
+        run.expect_wall_timeout(&behind);
+        // The late turn's call; `x` was not delivered.
+        run.call_id();
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn an_answer_asked_for_before_the_core_wait_still_ends_the_run() {
+        an_old_answer_in_a_late_turn(false);
+    }
+
+    #[test]
+    fn a_warm_answer_asked_for_before_the_core_wait_still_ends_the_run() {
+        an_old_answer_in_a_late_turn(true);
+    }
+
+    /// The host needs longer than the limit for a call of a late turn, while
+    /// the answer to that turn's other call waits for a core.
+    fn a_slow_answer_to_a_late_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); const slow = tool(), quick = tool(); await quick; \
+             tool(); await slow; tool(); return 1;",
+            Box::new(|_, _, _| {}),
+        );
+        run.answer_late(&loops, run.call_id());
+        let (slow, quick) = (run.call_id(), run.call_id());
+        let held = hold_core(&loops);
+        (run.send)(number(quick));
+        std::thread::sleep(CORE_WAIT);
+        (run.send)(number(slow));
+        let behind = Behind::new();
+        behind.queue(&loops);
+        free_core(held);
+        run.expect_wall_timeout(&behind);
+        // The quick answer was delivered, the slow one was not.
+        run.call_id();
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn a_slow_answer_to_a_late_turn_still_ends_the_run() {
+        a_slow_answer_to_a_late_turn(false);
+    }
+
+    #[test]
+    fn a_warm_slow_answer_to_a_late_turn_still_ends_the_run() {
+        a_slow_answer_to_a_late_turn(true);
+    }
+
+    /// A timer turn after the core wait asks, gets its answer and lasts until
+    /// an older timer beyond the limit is due.
+    fn an_answer_before_an_old_timer(warm: bool) {
+        const LIMIT: Duration = Duration::from_millis(2_000);
+        const OLD: Duration = Duration::from_millis(2_300);
+        let loops = loops(1, MAX_WAITING);
+        let mut l = limits(5_000);
+        l.wall_time_ms = LIMIT.as_millis() as u32;
+        let old_set = std::sync::OnceLock::new();
+        let run = start_run(
+            &loops,
+            warm,
+            l,
+            &format!(
+                "let done; const answer = new Promise(r => {{ done = r; }}); \
+                 setTimeout(() => done('old timer'), {}); await tool(); \
+                 setTimeout(async () => done(await tool()), 0); tool(); \
+                 const got = await answer; if (got !== 1) throw new Error(got); return 1;",
+                OLD.as_millis()
+            ),
+            Box::new(move |nth, msg, send| {
+                let Outbound::BridgeCall { call_id, .. } = msg else {
+                    return;
+                };
+                match nth {
+                    1 => old_set.set(Instant::now()).expect("one first call"),
+                    // The timer turn is due when this one ends.
+                    2 => std::thread::sleep(Duration::from_millis(5)),
+                    _ => {
+                        send(number(*call_id));
+                        let due = *old_set.get().expect("a first call") + OLD;
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    }
+                }
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        let out = (run.end)().0.unwrap_or_else(|f| panic!("{:?}", f.error));
+        let limit = LIMIT.as_secs_f64() * 1e3;
+        assert!(out.wall_time_ms < limit, "wall {} ms", out.wall_time_ms);
+    }
+
+    #[test]
+    fn an_answer_in_a_late_timer_turn_goes_before_an_older_later_timer() {
+        an_answer_before_an_old_timer(false);
+    }
+
+    #[test]
+    fn a_warm_answer_in_a_late_timer_turn_goes_before_an_older_later_timer() {
+        an_answer_before_an_old_timer(true);
+    }
+
+    /// In a late timer turn an old answer arrives, then a nested timer that
+    /// would settle the run is set and comes due: the answer ends the run.
+    fn an_old_answer_before_a_nested_timer(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let run = late_run(
+            &loops,
+            warm,
+            "tool(); let done; const settled = new Promise(r => { done = r; }); await tool(); \
+             setTimeout(() => { tool(); setTimeout(() => { tool(); done(); }, 0); tool(); }, 0); \
+             tool(); await settled; return 1;",
+            Box::new(move |nth, msg, send| {
+                let Outbound::BridgeCall { call_id, .. } = msg else {
+                    return;
+                };
+                match nth {
+                    // Each turn outlasts the timer it sets.
+                    3 => std::thread::sleep(Duration::from_millis(5)),
+                    4 => send(number(call_id - 3)),
+                    5 => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        in_turn.queue(&on);
+                    }
+                    _ => {}
+                }
+            }),
+        );
+        run.call_id();
+        run.answer_late(&loops, run.call_id());
+        run.expect_wall_timeout(&behind);
+        for _ in 3..=5 {
+            run.call_id();
+        }
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn an_old_answer_in_a_late_timer_turn_goes_before_a_nested_timer() {
+        an_old_answer_before_a_nested_timer(false);
+    }
+
+    #[test]
+    fn a_warm_old_answer_in_a_late_timer_turn_goes_before_a_nested_timer() {
+        an_old_answer_before_a_nested_timer(true);
+    }
+
+    /// Both old timers are overdue when the run gets its core; the first sets
+    /// a zero-delay one, which is next by the guest's clock.
+    fn a_zero_delay_timer_before_an_old_timer(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let (holder_tx, holder) = crossbeam_channel::bounded(1);
+        let on = Arc::clone(&loops);
+        let run = late_run(
+            &loops,
+            warm,
+            "let done; const first = new Promise(r => { done = r; }); \
+             setTimeout(() => setTimeout(() => done('nested'), 0), 500); \
+             setTimeout(() => done('old'), 1100); tool(); \
+             const got = await first; if (got !== 'nested') throw new Error(got); return 1;",
+            // Queued in the start turn, so ahead of both timers.
+            Box::new(move |_, msg, _| {
+                if matches!(msg, Outbound::BridgeCall { .. }) {
+                    let held = submit_holder(&on, || std::thread::sleep(CORE_WAIT + CORE_WAIT));
+                    holder_tx.send(held).ok();
+                }
+            }),
+        );
+        run.expect_delivered();
+        let held = holder.recv_timeout(WAIT).expect("a holder was queued");
+        drop(held.recv_timeout(WAIT).expect("the holder ends"));
+    }
+
+    #[test]
+    fn a_zero_delay_timer_of_a_late_turn_fires_before_an_older_later_timer() {
+        a_zero_delay_timer_before_an_old_timer(false);
+    }
+
+    #[test]
+    fn a_warm_zero_delay_timer_of_a_late_turn_fires_before_an_older_later_timer() {
+        a_zero_delay_timer_before_an_old_timer(true);
+    }
+
+    /// Holds the one core for two [`CORE_WAIT`]s behind the turn that asks.
+    fn holder_behind(loops: &Arc<Loops>) -> impl Fn() + Send + Sync + use<> {
+        let on = Arc::clone(loops);
+        move || {
+            drop(submit_holder(&on, || {
+                std::thread::sleep(CORE_WAIT + CORE_WAIT);
+            }));
+        }
+    }
+
+    /// Timers set one inside the other, all overdue once the run gets its
+    /// core: together they wait past the limit or stay below it.
+    fn nested_timers(warm: bool, grace: bool, delays: &[u32]) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let hold = holder_behind(&loops);
+        let timers = delays.iter().rev().fold("done()".to_string(), |then, ms| {
+            format!("setTimeout(() => {{ {then}; tool(); }}, {ms})")
+        });
+        let settled = if grace {
+            "waitUntil(settled)"
+        } else {
+            "await settled"
+        };
+        let body = format!(
+            "let done; const settled = new Promise(r => {{ done = r; }}); \
+             {timers}; tool(); {settled}; return 1;"
+        );
+        let last = delays.len() as u32;
+        let start = if grace { late_background } else { late_run };
+        let run = start(
+            &loops,
+            warm,
+            &body,
+            Box::new(move |nth, msg, _| match (nth, msg) {
+                (1, Outbound::BridgeCall { .. }) => hold(),
+                // The last timer is set, and long due: it goes first.
+                (nth, Outbound::BridgeCall { .. }) if nth == last => in_turn.queue(&on),
+                _ => {}
+            }),
+        );
+        let over = delays.iter().sum::<u32>() > CAP.as_millis() as u32;
+        match (over, grace) {
+            (false, false) => drop(run.expect_delivered()),
+            (false, true) => run.expect_background_done(),
+            (true, false) => run.expect_wall_timeout(&behind),
+            (true, true) => behind.check(run.expect_background_cut()),
+        }
+        // The start turn's call and one per timer, but the last over the limit.
+        for _ in 0..delays.len() + usize::from(!over) {
+            run.call_id();
+        }
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn a_nested_timer_of_a_late_turn_past_the_limit_ends_the_run() {
+        nested_timers(false, false, &[500, 800]);
+    }
+
+    #[test]
+    fn a_warm_nested_timer_of_a_late_turn_past_the_limit_ends_the_run() {
+        nested_timers(true, false, &[500, 800]);
+    }
+
+    #[test]
+    fn a_nested_timer_of_a_late_turn_below_the_limit_fires() {
+        nested_timers(false, false, &[300, 200]);
+    }
+
+    #[test]
+    fn a_warm_nested_timer_of_a_late_turn_below_the_limit_fires() {
+        nested_timers(true, false, &[300, 200]);
+    }
+
+    #[test]
+    fn a_nested_timer_past_the_limit_ends_late_background_work() {
+        nested_timers(false, true, &[500, 800]);
+    }
+
+    #[test]
+    fn a_warm_nested_timer_past_the_limit_ends_late_background_work() {
+        nested_timers(true, true, &[500, 800]);
+    }
+
+    #[test]
+    fn a_nested_timer_below_the_limit_fires_in_late_background_work() {
+        nested_timers(false, true, &[300, 200]);
+    }
+
+    #[test]
+    fn a_warm_nested_timer_below_the_limit_fires_in_late_background_work() {
+        nested_timers(true, true, &[300, 200]);
+    }
+
+    #[test]
+    fn a_chain_of_timers_past_the_limit_ends_the_run_at_the_last_one() {
+        nested_timers(false, false, &[300, 300, 300, 300]);
+    }
+
+    #[test]
+    fn a_warm_chain_of_timers_past_the_limit_ends_the_run_at_the_last_one() {
+        nested_timers(true, false, &[300, 300, 300, 300]);
+    }
+
+    /// Another call of the instance moves the clock on before the late timer
+    /// fires; the timer that one sets is due in its own turn.
+    fn a_nested_timer_behind_a_moved_clock() -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let handle = spawn_warm(
+            &loops,
+            "export async function t() { const from = Date.now(); let done; \
+             const settled = new Promise(r => { done = r; }); \
+             setTimeout(() => { const moved = Date.now() - from; \
+             setTimeout(() => done(moved), 20); tool(); }, 300); tool(); return await settled; } \
+             export async function other() { await tool(); return 1; }"
+                .to_string(),
+            0,
+        );
+        let mut l = limits(5_000);
+        l.wall_time_ms = CAP.as_millis() as u32;
+        let (other_link, other_host) = crate::link::channel_link();
+        let (other, other_done) =
+            warm_call(&handle, 2, "other", Vec::new(), &other_link, limits(5_000));
+        let other_call = warm_call_id(&other_host);
+        let hold = holder_behind(&loops);
+        let events = handle.sender();
+        let calls = AtomicU32::new(0);
+        let (out, _host) = crossbeam_channel::unbounded();
+        let link: Arc<dyn HostLink> = Arc::new(TurnLink(
+            move |msg: &Outbound| {
+                if !matches!(msg, Outbound::BridgeCall { .. }) {
+                    return;
+                }
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    hold();
+                    let answer = RunEvent::Host(number(other_call));
+                    events.send(RoutedEvent::new(other, answer)).ok();
+                } else {
+                    // The nested timer comes due in this turn.
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            },
+            out,
+        ));
+        let (_, done) = warm_call(&handle, 1, "t", Vec::new(), &link, l);
+        let ended = done.recv_timeout(WAIT).expect("the call ends");
+        let other_ended = other_done.recv_timeout(WAIT).expect("the other call ends");
+        stop_with(&loops, handle);
+        assert!(other_ended.0.result.is_ok());
+        let moved = warm_value(&ended);
+        let wall = ended.0.result.as_ref().unwrap().wall_time_ms;
+        assert!(wall >= 319.0, "wall {wall} ms");
+        again_if(
+            moved <= CORE_WAIT.as_secs_f64() * 1e3,
+            "the timer fired before the clock moved",
+        )
+    }
+
+    #[test]
+    fn a_nested_timer_fires_behind_a_clock_another_call_moved() {
+        until_in_order(a_nested_timer_behind_a_moved_clock);
+    }
+
+    /// Sending the Result takes longer than the background work may.
+    fn a_slow_result(warm: bool, answered: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let (sent_tx, sent) = crossbeam_channel::bounded(1);
+        let run = late_background(
+            &loops,
+            warm,
+            "waitUntil(tool()); return 1;",
+            Box::new(move |_, msg, send| match msg {
+                Outbound::BridgeCall { call_id, .. } if answered => send(number(*call_id)),
+                Outbound::Result { .. } => {
+                    std::thread::sleep(CORE_WAIT);
+                    sent_tx.send(Instant::now()).ok();
+                }
+                _ => {}
+            }),
+        );
+        if answered {
+            let (bg, _) = run.background();
+            assert_eq!(bg.status, GraceStatus::Settled, "{bg:?}");
+            assert!(bg.wall_time_ms < CAP.as_secs_f64() * 1e3, "{bg:?}");
+        } else {
+            let ended = run.expect_background_cut();
+            let sent = sent.recv_timeout(WAIT).expect("a Result went out");
+            assert!(ended - sent >= CAP, "cut {:?} after the send", ended - sent);
+        }
+    }
+
+    #[test]
+    fn a_slow_send_of_the_result_takes_nothing_from_the_background_work() {
+        a_slow_result(false, true);
+    }
+
+    #[test]
+    fn a_warm_slow_send_of_the_result_takes_nothing_from_the_background_work() {
+        a_slow_result(true, true);
+    }
+
+    #[test]
+    fn work_pending_after_a_slow_send_ends_after_its_own_limit() {
+        a_slow_result(false, false);
+    }
+
+    #[test]
+    fn warm_work_pending_after_a_slow_send_ends_after_its_own_limit() {
+        a_slow_result(true, false);
+    }
+
+    /// Both aborts and a lost connection.
+    const ENDS: [fn() -> Inbound; 3] = [
+        || Inbound::Terminate {
+            mode: TerminateMode::Soft,
+        },
+        || Inbound::Terminate {
+            mode: TerminateMode::Hard,
+        },
+        || Inbound::ConnectionLost { detail: None },
+    ];
+
+    /// The run ended with the end's own error, its long wait for a core
+    /// uncounted.
+    fn expect_ended_by_the_end(ended: Result<Output, FailureOutput>, end: &Inbound, cap: Duration) {
+        let failure = ended.expect_err("the run was ended");
+        assert!(
+            match &failure.error {
+                RunError::Aborted => matches!(end, Inbound::Terminate { .. }),
+                RunError::Internal(_) => matches!(end, Inbound::ConnectionLost { .. }),
+                _ => false,
+            },
+            "{:?}",
+            failure.error
+        );
+        let (wall, cap) = (failure.wall_time_ms, cap.as_secs_f64() * 1e3);
+        assert!(wall < cap, "wall {wall} ms");
+        assert!(failure.duration_ms - wall > cap, "wall {wall} ms");
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum When {
+        Before,
+        During,
+        /// During it, behind the answer to its call.
+        Answered,
+        After,
+    }
+
+    /// The host ends the run around its late turn, really past the limit;
+    /// a call from before the core wait is still open.
+    fn an_end_around_a_late_turn(warm: bool, when: When) {
+        for end in ENDS {
+            let loops = loops(1, MAX_WAITING);
+            let behind = Arc::new(Behind::new());
+            let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+            // The hard kill runs synchronously inside the turn, including its stderr write.
+            let hard = matches!(
+                end(),
+                Inbound::Terminate {
+                    mode: TerminateMode::Hard
+                }
+            );
+            let scale = if hard && matches!(when, When::During | When::Answered) {
+                3
+            } else {
+                1
+            };
+            let cap = CAP * scale;
+            let mut l = limits(5_000);
+            l.wall_time_ms = cap.as_millis() as u32;
+            let run = start_run(
+                &loops,
+                warm,
+                l,
+                "tool(); await tool(); await tool('late'); return 1;",
+                Box::new(move |nth, msg, send| {
+                    if nth != 3 {
+                        return;
+                    }
+                    if let Outbound::BridgeCall { call_id, .. } = msg {
+                        if when == When::Answered {
+                            send(number(*call_id));
+                        }
+                        if matches!(when, When::During | When::Answered) {
+                            send(end());
+                        }
+                        in_turn.queue(&on);
+                    }
+                }),
+            );
+            run.call_id();
+            let call = run.call_id();
+            let held = hold_core(&loops);
+            (run.send)(number(call));
+            std::thread::sleep(CORE_WAIT * scale);
+            if when == When::Before {
+                (run.send)(end());
+                // Answered without a core.
+                expect_ended_by_the_end((run.end)().0, &end(), cap);
+                free_core(held);
+                run.expect_no_more_calls();
+                continue;
+            }
+            free_core(held);
+            if when == When::After {
+                // The short run had the core, so the late turn is over.
+                let short = behind.1.recv_timeout(WAIT).expect("a short run");
+                ok(short.recv_timeout(WAIT).expect("the short run ends"));
+                (run.send)(end());
+                expect_ended_by_the_end((run.end)().0, &end(), cap);
+                continue;
+            }
+            let (result, at) = (run.end)();
+            expect_ended_by_the_end(result, &end(), cap);
+            behind.check(at);
+        }
+    }
+
+    #[test]
+    fn an_end_before_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(false, When::Before);
+    }
+
+    #[test]
+    fn a_warm_end_before_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(true, When::Before);
+    }
+
+    #[test]
+    fn an_end_in_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(false, When::During);
+    }
+
+    #[test]
+    fn a_warm_end_in_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(true, When::During);
+    }
+
+    #[test]
+    fn an_end_behind_an_answer_in_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(false, When::Answered);
+    }
+
+    #[test]
+    fn a_warm_end_behind_an_answer_in_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(true, When::Answered);
+    }
+
+    #[test]
+    fn an_end_after_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(false, When::After);
+    }
+
+    #[test]
+    fn a_warm_end_after_a_late_turn_keeps_its_own_error() {
+        an_end_around_a_late_turn(true, When::After);
+    }
+
+    /// After its late turn the run waits past its limit for the host, then
+    /// the host ends it.
+    fn an_end_after_a_real_wait_past_the_limit(warm: bool) {
+        for end in ENDS {
+            let loops = loops(1, MAX_WAITING);
+            let run = late_run(
+                &loops,
+                warm,
+                "await tool(); await tool(); return 1;",
+                Box::new(|_, _, _| {}),
+            );
+            run.answer_late(&loops, run.call_id());
+            run.call_id();
+            let held = hold_core(&loops);
+            std::thread::sleep(CORE_WAIT);
+            (run.send)(end());
+            let behind = Behind::new();
+            behind.queue(&loops);
+            free_core(held);
+            run.expect_wall_timeout(&behind);
+        }
+    }
+
+    #[test]
+    fn an_end_after_a_real_wait_past_the_limit_is_the_wall_timeout() {
+        an_end_after_a_real_wait_past_the_limit(false);
+    }
+
+    #[test]
+    fn a_warm_end_after_a_real_wait_past_the_limit_is_the_wall_timeout() {
+        an_end_after_a_real_wait_past_the_limit(true);
+    }
+
+    /// The late turn is aborted, but itself computes past the limit.
+    fn an_abort_in_a_late_turn_over_the_limit(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); await tool(); return 1;",
+            Box::new(move |nth, msg, send| {
+                if nth == 2 && matches!(msg, Outbound::BridgeCall { .. }) {
+                    send(ENDS[0]());
+                    in_turn.queue(&on);
+                    std::thread::sleep(CORE_WAIT);
+                }
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        run.expect_wall_timeout(&behind);
+    }
+
+    #[test]
+    fn an_abort_in_a_late_turn_over_the_limit_is_the_wall_timeout() {
+        an_abort_in_a_late_turn_over_the_limit(false);
+    }
+
+    #[test]
+    fn a_warm_abort_in_a_late_turn_over_the_limit_is_the_wall_timeout() {
+        an_abort_in_a_late_turn_over_the_limit(true);
+    }
+
+    /// Nobody answers what the late turn asked for.
+    fn a_late_turns_call_without_an_answer(warm: bool) {
+        let started = Instant::now();
+        let loops = loops(1, MAX_WAITING);
+        let (asked_tx, asked) = crossbeam_channel::bounded(1);
+        let run = late_run(
+            &loops,
+            warm,
+            "await tool(); await tool(); return 1;",
+            Box::new(move |nth, msg, _| {
+                if nth == 2 && matches!(msg, Outbound::BridgeCall { .. }) {
+                    asked_tx.send(Instant::now()).ok();
+                }
+            }),
+        );
+        let call = run.call_id();
+        let held = hold_core(&loops);
+        (run.send)(number(call));
+        let answered = Instant::now();
+        std::thread::sleep(CORE_WAIT);
+        let released = Instant::now();
+        free_core(held);
+        let (result, ended) = (run.end)();
+        let failure = result.expect_err("nobody answers");
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        let (wall, cap) = (failure.wall_time_ms, CAP.as_secs_f64() * 1e3);
+        assert!(wall >= cap && wall < 2.0 * cap, "wall {wall} ms");
+        assert!(failure.duration_ms - wall > cap, "wall {wall} ms");
+        // All that the run may have used up before it asked.
+        let asked = asked.recv_timeout(WAIT).expect("the late turn asked");
+        let used = (answered - started) + (asked - released);
+        assert!(
+            ended - asked + used >= CAP,
+            "ended {:?} after it asked",
+            ended - asked
+        );
+    }
+
+    #[test]
+    fn a_late_turns_call_without_an_answer_has_the_rest_of_the_limit() {
+        a_late_turns_call_without_an_answer(false);
+    }
+
+    #[test]
+    fn a_warm_late_turns_call_without_an_answer_has_the_rest_of_the_limit() {
+        a_late_turns_call_without_an_answer(true);
+    }
+
+    /// Asked for before the core wait and answered inside it, in time.
+    fn an_answer_in_time_during_the_core_wait(warm: bool) -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let submitted = Instant::now();
+        let run = late_run(
+            &loops,
+            warm,
+            "const x = tool(), y = tool(); await y; return await x;",
+            Box::new(|_, _, _| {}),
+        );
+        let (x, y) = (run.call_id(), run.call_id());
+        let held = hold_core(&loops);
+        (run.send)(number(y));
+        std::thread::sleep(CAP / 2);
+        (run.send)(number(x));
+        let used = submitted.elapsed();
+        std::thread::sleep(CORE_WAIT);
+        let freed = Instant::now();
+        free_core(held);
+        run.delivered_in_time(false, used, freed)
+    }
+
+    #[test]
+    fn an_answer_in_time_during_the_core_wait_is_delivered() {
+        until_in_order(|| an_answer_in_time_during_the_core_wait(false));
+    }
+
+    #[test]
+    fn a_warm_answer_in_time_during_the_core_wait_is_delivered() {
+        until_in_order(|| an_answer_in_time_during_the_core_wait(true));
+    }
+
+    /// Two calls of a late turn, for the result or, in `grace`, for background
+    /// work: the other's answer, from inside that turn or after it, waits for
+    /// the core again while `x` is answered in time.
+    fn an_answer_in_time_during_a_second_core_wait(
+        warm: bool,
+        in_turn: bool,
+        grace: bool,
+    ) -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let on = Arc::clone(&loops);
+        let (release, released) = crossbeam_channel::bounded::<()>(0);
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let (done_tx, done) = crossbeam_channel::bounded(1);
+        let host: InTurn = Box::new(move |nth, msg, send| {
+            if let (3, Outbound::BridgeCall { call_id, .. }) = (nth, msg) {
+                // In line for the core before the run's next turn.
+                let (held, released) = (held_tx.clone(), released.clone());
+                let holder = submit_holder(&on, move || {
+                    held.send(()).ok();
+                    released.recv().ok();
+                });
+                done_tx.send(holder).ok();
+                if in_turn {
+                    send(number(*call_id));
+                }
+            }
+        });
+        let submitted = Instant::now();
+        let run = if grace {
+            let work = "const x = tool(), other = tool(); await other; await x;";
+            let body = format!("await tool(); waitUntil((async () => {{ {work} }})()); return 1;");
+            late_background(&loops, warm, &body, host)
+        } else {
+            let body =
+                "await tool(); const x = tool(), other = tool(); await other; return await x;";
+            late_run(&loops, warm, body, host)
+        };
+        let call = run.call_id();
+        let first = hold_core(&loops);
+        if grace {
+            // More than the background work has left when `x` comes.
+            std::thread::sleep(CAP * 3 / 5);
+        }
+        (run.send)(number(call));
+        let before = if grace {
+            Duration::ZERO
+        } else {
+            submitted.elapsed()
+        };
+        std::thread::sleep(CORE_WAIT);
+        let late = Instant::now();
+        free_core(first);
+        let (x, other) = (run.call_id(), run.call_id());
+        // The late turn is over.
+        held.recv_timeout(WAIT).expect("the holder has the core");
+        if !in_turn {
+            (run.send)(number(other));
+        }
+        std::thread::sleep(CAP / 2);
+        (run.send)(number(x));
+        let used = before + late.elapsed();
+        std::thread::sleep(CORE_WAIT);
+        let freed = Instant::now();
+        free_core((release, done.recv_timeout(WAIT).expect("the holder")));
+        run.delivered_in_time(grace, used, freed)
+    }
+
+    #[test]
+    fn an_answer_in_time_during_a_second_core_wait_from_the_late_turn_is_delivered() {
+        until_in_order(|| an_answer_in_time_during_a_second_core_wait(false, true, false));
+    }
+
+    #[test]
+    fn a_warm_answer_in_time_during_a_second_core_wait_from_the_late_turn_is_delivered() {
+        until_in_order(|| an_answer_in_time_during_a_second_core_wait(true, true, false));
+    }
+
+    #[test]
+    fn an_answer_in_time_during_a_second_core_wait_after_the_late_turn_is_delivered() {
+        until_in_order(|| an_answer_in_time_during_a_second_core_wait(false, false, false));
+    }
+
+    #[test]
+    fn a_warm_answer_in_time_during_a_second_core_wait_after_the_late_turn_is_delivered() {
+        until_in_order(|| an_answer_in_time_during_a_second_core_wait(true, false, false));
+    }
+
+    #[test]
+    fn background_work_answered_in_time_during_a_second_core_wait_is_delivered() {
+        for in_turn in [true, false] {
+            until_in_order(|| an_answer_in_time_during_a_second_core_wait(false, in_turn, true));
+        }
+    }
+
+    #[test]
+    fn warm_background_work_answered_in_time_during_a_second_core_wait_is_delivered() {
+        for in_turn in [true, false] {
+            until_in_order(|| an_answer_in_time_during_a_second_core_wait(true, in_turn, true));
+        }
+    }
+
+    /// What a late turn asks for, there 500 ms later.
+    #[derive(Clone, Copy, PartialEq)]
+    enum X {
+        Answer,
+        Timer,
+        Chunk,
+    }
+
+    /// `b` comes in time during the first core wait, `z` once the run waits
+    /// for it, and `x` in time during a second core wait: a wait of its own
+    /// in between takes nothing from what the late turn asked for.
+    fn a_wait_between_two_core_waits(warm: bool, x: X) -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let on = Arc::clone(&loops);
+        let (release, released) = crossbeam_channel::bounded::<()>(0);
+        let (asked_tx, asked) = crossbeam_channel::bounded(1);
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let (late, then) = match x {
+            X::Answer => ("const x = tool()", "tool(); await z; await x"),
+            X::Timer => (
+                "const x = new Promise(r => setTimeout(r, 500)); tool()",
+                "tool(); await z; await x",
+            ),
+            X::Chunk => (
+                "const x = tool()",
+                "const res = await x; tool(); await z; await res.text()",
+            ),
+        };
+        let response = streamed_response();
+        let submitted = Instant::now();
+        let run = late_run(
+            &loops,
+            warm,
+            &format!(
+                "const b = tool(), y = tool(); await y; {late}; const z = tool(); await b; \
+                 {then}; return 1;"
+            ),
+            Box::new(move |nth, msg, send| match (nth, msg) {
+                (3, Outbound::BridgeCall { call_id, .. }) => {
+                    asked_tx.send(Instant::now()).ok();
+                    if x == X::Chunk {
+                        send(Inbound::BridgeResponse {
+                            call_id: *call_id,
+                            result: Ok(Some(response.clone())),
+                        });
+                    }
+                }
+                (5, Outbound::BridgeCall { .. }) => {
+                    // Gets the core once this turn is over.
+                    let (in_turn, released) = (held_tx.clone(), released.clone());
+                    submit_holder(&on, move || {
+                        in_turn.send(()).ok();
+                        released.recv().ok();
+                    });
+                }
+                _ => {}
+            }),
+        );
+        let (b, y) = (run.call_id(), run.call_id());
+        let called = Instant::now();
+        let holder = hold_core(&loops);
+        (run.send)(number(y));
+        let y_sent = Instant::now();
+        sleep_until(submitted + Duration::from_millis(850));
+        (run.send)(number(b));
+        let b_sent = Instant::now();
+        sleep_until(submitted + CORE_WAIT);
+        let freed = Instant::now();
+        free_core(holder);
+        let second_wait = held.recv_timeout(WAIT);
+        let mut own = (b_sent - submitted) + freed.elapsed();
+        let mut x_at = Duration::ZERO;
+        let mut apart = Duration::MAX;
+        if second_wait.is_ok() {
+            let (x_call, z) = (run.call_id(), run.call_id());
+            (run.send)(number(z));
+            let z_sent = Instant::now();
+            own = (b_sent - submitted) + (z_sent - freed);
+            let there =
+                asked.recv_timeout(WAIT).expect("the late turn asked") + Duration::from_millis(500);
+            sleep_until(there);
+            match x {
+                X::Answer => (run.send)(number(x_call)),
+                X::Timer => {}
+                X::Chunk => {
+                    (run.send)(chunk(3));
+                    (run.send)(BODY_END);
+                }
+            }
+            x_at = (y_sent - submitted) + (freed.elapsed());
+            apart = there.saturating_duration_since(z_sent);
+        }
+        let freed = Instant::now();
+        drop(release);
+        let (result, ended) = (run.end)();
+        match result {
+            Ok(out) => assert!(out.wall_time_ms < CAP.as_secs_f64() * 1e3),
+            Err(failure) => {
+                assert!(
+                    own + (ended - freed) >= CAP || x_at >= CAP,
+                    "{:?} at a wall of {} ms, but it used {own:?} at most and x came at {x_at:?}",
+                    failure.error,
+                    failure.wall_time_ms
+                );
+                return Err("the machine used up the limit".to_string());
+            }
+        }
+        again_if(
+            apart + (b_sent - called) < CAP,
+            "x came before the limit without a second core wait",
+        )
+    }
+
+    #[test]
+    fn an_answer_in_time_after_a_wait_between_two_core_waits_is_delivered() {
+        until_in_order(|| a_wait_between_two_core_waits(false, X::Answer));
+    }
+
+    #[test]
+    fn a_warm_answer_in_time_after_a_wait_between_two_core_waits_is_delivered() {
+        until_in_order(|| a_wait_between_two_core_waits(true, X::Answer));
+    }
+
+    #[test]
+    fn a_timer_in_time_after_a_wait_between_two_core_waits_fires() {
+        until_in_order(|| a_wait_between_two_core_waits(false, X::Timer));
+    }
+
+    #[test]
+    fn a_warm_timer_in_time_after_a_wait_between_two_core_waits_fires() {
+        until_in_order(|| a_wait_between_two_core_waits(true, X::Timer));
+    }
+
+    #[test]
+    fn a_chunk_in_time_after_a_wait_between_two_core_waits_is_delivered() {
+        until_in_order(|| a_wait_between_two_core_waits(false, X::Chunk));
+    }
+
+    #[test]
+    fn a_warm_chunk_in_time_after_a_wait_between_two_core_waits_is_delivered() {
+        until_in_order(|| a_wait_between_two_core_waits(true, X::Chunk));
+    }
+
+    /// `b` takes most of the limit during the first core wait. The late turn
+    /// asks for `z`, which comes `z_ms` later; `waits` says why the run stands
+    /// still until then.
+    fn a_wait_that_began_late(warm: bool, waits: Waits, cap: u32, b_ms: u64, z_ms: u64) -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let on = Arc::clone(&loops);
+        let (release, released) = crossbeam_channel::bounded::<()>(0);
+        let (held_tx, held) = crossbeam_channel::bounded(1);
+        let (mark_tx, mark) = crossbeam_channel::bounded(1);
+        let hold = move || {
+            held_tx.send(()).ok();
+            released.recv().ok();
+        };
+        let late_hold = hold.clone();
+        let mut l = limits(5_000);
+        l.wall_time_ms = cap;
+        let cap = Duration::from_millis(u64::from(cap));
+        let submitted = Instant::now();
+        let run = start_run(
+            &loops,
+            warm,
+            l,
+            "const b = tool(), y = tool(); await y; const z = tool(); await b; tool(); \
+             await z; return 1;",
+            Box::new(move |nth, msg, _| {
+                if !matches!(msg, Outbound::BridgeCall { .. }) {
+                    return;
+                }
+                if nth == 4 {
+                    mark_tx.send(Instant::now()).ok();
+                    if waits == Waits::BehindAnother {
+                        submit_holder(&on, late_hold.clone());
+                    }
+                }
+            }),
+        );
+        let (b, y) = (run.call_id(), run.call_id());
+        let called = Instant::now();
+        let holder = hold_core(&loops);
+        (run.send)(number(y));
+        if waits == Waits::ForTheCore {
+            // In line between `y` and `b`.
+            submit_holder(&loops, hold);
+        }
+        sleep_until(called + Duration::from_millis(b_ms));
+        (run.send)(number(b));
+        let b_sent = Instant::now();
+        sleep_until(submitted + CORE_WAIT);
+        let freed = Instant::now();
+        free_core(holder);
+        let from = match waits {
+            Waits::Itself => mark.recv_timeout(WAIT).ok(),
+            _ => held.recv_timeout(WAIT).ok().map(|()| Instant::now()),
+        };
+        let (mut own, mut waited) = ((b_sent - submitted) + freed.elapsed(), Duration::ZERO);
+        if let Some(from) = from {
+            let z = run.call_id();
+            own = (b_sent - submitted) + (from - freed);
+            sleep_until(from + Duration::from_millis(z_ms));
+            waited = from.elapsed();
+            (run.send)(number(z));
+        }
+        let freed = Instant::now();
+        drop(release);
+        let (result, ended) = (run.end)();
+        if waits != Waits::ForTheCore {
+            if from.is_none() || (b_sent - called) + waited < cap {
+                return Err("the run did not get to wait for z".to_string());
+            }
+            let failure = result.expect_err("the run waited past its limit");
+            assert!(matches!(failure.error, RunError::WallTimeout));
+            return Ok(());
+        }
+        match result {
+            Ok(out) => assert!(
+                out.wall_time_ms < cap.as_secs_f64() * 1e3,
+                "wall {} ms",
+                out.wall_time_ms
+            ),
+            Err(failure) => {
+                assert!(
+                    own + (ended - freed) >= cap,
+                    "{:?}, but it used {own:?} at most",
+                    failure.error
+                );
+                return Err("the machine used up the limit".to_string());
+            }
+        }
+        again_if((b_sent - called) + waited < cap, "z came too early")
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Waits {
+        /// With the core free.
+        Itself,
+        /// Its next answer is there, another run has the core.
+        ForTheCore,
+        /// Nothing is there for it, and another run has the core.
+        BehindAnother,
+    }
+
+    /// The run could go on, `b` is there, but no core is free: that time does
+    /// not count toward its limit.
+    #[test]
+    fn a_run_that_could_go_on_does_not_count_the_time_without_a_free_core() {
+        until_in_order(|| a_wait_that_began_late(false, Waits::ForTheCore, 1_000, 850, 250));
+    }
+
+    #[test]
+    fn a_warm_run_that_could_go_on_does_not_count_the_time_without_a_free_core() {
+        until_in_order(|| a_wait_that_began_late(true, Waits::ForTheCore, 1_000, 850, 250));
+    }
+
+    /// Nothing is there for the run and the core is free: that time counts,
+    /// also when the wait could only begin late.
+    #[test]
+    fn a_wait_of_its_own_that_began_late_counts() {
+        until_in_order(|| a_wait_that_began_late(false, Waits::Itself, 1_000, 850, 250));
+    }
+
+    #[test]
+    fn a_warm_wait_of_its_own_that_began_late_counts() {
+        until_in_order(|| a_wait_that_began_late(true, Waits::Itself, 1_000, 850, 250));
+    }
+
+    /// Known present behavior, not a promise: with nothing there for the run,
+    /// the time counts also while another run has the core.
+    #[test]
+    fn known_a_late_wait_behind_another_run_counts() {
+        until_in_order(|| a_wait_that_began_late(false, Waits::BehindAnother, 1_000, 850, 250));
+    }
+
+    #[test]
+    fn known_a_warm_late_wait_behind_another_run_counts() {
+        until_in_order(|| a_wait_that_began_late(true, Waits::BehindAnother, 1_000, 850, 250));
+    }
+
+    /// `b` is asked for at the start and comes after 900 ms; `x` is asked for
+    /// in the turn after `y`, comes at once, and its turn takes 150 ms. When
+    /// the core is `busy` until both are there, `b` goes first and `x`'s turn
+    /// ends at the limit; with a free core `x` goes first and the run finishes.
+    fn a_turn_behind_an_older_answer(warm: bool, busy: bool) -> Attempt {
+        let loops = loops(1, MAX_WAITING);
+        let (mark_tx, mark) = crossbeam_channel::bounded(1);
+        let submitted = Instant::now();
+        let run = late_run(
+            &loops,
+            warm,
+            "const b = tool(), y = tool(); await y; \
+             const x = tool().then(() => tool()); await b; await x; return 1;",
+            Box::new(move |nth, msg, send| {
+                let Outbound::BridgeCall { call_id, .. } = msg else {
+                    return;
+                };
+                if nth == 4 {
+                    mark_tx.send(()).ok();
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                if nth > 2 {
+                    send(number(*call_id));
+                }
+            }),
+        );
+        let (b, y) = (run.call_id(), run.call_id());
+        let called = Instant::now();
+        let holder = busy.then(|| hold_core(&loops));
+        (run.send)(number(y));
+        let y_sent = Instant::now();
+        sleep_until(called + Duration::from_millis(900));
+        (run.send)(number(b));
+        let b_sent = Instant::now();
+        if !busy {
+            let (result, ended) = (run.end)();
+            let failure = match result {
+                Ok(out) => {
+                    let cap = CAP.as_secs_f64() * 1e3;
+                    assert!(out.wall_time_ms < cap, "wall {} ms", out.wall_time_ms);
+                    return Ok(());
+                }
+                Err(failure) => failure,
+            };
+            assert!(
+                matches!(failure.error, RunError::WallTimeout) && ended - submitted >= CAP,
+                "{:?} after {:?}",
+                failure.error,
+                ended - submitted
+            );
+            return Err("the machine used up the limit".to_string());
+        }
+        sleep_until(submitted + CORE_WAIT);
+        let freed = Instant::now();
+        free_core(holder.expect("a holder"));
+        let (result, ended) = (run.end)();
+        let failure = result.expect_err("b's wait and x's turn are over the limit");
+        assert!(
+            matches!(failure.error, RunError::WallTimeout),
+            "{:?}",
+            failure.error
+        );
+        if mark.try_recv().is_err() {
+            assert!(
+                (b_sent - submitted) + (ended - freed) >= CAP,
+                "it ended before x's turn, under its limit"
+            );
+            return Err("the limit was used up before x's turn".to_string());
+        }
+        again_if(
+            (y_sent - submitted) + (ended - freed) >= CAP,
+            "the turns alone may have used up the limit",
+        )
+    }
+
+    /// Known present behavior, not a promise: turns keep the order they really
+    /// had, so a wait for a core can decide which turn reaches the limit.
+    #[test]
+    fn known_a_turn_behind_an_older_answer_ends_at_the_limit() {
+        for busy in [false, true] {
+            until_in_order(|| a_turn_behind_an_older_answer(false, busy));
+        }
+    }
+
+    #[test]
+    fn known_a_warm_turn_behind_an_older_answer_ends_at_the_limit() {
+        for busy in [false, true] {
+            until_in_order(|| a_turn_behind_an_older_answer(true, busy));
+        }
+    }
+
+    /// The run's source closes without a word while its answer waits for the
+    /// core, past the limit.
+    #[test]
+    fn a_closed_source_behind_a_core_wait_counts_like_an_end() {
+        for old in [false, true] {
+            let loops = loops(1, MAX_WAITING);
+            let mut l = limits(5_000);
+            l.wall_time_ms = CAP.as_millis() as u32;
+            let code = format!(
+                "{} await myTool(); await new Promise(() => {{}});",
+                if old { "myTool();" } else { "" }
+            );
+            let (done, host) = submit_io(&loops, &code, l);
+            if old {
+                call_id(&host);
+            }
+            let call = call_id(&host);
+            let held = hold_core(&loops);
+            host.send(number(call));
+            std::thread::sleep(CORE_WAIT);
+            drop(host);
+            free_core(held);
+            let (result, _, _) = done.recv_timeout(WAIT).expect("the run ends");
+            loops.stop_idle();
+            let failure = result.expect_err("nothing can wake the run");
+            assert!(
+                matches!(failure.error, RunError::Internal(_)),
+                "{:?}",
+                failure.error
+            );
+            let (wall, cap) = (failure.wall_time_ms, CAP.as_secs_f64() * 1e3);
+            assert!(wall < cap, "wall {wall} ms");
+        }
+    }
+
+    #[test]
+    fn only_an_ended_run_has_its_first_messages_arrival_worked_out() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let events = WarmEvents::new(rx);
+        let end = || {
+            RunEvent::Host(Inbound::Terminate {
+                mode: TerminateMode::Soft,
+            })
+        };
+        for token in 1..=4 {
+            for call in [token as u32, 10] {
+                tx.send(RoutedEvent::new(token, RunEvent::Host(number(call))))
+                    .expect("send");
+            }
+        }
+        // Run 2 ends too, but is not accepted.
+        for token in [2, 3] {
+            tx.send(RoutedEvent::new(token, end())).expect("send");
+        }
+        let asked = RefCell::new(Vec::new());
+        let ended = events.take_before_end(
+            |token| token == 3,
+            |routed| {
+                let RunEvent::Host(Inbound::BridgeResponse { call_id, .. }) = &routed.event else {
+                    panic!("not a message before an end");
+                };
+                asked.borrow_mut().push((routed.token, *call_id));
+                *call_id
+            },
+        );
+        let got: Vec<_> = ended
+            .iter()
+            .map(|(token, _, _, first)| (*token, *first))
+            .collect();
+        assert_eq!(got, [(3, Some(3))]);
+        assert_eq!(asked.into_inner(), [(3, 3)]);
+    }
+
+    fn background_after_a_core_wait(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_background(
+            &loops,
+            warm,
+            "waitUntil((async () => { await tool(); await tool(); await tool(); })()); return 1;",
+            answers_from(2),
+        );
+        run.answer_late(&loops, run.call_id());
+        run.expect_background_done();
+    }
+
+    #[test]
+    fn background_work_gets_its_answers_after_a_long_core_wait() {
+        background_after_a_core_wait(false);
+    }
+
+    #[test]
+    fn warm_background_work_gets_its_answers_after_a_long_core_wait() {
+        background_after_a_core_wait(true);
+    }
+
+    /// The late turn that sends the result asks for background work, answered
+    /// in that turn.
+    fn background_of_a_late_result(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_background(
+            &loops,
+            warm,
+            "await tool(); waitUntil((async () => { await tool(); await tool(); })()); return 1;",
+            answers_from(2),
+        );
+        run.answer_late(&loops, run.call_id());
+        let (bg, _) = run.background();
+        assert_eq!(bg.status, GraceStatus::Settled, "{bg:?}");
+        assert!(bg.wall_time_ms < CAP.as_secs_f64() * 1e3, "{bg:?}");
+    }
+
+    #[test]
+    fn background_work_a_late_result_turn_asked_for_is_delivered() {
+        background_of_a_late_result(false);
+    }
+
+    #[test]
+    fn warm_background_work_a_late_result_turn_asked_for_is_delivered() {
+        background_of_a_late_result(true);
+    }
+
+    /// The host drops the result's body as soon as it has it, in the late turn
+    /// that sent it. Only a warm call streams a result here.
+    #[test]
+    fn a_warm_cancel_of_a_late_result_keeps_its_background_work() {
+        let loops = loops(1, MAX_WAITING);
+        let early = std::sync::Mutex::new(None);
+        let run = late_background(
+            &loops,
+            true,
+            &format!("await tool(); waitUntil(tool()); {ENDLESS_BODY}"),
+            Box::new(move |nth, msg, send| match (nth, msg) {
+                (2, Outbound::BridgeCall { call_id, .. }) => {
+                    *early.lock().expect("one turn at a time") = Some(*call_id);
+                }
+                (_, Outbound::Result { .. }) => {
+                    send(cancel_body());
+                    let call = early.lock().expect("one turn at a time").take();
+                    send(number(call.expect("the work called first")));
+                }
+                _ => {}
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        let (bg, _) = run.background();
+        assert_eq!(bg.status, GraceStatus::Settled, "{bg:?}");
+        assert!(bg.wall_time_ms < CAP.as_secs_f64() * 1e3, "{bg:?}");
+    }
+
+    /// The host had the body since before the core wait and drops it only after
+    /// the limit.
+    #[test]
+    fn a_warm_cancel_of_an_older_result_still_ends_late_background_work() {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let run = late_background(
+            &loops,
+            true,
+            &format!(
+                "waitUntil((async () => {{ await tool(); await tool(); tool(); }})()); \
+                 {ENDLESS_BODY}"
+            ),
+            Box::new(move |nth, msg, send| {
+                if let (2, Outbound::BridgeCall { call_id, .. }) = (nth, msg) {
+                    send(cancel_body());
+                    send(number(*call_id));
+                    in_turn.queue(&on);
+                }
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        behind.check(run.expect_background_cut());
+        run.call_id();
+        run.expect_no_more_calls();
+    }
+
+    const ENDLESS_BODY: &str = "return new Response((async function* () { \
+         yield new Uint8Array(10); await new Promise(() => {}); })());";
+
+    fn cancel_body() -> Inbound {
+        Inbound::StreamCancel {
+            stream_id: 1,
+            reason: String::new(),
+        }
+    }
+
+    /// The host reads what a late turn sent, inside that turn; the read makes
+    /// room for the step that ends the background work. Only a warm call
+    /// streams a result here.
+    #[test]
+    fn a_warm_read_of_what_a_late_background_turn_sent_is_delivered() {
+        const CHUNK: u32 = crate::types::STREAM_CHUNK_MAX_BYTES;
+        const FULL: u32 = crate::types::STREAM_CREDIT_WINDOW_BYTES / CHUNK;
+        let loops = loops(1, MAX_WAITING);
+        let read = |chunks: u32| Inbound::StreamPull {
+            stream_id: 1,
+            credit: chunks * CHUNK,
+        };
+        let sent = AtomicU32::new(0);
+        let (full_tx, full) = crossbeam_channel::bounded(1);
+        let run = late_background(
+            &loops,
+            true,
+            &format!(
+                "let done; waitUntil(new Promise(r => {{ done = r; }})); \
+                 return new Response((async function* () {{ \
+                 for (let n = 0; n < {}; n++) yield new Uint8Array({CHUNK}); done(); }})());",
+                2 * FULL
+            ),
+            Box::new(move |_, msg, send| {
+                if matches!(msg, Outbound::StreamChunk { .. }) {
+                    let nth = sent.fetch_add(1, Ordering::SeqCst) + 1;
+                    if nth == FULL {
+                        full_tx.send(()).ok();
+                    }
+                    if nth == 2 * FULL {
+                        send(read(FULL));
+                    }
+                }
+            }),
+        );
+        full.recv_timeout(WAIT).expect("a full window");
+        let held = hold_core(&loops);
+        (run.send)(read(FULL));
+        std::thread::sleep(CORE_WAIT);
+        free_core(held);
+        run.expect_background_done();
+    }
+
+    /// An abort in a late turn of the phase cuts the work, with no wait for a
+    /// core in its time.
+    fn an_abort_in_a_late_background_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_background(
+            &loops,
+            warm,
+            "waitUntil(tool()); waitUntil((async () => { await tool(); await tool(); })()); \
+             return 1;",
+            Box::new(|nth, msg, send| {
+                if nth == 3 && matches!(msg, Outbound::BridgeCall { .. }) {
+                    send(ENDS[0]());
+                }
+            }),
+        );
+        run.call_id();
+        run.answer_late(&loops, run.call_id());
+        let (bg, _) = run.background();
+        assert_eq!(bg.status, GraceStatus::Truncated, "{bg:?}");
+        let cap = CAP.as_secs_f64() * 1e3;
+        assert!(bg.wall_time_ms < cap, "{bg:?}");
+        assert!(bg.duration_ms - bg.wall_time_ms > cap, "{bg:?}");
+    }
+
+    #[test]
+    fn an_abort_in_a_late_background_turn_adds_no_wait() {
+        an_abort_in_a_late_background_turn(false);
+    }
+
+    #[test]
+    fn a_warm_abort_in_a_late_background_turn_adds_no_wait() {
+        an_abort_in_a_late_background_turn(true);
+    }
+
+    /// The late turn itself takes the whole limit; its answer is there.
+    fn a_long_late_background_turn(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let behind = Arc::new(Behind::new());
+        let (in_turn, on) = (Arc::clone(&behind), Arc::clone(&loops));
+        let run = late_background(
+            &loops,
+            warm,
+            "waitUntil((async () => { await tool(); await tool(); tool(); })()); return 1;",
+            Box::new(move |nth, msg, send| {
+                if let (2, Outbound::BridgeCall { call_id, .. }) = (nth, msg) {
+                    send(number(*call_id));
+                    in_turn.queue(&on);
+                    std::thread::sleep(CAP);
+                }
+            }),
+        );
+        run.answer_late(&loops, run.call_id());
+        behind.check(run.expect_background_cut());
+        // The late turn's call; its answer was not delivered.
+        run.call_id();
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn a_late_background_turn_over_the_limit_ends_the_work_with_its_answer_waiting() {
+        a_long_late_background_turn(false);
+    }
+
+    #[test]
+    fn a_warm_late_background_turn_over_the_limit_ends_the_work_with_its_answer_waiting() {
+        a_long_late_background_turn(true);
+    }
+
+    /// The host needs longer than the limit for a call of a late turn, while
+    /// the answer to that turn's other call waits for a core.
+    fn a_slow_answer_to_late_background_work(warm: bool) {
+        let loops = loops(1, MAX_WAITING);
+        let run = late_background(
+            &loops,
+            warm,
+            "waitUntil((async () => { await tool(); const slow = tool(), quick = tool(); \
+             await quick; tool(); await slow; tool(); })()); return 1;",
+            Box::new(|_, _, _| {}),
+        );
+        run.answer_late(&loops, run.call_id());
+        let (slow, quick) = (run.call_id(), run.call_id());
+        let held = hold_core(&loops);
+        (run.send)(number(quick));
+        std::thread::sleep(CORE_WAIT);
+        (run.send)(number(slow));
+        let behind = Behind::new();
+        behind.queue(&loops);
+        free_core(held);
+        behind.check(run.expect_background_cut());
+        // The quick answer was delivered, the slow one was not.
+        run.call_id();
+        run.expect_no_more_calls();
+    }
+
+    #[test]
+    fn a_slow_answer_still_ends_late_background_work() {
+        a_slow_answer_to_late_background_work(false);
+    }
+
+    #[test]
+    fn a_warm_slow_answer_still_ends_late_background_work() {
+        a_slow_answer_to_late_background_work(true);
+    }
+
+    /// Waiting for the host or a timer counts, in one wait or in many.
+    fn background_that_only_waits(warm: bool) {
+        for wait in [
+            "tool()",
+            "new Promise(r => setTimeout(r, 60_000))",
+            "(async () => { for (;;) await new Promise(r => setTimeout(r, 100)); })()",
+        ] {
+            let loops = loops(1, MAX_WAITING);
+            let body = format!("waitUntil({wait}); return 1;");
+            let run = late_background(&loops, warm, &body, Box::new(|_, _, _| {}));
+            run.expect_background_cut();
+        }
+    }
+
+    #[test]
+    fn background_work_that_only_waits_still_ends() {
+        background_that_only_waits(false);
+    }
+
+    #[test]
+    fn warm_background_work_that_only_waits_still_ends() {
+        background_that_only_waits(true);
     }
 }

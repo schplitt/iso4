@@ -44,11 +44,11 @@ use crate::v8::modules::{
     ResolverContext,
 };
 use crate::v8::oom_label::{OomRecord, OomRun, OomRunLabel};
-use crate::v8::runtable::{install_cped_rider, RunCallState};
+use crate::v8::runtable::{install_cped_rider, Asked, RunCallState};
 use crate::v8::streams::{
     cancel_all_out_streams, cancel_out_stream, close_out_streams, close_run_streams,
     deliver_stream_frame, drive_out_streams, note_out_activity, note_out_credit, out_idle_deadline,
-    out_streams_open, OutTableState, StreamTableState,
+    out_streams_open, set_brought_by, stream_frame_asked, OutTableState, StreamTableState,
 };
 use crate::v8::timers::{timer_turn, TimerTable};
 use crate::v8::{
@@ -590,7 +590,7 @@ impl OneoffRun {
             return Step::Done;
         }
         let turned = if self.live.is_some() {
-            self.next_turn()
+            self.next_turn(std::time::Instant::now())
         } else if let Some(error) = self.ending() {
             return self.end(Err(queued_failure(error)), None, true);
         } else {
@@ -653,6 +653,7 @@ impl OneoffRun {
         let failure = match self.live.as_mut() {
             None => queued_failure(error),
             Some(live) => {
+                let rs = &mut live.turn.rs;
                 let at = self
                     .held
                     .iter()
@@ -662,8 +663,8 @@ impl OneoffRun {
                     .held
                     .front()
                     .filter(|routed| end_error(&routed.event).is_none())
-                    .map(|routed| routed.at);
-                live.turn.rs.fail_parked(error, at, first_held)
+                    .map(|routed| (routed.at, free_core_arrival(rs, routed)));
+                rs.fail_parked(error, at, first_held)
             }
         };
         self.end(Err(failure), None, true);
@@ -866,8 +867,8 @@ impl OneoffRun {
     }
 
     /// Deliver the next event that arrived by the run's deadline, or the
-    /// due deadline, under the isolate's lock.
-    fn next_turn(&mut self) -> Turned {
+    /// deadline due by `cutoff`, under the isolate's lock.
+    fn next_turn(&mut self, cutoff: std::time::Instant) -> Turned {
         let live = self.live.as_mut().expect("a started run");
         let rs = &mut live.turn.rs;
         let mut locker = live.isolate.lock();
@@ -886,6 +887,7 @@ impl OneoffRun {
             rs,
             &mut self.held,
             self.events.as_ref(),
+            cutoff,
         );
         match outcome.or_else(|| after_turn(&facts, rs)) {
             Some(result) => conclude_run(&mut locker, &live.guard, rs, result),
@@ -895,7 +897,9 @@ impl OneoffRun {
 }
 
 /// Deliver a single run's next event that arrived by its deadline, or serve
-/// its due deadlines. `Some` = the run finished.
+/// its first deadline due by `cutoff`, an instant before this call: what
+/// arrives after the queue was read cannot lose to one. `Some` = the run
+/// finished.
 fn deliver_next(
     isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
@@ -903,17 +907,21 @@ fn deliver_next(
     rs: &mut RunState,
     held: &mut VecDeque<RoutedEvent>,
     events: Option<&OneoffReceiver>,
+    cutoff: std::time::Instant,
 ) -> Option<Result<Output, FailureOutput>> {
+    // Read before the queue: nothing comes after the close.
+    let closed_at = events.and_then(OneoffReceiver::closed_at);
     if let Some(events) = events {
         if held.is_empty() {
             held.extend(events.rx.try_recv().ok());
         }
     }
-    if let Some(b) = held
-        .front()
-        .and_then(|routed| wall_before_event(rs, routed.at))
-    {
-        // Counted wall reaches its cap before the held event arrived.
+    let next = match held.front() {
+        Some(routed) => Some((routed.at, free_core_arrival(rs, routed))),
+        None => closed_at.map(|at| (at, free_core_end(rs, at))),
+    };
+    if let Some(b) = next.and_then(|(at, free)| wall_before_event(rs, at, free)) {
+        // Counted wall reaches its cap before the event or the close came.
         enter_turn(rs, b);
         if !matches!(rs.phase, RunPhase::Grace(_)) {
             return Some(boundary_deadline(rs));
@@ -927,20 +935,24 @@ fn deliver_next(
     match next_event(held, events, deadline) {
         // Cut the wait at the arrival, before any wait for a core.
         Some((event, woke_at)) => {
+            let woke_at = match &event {
+                LoopEvent::Host(msg) => free_core_message(rs, woke_at, msg),
+                LoopEvent::SourceClosed(_) => free_core_end(rs, woke_at),
+            };
             enter_turn(rs, woke_at);
             let outcome = handle_loop_event(isolate, context, facts, rs, event);
             leave_turn(rs);
             outcome
         }
-        None if deadline.is_some_and(|d| d <= std::time::Instant::now()) => {
+        None => {
             // A held event or close goes before the deadlines due after it.
             let cut = held
                 .front()
                 .map(|routed| routed.at)
-                .or_else(|| events.and_then(OneoffReceiver::closed_at));
+                .or_else(|| events.and_then(OneoffReceiver::closed_at))
+                .map_or(cutoff, |at| at.min(cutoff));
             deadline_hit(isolate, context, facts, rs, cut)
         }
-        None => None,
     }
 }
 
@@ -1262,11 +1274,11 @@ pub(super) struct RunState {
     pub(super) counted: Duration,
     /// When the run last parked; the next wait is counted from here.
     pub(super) parked_at: std::time::Instant,
-    /// When the current or last turn began, and when it would have begun
-    /// on a free core.
+    /// When the current or last turn began, and when on a free core
+    /// ([`free_core_at`]).
     pub(super) turn_began: (std::time::Instant, std::time::Instant),
-    /// Where the last turn would have ended on a free core: a wait for what
-    /// came before that turn began counts from here.
+    /// Where the last turn ended on a free core ([`free_core_at`]): a wait for
+    /// what came before that turn ended counts from here.
     pub(super) backlog_from: std::time::Instant,
     /// Set while a turn for this run executes on the thread.
     pub(super) turn_entered: Option<std::time::Instant>,
@@ -1288,6 +1300,8 @@ pub(super) struct GraceState {
     wall_cap: Option<Duration>,
     /// Counted grace logic time (the run's `counted` freezes at grace entry).
     counted: Duration,
+    /// Where [`counted_clock`] stood at grace entry.
+    entered_at: Duration,
     /// The waitUntil part's outcome once decided; the phase outlives it
     /// while outbound streams are still open.
     grace_status: Option<GraceStatus>,
@@ -1312,6 +1326,41 @@ impl RunState {
         if let Some(run) = self.table().runs.borrow().get(&self.token) {
             run.observer.clock_read(read);
         }
+    }
+
+    /// The stamp for what the run asks for now.
+    pub(super) fn asking(&self) -> Option<Asked> {
+        let state = self.table().state_ptr(self.token);
+        // SAFETY: a non-null entry pointer is valid until the turn ends.
+        unsafe { state.as_ref() }.and_then(|state| state.asking.get())
+    }
+
+    fn set_asking(&self, asked: Option<Asked>) {
+        let state = self.table().state_ptr(self.token);
+        // SAFETY: a non-null entry pointer is valid until the turn ends.
+        if let Some(state) = unsafe { state.as_ref() } {
+            state.asking.set(asked);
+            state.fired.set(None);
+        }
+    }
+
+    /// Note in a timer's turn the counted time its clock stands at.
+    pub(super) fn set_fired(&self, at: Duration) {
+        let state = self.table().state_ptr(self.token);
+        // SAFETY: a non-null entry pointer is valid until the turn ends.
+        if let Some(state) = unsafe { state.as_ref() } {
+            state.fired.set(Some(at));
+        }
+    }
+
+    /// The counted time at `at`, real or on a free core, seen from the turn
+    /// that just began.
+    pub(super) fn counted_in_turn(&self, at: std::time::Instant) -> Duration {
+        Asked {
+            began: self.turn_began.1,
+            counted: counted_clock(self),
+        }
+        .counted_at(at)
     }
 
     /// Snapshot the run's console buffers for a failure result.
@@ -1344,30 +1393,27 @@ impl RunState {
     }
 
     /// The failure a parked run ends with when a Terminate or a lost
-    /// connection that arrived at `at` is answered without a turn. A timer
-    /// or an earlier message (`first_held`) due by the wall boundary and by
-    /// `at` keeps `error`, counted to that item; else the wall timeout at
-    /// its boundary when that came first. A wall boundary reached in the
-    /// backlog before the first held message (or the abort) ends it there.
+    /// connection that arrived at `at` is answered without a turn. The first
+    /// of a due timer, an earlier message (`first_held`: its arrival, also on
+    /// a free core) and the end itself decides: `error`, counted to that
+    /// item, or the wall timeout when its boundary comes before the item.
     pub(super) fn fail_parked(
         &mut self,
         error: RunError,
         at: Option<std::time::Instant>,
-        first_held: Option<std::time::Instant>,
+        first_held: Option<(std::time::Instant, std::time::Instant)>,
     ) -> FailureOutput {
-        let backlog_wall = first_held.or(at).and_then(|t| wall_before_event(self, t));
         let (error, at) = match at {
-            // The boundary in the backlog before the held message, as a turn finds it.
-            Some(_) if backlog_wall.is_some() => (RunError::WallTimeout, backlog_wall),
-            Some(at) => {
-                let b = deadline_instant(self);
-                let cut = b.map_or(at, |b| b.min(at));
-                match earliest_timer(self).into_iter().chain(first_held).min() {
-                    Some(item) if item <= cut => (error, Some(item)),
-                    _ => match b {
-                        Some(b) if b < at => (RunError::WallTimeout, Some(b)),
-                        _ => (error, Some(at)),
-                    },
+            Some(end) => {
+                let (at, free) = due_timer(self)
+                    .into_iter()
+                    .chain(first_held)
+                    .chain([(end, free_core_end(self, end))])
+                    .min_by_key(|(at, _)| *at)
+                    .unwrap_or((end, end));
+                match wall_remaining(self).and_then(|r| reached_before(self, r, at, free)) {
+                    Some(b) => (RunError::WallTimeout, Some(b)),
+                    None => (error, Some(free)),
                 }
             }
             None => (error, None),
@@ -1400,9 +1446,14 @@ impl RunState {
 
 /// Fold the wait that ended at `woke_at` into the phase's counted time and
 /// mark a turn as executing. Waits count only to the waking event's arrival
-/// (or a timer's due instant) — the delivery lag is the engine's.
+/// (or a timer's due instant) — the delivery lag is the engine's. What the
+/// run asked for in a late turn comes here with its [`free_core_at`].
 pub(super) fn enter_turn(rs: &mut RunState, woke_at: std::time::Instant) {
-    // Behind a core wait, what came before the last turn began waited from
+    enter_turn_at(rs, woke_at, std::time::Instant::now());
+}
+
+fn enter_turn_at(rs: &mut RunState, woke_at: std::time::Instant, now: std::time::Instant) {
+    // Behind a core wait, what came before the last turn ended waited from
     // that turn's end on a free core, not from its late park.
     let from = if woke_at < rs.parked_at {
         rs.backlog_from
@@ -1416,17 +1467,25 @@ pub(super) fn enter_turn(rs: &mut RunState, woke_at: std::time::Instant) {
     }
     #[cfg(test)]
     rs.tell(crate::link::ClockRead::Waited(wait));
-    let now = std::time::Instant::now();
-    rs.turn_began = (now, woke_at.max(from));
+    let free_core = woke_at.max(from);
+    rs.turn_began = (now, free_core);
     rs.turn_entered = Some(now);
+    rs.set_asking(Some(Asked {
+        began: now,
+        counted: counted_clock(rs),
+    }));
     #[cfg(test)]
     rs.tell(crate::link::ClockRead::Enter(now));
 }
 
 /// Fold the finished turn's execution into the phase's counted time and park.
 pub(super) fn leave_turn(rs: &mut RunState) {
+    leave_turn_at(rs, std::time::Instant::now());
+}
+
+fn leave_turn_at(rs: &mut RunState, now: std::time::Instant) {
     if let Some(t) = rs.turn_entered.take() {
-        let exec = t.elapsed();
+        let exec = now.saturating_duration_since(t);
         match &mut rs.phase {
             RunPhase::Grace(g) => g.counted += exec,
             _ => rs.counted += exec,
@@ -1434,51 +1493,150 @@ pub(super) fn leave_turn(rs: &mut RunState) {
         #[cfg(test)]
         rs.tell(crate::link::ClockRead::Billed(exec));
     }
-    let now = std::time::Instant::now();
     let (began, free_core) = rs.turn_began;
     rs.backlog_from = free_core + now.saturating_duration_since(began);
     rs.parked_at = now;
     #[cfg(test)]
     rs.tell(crate::link::ClockRead::Leave(now));
+    rs.set_asking(None);
+}
+
+/// The time the run has counted since its start, grace included: one line
+/// for [`Asked`] stamps from before and after the Result.
+fn counted_clock(rs: &RunState) -> Duration {
+    match &rs.phase {
+        RunPhase::Grace(g) => g.entered_at + g.counted,
+        _ => rs.counted,
+    }
+}
+
+/// Where something that arrived or came due at `at` counts, called "on a free
+/// core" here: before the park where the run's counted time reaches `due`, but
+/// never later than `at`. Without a `due`, or after the park: `at` itself.
+/// Only a position in the run's counted time and no replay: turns keep the
+/// order they really had.
+fn free_core_at(
+    rs: &RunState,
+    at: std::time::Instant,
+    due: Option<Duration>,
+) -> std::time::Instant {
+    match due {
+        Some(due) if at < rs.parked_at => {
+            at.min(rs.backlog_from + due.saturating_sub(counted_clock(rs)))
+        }
+        _ => at,
+    }
+}
+
+/// [`free_core_at`] for a message to this run.
+pub(super) fn free_core_arrival(rs: &RunState, routed: &RoutedEvent) -> std::time::Instant {
+    match &routed.event {
+        RunEvent::Host(msg) => free_core_message(rs, routed.at, msg),
+        RunEvent::Job(_) | RunEvent::Retire => routed.at,
+    }
+}
+
+fn free_core_message(rs: &RunState, at: std::time::Instant, msg: &Inbound) -> std::time::Instant {
+    if at >= rs.parked_at {
+        return at;
+    }
+    match msg {
+        Inbound::Terminate { .. } | Inbound::ConnectionLost { .. } => free_core_end(rs, at),
+        msg => free_core_at(rs, at, asked_for(rs, msg).map(|asked| asked.counted_at(at))),
+    }
+}
+
+/// When an end that came at `at` counts: nobody asked for it, so one that
+/// came before the park adds no wait.
+fn free_core_end(rs: &RunState, at: std::time::Instant) -> std::time::Instant {
+    if at < rs.parked_at {
+        rs.backlog_from
+    } else {
+        at
+    }
+}
+
+/// The turn that asked for what `msg` brings; `None` in doubt.
+fn asked_for(rs: &RunState, msg: &Inbound) -> Option<Asked> {
+    match msg {
+        Inbound::BridgeResponse { call_id, .. } => rs
+            .resolvers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(call_id)
+            .and_then(|pending| pending.asked),
+        msg => stream_frame_asked(rs, msg),
+    }
+}
+
+/// The run's earliest timer: when it is due, and when on a free core.
+fn due_timer(rs: &RunState) -> Option<(std::time::Instant, std::time::Instant)> {
+    // SAFETY: `timers` points into the run's live table entry.
+    let (due, counted) = unsafe { &*rs.timers.0 }.borrow_mut().peek_deadline()?;
+    Some((due, free_core_at(rs, due, counted)))
 }
 
 /// When a parked run's counted time grows by `remaining`: in the backlog
 /// if it gets there before a timer that was already due when the last turn
-/// began, else that long after the park.
+/// ended, else that long after the park.
 fn counted_reaches(rs: &RunState, remaining: Duration) -> std::time::Instant {
-    earliest_timer(rs)
-        .and_then(|due| before_backlog_item(rs, remaining, due))
+    due_timer(rs)
+        .filter(|(due, _)| *due < rs.parked_at)
+        .and_then(|(due, free)| reached_before(rs, remaining, due, free))
         .unwrap_or(rs.parked_at + remaining)
 }
 
-/// Where counted time grows by `remaining`, if that is before `item`, which
-/// arrived or came due before the last turn began.
-fn before_backlog_item(
+/// Where counted time grows by `remaining`, if that is before the item that
+/// came at `at`, on a free core at `free`.
+fn reached_before(
     rs: &RunState,
     remaining: Duration,
-    item: std::time::Instant,
+    at: std::time::Instant,
+    free: std::time::Instant,
 ) -> Option<std::time::Instant> {
-    let reached = rs.backlog_from + remaining;
-    (item < rs.parked_at && reached < item).then_some(reached)
+    let from = if at < rs.parked_at {
+        rs.backlog_from
+    } else {
+        rs.parked_at
+    };
+    let reached = from + remaining;
+    (reached < free).then_some(reached)
 }
 
-/// The phase's wall boundary (the waitUntil wall in grace), when it falls
-/// before an event that arrived at `at` during the last turn or its core
-/// wait and no timer is due first: the phase ends there before the event.
+/// What is left of the phase's wall budget (the waitUntil wall in grace).
+fn wall_remaining(rs: &RunState) -> Option<Duration> {
+    match &rs.phase {
+        RunPhase::Starting | RunPhase::Settling { .. } => {
+            let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
+            Some(cap.saturating_sub(rs.counted))
+        }
+        RunPhase::Grace(g) if g.grace_status.is_none() => {
+            g.wall_cap.map(|cap| cap.saturating_sub(g.counted))
+        }
+        RunPhase::Grace(_) => None,
+    }
+}
+
+/// The phase's wall boundary, when it falls before an event that arrived at
+/// `at` (on a free core at `free`) during the last turn or its core wait:
+/// the phase ends there before the event. A timer due before the event is
+/// the first item and is served, or ends the phase, on its own.
 pub(super) fn wall_before_event(
     rs: &RunState,
     at: std::time::Instant,
+    free: std::time::Instant,
 ) -> Option<std::time::Instant> {
-    let remaining = match &rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } if rs.limits.wall_time_ms > 0 => {
-            Duration::from_millis(rs.limits.wall_time_ms as u64).saturating_sub(rs.counted)
-        }
-        RunPhase::Grace(g) if g.grace_status.is_none() => g.wall_cap?.saturating_sub(g.counted),
-        _ => return None,
-    };
-    let b = before_backlog_item(rs, remaining, at)?;
-    // A timer tying with the boundary fires first, as in `deadline_hit`.
-    earliest_timer(rs).is_none_or(|t| t > b).then_some(b)
+    if at >= rs.parked_at || earliest_timer(rs).is_some_and(|due| due < at) {
+        return None;
+    }
+    reached_before(rs, wall_remaining(rs)?, at, free)
+}
+
+/// Whether the deadline `at` is the earliest timer's and it fires: where its
+/// wait ends on a free core. `None` when the wall boundary comes first.
+pub(super) fn timer_to_fire(rs: &RunState, at: std::time::Instant) -> Option<std::time::Instant> {
+    let (due, free) = due_timer(rs)?;
+    (due == at && wall_before_event(rs, due, free).is_none()).then_some(free)
 }
 
 /// The live (not yet folded) counted segment: the turn so far when
@@ -1604,6 +1762,7 @@ fn run_call_phase(
                 &mut rs,
                 &mut held,
                 events.as_ref(),
+                std::time::Instant::now(),
             )
         } else {
             // Nothing is due: block for the next event or deadline.
@@ -1773,78 +1932,57 @@ pub(super) fn end_turn(
     }
 }
 
-/// The single-run wait timed out: serve what is due by now (none due after
-/// `cut`) in order of its instant, as the instance loop's sweep does: a
+/// The single-run wait timed out: serve the first deadline due by `cut`: a
 /// timer fires (a timer tying with the boundary first), a boundary ends the
-/// phase. `None` = still in flight; the caller re-waits.
+/// phase. `None` = still in flight; the caller looks at the queue again
+/// before the next deadline.
 fn deadline_hit(
     isolate: &mut v8::Isolate,
     context: &v8::Global<v8::Context>,
     facts: &RunFacts<'_>,
     rs: &mut RunState,
-    cut: Option<std::time::Instant>,
+    cut: std::time::Instant,
 ) -> Option<Result<Output, FailureOutput>> {
-    loop {
-        let now = std::time::Instant::now();
-        let now = cut.map_or(now, |cut| cut.min(now));
-        let at = next_deadline(rs).filter(|at| *at <= now)?;
-        if earliest_timer(rs) == Some(at) {
-            // The wait ended at the timer's due instant, not its late fire.
-            enter_turn(rs, at);
-            let outcome = timer_turn(isolate, context, facts, rs);
+    let at = next_deadline(rs).filter(|at| *at <= cut)?;
+    if let Some(free) = timer_to_fire(rs, at) {
+        // The wait ended where the timer comes due on a free core.
+        enter_turn(rs, free);
+        let outcome = timer_turn(isolate, context, facts, rs);
+        let outcome = end_turn(isolate, facts, rs, outcome);
+        leave_turn(rs);
+        return match outcome {
+            ScanOutcome::Finished(result) => Some(*result),
+            ScanOutcome::Continue => None,
+        };
+    }
+    if matches!(rs.phase, RunPhase::Grace(_)) {
+        // Two deadlines share the post-Result phase: the stream idle
+        // allowance (a real turn — guest cancel cleanup runs) and the
+        // waitUntil wall (bookkeeping — the phase may stay open for
+        // streams).
+        // Whichever is due first; the idle allowance on a tie.
+        let wall = wall_instant(rs).filter(|b| *b <= cut);
+        if let Some(d) = out_idle_deadline(rs).filter(|d| *d <= cut && wall.is_none_or(|b| *d <= b))
+        {
+            enter_turn(rs, d);
+            let outcome = stream_idle_turn(isolate, context, facts, rs);
             let outcome = end_turn(isolate, facts, rs, outcome);
             leave_turn(rs);
-            match outcome {
-                ScanOutcome::Finished(result) => return Some(*result),
-                ScanOutcome::Continue => continue,
-            }
+            return match outcome {
+                ScanOutcome::Finished(result) => Some(*result),
+                ScanOutcome::Continue => None,
+            };
         }
-        if matches!(rs.phase, RunPhase::Grace(_)) {
-            // Two deadlines share the post-Result phase: the stream idle
-            // allowance (a real turn — guest cancel cleanup runs) and the
-            // waitUntil wall (bookkeeping — the phase may stay open for
-            // streams).
-            // Whichever is due first; the idle allowance on a tie.
-            let wall = grace_wall_instant(rs).filter(|b| *b <= now);
-            if let Some(d) =
-                out_idle_deadline(rs).filter(|d| *d <= now && wall.is_none_or(|b| *d <= b))
-            {
-                enter_turn(rs, d);
-                let outcome = stream_idle_turn(isolate, context, facts, rs);
-                let outcome = end_turn(isolate, facts, rs, outcome);
-                leave_turn(rs);
-                match outcome {
-                    ScanOutcome::Finished(result) => return Some(*result),
-                    ScanOutcome::Continue => continue,
-                }
-            }
-            if let Some(b) = wall {
-                // Counted grace time reaches its cap exactly here.
-                enter_turn(rs, b);
-                let concluded = conclude_grace_wall(rs);
-                leave_turn(rs);
-                if let Some(output) = concluded {
-                    return Some(Ok(output));
-                }
-                continue;
-            }
-            return None;
-        }
-        // Counted wall reaches its cap exactly at the boundary instant.
-        enter_turn(rs, at);
-        return Some(boundary_deadline(rs));
+        // Counted grace time reaches its cap exactly here.
+        enter_turn(rs, wall?);
+        let concluded = conclude_grace_wall(rs);
+        leave_turn(rs);
+        return concluded.map(Ok);
     }
-}
-
-/// The waitUntil wall's boundary instant while undecided: the counted grace
-/// time reaches its cap after `cap − counted` more parked waiting.
-pub(super) fn grace_wall_instant(rs: &RunState) -> Option<std::time::Instant> {
-    match &rs.phase {
-        RunPhase::Grace(g) if g.grace_status.is_none() => g
-            .wall_cap
-            .map(|cap| counted_reaches(rs, cap.saturating_sub(g.counted))),
-        _ => None,
-    }
+    // Counted wall reaches its cap exactly at the boundary instant.
+    let b = wall_instant(rs).unwrap_or(at);
+    enter_turn(rs, b);
+    Some(boundary_deadline(rs))
 }
 
 /// The waitUntil wall expired: record the truncation. Returns the finished
@@ -1943,45 +2081,31 @@ pub(super) fn boundary_close(rs: &mut RunState, e: io::Error) -> Result<Output, 
     }
 }
 
-/// The absolute instant of this run's current boundary deadline, if it has
-/// one. Wall budgets erode on COUNTED time, so the instant is fixed per park
-/// ([`counted_reaches`] the remaining budget) and moves with each turn; a
-/// heap entry is stale exactly when it no longer equals this value.
-fn deadline_instant(rs: &RunState) -> Option<std::time::Instant> {
-    match &rs.phase {
-        RunPhase::Starting | RunPhase::Settling { .. } => {
-            let cap = Duration::from_millis(rs.limits.wall_time_ms as u64);
-            Some(counted_reaches(rs, cap.saturating_sub(rs.counted)))
-        }
-        RunPhase::Grace(_) => {
-            // The waitUntil wall (while that part is undecided) and the
-            // outbound-stream idle deadline, whichever is sooner.
-            let grace = grace_wall_instant(rs);
-            let idle = out_idle_deadline(rs);
-            match (grace, idle) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
-        }
-    }
+/// Where the phase's counted time reaches its wall cap (the waitUntil wall
+/// in grace, while undecided). Wall budgets erode on COUNTED time, so the
+/// instant is fixed per park and moves with each turn.
+pub(super) fn wall_instant(rs: &RunState) -> Option<std::time::Instant> {
+    wall_remaining(rs).map(|remaining| counted_reaches(rs, remaining))
 }
 
 /// The run's earliest pending-timer deadline, if any. Skips keys an id wrap
 /// left behind on the way.
 pub(super) fn earliest_timer(rs: &RunState) -> Option<std::time::Instant> {
-    // SAFETY: `timers` points into the run's live table entry.
-    unsafe { &*rs.timers.0 }.borrow_mut().peek_deadline()
+    due_timer(rs).map(|(due, _)| due)
 }
 
 /// The instant the loop must next wake for this run: phase boundary or
 /// earliest timer, whichever is sooner (timers participate in grace too —
 /// `graceMs` caps them). Heap validity in the multi-run loop is defined
-/// against THIS value.
+/// against THIS value. A boundary in the backlog before a due timer waits for
+/// that timer's instant: an answer that came before the timer goes first.
 pub(super) fn next_deadline(rs: &RunState) -> Option<std::time::Instant> {
-    match (deadline_instant(rs), earliest_timer(rs)) {
-        (Some(b), Some(t)) => Some(b.min(t)),
-        (b, t) => b.or(t),
-    }
+    let wall = wall_remaining(rs).map(|remaining| rs.parked_at + remaining);
+    let idle = match rs.phase {
+        RunPhase::Grace(_) => out_idle_deadline(rs),
+        _ => None,
+    };
+    [wall, idle, earliest_timer(rs)].into_iter().flatten().min()
 }
 
 /// The start turn. Returns `Continue` with `rs.phase` armed when the run
@@ -2121,6 +2245,7 @@ fn start_turn(
             streams: HashMap::new(),
             run_id: rs.epilogue.map(|e| e.run_id).unwrap_or(0),
             link: rs.link.clone(),
+            brought_by: None,
         });
     }
     // Arm the OUTBOUND registry only for runs that can stream a result out:
@@ -2327,10 +2452,11 @@ fn frame_turn(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&call_id);
-            if let Some(PendingResolver(global_resolver)) = entry {
-                let resolver = v8::Local::new(scope, global_resolver);
+            if let Some(PendingResolver { resolver, asked }) = entry {
+                let resolver = v8::Local::new(scope, resolver);
                 match result {
                     Ok(value_blob) => {
+                        set_brought_by(rs.streams.0, asked);
                         let decoded = match &value_blob {
                             // Absent value slot → the handler
                             // returned nothing.
@@ -2339,6 +2465,7 @@ fn frame_turn(
                             // return a Request/Response.
                             Some(bytes) => crate::v8::isolate::deserialize_host_value(scope, bytes),
                         };
+                        set_brought_by(rs.streams.0, None);
                         let Some(v8_val) = decoded else {
                             // Same outcome as a data global or call
                             // argument that cannot cross: the run fails.
@@ -2393,7 +2520,7 @@ fn frame_turn(
             return finished(Err(rs.fail(RunError::Aborted)));
         }
         msg @ (Inbound::StreamChunk { .. } | Inbound::StreamEnd { .. }) => {
-            if let Err(e) = deliver_stream_frame(scope, rs.streams.0, msg) {
+            if let Err(e) = deliver_stream_frame(scope, rs, msg) {
                 return finished(Err(rs.fail(e)));
             }
         }
@@ -2696,12 +2823,12 @@ pub(super) fn build_output_and_maybe_grace(
 
     // Freeze the run-phase telemetry for the early Result, and hand the
     // console buffers over to grace: lines from here on belong to the
-    // grace report. The counted clock freezes with it — the rest of this
-    // turn belongs to grace.
+    // grace report. The counted clock freezes with it; building and sending
+    // the Result belongs to neither phase.
+    let frozen_at = std::time::Instant::now();
     if let Some(t) = rs.turn_entered.take() {
-        rs.counted += t.elapsed();
+        rs.counted += frozen_at.saturating_duration_since(t);
     }
-    rs.turn_entered = Some(std::time::Instant::now());
     output.wall_time_ms = dur_ms(rs.counted);
     let run_cpu_ms = rs.cpu_budget.elapsed_ms_precise();
     let now_ms = elapsed_ms(rs.start);
@@ -2756,11 +2883,14 @@ pub(super) fn build_output_and_maybe_grace(
     // grace deadline is a loop boundary — stopping between turns is clean
     // and does not taint.
     let grace_start = std::time::Instant::now();
+    let entered_at = rs.counted + grace_start.saturating_duration_since(frozen_at);
+    rs.turn_entered = Some(grace_start);
     rs.phase = RunPhase::Grace(Box::new(GraceState {
         output,
         grace_start,
         wall_cap: has_grace.then(|| Duration::from_millis(rs.limits.grace_ms as u64)),
         counted: Duration::ZERO,
+        entered_at,
         // A streaming-only phase has no waitUntil work to drive: the grace
         // part starts concluded and the phase is held open by the streams.
         grace_status: if has_grace {
@@ -2845,6 +2975,7 @@ fn grace_scan(
         }
 
         let grace_ms = rs.limits.grace_ms;
+        let live = live_segment(rs);
         let RunPhase::Grace(g) = &mut rs.phase else {
             unreachable!("grace_scan outside grace");
         };
@@ -2857,7 +2988,7 @@ fn grace_scan(
             } else {
                 GraceStatus::Settled
             });
-        } else if g.grace_start.elapsed() >= Duration::from_millis(grace_ms as u64) {
+        } else if g.counted + live >= Duration::from_millis(grace_ms as u64) {
             g.grace_status = Some(GraceStatus::Truncated);
         }
     }
@@ -3284,6 +3415,7 @@ pub fn run_call_on_core(
 mod tests {
     use super::*;
     use crate::v8::testsupport::*;
+    use std::collections::{BTreeMap, BTreeSet};
     // The exports/args/fields slots are V8 serialization blobs; the tests read them
     // back through the test-only value tree in `testval.rs` as `WireValue`.
     use crate::testval::{self, TestValue as WireValue};
@@ -5843,4 +5975,1412 @@ mod tests {
         .join()
         .unwrap();
     }
+
+    #[test]
+    fn a_timer_set_on_a_clock_that_is_ahead_waits_that_much_longer() {
+        crate::v8::init_platform();
+        std::thread::spawn(|| {
+            const AHEAD: Duration = Duration::from_secs(60);
+            let (mut run, host, _done) =
+                hand_run("await myTool(); await new Promise((r) => setTimeout(r, 10));");
+            assert!(matches!(run.turn(), Step::Park(_)));
+            // As after the system's clock was set back.
+            {
+                let live = run.live.as_mut().expect("parked");
+                let mut locker = live.isolate.lock();
+                v8::scope!(let scope, &mut *locker);
+                let context = v8::Local::new(scope, &live.context);
+                let scope = &mut v8::ContextScope::new(scope, context);
+                let ahead = crate::webtypes::wall_now_ms() + AHEAD.as_secs_f64() * 1e3;
+                crate::webtypes::advance_frozen_clock_to(scope, ahead);
+            }
+            reply(&host, 1.0);
+            assert!(matches!(run.turn(), Step::Park(_)));
+            let rs = &run.live.as_ref().expect("parked").turn.rs;
+            let (due, counted) = due_timer(rs).expect("the timer waits");
+            assert!(due > std::time::Instant::now() + AHEAD - Duration::from_secs(20));
+            // SAFETY: `timers` points into the run's live table entry.
+            let (_, asked) = unsafe { &*rs.timers.0 }
+                .borrow_mut()
+                .peek_deadline()
+                .expect("the timer waits");
+            let asked = asked.expect("a later turn set it");
+            assert!(asked > AHEAD - Duration::from_secs(20));
+            assert!(asked < AHEAD + Duration::from_secs(20));
+            assert_eq!(counted, due);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn grace_deadlines_are_served_in_their_order() {
+        crate::v8::init_platform();
+        std::thread::spawn(|| {
+            // When the stream's allowance ends beside the wall: the run looks once
+            // both are over, or at the wall when the allowance goes on.
+            for (before, after) in [(50, 0), (0, 50), (0, 60_000)] {
+                // The cleanup of the abandoned stream settles the background work.
+                let (mut run, host, done) = hand_run(
+                    "export function stream() {\n\
+                       let settle; waitUntil(new Promise((r) => { settle = r; }));\n\
+                       async function* g() {\n\
+                         try { yield new Uint8Array(300000); yield new Uint8Array(1); }\n\
+                         finally { settle(); }\n\
+                       }\n\
+                       return new Response(g());\n\
+                     }",
+                );
+                run.limits.grace_ms = 100;
+                // Only a call with an early Result can stream.
+                run.call = Some(call_spec("stream", &[]));
+                run.epilogue = Some(EpilogueSpec {
+                    run_id: 1,
+                    report_memory: false,
+                });
+                assert!(matches!(run.turn(), Step::Park(Some(_))));
+                let end_allowance = |run: &OneoffRun, at: std::time::Instant| {
+                    let rs = &run.live.as_ref().expect("parked").turn.rs;
+                    let now = out_idle_deadline(rs).expect("an open stream");
+                    // SAFETY: `out_streams` points into the run's live table entry.
+                    let mut slot = unsafe { &*rs.out_streams.0 }.slot.borrow_mut();
+                    let last = &mut slot.as_mut().expect("a stream").last_activity;
+                    *last = at - now.duration_since(*last);
+                };
+                let wall = wall_instant(&run.live.as_ref().expect("parked").turn.rs)
+                    .expect("background work is pending");
+                let idle = wall + Duration::from_millis(after) - Duration::from_millis(before);
+                end_allowance(&run, idle);
+                let far = after > 1_000;
+                let look = if far { wall } else { wall.max(idle) };
+                std::thread::sleep(look.saturating_duration_since(std::time::Instant::now()));
+                if after > 0 {
+                    let step = run.turn();
+                    assert!(
+                        matches!(step, Step::Park(Some(at)) if at == idle),
+                        "only the stream is left to wait for"
+                    );
+                }
+                if far {
+                    end_allowance(&run, std::time::Instant::now());
+                }
+                assert!(matches!(run.turn(), Step::Done));
+                let out = done
+                    .recv()
+                    .unwrap()
+                    .unwrap_or_else(|f| panic!("{:?}", f.error));
+                let expected = if after == 0 {
+                    GraceStatus::Settled
+                } else {
+                    GraceStatus::Truncated
+                };
+                let background = out.background.expect("a grace phase");
+                assert_eq!(background.status, expected, "{before} {after}");
+                drop(host);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_deadline_after_the_cutoff_waits_for_another_look_at_the_queue() {
+        crate::v8::init_platform();
+        std::thread::spawn(|| {
+            let (mut run, host, done) = hand_run(
+                "export default await Promise.race([\n\
+                 myTool(), new Promise((r) => setTimeout(() => r('timer'), 20))]);",
+            );
+            let Step::Park(Some(due)) = run.turn() else {
+                panic!("the run waits for its timer");
+            };
+            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+            let before = due - Duration::from_nanos(1);
+            // Overdue, but an answer may have come since the queue was read.
+            assert!(matches!(run.next_turn(before), Turned::Park(Some(at)) if at == due));
+            assert!(done.try_recv().is_err());
+            assert!(matches!(run.turn(), Step::Done));
+            let out = done
+                .recv()
+                .unwrap()
+                .unwrap_or_else(|f| panic!("{:?}", f.error));
+            assert_eq!(get_default(&out).as_deref(), Some("timer"));
+            drop(host);
+        })
+        .join()
+        .unwrap();
+    }
+
+    // ── Counted time, with made-up instants ───────────────────────────────
+
+    /// A run whose turns happen at given milliseconds.
+    struct Line {
+        rs: RunState,
+        table: Box<RunTable>,
+        zero: std::time::Instant,
+    }
+
+    impl Line {
+        /// Its start turn takes the first `started` ms.
+        fn new(cap_ms: u32, started: u64) -> Self {
+            let table = RunTable::boxed();
+            let state = RunCallState::new(0, 0, Arc::new(crate::link::NoopObserver), Addr::Run(0));
+            let zero = std::time::Instant::now();
+            let mut rs = RunState {
+                token: 1,
+                table: TablePtr(&*table),
+                limits: Limits {
+                    wall_time_ms: cap_ms,
+                    grace_ms: cap_ms,
+                    ..Limits::default()
+                },
+                start: zero,
+                epilogue: None,
+                source: Some(RunSource::Channel),
+                link: None,
+                cpu_budget: Arc::new(CpuBudget::new()),
+                bridge_log: Arc::default(),
+                bridge_error: Arc::new(OnceLock::new()),
+                resolvers: Arc::default(),
+                logs: TablePtr(&*state.logs),
+                pending: TablePtr(&*state.pending),
+                streams: TablePtr(&*state.streams),
+                out_streams: TablePtr(&*state.out_streams),
+                timers: TablePtr(&*state.timers),
+                phase: RunPhase::Starting,
+                counted: Duration::ZERO,
+                parked_at: zero,
+                turn_began: (zero, zero),
+                backlog_from: zero,
+                turn_entered: Some(zero),
+                finish_memory: None,
+            };
+            table.runs.borrow_mut().insert(1, state);
+            leave_turn_at(&mut rs, zero + Duration::from_millis(started));
+            Self { rs, table, zero }
+        }
+
+        fn at(&self, ms: u64) -> std::time::Instant {
+            self.zero + Duration::from_millis(ms)
+        }
+
+        /// A turn from `began` to `ended` for what came at `came`; returns
+        /// the stamp of what the run asks for in it.
+        fn turn(&mut self, came: u64, asked: Option<Asked>, began: u64, ended: u64) -> Asked {
+            let free = self.free(came, asked);
+            let (began, ended) = (self.at(began), self.at(ended));
+            enter_turn_at(&mut self.rs, free, began);
+            let stamp = self.rs.asking().expect("a turn stamps");
+            leave_turn_at(&mut self.rs, ended);
+            assert_eq!(self.rs.asking(), None, "a stamp outlived its turn");
+            stamp
+        }
+
+        /// The [`free_core_at`] of what came at `came`.
+        fn free(&self, came: u64, asked: Option<Asked>) -> std::time::Instant {
+            let came = self.at(came);
+            free_core_at(&self.rs, came, asked.map(|asked| asked.counted_at(came)))
+        }
+
+        /// How late a turn began that stamped `asked`: what the run had not
+        /// counted by then.
+        fn lag(&self, asked: Asked) -> u128 {
+            (asked.began - self.zero - asked.counted).as_millis()
+        }
+
+        /// The turn from `began` to `ended` of the armed timer: its stamp and
+        /// the counted time it finds the clock at.
+        fn fire(&mut self, began: u64, ended: u64) -> (Asked, Duration) {
+            let due = earliest_timer(&self.rs).expect("a timer");
+            let free = timer_to_fire(&self.rs, due).expect("it fires before the limit");
+            let (began, ended) = (self.at(began), self.at(ended));
+            enter_turn_at(&mut self.rs, free, began);
+            let stamp = self.rs.asking().expect("a turn stamps");
+            let table = self.table.runs.borrow();
+            let (_, fired) = table[&1].timers.borrow_mut().fire(&self.rs);
+            drop(table);
+            leave_turn_at(&mut self.rs, ended);
+            (stamp, fired)
+        }
+
+        /// Set the only timer at `now`, with the clock at `clock`, in the
+        /// turn `asked`, a fired timer's when `fired`.
+        fn set(
+            &self,
+            scope: &mut v8::PinScope,
+            (now, clock): (u64, u64),
+            delay: u64,
+            asked: Option<Asked>,
+            fired: Option<Duration>,
+        ) {
+            let table = self.table.runs.borrow();
+            table[&1].timers.borrow_mut().set_at(
+                scope,
+                (self.at(now), self.at(clock)),
+                Duration::from_millis(delay),
+                asked,
+                fired,
+            );
+        }
+
+        /// When the armed timer really comes due, and on a free core.
+        fn due(&self) -> (u128, u128) {
+            let (due, free) = due_timer(&self.rs).expect("a timer");
+            let ms = |at: std::time::Instant| (at - self.zero).as_millis();
+            (ms(due), ms(free))
+        }
+
+        /// The counted time the armed timer is due at.
+        fn counted_due(&self) -> u128 {
+            let table = self.table.runs.borrow();
+            let next = table[&1].timers.borrow_mut().peek_deadline();
+            next.and_then(|(_, due)| due).expect("a stamp").as_millis()
+        }
+
+        /// Where the run's limit ends it before what came at `came`.
+        fn ends_before(&self, came: u64, asked: Option<Asked>) -> Option<u128> {
+            wall_before_event(&self.rs, self.at(came), self.free(came, asked))
+                .map(|b| (b - self.zero).as_millis())
+        }
+
+        /// Where the wait for an end message that came at `came` stops on a
+        /// free core, and where the run's limit ends it before.
+        fn end(&self, came: u64) -> (u128, Option<u128>) {
+            let came = self.at(came);
+            let free = free_core_message(&self.rs, came, &Inbound::ConnectionLost { detail: None });
+            let limit = wall_remaining(&self.rs)
+                .and_then(|left| reached_before(&self.rs, left, came, free));
+            let ms = |at: std::time::Instant| (at - self.zero).as_millis();
+            (ms(free), limit.map(ms))
+        }
+
+        /// The turn that runs, or just ended, brings the Result at `at`; it is
+        /// sent within `sent` ms.
+        fn begin_grace(&mut self, at: u64, sent: u64, output: Output) {
+            let (at, grace_start) = (self.at(at), self.at(at + sent));
+            let running = self.rs.turn_entered.take();
+            if let Some(began) = running {
+                self.rs.counted += at - began;
+                self.rs.turn_entered = Some(grace_start);
+            }
+            self.rs.phase = RunPhase::Grace(Box::new(GraceState {
+                output,
+                grace_start,
+                wall_cap: Some(Duration::from_millis(self.rs.limits.grace_ms.into())),
+                counted: Duration::ZERO,
+                entered_at: self.rs.counted + (grace_start - at),
+                grace_status: None,
+                grace_cpu: Arc::new(CpuBudget::new()),
+                grace_cpu_cap: 1_000,
+                error: None,
+                early_result_sent: true,
+                run_record_count: 0,
+            }));
+        }
+
+        /// Gives the Output of a grace phase back.
+        fn take_output(&mut self, output: &mut Option<Output>) {
+            if let RunPhase::Grace(g) = std::mem::replace(&mut self.rs.phase, RunPhase::Starting) {
+                *output = Some(g.output);
+            }
+        }
+
+        fn counted_ms(&self) -> u128 {
+            match &self.rs.phase {
+                RunPhase::Grace(g) => g.counted.as_millis(),
+                _ => self.rs.counted.as_millis(),
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_in_a_late_turn_waits_only_from_that_turns_free_core_time() {
+        let mut run = Line::new(100, 10);
+        let first = run.turn(20, None, 320, 330);
+        assert_eq!(run.lag(first), 300);
+        assert_eq!(run.counted_ms(), 30);
+        assert_eq!(run.ends_before(325, Some(first)), None);
+        let second = run.turn(325, Some(first), 330, 340);
+        assert_eq!(run.counted_ms(), 40, "no wait: it came during the turn");
+        assert_eq!(run.lag(second), 300, "the run is no later than before");
+        assert_eq!(run.ends_before(335, Some(second)), None);
+        // After the park nothing is taken off.
+        assert_eq!(next_deadline(&run.rs), Some(run.at(400)));
+        run.turn(390, Some(second), 390, 391);
+        assert_eq!(run.counted_ms(), 91);
+    }
+
+    #[test]
+    fn what_was_asked_for_before_the_core_wait_counts_in_full() {
+        let mut run = Line::new(100, 10);
+        run.turn(20, None, 320, 330);
+        assert_eq!(run.ends_before(325, None), Some(100));
+        assert_eq!(run.ends_before(100, None), None, "on the boundary");
+        assert_eq!(run.ends_before(101, None), Some(100));
+    }
+
+    #[test]
+    fn a_host_slower_than_the_limit_ends_the_run_inside_a_second_core_wait() {
+        let mut run = Line::new(100, 10);
+        let asked = run.turn(20, None, 320, 330);
+        // The quick answer's turn begins 200 ms late; `asked`'s slow one is out.
+        run.turn(325, Some(asked), 530, 540);
+        assert_eq!(run.counted_ms(), 40);
+        assert_eq!(
+            run.ends_before(390, Some(asked)),
+            None,
+            "waited 50 of 60 ms"
+        );
+        assert_eq!(run.ends_before(450, Some(asked)), Some(100));
+        // From the park on, waiting is real again.
+        assert_eq!(run.free(550, Some(asked)), run.at(550));
+        run.turn(390, Some(asked), 540, 541);
+        assert_eq!(run.counted_ms(), 91);
+    }
+
+    #[test]
+    fn an_ask_keeps_its_place_once_the_run_caught_up() {
+        let mut run = Line::new(150, 0);
+        let asked = run.turn(0, None, 100, 102);
+        run.turn(101, None, 102, 103);
+        assert_eq!(run.counted_ms(), 102);
+        // Came after the park, and late once more.
+        run.turn(105, None, 205, 206);
+        assert_eq!(run.counted_ms(), 105);
+        // 80 ms after the turn that asked began, at 0 on a free core.
+        assert_eq!(run.ends_before(180, Some(asked)), None);
+    }
+
+    /// Asks in a turn from 1210 to 1220, late after a core wait. Then the turn
+    /// for an answer from inside that wait, one more real wait of 9 ms and a
+    /// second core wait until `freed`.
+    fn between_two_core_waits(cap_ms: u32, freed: u64) -> (Line, Asked) {
+        let mut run = Line::new(cap_ms, 5);
+        let asked = run.turn(10, None, 1_210, 1_220);
+        run.turn(900, None, 1_220, 1_221);
+        run.turn(1_230, None, freed, freed + 1);
+        assert_eq!(run.counted_ms(), 911);
+        (run, asked)
+    }
+
+    #[test]
+    fn an_answer_in_a_second_core_wait_is_in_time_after_a_wait_in_between() {
+        for cap in [1_000, 911] {
+            let (mut run, asked) = between_two_core_waits(cap, 1_720);
+            assert_eq!(run.ends_before(1_715, Some(asked)), None, "limit {cap}");
+            run.turn(1_715, Some(asked), 1_721, 1_722);
+            assert_eq!(run.counted_ms(), 912, "no wait: it was there already");
+        }
+        // Too late on a free core as well, 1190 ms after it was asked for.
+        let (run, asked) = between_two_core_waits(1_000, 5_000);
+        assert_eq!(run.ends_before(2_400, Some(asked)), Some(1_320));
+    }
+
+    #[test]
+    fn a_wait_that_began_late_counts_only_with_a_free_core() {
+        let mut run = Line::new(905, 5);
+        run.turn(10, None, 1_210, 1_220);
+        run.turn(900, None, 1_220, 1_221);
+        assert_eq!(run.counted_ms(), 901);
+        assert_eq!(next_deadline(&run.rs), Some(run.at(1_225)));
+        // The same 9 ms, with the core busy before the turn at 900's answer.
+        let mut run = Line::new(905, 5);
+        let asked = run.turn(10, None, 1_210, 1_220);
+        run.turn(900, None, 1_230, 1_231);
+        assert_eq!(run.ends_before(1_230, Some(asked)), None);
+        run.turn(1_230, Some(asked), 1_231, 1_232);
+        assert_eq!(run.counted_ms(), 902);
+    }
+
+    #[test]
+    fn an_answer_is_never_later_on_a_free_core_than_it_really_came() {
+        let mut run = Line::new(1_000, 5);
+        let asked = run.turn(10, None, 20, 25);
+        run.turn(30, None, 1_210, 1_220);
+        run.turn(1_230, None, 1_250, 1_260);
+        assert_eq!(run.counted_ms(), 50);
+        // 1220 ms after it was asked for, but nearly all of that behind the core.
+        assert_eq!(run.ends_before(1_240, Some(asked)), None);
+        run.turn(1_240, Some(asked), 1_260, 1_261);
+        assert_eq!(run.counted_ms(), 51);
+    }
+
+    #[test]
+    fn a_later_old_timer_lets_an_earlier_answer_go_first() {
+        crate::v8::init_platform();
+        let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let mut run = Line::new(100, 10);
+        let asked = run.turn(20, None, 320, 330);
+        let mut arm = |run: &Line, due: u64, asked| {
+            let table = run.table.runs.borrow();
+            let mut timers = table[&1].timers.borrow_mut();
+            *timers = TimerTable::default();
+            timers.arm_at(scope, run.at(due), asked);
+        };
+        arm(&run, 328, None);
+        assert_eq!(next_deadline(&run.rs), Some(run.at(328)));
+        assert_eq!(run.ends_before(325, Some(asked)), None);
+        // Due as an older answer comes, it does not hide the limit.
+        arm(&run, 325, None);
+        assert_eq!(run.ends_before(325, None), Some(100));
+        arm(&run, 328, None);
+        // Its own turn is next: there the limit ends the run.
+        assert_eq!(timer_to_fire(&run.rs, run.at(328)), None);
+        assert_eq!(wall_instant(&run.rs), Some(run.at(100)));
+
+        // The late turn's own timer fires.
+        arm(&run, 325, Some(asked));
+        assert_eq!(timer_to_fire(&run.rs, run.at(325)), Some(run.at(30)));
+        assert_eq!(wall_instant(&run.rs), Some(run.at(400)));
+    }
+
+    #[test]
+    fn a_timer_set_and_due_in_a_late_turn_counts_from_that_turns_free_core_time() {
+        crate::v8::init_platform();
+        let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let mut arm = |run: &Line, due: u64, asked| {
+            let table = run.table.runs.borrow();
+            let mut timers = table[&1].timers.borrow_mut();
+            *timers = TimerTable::default();
+            timers.arm_at(scope, run.at(due), asked);
+        };
+        let mut run = Line::new(100, 10);
+        let asked = run.turn(20, None, 320, 330);
+        let due = run.at(326);
+        arm(&run, 326, Some(asked));
+        assert_eq!(next_deadline(&run.rs), Some(due));
+        assert_eq!(timer_to_fire(&run.rs, due), Some(run.at(30)));
+        // Set before the core wait and due at the same instant.
+        arm(&run, 326, None);
+        assert_eq!(timer_to_fire(&run.rs, due), None);
+        assert_eq!(wall_instant(&run.rs), Some(run.at(100)));
+
+        // Due inside a second core wait, on a free core at 90.
+        for (cap, fires) in [(91, true), (90, true), (89, false)] {
+            let mut run = Line::new(cap, 10);
+            let asked = run.turn(20, None, 320, 330);
+            run.turn(325, Some(asked), 530, 540);
+            arm(&run, 390, Some(asked));
+            let expected = fires.then(|| run.at(90));
+            assert_eq!(timer_to_fire(&run.rs, run.at(390)), expected, "limit {cap}");
+        }
+
+        let mut run = Line::new(100, 10);
+        let asked = run.turn(20, None, 320, 330);
+        run.turn(326, Some(asked), 330, 331);
+        assert_eq!(run.counted_ms(), 31, "it was due during the turn: no wait");
+    }
+
+    /// `test` with a scope to make timers in.
+    fn with_scope(test: impl FnOnce(&mut v8::PinScope)) {
+        crate::v8::init_platform();
+        let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        test(scope);
+    }
+
+    #[test]
+    fn a_timer_set_by_a_late_timer_waits_from_where_that_one_was_due() {
+        with_scope(|scope| {
+            // Set at once, and after 5 ms of computing.
+            for set_at in [320, 325] {
+                let mut run = Line::new(1_000, 10);
+                run.set(scope, (0, 0), 20, None, None);
+                let (asked, fired) = run.fire(320, 330);
+                assert_eq!(fired, Duration::from_millis(20));
+                assert_eq!(run.counted_ms(), 30);
+                run.set(scope, (set_at, 20), 50, Some(asked), Some(fired));
+                assert_eq!(run.due(), (u128::from(set_at), 70));
+                run.fire(330, 330);
+                assert_eq!(run.counted_ms(), 70);
+            }
+            // Really due inside the late turn: nothing to take off.
+            let mut run = Line::new(1_000, 10);
+            run.set(scope, (0, 0), 20, None, None);
+            let (asked, fired) = run.fire(320, 400);
+            assert_eq!(run.counted_ms(), 100);
+            run.set(scope, (320, 20), 350, Some(asked), Some(fired));
+            assert_eq!(run.due(), (370, 370));
+            run.fire(400, 400);
+            assert_eq!(run.counted_ms(), 370);
+            // Never later than it really comes due.
+            let mut run = Line::new(1_000, 10);
+            run.set(scope, (0, 0), 20, None, None);
+            let (asked, _) = run.fire(320, 400);
+            run.set(
+                scope,
+                (320, 318),
+                5,
+                Some(asked),
+                Some(Duration::from_millis(325)),
+            );
+            assert_eq!(run.due(), (323, 323));
+        });
+    }
+
+    #[test]
+    fn a_nested_timer_past_the_limit_on_a_free_core_does_not_fire() {
+        with_scope(|scope| {
+            for (cap, fires) in [(71, true), (70, true), (69, false)] {
+                let mut run = Line::new(cap, 10);
+                run.set(scope, (0, 0), 20, None, None);
+                let (asked, fired) = run.fire(320, 330);
+                run.set(scope, (320, 20), 50, Some(asked), Some(fired));
+                let expected = fires.then(|| run.at(70));
+                assert_eq!(timer_to_fire(&run.rs, run.at(320)), expected, "limit {cap}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_timer_set_by_one_that_fired_late_waits_from_where_that_one_was_due() {
+        with_scope(|scope| {
+            for (cap, fires) in [(1_110, true), (1_000, false)] {
+                let (mut run, asked) = between_two_core_waits(cap, 1_720);
+                run.set(scope, (1_210, 1_210), 500, Some(asked), None);
+                let (asked, fired) = run.fire(2_500, 2_501);
+                assert_eq!(run.counted_ms(), 912, "no wait: it was due already");
+                assert_eq!(fired, Duration::from_millis(510));
+                // Really due at once: the clock stands at 1710.
+                run.set(scope, (2_500, 1_710), 600, Some(asked), Some(fired));
+                assert_eq!(run.counted_due(), 1_110);
+                let goes_on = timer_to_fire(&run.rs, run.at(2_500)).is_some();
+                assert_eq!(goes_on, fires, "limit {cap}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_timer_set_by_one_that_was_really_waited_for_counts_from_where_that_one_was_due() {
+        with_scope(|scope| {
+            let mut run = Line::new(1_000, 10);
+            let asked = run.turn(5, None, 1_000, 1_000);
+            run.set(scope, (1_000, 1_000), 500, Some(asked), None);
+            // An old answer's turn, in which the timer comes due on a free core.
+            run.turn(400, None, 1_000, 1_200);
+            assert_eq!(run.counted_ms(), 600);
+            let (asked, fired) = run.fire(2_000, 2_010);
+            assert_eq!(run.counted_ms(), 910, "300 ms of real wait");
+            assert_eq!(fired, Duration::from_millis(510));
+            // Due at 710, before it was set: that adds no wait.
+            run.set(scope, (2_000, 1_500), 200, Some(asked), Some(fired));
+            assert_eq!(run.counted_due(), 900);
+            run.fire(2_500, 2_501);
+            assert_eq!(run.counted_ms(), 911);
+        });
+    }
+
+    #[test]
+    fn a_timer_set_by_a_late_answer_waits_from_that_turns_free_core_time() {
+        with_scope(|scope| {
+            for (ended, counted) in [(330, 70), (400, 100)] {
+                let mut run = Line::new(1_000, 10);
+                let asked = run.turn(20, None, 320, ended);
+                run.set(scope, (320, 320), 50, Some(asked), None);
+                run.fire(ended.max(370), ended.max(370));
+                assert_eq!(run.counted_ms(), counted, "a turn until {ended}");
+            }
+            // Computing before the timer is set eats up its delay.
+            let mut run = Line::new(1_000, 10);
+            let asked = run.turn(20, None, 320, 351);
+            run.set(scope, (350, 320), 20, Some(asked), None);
+            assert_eq!((run.due().0, run.counted_due()), (350, 50));
+        });
+    }
+
+    #[test]
+    fn a_chain_of_timers_counts_every_delay_behind_a_core_wait() {
+        with_scope(|scope| {
+            let mut run = Line::new(1_000, 10);
+            run.set(scope, (0, 0), 20, None, None);
+            let (mut asked, mut fired) = run.fire(520, 521);
+            for nth in 1..=5 {
+                // Each turn lasts 1 ms; the clock shows the timer's own time.
+                let began = 519 + nth;
+                let clock = 20 + (nth - 1) * 50;
+                run.set(scope, (began, clock), 50, Some(asked), Some(fired));
+                assert_eq!(run.counted_due(), u128::from(20 + nth * 50));
+                (asked, fired) = run.fire(began + 1, began + 2);
+                assert_eq!(run.counted_ms(), u128::from(21 + nth * 50));
+            }
+        });
+    }
+
+    #[test]
+    fn a_clock_moved_by_another_run_does_not_shorten_a_nested_wait() {
+        with_scope(|scope| {
+            // Moved during the core wait: the fired timer's own time counts.
+            let mut run = Line::new(1_000, 10);
+            run.set(scope, (0, 0), 20, None, None);
+            let (asked, fired) = run.fire(320, 400);
+            run.set(scope, (320, 310), 50, Some(asked), Some(fired));
+            assert_eq!((run.due().0, run.counted_due()), (360, 70));
+            // Without a core wait to speak of the clock itself counts.
+            let mut run = Line::new(1_000, 30);
+            run.set(scope, (0, 0), 20, None, None);
+            let (asked, fired) = run.fire(32, 100);
+            assert_eq!(run.lag(asked), 2);
+            run.set(scope, (32, 29), 50, Some(asked), Some(fired));
+            assert_eq!((run.due().0, run.counted_due()), (79, 77));
+        });
+    }
+
+    #[test]
+    fn a_timer_due_after_the_park_starts_the_next_one_from_its_real_time() {
+        with_scope(|scope| {
+            let mut run = Line::new(1_000, 10);
+            let asked = run.turn(20, None, 320, 330);
+            run.set(scope, (320, 320), 50, Some(asked), None);
+            assert_eq!(run.due(), (370, 370), "only the real rest counts");
+            let (asked, fired) = run.fire(600, 601);
+            assert_eq!(fired, Duration::from_millis(70));
+            run.set(scope, (600, 370), 50, Some(asked), Some(fired));
+            assert_eq!(run.due(), (600, 420));
+        });
+    }
+
+    #[test]
+    fn an_abort_behind_a_core_wait_reports_the_runs_own_time() {
+        // Really at 140 ms, 100 of them a wait for a core.
+        let mut run = Line::new(100, 10);
+        run.turn(20, None, 120, 145);
+        let at = run.at(140);
+        let failure = run.rs.fail_parked(RunError::Aborted, Some(at), None);
+        assert!(matches!(failure.error, RunError::Aborted));
+        let wall = failure.wall_time_ms;
+        assert!((45.0..140.0).contains(&wall), "wall {wall} ms");
+    }
+
+    #[test]
+    fn an_end_adds_only_the_wait_after_the_last_park() {
+        let mut run = Line::new(1_000, 5);
+        run.turn(10, None, 1_210, 1_220);
+        assert_eq!(run.counted_ms(), 20);
+        // Before and during the late turn: that turn's end on a free core.
+        assert_eq!(run.end(1_205), (20, None));
+        assert_eq!(run.end(1_215), (20, None));
+        // After it only the real wait counts, up to the limit.
+        assert_eq!(run.end(1_225), (1_225, None));
+        assert_eq!(run.end(2_200), (2_200, None));
+        assert_eq!(run.end(2_201), (2_201, Some(2_200)));
+    }
+
+    #[test]
+    fn what_comes_as_the_run_parks_counts_like_what_comes_after() {
+        let mut run = Line::new(100, 10);
+        let asked = run.turn(20, None, 320, 330);
+        let park = run.at(330);
+        assert_eq!(run.free(330, Some(asked)), park);
+        assert_eq!(free_core_end(&run.rs, park), park);
+        assert_eq!(run.end(330), (330, None));
+        assert_eq!(run.end(329), (30, None), "one before it does not");
+    }
+
+    #[test]
+    fn an_answer_in_time_on_a_free_core_is_never_too_late() {
+        // Asked at the start, answered during the wait for a core.
+        let mut run = Line::new(1_000, 5);
+        run.turn(10, None, 1_210, 1_220);
+        assert_eq!(run.ends_before(900, None), None);
+        assert_eq!(run.ends_before(1_215, None), Some(1_000));
+        assert_eq!(run.ends_before(1_225, None), None, "after the turn");
+
+        // Asked at 1215, answered 500 ms later in a second wait for a core,
+        // which the turn for another answer ends: one after the late turn's
+        // park, or one from inside it.
+        for (other, counted, limit) in [(1_230, 31, 1_714), (1_217, 21, 514)] {
+            for (cap, ends) in [(1_000, None), (515, None), (514, Some(limit))] {
+                let mut run = Line::new(cap, 5);
+                let late = run.turn(10, None, 1_210, 1_220);
+                run.turn(other, Some(late), 1_720, 1_721);
+                assert_eq!(run.counted_ms(), counted);
+                assert_eq!(run.ends_before(1_715, Some(late)), ends, "limit {cap}");
+                if ends.is_none() {
+                    run.turn(1_715, Some(late), 1_721, 1_722);
+                    assert_eq!(run.counted_ms(), 516);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pull_after_the_streams_end_uses_up_what_it_answers() {
+        crate::v8::init_platform();
+        let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let mut run = Line::new(100, 10);
+        let body = v8::Object::new(scope);
+        let mut stream = crate::v8::streams::OutStream::new(v8::Global::new(scope, body));
+        // Two chunks: one sent on time, one in the late turn.
+        stream.note_sent(10, None);
+        let asked = run.turn(20, None, 320, 330);
+        stream.note_sent(10, Some(asked));
+        let credit = stream.credit();
+        let out = OutTableState {
+            streams: HashMap::from([(1, stream)]),
+            next_id: 2,
+            run_id: 0,
+            link: None,
+            last_activity: run.zero,
+        };
+        *run.table.runs.borrow()[&1].out_streams.slot.borrow_mut() = Some(out);
+        close_out_streams(run.rs.out_streams.0, "ended");
+        let pull = Inbound::StreamPull {
+            stream_id: 1,
+            credit: 10,
+        };
+        assert_eq!(asked_for(&run.rs, &pull), None);
+        note_out_credit(&run.rs, 1, 10);
+        assert_eq!(asked_for(&run.rs, &pull), Some(asked));
+        note_out_credit(&run.rs, 1, 10);
+        assert_eq!(asked_for(&run.rs, &pull), None, "all was read");
+        let table = run.table.runs.borrow();
+        let slot = table[&1].out_streams.slot.borrow();
+        let stream = &slot.as_ref().expect("the table").streams[&1];
+        assert_eq!(stream.credit(), credit, "an ended stream got credit");
+    }
+
+    #[test]
+    fn dropped_chunks_of_a_cancelled_body_use_up_their_credit() {
+        const WINDOW: u32 = crate::types::STREAM_CREDIT_WINDOW_BYTES;
+        crate::v8::init_platform();
+        let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let mut run = Line::new(1_000, 10);
+        // Two late turns: one asked for the body, the next read.
+        let first = run.turn(20, None, 1_220, 1_230);
+        let second = run.turn(1_225, Some(first), 1_250, 1_260);
+        assert_eq!((run.lag(first), run.lag(second)), (1_200, 1_220));
+        let mut body = crate::v8::streams::StreamState::new(Some(first));
+        body.grant(20, Some(second));
+        body.cancel();
+        *run.table.runs.borrow()[&1].streams.slot.borrow_mut() = Some(StreamTableState {
+            streams: HashMap::from([(7, body)]),
+            run_id: 0,
+            link: None,
+            brought_by: None,
+        });
+        let chunk = |len: u32| Inbound::StreamChunk {
+            stream_id: 7,
+            data: vec![0; len as usize],
+        };
+        let end = Inbound::StreamEnd {
+            stream_id: 7,
+            error: None,
+        };
+        // Dropped in two parts: both came under the first window.
+        assert_eq!(asked_for(&run.rs, &chunk(WINDOW)), Some(first));
+        deliver_stream_frame(scope, &run.rs, chunk(10)).expect("dropped");
+        assert_eq!(asked_for(&run.rs, &end), Some(first));
+        deliver_stream_frame(scope, &run.rs, chunk(WINDOW - 10)).expect("dropped");
+        // The rest came under the credit of the read.
+        assert_eq!(asked_for(&run.rs, &chunk(10)), Some(second));
+        deliver_stream_frame(scope, &run.rs, chunk(10)).expect("dropped");
+        assert_eq!(asked_for(&run.rs, &end), Some(second));
+        assert_eq!(
+            asked_for(&run.rs, &chunk(11)),
+            None,
+            "more than was granted"
+        );
+        let table = run.table.runs.borrow();
+        let slot = table[&1].streams.slot.borrow();
+        let body = &slot.as_ref().expect("the table").streams[&7];
+        assert_eq!(body.buffered_bytes(), 0, "a dropped chunk was kept");
+    }
+
+    #[test]
+    fn a_pull_in_grace_waits_from_the_late_turn_that_sent_the_bytes() {
+        let output = run_ok("export default 1");
+        let isolate = &mut v8::Isolate::new(crate::snapshot::create_params());
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let mut run = Line::new(100, 10);
+        let body = v8::Object::new(scope);
+        let stream = crate::v8::streams::OutStream::new(v8::Global::new(scope, body));
+        let out = OutTableState {
+            streams: HashMap::from([(1, stream)]),
+            next_id: 2,
+            run_id: 0,
+            link: None,
+            last_activity: run.zero,
+        };
+        *run.table.runs.borrow()[&1].out_streams.slot.borrow_mut() = Some(out);
+        let send = |run: &Line, bytes, asked| {
+            let table = run.table.runs.borrow();
+            let mut slot = table[&1].out_streams.slot.borrow_mut();
+            let stream = slot.as_mut().and_then(|out| out.streams.get_mut(&1));
+            stream.expect("the stream").note_sent(bytes, asked);
+        };
+        let pull = |credit| Inbound::StreamPull {
+            stream_id: 1,
+            credit,
+        };
+        // Sent on time, before the core wait.
+        send(&run, 10, None);
+        let asked = run.turn(20, None, 320, 330);
+        run.begin_grace(330, 0, output);
+        send(&run, 10, Some(asked));
+        assert_eq!(asked_for(&run.rs, &pull(10)), None);
+        assert_eq!(asked_for(&run.rs, &pull(11)), Some(asked));
+        assert_eq!(run.ends_before(329, asked_for(&run.rs, &pull(11))), None);
+        assert_eq!(
+            run.ends_before(329, asked_for(&run.rs, &pull(10))),
+            Some(130)
+        );
+        note_out_credit(&run.rs, 1, 10);
+        assert_eq!(asked_for(&run.rs, &pull(10)), Some(asked));
+        assert_eq!(asked_for(&run.rs, &pull(11)), None, "more than was sent");
+        assert_eq!(asked_for(&run.rs, &pull(0)), None);
+    }
+
+    #[test]
+    fn grace_ends_when_its_own_time_is_used_up() {
+        let output = run_ok("export default 1");
+        let mut run = Line::new(1_000, 5);
+        let answered = run.at(10);
+        enter_turn_at(
+            &mut run.rs,
+            answered,
+            run.zero + Duration::from_millis(1_100),
+        );
+        run.begin_grace(1_190, 10, output);
+        leave_turn_at(&mut run.rs, run.zero + Duration::from_millis(1_500));
+        assert_eq!(run.counted_ms(), 300);
+        assert_eq!(next_deadline(&run.rs), Some(run.at(2_200)));
+    }
+
+    #[test]
+    fn an_answer_in_grace_keeps_its_place_from_before_the_result() {
+        let output = run_ok("export default 1");
+        let mut run = Line::new(500, 5);
+        // Asked in the late turn that brings the Result 40 ms after it began.
+        let (came, began) = (run.at(10), run.at(1_210));
+        enter_turn_at(&mut run.rs, came, began);
+        let asked = run.rs.asking().expect("a turn stamps");
+        run.begin_grace(1_250, 10, output);
+        let ended = run.at(1_270);
+        leave_turn_at(&mut run.rs, ended);
+        run.turn(1_265, Some(asked), 2_000, 2_001);
+        assert_eq!(run.counted_ms(), 11);
+        // 500 ms into grace on a free core, then one more.
+        assert_eq!(run.ends_before(1_760, Some(asked)), None);
+        let boundary = run.ends_before(1_761, Some(asked));
+        assert_eq!(boundary, Some(560), "500 ms after grace began at 60");
+    }
+
+    /// Known present behavior, not a promise: a timer overdue at once and a
+    /// real wait at the same time add up. Only the background work is cut.
+    #[test]
+    fn known_an_overdue_timer_and_a_real_wait_add_up_in_grace() {
+        let output = run_ok("export default 1");
+        let mut out = None;
+        with_scope(|scope| {
+            let mut run = Line::new(1_472, 20);
+            run.rs.limits.grace_ms = 1_060;
+            run.set(scope, (15, 0), 9, None, None);
+            // Late after a core wait: asks the host, whose answer comes at 1592.
+            let (asked, fired) = run.fire(1_342, 1_345);
+            run.set(scope, (1_342, 9), 161, Some(asked), Some(fired));
+
+            // The turn that brings the Result, at 1348.
+            let due = earliest_timer(&run.rs).expect("a timer");
+            let free = timer_to_fire(&run.rs, due).expect("it fires before the limit");
+            let (began, ended) = (run.at(1_345), run.at(1_349));
+            enter_turn_at(&mut run.rs, free, began);
+            assert_eq!(run.counted_ms(), 170);
+            let stamp = run.rs.asking();
+            let fired = run.table.runs.borrow()[&1]
+                .timers
+                .borrow_mut()
+                .fire(&run.rs)
+                .1;
+            run.begin_grace(1_348, 0, output);
+            assert_eq!(run.rs.counted.as_millis(), 173, "the call is in time");
+            run.set(scope, (1_348, 170), 15, stamp, Some(fired));
+            leave_turn_at(&mut run.rs, ended);
+
+            // Its clock is behind: 823 ms are over at once, and count.
+            let (stamp, fired) = run.fire(1_349, 1_356);
+            run.set(scope, (1_355, 185), 823, Some(stamp), Some(fired));
+            assert_eq!(run.due(), (1_355, 1_008));
+            run.fire(1_356, 1_357);
+            assert_eq!(run.counted_ms(), 836);
+
+            // Nothing is there until the answer: 235 ms more, over the limit.
+            assert_eq!(run.free(1_592, Some(asked)), run.at(1_592));
+            let limit = run.at(1_357 + 1_060 - 836);
+            assert_eq!(next_deadline(&run.rs), Some(limit));
+            let looked = run.at(1_776);
+            enter_turn_at(&mut run.rs, limit, looked);
+            assert_eq!(run.counted_ms(), 1_060);
+            out = conclude_grace_wall(&mut run.rs);
+        });
+        let out = out.expect("the call's Output");
+        assert_eq!(
+            get_default(&out).as_deref(),
+            Some("1"),
+            "the result is kept"
+        );
+        let background = out.background.expect("a grace phase");
+        assert_eq!(background.status, GraceStatus::Truncated);
+    }
+
+    // ── Generated orders ──────────────────────────────────────────────────
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Answer,
+        Timer,
+        Chunk,
+    }
+
+    /// What one turn asks for, and the turn it leads to.
+    #[derive(Clone, Copy, Debug)]
+    struct Item {
+        kind: Kind,
+        /// The item whose turn asks for it, so many ms into that turn;
+        /// `None`: the start turn.
+        by: Option<usize>,
+        offset: u64,
+        /// How long the host, or the timer, takes.
+        takes: u64,
+        /// How long its own turn computes.
+        turn: u64,
+    }
+
+    /// One run and what else the core does.
+    #[derive(Clone, Debug)]
+    struct Order {
+        cap: u64,
+        grace: u64,
+        start: u64,
+        items: Vec<Item>,
+        /// Whose turn brings the Result, when in it and how long it is sent.
+        result: Option<(usize, u64, u64)>,
+        /// After the nth park another run takes the core: how long after, and
+        /// for how long.
+        holds: Vec<(u64, u64)>,
+    }
+
+    impl Order {
+        fn generate(seed: u64) -> Self {
+            let mut state = seed;
+            // splitmix64
+            let mut below = move |n: u64| {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                (z ^ (z >> 31)) % n
+            };
+            let start = 1 + below(20);
+            let mut items = Vec::<Item>::new();
+            for n in 0..2 + below(7) as usize {
+                // Mostly what came last asks again: a chain.
+                let by = match below(4) {
+                    0 => None,
+                    1 => (n > 0).then(|| below(n as u64) as usize),
+                    _ => n.checked_sub(1),
+                };
+                let within = by.map_or(start, |by| items[by].turn);
+                items.push(Item {
+                    kind: [Kind::Answer, Kind::Timer, Kind::Chunk][below(3) as usize],
+                    by,
+                    offset: below(within + 1),
+                    takes: [below(20), below(300), below(1_200)][below(3) as usize],
+                    turn: [below(5), below(40), below(400)][below(3) as usize],
+                });
+            }
+            let result = (below(2) == 0).then(|| {
+                let of = below(items.len() as u64) as usize;
+                let at = below(items[of].turn + 1);
+                (of, at, below(items[of].turn - at + 1))
+            });
+            Self {
+                cap: 100 + below(1_400),
+                grace: 100 + below(1_400),
+                start,
+                holds: items
+                    .iter()
+                    .map(|_| match below(3) {
+                        0 => (0, 0),
+                        1 => (0, below(2_000)),
+                        _ => (below(300), below(2_000)),
+                    })
+                    .collect(),
+                items,
+                result,
+            }
+        }
+
+        fn asked_by(&self, by: Option<usize>) -> impl Iterator<Item = (usize, &Item)> {
+            let all = self.items.iter().enumerate();
+            all.filter(move |(_, item)| item.by == by)
+        }
+
+        /// The same run with the core always free, where its own time is all
+        /// time: when each item's turn begins, never if it has none, and when
+        /// the run ends at its limit.
+        fn on_a_free_core(&self) -> (Vec<u64>, u64) {
+            let mut begins = vec![u64::MAX; self.items.len()];
+            let mut limit = self.cap;
+            // `(clock, seq, item, due)` and `(came, item)`.
+            let (mut timers, mut messages) = (BTreeSet::new(), BTreeSet::new());
+            let (mut by, mut began, mut clock, mut seq) = (None, 0, 0, 0);
+            loop {
+                for (n, item) in self.asked_by(by) {
+                    let now = began + item.offset;
+                    if item.kind == Kind::Timer {
+                        let due = clock + item.takes;
+                        timers.insert((due, seq, n, due.max(now)));
+                        seq += 1;
+                    } else {
+                        messages.insert((now + item.takes, n));
+                    }
+                }
+                let ended = began + by.map_or(self.start, |n| self.items[n].turn);
+                match self.result {
+                    Some((of, at, sent)) if Some(of) == by && began + at <= limit => {
+                        limit = began + at + sent + self.grace;
+                    }
+                    _ => {}
+                }
+                let message = messages.first().copied();
+                let timer = timers.first().copied();
+                let (came, n) = match (message, timer) {
+                    (Some((came, n)), t) if t.is_none_or(|(.., due)| came <= due) => {
+                        messages.pop_first();
+                        clock = clock.max(came).max(ended);
+                        (came, n)
+                    }
+                    (_, Some((virt, _, n, due))) => {
+                        timers.pop_first();
+                        clock = clock.max(virt);
+                        (due, n)
+                    }
+                    _ => return (begins, limit),
+                };
+                began = came.max(ended);
+                if began > limit {
+                    return (begins, limit);
+                }
+                begins[n] = began;
+                by = Some(n);
+            }
+        }
+    }
+
+    /// The run on a free core with its turns in the order they really had,
+    /// each begun when its item is there and the turn before it is over, but
+    /// not before the run really waited so long.
+    struct Model {
+        /// The end of the last turn.
+        ended: u64,
+        clock: u64,
+        /// When each item comes, and the clock a timer sets.
+        comes: Vec<(u64, u64)>,
+        limit: u64,
+    }
+
+    impl Model {
+        fn turn(&mut self, order: &Order, by: Option<usize>, waited: u64) {
+            let began = by.map_or(0, |n| self.begins(n, waited));
+            if let Some(n) = by {
+                self.clock = self.clock.max(match order.items[n].kind {
+                    // One really waited for comes due when that wait ends.
+                    Kind::Timer if waited == 0 => self.comes[n].1,
+                    _ => began,
+                });
+            }
+            for (n, item) in order.asked_by(by) {
+                let now = began + item.offset;
+                let due = self.clock + item.takes;
+                self.comes[n] = match item.kind {
+                    Kind::Timer => (due.max(now), due),
+                    _ => (now + item.takes, 0),
+                };
+            }
+            self.ended = began + by.map_or(order.start, |n| order.items[n].turn);
+            if let Some((_, at, sent)) = order.result.filter(|(of, ..)| Some(*of) == by) {
+                self.limit = began + at + sent + order.grace;
+            }
+        }
+
+        fn begins(&self, n: usize, waited: u64) -> u64 {
+            self.comes[n].0.max(self.ended + waited)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    enum Ends {
+        Done,
+        /// At the limit, and what it ended at was too late on a free core.
+        Limit,
+        /// In time on a free core. But the run asked for it late, and really
+        /// waited with a free core.
+        Waited,
+        /// The same, and the core was another run's for a part of that wait.
+        WaitedBehindAnother,
+        /// In time on a free core, where the turns had another order: in this
+        /// one it is too late there as well.
+        Reordered,
+        /// The same, and the run counted less before its Result than on a free
+        /// core: an old answer waits as much longer in the grace phase.
+        EarlyGrace,
+        /// In time on a free core, and no known reason explains the end.
+        Wrong,
+    }
+
+    /// Runs `order` through the program's accounting: how many turns it had
+    /// and how it ended. Checks the run's own time on the way.
+    fn went(scope: &mut v8::PinScope, order: &Order, output: &mut Option<Output>) -> (usize, Ends) {
+        let mut run = Line::new(order.cap as u32, order.start);
+        run.rs.limits.grace_ms = order.grace as u32;
+        let zero = run.zero;
+        let since = move |at: std::time::Instant| (at - zero).as_millis() as u64;
+        let (free_begins, free_limit) = order.on_a_free_core();
+        // With no real wait, with those the core was free for, with all.
+        let mut models = [(); 3].map(|()| Model {
+            ended: 0,
+            clock: 0,
+            comes: vec![(0, 0); order.items.len()],
+            limit: order.cap,
+        });
+        // Asked for and not there yet: `(came, item)`, and who asked.
+        let mut messages = BTreeMap::<(u64, usize), Option<Asked>>::new();
+        // The same for timers, by the clock they set and number: the item, and
+        // when it is due.
+        let mut timers = BTreeMap::<(u64, u32), (usize, u64)>::new();
+        *run.table.runs.borrow()[&1].streams.slot.borrow_mut() = Some(StreamTableState {
+            streams: HashMap::new(),
+            run_id: 0,
+            link: None,
+            brought_by: None,
+        });
+        let mut in_grace = false;
+        // How much less the run had counted at its Result than the last model.
+        let mut early = 0;
+        // Turns and real waits of this phase.
+        let mut own = order.start;
+        let mut clock = 0;
+        let (mut by, mut began, mut ended) = (None, 0, order.start);
+        let mut waits = [0; 3];
+        for turns in 0.. {
+            // What the turn asks for. The start turn, over already, has no stamp.
+            for (n, item) in order.asked_by(by) {
+                let now = began + item.offset;
+                let asked = run.rs.asking();
+                let table = run.table.runs.borrow();
+                let state = &table[&1];
+                match item.kind {
+                    Kind::Timer => {
+                        let virt = clock + item.takes;
+                        let id = state.timers.borrow_mut().add_at(
+                            scope,
+                            (run.at(now), run.at(clock)),
+                            Duration::from_millis(item.takes),
+                            asked,
+                            state.fired.get(),
+                            virt,
+                        );
+                        timers.insert((virt, id), (n, virt.max(now)));
+                    }
+                    Kind::Chunk => {
+                        let body = crate::v8::streams::StreamState::new(asked);
+                        let mut slot = state.streams.slot.borrow_mut();
+                        let streams = slot.as_mut().expect("the table");
+                        streams.streams.insert(n as u32, body);
+                        messages.insert((now + item.takes, n), None);
+                    }
+                    Kind::Answer => {
+                        messages.insert((now + item.takes, n), asked);
+                    }
+                }
+            }
+            for (model, waited) in models.iter_mut().zip(waits) {
+                model.turn(order, by, waited);
+            }
+            if let Some(n) = by {
+                let length = order.items[n].turn;
+                let result = order.result.filter(|(of, ..)| *of == n);
+                // The guard ends a turn that computes past the limit.
+                let mut to = result.map_or(length, |(_, at, _)| at);
+                let left = |run: &Line| wall_remaining(&run.rs).map_or(0, |d| d.as_millis() as u64);
+                let mut over = to > left(&run);
+                own += to;
+                // Where the models end the turn, and at which limit.
+                let mut stop = models
+                    .each_ref()
+                    .map(|m| (m.ended - length + to, order.cap));
+                if let (false, Some((_, at, sent))) = (over, result) {
+                    assert!(own <= order.cap, "went on after {own} ms of its own");
+                    run.begin_grace(began + at, sent, output.take().expect("an output"));
+                    in_grace = true;
+                    early = stop[2].0.saturating_sub(run.rs.counted.as_millis() as u64);
+                    to = length;
+                    own = length - at - sent;
+                    over = own > left(&run);
+                }
+                if in_grace {
+                    stop = models.each_ref().map(|m| (m.ended, m.limit));
+                }
+                if over {
+                    run.take_output(output);
+                    let [a, b, c] = stop.map(|(at, limit)| at > limit);
+                    let too_late = [a, b, c, stop[2].0 + early > stop[2].1];
+                    let late = free_begins[n].saturating_add(to) > free_limit;
+                    return (turns, why(late, too_late));
+                }
+                ended = began + length;
+                let end = run.at(ended);
+                leave_turn_at(&mut run.rs, end);
+            }
+            let cap = if in_grace { order.grace } else { order.cap };
+            assert!(own <= cap, "went on after {own} ms of its own");
+            assert!(
+                run.counted_ms() >= u128::from(own),
+                "less than its own {own} ms"
+            );
+            if messages.is_empty() && timers.is_empty() {
+                run.take_output(output);
+                return (turns, Ends::Done);
+            }
+
+            // Parked: ready with a message, a timer or the limit, and served
+            // once the core is free.
+            let deadline = since(next_deadline(&run.rs).expect("a limit"));
+            let came = messages.first_key_value().map(|((came, _), _)| *came);
+            let ready = came.map_or(deadline, |came| came.min(deadline)).max(ended);
+            let (after, long) = order.holds[turns.min(order.holds.len() - 1)];
+            let hold = ended + after..ended + after + long;
+            let now = if hold.contains(&ready) {
+                hold.end
+            } else {
+                ready
+            };
+            let real_waits = |until: u64| {
+                let all = until.saturating_sub(ended);
+                let behind = until.min(hold.end).saturating_sub(hold.start.max(ended));
+                [0, all - behind.min(all), all]
+            };
+            // One look at what came, as the loops take it.
+            let front = messages.first_key_value().map(|(k, asked)| (*k, *asked));
+            let front = front.filter(|((came, _), _)| *came <= now);
+            let mut ended_at = None;
+            let mut next = None;
+            if let Some(((came, n), asked)) = front {
+                let at = run.at(came);
+                let asked = match order.items[n].kind {
+                    Kind::Chunk => asked_for(
+                        &run.rs,
+                        &Inbound::StreamChunk {
+                            stream_id: n as u32,
+                            data: vec![0],
+                        },
+                    ),
+                    _ => asked,
+                };
+                let free = run.free(came, asked);
+                if wall_before_event(&run.rs, at, free).is_some() {
+                    ended_at = Some(vec![(n, came)]);
+                } else if came <= deadline {
+                    next = Some((n, came, free));
+                }
+            }
+            if ended_at.is_none() && next.is_none() {
+                assert!(front.is_none_or(|((came, _), _)| deadline <= came) && deadline <= now);
+                let timer = timers.first_key_value().map(|(_, timer)| *timer);
+                let timer = timer.filter(|(_, due)| *due == deadline);
+                next = timer.and_then(|(n, _)| {
+                    timer_to_fire(&run.rs, run.at(deadline)).map(|free| (n, deadline, free))
+                });
+                if next.is_none() {
+                    ended_at = Some(match timer {
+                        Some(timer) => vec![timer],
+                        None => {
+                            let messages = messages.keys().map(|(came, n)| (*n, *came));
+                            messages.chain(timers.values().copied()).collect()
+                        }
+                    });
+                }
+            }
+            if let Some(waited_for) = ended_at {
+                run.take_output(output);
+                let ends = waited_for.into_iter().map(|(n, came)| {
+                    let waits = real_waits(came);
+                    let too_late = [(0, 0), (1, 0), (2, 0), (2, early)]
+                        .map(|(m, early)| models[m].begins(n, waits[m]) + early > models[m].limit);
+                    why(free_begins[n] > free_limit, too_late)
+                });
+                return (turns, ends.max().expect("the run waits for something"));
+            }
+            let (n, came, free) = next.expect("the run goes on or ends");
+            waits = real_waits(came);
+            own += waits[2];
+            let begin = run.at(now);
+            enter_turn_at(&mut run.rs, free, begin);
+            if order.items[n].kind == Kind::Timer {
+                let ((virt, set), _) = timers.pop_first().expect("it is set");
+                let table = run.table.runs.borrow();
+                let (id, fired) = table[&1].timers.borrow_mut().fire(&run.rs);
+                assert_eq!(id, set);
+                run.rs.set_fired(fired);
+                clock = clock.max(virt);
+            } else {
+                messages.pop_first();
+                clock = clock.max(now);
+            }
+            (by, began) = (Some(n), now);
+        }
+        unreachable!("every item is served once")
+    }
+
+    /// Why an order ended at an item: whether that was `late` on a free core,
+    /// and in the models with no real wait, those on a free core, all, and all
+    /// with the grace phase begun early.
+    fn why(late: bool, too_late: [bool; 4]) -> Ends {
+        match too_late {
+            _ if late => Ends::Limit,
+            [true, ..] => Ends::Reordered,
+            [_, true, ..] => Ends::Waited,
+            [_, _, true, _] => Ends::WaitedBehindAnother,
+            [.., true] => Ends::EarlyGrace,
+            _ => Ends::Wrong,
+        }
+    }
+
+    /// Not that every order ends as on a free core: `Waited`,
+    /// `WaitedBehindAnother`, `Reordered` and `EarlyGrace` are known ends.
+    #[test]
+    fn no_order_gets_more_than_the_limit_or_ends_without_a_known_reason() {
+        let mut output = Some(run_ok("export default 1"));
+        with_scope(|scope| {
+            let mut ends = BTreeMap::<Ends, u32>::new();
+            for seed in 0..ORDERS {
+                let order = Order::generate(seed);
+                let (_, end) = went(scope, &order, &mut output);
+                assert_ne!(end, Ends::Wrong, "seed {seed}: {order:?}");
+                *ends.entry(end).or_default() += 1;
+            }
+            crate::log!("{ORDERS} orders: {ends:?}");
+            for end in [Ends::Done, Ends::Limit, Ends::Waited] {
+                assert!(ends.contains_key(&end), "no order was {end:?}");
+            }
+        });
+    }
+
+    const ORDERS: u64 = 3_000;
 }

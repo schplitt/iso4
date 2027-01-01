@@ -28,7 +28,7 @@ use crate::v8::isolate::{elapsed_ms, ReasonCell, TerminationReason};
 use crate::v8::runloop::{
     build_output_and_maybe_grace, RunFacts, RunPhase, RunState, ScanOutcome, TablePtr,
 };
-use crate::v8::runtable::{attributed_state, RunTable};
+use crate::v8::runtable::{attributed_state, Asked, RunTable};
 use crate::v8::streams::ResultStreamMode;
 use crate::v8::{FailureOutput, RunError, RuntimeErrorData};
 
@@ -503,7 +503,11 @@ fn resolve_call_target<'s>(
 // BridgeResponse to its resolver. Callbacks and turns run under the
 // isolate's Locker, so the Mutex is never contended.
 
-pub(super) struct PendingResolver(pub(super) v8::Global<v8::PromiseResolver>);
+pub(super) struct PendingResolver {
+    pub(super) resolver: v8::Global<v8::PromiseResolver>,
+    /// The turn that made the call.
+    pub(super) asked: Option<Asked>,
+}
 // SAFETY: touched only under the isolate's Locker, by whichever loop thread
 // holds it for a turn.
 unsafe impl Send for PendingResolver {}
@@ -880,11 +884,15 @@ fn bridge_global_callback(
         }
     };
     let promise = resolver.get_promise(scope);
-    let global_resolver = v8::Global::new(scope, resolver);
+    let pending = PendingResolver {
+        resolver: v8::Global::new(scope, resolver),
+        // SAFETY: `state` was checked above and is valid for this turn.
+        asked: unsafe { &*state }.asking.get(),
+    };
     data.resolver_map
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(call_id, PendingResolver(global_resolver));
+        .insert(call_id, pending);
 
     rv.set(promise.into());
 }

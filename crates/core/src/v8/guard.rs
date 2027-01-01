@@ -87,11 +87,19 @@ impl GuardCtl {
     /// The reason is recorded BEFORE the terminate so the turn end detects
     /// the kill deterministically — V8's terminate flag alone is unreliable
     /// (a microtask checkpoint consumes it without surfacing anything,
-    /// which would leave the aborted run parked forever).
+    /// which would leave the aborted run parked forever). A turn already past
+    /// its wall deadline ends at that limit, watchdog or not.
     pub fn abort_executing(&self, token: u64) -> bool {
-        let _lock = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
+        let target = self.shared.target.lock().unwrap_or_else(|p| p.into_inner());
         if self.shared.executing.load(Ordering::Relaxed) == token {
-            self.shared.reason.set(TerminationReason::Abort);
+            let wall = target.as_ref().and_then(|t| t.wall_deadline);
+            self.shared
+                .reason
+                .set(if wall.is_some_and(|d| std::time::Instant::now() >= d) {
+                    TerminationReason::Wall
+                } else {
+                    TerminationReason::Abort
+                });
             self.shared.handle.terminate_execution();
             true
         } else {
@@ -400,6 +408,46 @@ mod tests {
         let work = core.guard.shared.memory.work.load(Ordering::SeqCst);
         assert_ne!(work & WORK_CHECK, 0, "a memory check was requested");
         core.guard.clear();
+    }
+
+    /// The watchdog never hears of these turns: only the abort acts on them.
+    #[test]
+    fn an_abort_after_the_wall_deadline_ends_at_the_wall_limit() {
+        init_platform();
+        let prefix = PrefixSpec {
+            code: "export const ready = true",
+            filename: "<prefix>",
+            globals: &[],
+            code_cache: None,
+        };
+        let core = create_instance_core(prefix, &[], 0, crate::v8::OomRunLabel::NONE, None)
+            .expect("prefix warms up");
+        let shared = &core.guard.shared;
+        let now = std::time::Instant::now();
+        let ahead = Some(now + Duration::from_secs(3_600));
+        for (wall_deadline, expected) in [
+            (Some(now), TerminationReason::Wall),
+            (ahead, TerminationReason::Abort),
+            (None, TerminationReason::Abort),
+        ] {
+            *shared.target.lock().unwrap() = Some(GuardTarget {
+                budget: Arc::new(CpuBudget::new()),
+                cpu_cap_ms: 0,
+                wall_deadline,
+            });
+            shared.executing.store(7, Ordering::Relaxed);
+            shared.reason.reset();
+            assert!(!core.guard.ctl().abort_executing(8), "another run's turn");
+            assert!(shared.reason.get().is_none());
+            assert!(core.guard.ctl().abort_executing(7));
+            assert!(shared.reason.get() == Some(expected));
+            // What came first stays.
+            shared.reason.reset();
+            shared.reason.set(TerminationReason::Cpu);
+            assert!(core.guard.ctl().abort_executing(7));
+            assert!(matches!(shared.reason.get(), Some(TerminationReason::Cpu)));
+            core.guard.clear();
+        }
     }
 
     // ── CPU and wall limits ───────────────────────────────────────────────

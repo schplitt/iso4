@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::link::{Addr, Observer};
 use crate::v8::bridge::GlobalCallbackData;
@@ -114,6 +115,23 @@ pub fn alloc_run_token() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The turn in which a run asked for something: when it began, and how much
+/// time the run had counted by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Asked {
+    pub(super) began: Instant,
+    pub(super) counted: Duration,
+}
+
+impl Asked {
+    /// The run's counted time at `at`, if all time since the turn began
+    /// counts.
+    pub(super) fn counted_at(&self, at: Instant) -> Duration {
+        let before = self.began.saturating_duration_since(at);
+        (self.counted + at.saturating_duration_since(self.began)).saturating_sub(before)
+    }
+}
+
 /// Everything one in-flight run owns on its instance. Boxed in the table so
 /// the address is stable across map rehashes; pointers into an entry are
 /// derived and used only within one turn/callback invocation, and entries
@@ -143,6 +161,10 @@ pub(super) struct RunCallState {
     pub(super) observer: Arc<dyn Observer>,
     /// This run's address on observer messages.
     pub(super) addr: Addr,
+    /// Stamp for what the run asks for now; `None` outside its own turns.
+    pub(super) asking: Cell<Option<Asked>>,
+    /// In a timer's turn: the counted time its clock stands at.
+    pub(super) fired: Cell<Option<Duration>>,
 }
 
 impl RunCallState {
@@ -165,6 +187,8 @@ impl RunCallState {
             stubs: RefCell::new(HashMap::new()),
             observer,
             addr,
+            asking: Cell::new(None),
+            fired: Cell::new(None),
         })
     }
 }

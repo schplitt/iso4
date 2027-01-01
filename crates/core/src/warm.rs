@@ -4159,13 +4159,16 @@ mod tests {
 
     #[test]
     fn the_wall_budget_excludes_engine_time() {
-        let rounds = Rounds::new();
-        until_in_order(|| finish_a_second_round_trip_after_a_busy_turn(&rounds));
+        for in_turn in [false, true] {
+            let rounds = Rounds::new();
+            until_in_order(|| finish_a_second_round_trip_after_a_busy_turn(&rounds, in_turn));
+        }
     }
 
     /// Made again when C's turn did not outlast A's wall or began too late for
-    /// it, or A's own turns or its end were held up.
-    fn finish_a_second_round_trip_after_a_busy_turn(rounds: &Rounds) -> Attempt {
+    /// it, or A's own turns or its end were held up. The second answer comes after
+    /// the turn that asked for it, or `in_turn`.
+    fn finish_a_second_round_trip_after_a_busy_turn(rounds: &Rounds, in_turn: bool) -> Attempt {
         // The wall limit erodes on the run's own logic time. A's answer
         // arrives early but is delivered long after `start + wallTimeMs`
         // real time; A must keep its remaining budget and finish a SECOND
@@ -4181,6 +4184,8 @@ mod tests {
         // C's turn stays open at its call until A's answer is queued, for a minute at
         // most: that answer is there before A can run again.
         let open = sent.block_at(1);
+        // Behind A's first call and C's two messages: A's second call.
+        let asking = in_turn.then(|| sent.block_at(3));
         let started = Instant::now();
         let a = submit_observed(
             &handle,
@@ -4201,7 +4206,7 @@ mod tests {
         let (a_run, c1) = read_bridge_call(&server);
         assert_eq!(a_run, 51);
         if !busy_began(&server, 53) {
-            drop(open);
+            drop((open, asking));
             assert_timed_out_early(&a, &sent, started, 800);
             assert_busy_ended_well(&c);
             return Err("its wall passed before the busy turn".to_string());
@@ -4247,6 +4252,7 @@ mod tests {
         let c2 = match read_frame(&server) {
             (Addr::Run(51), Outbound::BridgeCall { call_id, .. }) => call_id,
             (Addr::Run(51), Outbound::Result { .. }) => {
+                drop(asking);
                 let out_a = a
                     .outcome
                     .recv_timeout(Duration::from_secs(5))
@@ -4257,16 +4263,14 @@ mod tests {
             }
             (addr, other) => panic!("expected a BridgeCall, got {other:?} for {addr:?}"),
         };
-        // Not covered: an answer during the turn that made the call. After a
-        // long core wait the program wrongly ends the run at its wall then. The
-        // repair of that brings this test back with an immediate answer.
         let gone = Instant::now() + Duration::from_secs(10);
-        while handle.msgs.running_js() {
+        while asking.is_none() && handle.msgs.running_js() {
             assert!(Instant::now() < gone, "A's turn stayed open");
             std::thread::sleep(Duration::from_millis(1));
         }
         let replied = Instant::now();
         a.send_at(bridge_response_event(c2, 2.0), replied);
+        drop(asking);
 
         let out_a = a
             .outcome
@@ -4282,7 +4286,8 @@ mod tests {
                 let own = times.own_around(answered, busy.ended, replied);
                 assert!(
                     own.max(times.last_turn_took()) >= Duration::from_millis(400),
-                    "A's second answer came after {own:?} of its own and got lost"
+                    "A's second answer came after {own:?} of its own and got lost: {:?}",
+                    failure.error
                 );
                 return held_up(failure);
             }
@@ -4311,7 +4316,12 @@ mod tests {
             resumed: replied,
             ..past
         };
-        let second = replied.saturating_duration_since(times.turn_after(busy.ended));
+        // An answer during a turn counts nothing but that turn.
+        let asked = times.turn_after(busy.ended);
+        let second = match in_turn {
+            true => times.turn_end(busy.ended).expect("a turn after it") - asked,
+            false => replied.saturating_duration_since(asked),
+        };
         let right = (answered - times.start) + second;
         // `check_counted` asks only for the most; A's time up to each answer must be counted.
         times.check_counted_least(right);

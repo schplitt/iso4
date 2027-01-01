@@ -3,7 +3,7 @@
 //! delivered to the host chunk by chunk.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,8 +12,48 @@ use crate::types;
 use crate::v8::exceptions::error_message_from_value;
 use crate::v8::globals::{throw_v8_error, v8_error_value};
 use crate::v8::runloop::RunState;
-use crate::v8::runtable::{attributed_state, slot_table};
+use crate::v8::runtable::{attributed_state, slot_table, Asked};
 use crate::v8::RunError;
+
+// ── What the host was waiting for ────────────────────────────────────────────
+
+/// Bytes one side may send because of what the other did, with the turn that
+/// did it. Holds only bytes still to be used, so the credit window bounds it.
+#[derive(Default)]
+struct Causes {
+    /// Bytes allowed and bytes used since the stream began.
+    allowed: u64,
+    used: u64,
+    /// `(allowed up to here, by which turn)`, ascending.
+    marks: VecDeque<(u64, Option<Asked>)>,
+}
+
+impl Causes {
+    fn allow(&mut self, bytes: u32, asked: Option<Asked>) {
+        self.allowed += u64::from(bytes);
+        match self.marks.back_mut() {
+            Some((upto, last)) if *last == asked => *upto = self.allowed,
+            _ => self.marks.push_back((self.allowed, asked)),
+        }
+    }
+
+    /// The turn without which the next `bytes` could not have come.
+    fn of(&self, bytes: usize) -> Option<Asked> {
+        let needed = self.used + bytes as u64;
+        self.marks.iter().find(|(upto, _)| *upto >= needed)?.1
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.used += bytes as u64;
+        while self
+            .marks
+            .front()
+            .is_some_and(|(upto, _)| *upto <= self.used)
+        {
+            self.marks.pop_front();
+        }
+    }
+}
 
 // ── Streamed host-type bodies ────────────────────────────────────────────────
 
@@ -21,23 +61,30 @@ use crate::v8::RunError;
 /// the sandbox has not read yet, terminal state, and the sandbox read (at
 /// most one) waiting for data.
 pub(super) struct StreamState {
-    buffered: std::collections::VecDeque<Vec<u8>>,
+    buffered: VecDeque<Vec<u8>>,
     buffered_bytes: usize,
     /// `Some(Ok(()))` after a clean `StreamEnd`; `Some(Err(msg))` after a
     /// source failure. Reads observe EOF / rejection once the buffer drains.
     ended: Option<Result<(), String>>,
     cancelled: bool,
     pending: Option<v8::Global<v8::PromiseResolver>>,
+    /// The credit the host sends under.
+    granted: Causes,
 }
 
 impl StreamState {
-    fn new() -> Self {
+    /// `asked`: the call whose answer brought the stream; its first window
+    /// is open from there.
+    pub(super) fn new(asked: Option<Asked>) -> Self {
+        let mut granted = Causes::default();
+        granted.allow(types::STREAM_CREDIT_WINDOW_BYTES, asked);
         Self {
-            buffered: std::collections::VecDeque::new(),
+            buffered: VecDeque::new(),
             buffered_bytes: 0,
             ended: None,
             cancelled: false,
             pending: None,
+            granted,
         }
     }
 }
@@ -54,6 +101,8 @@ pub(super) struct StreamTableState {
     /// The run's address on outbound `StreamPull`/`StreamCancel` messages.
     pub(super) run_id: u32,
     pub(super) link: Option<Arc<dyn HostLink>>,
+    /// While a call's answer is decoded: the turn that made the call.
+    pub(super) brought_by: Option<Asked>,
 }
 
 impl StreamTable {
@@ -96,9 +145,52 @@ pub(super) struct OutStream {
     /// Unsent remainder of a guest chunk that outgrew the credit/chunk cap.
     backlog: Vec<u8>,
     backlog_sent: usize,
+    /// The turn that gave the host the stream.
+    given: Option<Asked>,
+    /// The sent bytes the host's pulls answer.
+    sent: Causes,
     /// A terminal frame (`StreamEnd`) went out or a cancel arrived; the
     /// entry only remains so late frames are recognized.
     done: bool,
+}
+
+#[cfg(test)]
+impl StreamState {
+    pub(super) fn grant(&mut self, bytes: u32, asked: Option<Asked>) {
+        self.granted.allow(bytes, asked);
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+}
+
+#[cfg(test)]
+impl OutStream {
+    pub(super) fn new(body: v8::Global<v8::Object>) -> Self {
+        Self {
+            body,
+            credit: types::STREAM_CREDIT_WINDOW_BYTES,
+            pending: None,
+            backlog: Vec::new(),
+            backlog_sent: 0,
+            given: None,
+            sent: Causes::default(),
+            done: false,
+        }
+    }
+
+    pub(super) fn note_sent(&mut self, bytes: u32, asked: Option<Asked>) {
+        self.sent.allow(bytes, asked);
+    }
+
+    pub(super) fn credit(&self) -> u32 {
+        self.credit
+    }
 }
 
 /// Per-run registry of outbound streamed bodies — the [`StreamTable`]
@@ -144,7 +236,8 @@ pub fn register_out_stream(scope: &mut v8::PinScope, body: v8::Local<v8::Object>
         return None;
     }
     // SAFETY: entry pointers are valid for the remainder of the turn.
-    let mut slot = unsafe { &*state }.out_streams.slot.borrow_mut();
+    let run = unsafe { &*state };
+    let mut slot = run.out_streams.slot.borrow_mut();
     let st = slot.as_mut()?;
     let id = st.next_id;
     st.next_id += 1;
@@ -156,6 +249,8 @@ pub fn register_out_stream(scope: &mut v8::PinScope, body: v8::Local<v8::Object>
             pending: None,
             backlog: Vec::new(),
             backlog_sent: 0,
+            given: run.asking.get(),
+            sent: Causes::default(),
             done: false,
         },
     );
@@ -209,20 +304,62 @@ pub fn register_hydrated_stream(scope: &mut v8::PinScope, stream_id: u32) -> boo
     let mut slot = unsafe { &*state }.streams.slot.borrow_mut();
     match slot.as_mut() {
         Some(state) => {
-            state.streams.insert(stream_id, StreamState::new());
+            let stream = StreamState::new(state.brought_by);
+            state.streams.insert(stream_id, stream);
             true
         }
         None => false,
     }
 }
 
+/// The turn without which the host could not have sent `msg`, a frame of a
+/// body streamed either way. `None` for every other message and in doubt.
+pub(super) fn stream_frame_asked(rs: &RunState, msg: &Inbound) -> Option<Asked> {
+    let (stream_id, bytes) = match msg {
+        // The host needs credit even for an empty chunk or the end.
+        Inbound::StreamChunk { stream_id, data } => (stream_id, data.len().max(1)),
+        Inbound::StreamEnd { stream_id, .. } => (stream_id, 1),
+        msg => {
+            // SAFETY: `out_streams` points into the run's live table entry.
+            let slot = unsafe { &*rs.out_streams.0 }.slot.borrow();
+            let streams = &slot.as_ref()?.streams;
+            return match msg {
+                Inbound::StreamPull { stream_id, credit } if *credit > 0 => {
+                    streams.get(stream_id)?.sent.of(*credit as usize)
+                }
+                Inbound::StreamCancel { stream_id, .. } => streams.get(stream_id)?.given,
+                _ => None,
+            };
+        }
+    };
+    // SAFETY: `streams` points into the run's live table entry.
+    let slot = unsafe { &*rs.streams.0 }.slot.borrow();
+    slot.as_ref()?.streams.get(stream_id)?.granted.of(bytes)
+}
+
+/// Name the call whose answer is being decoded, for the streams it brings.
+pub(super) fn set_brought_by(streams: *const StreamTable, asked: Option<Asked>) {
+    // SAFETY: the table outlives the run's events; transient borrow.
+    if let Some(state) = unsafe { &*streams }.slot.borrow_mut().as_mut() {
+        state.brought_by = asked;
+    }
+}
+
 /// Send a `StreamPull` credit grant for consumed bytes. Best-effort: a dead
 /// link surfaces through the run's own events soon enough.
-fn send_stream_credit(state: &StreamTableState, stream_id: u32, credit: u32) {
-    let Some(link) = &state.link else { return };
+fn send_stream_credit(
+    state: &mut StreamTableState,
+    stream_id: u32,
+    credit: u32,
+    asked: Option<Asked>,
+) {
     if credit == 0 {
         return;
     }
+    if let Some(stream) = state.streams.get_mut(&stream_id) {
+        stream.granted.allow(credit, asked);
+    }
+    let Some(link) = &state.link else { return };
     let _ = link.send(
         Addr::Run(state.run_id),
         Outbound::StreamPull { stream_id, credit },
@@ -272,8 +409,8 @@ pub(super) fn out_idle_deadline(rs: &RunState) -> Option<std::time::Instant> {
     }
 }
 
-/// Apply a host credit grant to an outbound stream (unknown or done streams
-/// ignore it).
+/// Apply a host credit grant to an outbound stream (unknown streams ignore
+/// it, done ones gain no credit).
 pub(super) fn note_out_credit(rs: &RunState, stream_id: u32, credit: u32) {
     // SAFETY: `out_streams` points into the run's live table entry.
     let table = unsafe { &*rs.out_streams.0 };
@@ -284,6 +421,8 @@ pub(super) fn note_out_credit(rs: &RunState, stream_id: u32, credit: u32) {
         if !stream.done {
             stream.credit = stream.credit.saturating_add(credit);
         }
+        // Also after the end: the host still reads what was sent before it.
+        stream.sent.consume(credit as usize);
     }
 }
 
@@ -553,6 +692,7 @@ fn drive_out_stream(
         };
         let run_id = st.run_id;
         let link = st.link.clone();
+        let asked = rs.asking();
         let Some(stream) = st.streams.get_mut(&id) else {
             return Step::Idle;
         };
@@ -584,6 +724,7 @@ fn drive_out_stream(
                 return Step::Idle;
             }
             stream.backlog_sent += n;
+            stream.sent.allow(n as u32, asked);
             stream.credit -= n as u32;
             *progressed = true;
         }
@@ -704,11 +845,11 @@ fn drive_out_stream(
 /// (benign races with a cancel already sent).
 pub(super) fn deliver_stream_frame(
     scope: &mut v8::PinScope,
-    streams: *const StreamTable,
+    rs: &RunState,
     msg: Inbound,
 ) -> Result<(), RunError> {
-    // SAFETY: the table outlives the run's events; transient borrow.
-    let table = unsafe { &*streams };
+    // SAFETY: `streams` points into the run's live table entry.
+    let table = unsafe { &*rs.streams.0 };
     let mut slot = table.slot.borrow_mut();
     let Some(state) = slot.as_mut() else {
         return Ok(()); // no run armed (stray message) — drop it
@@ -719,12 +860,14 @@ pub(super) fn deliver_stream_frame(
             let Some(stream) = state.streams.get_mut(&stream_id) else {
                 return Ok(());
             };
+            // Also when dropped: what comes next was sent under later credit.
+            stream.granted.consume(data.len());
             if stream.cancelled {
                 return Ok(());
             }
             if let Some(pending) = stream.pending.take() {
                 let credit = data.len() as u32;
-                send_stream_credit(state, stream_id, credit);
+                send_stream_credit(state, stream_id, credit, rs.asking());
                 drop(slot);
                 let value = bytes_to_uint8array(scope, data);
                 let resolver = v8::Local::new(scope, pending);
@@ -792,7 +935,7 @@ pub(super) fn deliver_stream_frame(
 /// End-of-run stream cleanup: cancel every stream the host may still be
 /// pumping and disarm the table. Idempotent.
 pub(super) fn close_run_streams(streams: *const StreamTable) {
-    // SAFETY: same contract as deliver_stream_frame.
+    // SAFETY: the table outlives the run's events; transient borrow.
     let table = unsafe { &*streams };
     let taken = table.slot.borrow_mut().take();
     if let Some(state) = taken {
@@ -893,8 +1036,8 @@ pub(crate) fn stream_read_callback(
         return;
     }
     // SAFETY: entry pointers are valid for the remainder of the turn.
-    let table = unsafe { &*state }.streams.as_ref();
-    let mut slot = table.slot.borrow_mut();
+    let run = unsafe { &*state };
+    let mut slot = run.streams.slot.borrow_mut();
     let Some(state) = slot.as_mut() else {
         drop(slot);
         let msg = v8_error_value(
@@ -915,7 +1058,7 @@ pub(crate) fn stream_read_callback(
         stream.buffered_bytes -= chunk.len();
         let credit = chunk.len() as u32;
         let value = bytes_to_uint8array(scope, chunk);
-        send_stream_credit(state, stream_id, credit);
+        send_stream_credit(state, stream_id, credit, run.asking.get());
         drop(slot);
         match value {
             Some(v) => {
@@ -1021,7 +1164,69 @@ fn bytes_to_uint8array<'s>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::v8::testsupport::{get_default, run_ok};
+
+    /// The turns of one run, told apart by the time counted before them.
+    fn turns() -> impl Fn(u64) -> Option<Asked> {
+        let began = std::time::Instant::now();
+        move |ms| {
+            Some(Asked {
+                began,
+                counted: std::time::Duration::from_millis(ms),
+            })
+        }
+    }
+
+    #[test]
+    fn bytes_belong_to_the_turn_whose_grant_they_needed() {
+        let turn = turns();
+        let mut causes = Causes::default();
+        causes.allow(10, turn(5));
+        causes.allow(4, turn(9));
+        assert_eq!(causes.of(1), turn(5));
+        assert_eq!(causes.of(10), turn(5));
+        assert_eq!(causes.of(11), turn(9));
+        assert_eq!(causes.of(15), None, "more than was granted");
+        causes.consume(10);
+        assert_eq!(causes.of(1), turn(9));
+        causes.consume(4);
+        assert_eq!(causes.of(1), None);
+    }
+
+    #[test]
+    fn grants_without_a_turn_stay_without_one() {
+        let turn = turns();
+        let mut causes = Causes::default();
+        causes.allow(10, None);
+        causes.allow(10, turn(5));
+        assert_eq!(causes.of(10), None);
+        assert_eq!(causes.of(11), turn(5));
+        // A later turn leaves the marks before it alone.
+        causes.allow(10, turn(7));
+        assert_eq!(causes.of(20), turn(5));
+        assert_eq!(causes.of(21), turn(7));
+        assert_eq!(causes.marks.len(), 3);
+    }
+
+    #[test]
+    fn a_long_body_keeps_no_more_marks_than_its_window_has_bytes() {
+        let turn = turns();
+        const WINDOW: u32 = 16;
+        let mut causes = Causes::default();
+        causes.allow(WINDOW, turn(0));
+        for ms in 1..1_000 {
+            causes.consume(1);
+            causes.allow(1, turn(ms));
+            assert!(causes.marks.len() <= WINDOW as usize);
+        }
+        // Equal turns share one mark.
+        for _ in 0..WINDOW {
+            causes.consume(1);
+            causes.allow(1, turn(1_000));
+        }
+        assert_eq!(causes.marks.len(), 1);
+    }
 
     #[test]
     fn a_buffered_body_is_a_readable_stream() {

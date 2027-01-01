@@ -172,6 +172,26 @@ enum Events {
 }
 
 impl RunHandle {
+    /// The handle of a run started without an engine: a one-off with its own
+    /// channel, or a call on the instance behind the other.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        token: u64,
+        events: Result<sandbox::OneoffSender, sandbox::RunEventSender>,
+        ctl: Arc<OnceLock<sandbox::GuardCtl>>,
+    ) -> Self {
+        Self {
+            token,
+            run_id: 1,
+            events: events.map_or_else(Events::Instance, Events::Oneoff),
+            ctl,
+            heap: types::HeapLimits {
+                soft_memory_mb: 0,
+                hard_memory_mb: 0,
+            },
+        }
+    }
+
     /// Send one message to the run; dropped if the run has finished. A hard
     /// Terminate kills the run's turn if it is executing right now;
     /// otherwise it is delivered like any message and abandons the run at
