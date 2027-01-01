@@ -2729,9 +2729,10 @@ has to grow it back, so only a genuinely parked instance should pay it. A
 settle frees nothing the prefix still reaches — module state, caches and
 compiled code survive it, and the instance stays warm. The exception: a settle
 collection that fires the near-heap callback retires the instance (its one
-raise is spent). The registry drops it at the next acquire of its prefix;
-until then it still counts as idle in `stats()` and can be picked as an
-eviction victim, which frees nothing. A call that races the retire gets
+raise is spent). `stats()` omits the retired idle instance from counts, idle
+memory and prefix rows. The registry drops it at the next acquire of its
+prefix unless eviction picks it first, which frees nothing. A call that
+races the retire gets
 `ERR_INSTANCE_RESET` (cause memory, no culprit run) or `ERR_INTERNAL`, never
 a hang.
 Per-prefix fairness caps and the wait-vs-cold-start acquire policy
