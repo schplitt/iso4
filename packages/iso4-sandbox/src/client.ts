@@ -1182,16 +1182,21 @@ export class RuntimeIpcClient {
     }
     const cancelSoft = cancelGrace(false)
     const cancelHard = cancelGrace(true)
-    if (hardAbortSignal?.aborted || signal?.aborted) {
-      (hardAbortSignal?.aborted ? cancelHard : cancelSoft)()
-      entry.detachAbort = NOOP
+    if (hardAbortSignal?.aborted) {
+      cancelHard()
     } else {
-      signal?.addEventListener('abort', cancelSoft, { once: true })
+      // A foreground soft abort can still escalate during background work.
+      const softAborted = signal?.aborted
+      if (!softAborted)
+        signal?.addEventListener('abort', cancelSoft, { once: true })
       hardAbortSignal?.addEventListener('abort', cancelHard, { once: true })
       entry.detachAbort = () => {
-        signal?.removeEventListener('abort', cancelSoft)
+        if (!softAborted)
+          signal?.removeEventListener('abort', cancelSoft)
         hardAbortSignal?.removeEventListener('abort', cancelHard)
       }
+      if (softAborted)
+        cancelSoft()
     }
 
     entry.resolve({

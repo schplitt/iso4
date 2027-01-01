@@ -5,6 +5,7 @@
  * lazily opened UDS connections, and exposes the `Sandbox` + `Prefix` API.
  */
 
+import { addAbortListener } from 'node:events'
 import { Buffer } from 'node:buffer'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { rmSync } from 'node:fs'
@@ -731,12 +732,98 @@ function thrownRunError<C extends string>(error: Pick<RunError, 'name' | 'messag
   return err
 }
 
+// abort(undefined) would substitute a DOMException for a readable undefined.
+const undefinedReason = Symbol('undefined abort reason')
+
+const getAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted')?.get as (this: AbortSignal) => boolean
+
+class CallSignals {
+  private readonly detach: (() => void)[] = []
+  epilogue?: Promise<unknown>
+
+  follow(source?: AbortSignal): AbortSignal | undefined {
+    if (source === undefined)
+      return undefined
+    const own = new AbortController()
+    let done = false
+    let subscription: Disposable | undefined
+    let registered: Parameters<EventTarget['addEventListener']>[1] | undefined
+    const detach = (): void => {
+      done = true
+      if (subscription !== undefined) {
+        subscription[Symbol.dispose]()
+        subscription = undefined
+      } else if (registered !== undefined) {
+        // Registration can fail or deliver before Node returns the disposable.
+        EventTarget.prototype.removeEventListener.call(source, 'abort', registered)
+      }
+      registered = undefined
+    }
+    const forward = (): void => {
+      if (done || !getAborted.call(source))
+        return
+      detach()
+      let reason: unknown
+      try {
+        reason = source.reason
+      } catch {
+        own.abort()
+        return
+      }
+      own.abort(reason === undefined ? undefinedReason : reason)
+    }
+    forward()
+    if (done)
+      return own.signal
+
+    // Node's helper supplies propagation resistance. A synthetic event must
+    // leave the listener armed until native cancellation or call cleanup.
+    const adapter = {
+      get aborted() {
+        return getAborted.call(source)
+      },
+      addEventListener(type, listener, options) {
+        registered = listener
+        const persistent = { __proto__: null, ...typeof options === 'object' && options, once: false }
+        EventTarget.prototype.addEventListener.call(source, type, listener, persistent)
+      },
+      removeEventListener(type, listener) {
+        EventTarget.prototype.removeEventListener.call(source, type, listener)
+      },
+    } as AbortSignal
+    try {
+      subscription = addAbortListener(adapter, forward)
+      if (done)
+        detach()
+      else
+        forward()
+      if (!done)
+        this.detach.push(detach)
+    } catch (error) {
+      detach()
+      throw error
+    }
+    return own.signal
+  }
+
+  finish(): void {
+    const stop = (): void => {
+      for (const remove of this.detach)
+        remove()
+    }
+    if (this.epilogue === undefined)
+      stop()
+    else
+      this.epilogue.then(stop, stop)
+  }
+}
+
 function abortedResult(reason?: unknown, from?: RunResult | CallResult): RunAborted {
   return {
     status: 'aborted',
     ok: false,
     error: { code: 'ERR_ABORTED', name: 'AbortError', message: 'run was aborted' },
-    reason,
+    reason: reason === undefinedReason ? undefined : reason,
     stdout: from?.stdout ?? [],
     stderr: from?.stderr ?? [],
     durationMs: from?.durationMs ?? 0,
@@ -829,12 +916,12 @@ class SandboxImpl implements Sandbox {
   async run(options: RunCallOptions): Promise<CallResult>
   async run(options: RunOptions): Promise<RunResult>
   async run(options: RunOptions & Partial<RunCallOptions>): Promise<RunResult | CallResult> {
-    if (options.signal?.aborted) {
-      return abortedResult(options.signal.reason)
-    }
-    if (options.hardAbortSignal?.aborted) {
-      return abortedResult(options.hardAbortSignal.reason)
-    }
+    const initialSignal = options.signal
+    if (initialSignal?.aborted)
+      return abortedResult(initialSignal.reason)
+    const initialHard = options.hardAbortSignal
+    if (initialHard?.aborted)
+      return abortedResult(initialHard.reason)
     validateLimits(options.limits)
     // A one-off run always gets a fresh isolate, so its own cap is legal:
     // per-run, per-prefix and the sandbox default are the three
@@ -864,6 +951,7 @@ class SandboxImpl implements Sandbox {
     // Per-run stream registry: bodies that outgrow the probe cross as
     // stream handles pumped under flow control instead of inline bytes.
     const streams = new StreamSourceRegistry()
+    const signals = new CallSignals()
     try {
       const call = options.call === undefined
         ? undefined
@@ -871,6 +959,9 @@ class SandboxImpl implements Sandbox {
             exportPath: options.call.export,
             argsBlob: await serializeHostValue(options.call.args ?? [], this.brandKey, streams),
           }
+      const { signal: soft, hardAbortSignal: hard } = options
+      const signal = signals.follow(soft)
+      const hardAbortSignal = hard === soft ? signal : signals.follow(hard)
       return await this.pool.withClient(async (client, queueWaitMs) => {
         // Every global is installed natively by the runtime, so user code
         // always starts at line 1.
@@ -882,11 +973,12 @@ class SandboxImpl implements Sandbox {
           dispatch,
           imports: bindings,
           importDispatch: handlers,
-          signal: options.signal,
-          hardAbortSignal: options.hardAbortSignal,
+          signal,
+          hardAbortSignal,
           call,
           streams,
         })
+        signals.epilogue = raw.epilogue
         // `call` present ⇒ the value blob is the function's return value;
         // absent ⇒ the exports object. Never both. A result body that
         // streamed hydrates through the run's outbound registry into
@@ -909,13 +1001,13 @@ class SandboxImpl implements Sandbox {
         // remap to `status: 'aborted'` with the abort reason, keeping the real
         // telemetry Rust reported.
         if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
-          if (options.signal?.aborted)
-            return abortedResult(options.signal.reason, decoded)
-          if (options.hardAbortSignal?.aborted)
-            return abortedResult(options.hardAbortSignal.reason, decoded)
+          if (signal?.aborted)
+            return abortedResult(signal.reason, decoded)
+          if (hardAbortSignal?.aborted)
+            return abortedResult(hardAbortSignal.reason, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, options.hardAbortSignal)
+      }, signal, hardAbortSignal)
     } catch (error) {
       // Failure before or during the exchange: nothing will pump these
       // sources anymore; release them (idempotent with the client's own
@@ -928,6 +1020,8 @@ class SandboxImpl implements Sandbox {
       if (error instanceof ProtocolDesyncError)
         return desyncResult(error)
       throw error
+    } finally {
+      signals.finish()
     }
   }
 
@@ -1240,12 +1334,12 @@ implements Prefix<G, M> {
     if (this._status === 'broken')
       throw this.brokenError()
 
-    if (options.signal?.aborted) {
-      return abortedResult(options.signal.reason)
-    }
-    if (options.hardAbortSignal?.aborted) {
-      return abortedResult(options.hardAbortSignal.reason)
-    }
+    const initialSignal = options.signal
+    if (initialSignal?.aborted)
+      return abortedResult(initialSignal.reason)
+    const initialHard = options.hardAbortSignal
+    if (initialHard?.aborted)
+      return abortedResult(initialHard.reason)
     validateLimits(options.limits)
     if (options.limits !== undefined && 'memoryMb' in options.limits) {
       throw new TypeError(
@@ -1276,10 +1370,7 @@ implements Prefix<G, M> {
     const streams = new StreamSourceRegistry()
     const open = { controller: new AbortController(), sent: false }
     this.openCalls.add(open)
-    // The handle's abort acts as a second hard-abort signal for this call.
-    const hardAbortSignal = options.hardAbortSignal === undefined
-      ? open.controller.signal
-      : AbortSignal.any([options.hardAbortSignal, open.controller.signal])
+    const signals = new CallSignals()
     let epilogue: Promise<unknown> | undefined
     try {
       // Same host-type-aware args leg as SandboxImpl.run — a real `Request`
@@ -1290,6 +1381,12 @@ implements Prefix<G, M> {
         exportPath: options.export,
         argsBlob: await serializeHostValue(options.args ?? [], this.brandKey, streams),
       }
+      const { signal: soft, hardAbortSignal: hard } = options
+      const signal = signals.follow(soft)
+      const userHard = hard === soft ? signal : signals.follow(hard)
+      const hardAbortSignal = userHard === undefined
+        ? open.controller.signal
+        : AbortSignal.any([userHard, open.controller.signal])
       return await this.pool.withClient(async (client, queueWaitMs) => {
         // Disposed while waiting for a connection: never sent.
         if (open.controller.signal.aborted)
@@ -1303,11 +1400,12 @@ implements Prefix<G, M> {
           dispatch,
           importRebinds: merged.rebinds,
           importDispatch: merged.handlers,
-          signal: options.signal,
+          signal,
           hardAbortSignal,
           call,
           streams,
         })
+        signals.epilogue = raw.epilogue
         // The value blob is the function's return value. Streamed result
         // bodies hydrate through the run's outbound registry.
         const completion = withBodyStreamBinder(
@@ -1333,13 +1431,13 @@ implements Prefix<G, M> {
         // See the note in SandboxImpl.run — remap a graceful ERR_ABORTED Result
         // to `status: 'aborted'`, preserving the runtime's telemetry.
         if (decoded.status === 'failed' && decoded.error.code === 'ERR_ABORTED') {
-          if (options.signal?.aborted)
-            return abortedResult(options.signal.reason, decoded)
+          if (signal?.aborted)
+            return abortedResult(signal.reason, decoded)
           if (hardAbortSignal.aborted)
             return abortedResult(hardAbortSignal.reason, decoded)
         }
         return withQueueWait(decoded, queueWaitMs)
-      }, options.signal, hardAbortSignal)
+      }, signal, hardAbortSignal)
     } catch (error) {
       streams.releaseAll()
       // Disposed before the send: the same refusal as a call after dispose.
@@ -1353,6 +1451,7 @@ implements Prefix<G, M> {
         return desyncResult(error)
       throw error
     } finally {
+      signals.finish()
       // A call with background work stays open, so an abort dispose can cut it.
       const close = (): boolean => this.openCalls.delete(open)
       if (epilogue === undefined)

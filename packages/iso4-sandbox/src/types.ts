@@ -1221,6 +1221,9 @@ export interface PrefixCallOptions<
    */
   limits?: ResourceLimits
   /**
+   * Both signals are captured after argument processing, before queueing.
+   * Replacing them later has no effect, including during background work.
+   *
    * Abort the run. Firing this is always SOFT: while queued the caller is
    * dequeued; a running run is abandoned at its next execution boundary —
    * nothing is interrupted mid-execution, the warm instance survives, and
@@ -1286,6 +1289,9 @@ export interface RunOptions {
   globals?: HostGlobals
   imports?: Imports
   /**
+   * Both signals are captured after argument processing, before queueing.
+   * Replacing them later has no effect, including during background work.
+   *
    * Abort the run. Firing this is always SOFT: while queued the caller is
    * dequeued; a running run is abandoned at its next execution boundary —
    * nothing is interrupted mid-execution, the warm instance survives, and
@@ -1353,10 +1359,9 @@ export interface ReadExportsResult {
 // ─────────────────────────────────────────────────────────────────────────
 
 /**
- * Why a run was aborted — whatever value was passed to the aborting
- * `AbortController.abort(reason)` (or left `undefined`). Opaque to iso4 and
- * surfaced verbatim on {@link RunAborted.reason}; a consumer built on top
- * (e.g. a durable-workflow kernel expressing "suspend") gives it meaning.
+ * {@link RunAborted.reason} preserves the aborting signal’s reason verbatim,
+ * including a readable `undefined`. If reading the reason throws after capture,
+ * the call uses the default `AbortError`.
  */
 export type AbortReason = unknown
 
@@ -1691,7 +1696,9 @@ export interface RunFailure {
  * `run()`, or a host handler that aborted the run. A deliberate outcome, not a
  * crash: `error` is retained (its `code` is always `ERR_ABORTED`) so existing
  * `!result.ok` / `error.code` checks keep working, and `reason` carries the
- * value handed to `abort(reason)`.
+ * captured signal’s reason, including a readable `undefined`. If reading it
+ * throws after capture, the reason defaults to an `AbortError`. An error
+ * during the initial signal check rejects the call.
  */
 export interface RunAborted {
   status: 'aborted'

@@ -2988,6 +2988,32 @@ during a run**, not just at entry. A signal already aborted at entry
 short-circuits to `ERR_ABORTED` before any frame is sent; while queued,
 either signal dequeues the caller.
 
+After processing arguments and before queueing, `sandbox.run()` and
+`prefix.call()` capture both signal references. Replacing, adding or
+removing a signal in the options later has no effect on that call. The
+pool and connection use private signals that follow the captured pair
+through execution, body streaming and any remaining `waitUntil` work.
+
+When cancellation determines the result, the call resolves as `aborted`
+with `ERR_ABORTED` and the captured reason, including a readable
+`undefined`. If reading the reason throws after capture, use the default
+`AbortError` from `AbortController.abort()`. An error in the initial check
+rejects only that call. Cancellation after delivery can stop background
+work without changing the result. Cutting only the body stream leaves the
+status of already finished `waitUntil` work intact.
+
+Prompt cancellation assumes Node can register and dispatch listeners.
+An ordinary `stopImmediatePropagation()` cannot block cancellation. A
+synthetic event alone neither cancels the call nor disarms the listener.
+If caller code breaks registration or dispatch, an idle call may wait
+indefinitely until another check, a timeout or completion.
+
+The private adapter relies on how Node installs `addAbortListener`: it
+forwards the helper's options, including symbol keys, and keeps the
+listener until the native signal is aborted or the call finishes. Node
+does not guarantee support for a structural adapter. Recheck delivery
+and cleanup on supported Node versions when upgrading.
+
 **Soft abort (`signal` — the default).** On abort the client writes a
 `Terminate` frame (runId + mode `0`) and keeps the connection routing. The
 runtime delivers it to the run like any other event, so it lands at a turn
