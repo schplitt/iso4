@@ -9,7 +9,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { resolveRuntimeBinary } from '../src/binary.js'
 import { createSandbox } from '../src/index.js'
 
@@ -94,6 +94,33 @@ describe('OS sandbox', () => {
       expect(on.slice(0, sameHour ? 4 : 3)).toEqual(off.slice(0, sameHour ? 4 : 3))
       if (tz !== undefined)
         expect(on[0]).toBe(tz)
+    }, 20_000)
+  }
+
+  // High memory limits did not work on x86_64 Linux with the OS sandbox on.
+  for (const [call, memoryMb] of [
+    ['run()', 2143],
+    ['run()', 2144],
+    ['run()', 2200],
+    ['run()', 4096],
+    ['run()', 8192],
+    ['prefix call', 2016],
+    ['prefix call', 2017],
+    ['prefix call', 4096],
+  ] as const) {
+    test(`a ${call} works with memoryMb ${memoryMb}`, async ({ skip }) => {
+      // An inherited off switch would hide the failure.
+      vi.stubEnv('ISO4_NO_OS_SANDBOX', undefined)
+      const sandbox = await createSandbox({ maxConcurrentRuns: 1 }).finally(() => vi.unstubAllEnvs())
+      try {
+        const result = call === 'run()'
+          ? await sandbox.run({ code: 'export default 42', limits: { memoryMb } })
+          : await (await sandbox.prepare({ id: 'high-limit', code: 'export default () => 42', memoryMb })).call({ export: 'default' })
+        skip(!result.ok && result.error.code === 'ERR_CAPACITY_MEMORY', `this computer has too little memory for ${memoryMb} MB`)
+        expect(result).toMatchObject({ ok: true, ...(call === 'run()' ? { exports: { default: 42 } } : { value: 42 }) })
+      } finally {
+        await sandbox.dispose()
+      }
     }, 20_000)
   }
 })
