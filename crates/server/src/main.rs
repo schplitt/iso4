@@ -15,7 +15,7 @@ use iso4_types as types;
 use iso4_wire::frame as ipc;
 
 use std::num::NonZeroUsize;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 
 fn main() {
@@ -31,12 +31,11 @@ fn main() {
         cores,
         max_waiting,
         node_pid,
-        child,
-    } = parse_args();
-    let child = Arc::new(child);
+        dispatch,
+    } = parse_args(std::env::args().collect());
 
     // Before V8 starts and before the file lock, which would refuse the crash file.
-    crash::install(&socket_path, child.key.as_deref());
+    crash::install(&socket_path, dispatch.child.key.as_deref());
 
     // Opened before the file lock, which hides `/proc/<pid>`.
     let node = node_pid.and_then(process::open_node);
@@ -123,10 +122,7 @@ fn main() {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let engine = Arc::clone(&engine);
-                let child = Arc::clone(&child);
-                let conns = Arc::clone(&conns);
-                std::thread::spawn(move || session::handle_client(stream, engine, child, conns));
+                dispatch.spawn(stream, &engine, &conns);
             }
             Err(e) => {
                 iso4_core::log!("[iso4-v8] accept error: {e}");
@@ -144,17 +140,37 @@ struct Args {
     cores: Option<NonZeroUsize>,
     max_waiting: Option<NonZeroUsize>,
     node_pid: Option<i32>,
-    child: ipc::ChildFacts,
+    dispatch: Dispatch,
 }
 
-fn parse_args() -> Args {
-    let args: Vec<String> = std::env::args().collect();
+struct Dispatch {
+    child: Arc<ipc::ChildFacts>,
+    tick: std::time::Duration,
+}
+
+impl Dispatch {
+    fn spawn(
+        &self,
+        stream: UnixStream,
+        engine: &Arc<Engine>,
+        conns: &Arc<session::Connections>,
+    ) -> std::thread::JoinHandle<()> {
+        let engine = Arc::clone(engine);
+        let child = Arc::clone(&self.child);
+        let conns = Arc::clone(conns);
+        let tick = self.tick;
+        std::thread::spawn(move || session::handle_client(stream, engine, child, conns, tick))
+    }
+}
+
+fn parse_args(args: Vec<String>) -> Args {
     let mut socket: Option<String> = None;
     let mut warm_budget_bytes: Option<u64> = None;
     let mut host_reserve_bytes: u64 = EngineOptions::default().host_reserve_bytes;
     let mut idle_settle_secs: u64 = 0;
     let mut cores: Option<NonZeroUsize> = None;
     let mut max_waiting: Option<NonZeroUsize> = None;
+    let mut tick = session::DEFAULT_TICK;
     let mut node_pid: Option<i32> = None;
     let mut key: Option<String> = None;
     let mut id: Option<u64> = None;
@@ -235,6 +251,20 @@ fn parse_args() -> Args {
                     _ => {
                         iso4_core::log!(
                             "[iso4-v8] --max-waiting must be an integer of at least 1, got {:?}",
+                            args[i + 1]
+                        );
+                        std::process::exit(1);
+                    }
+                }
+                i += 2;
+            }
+            "--tick-ms" if i + 1 < args.len() => {
+                // How often a supervisor peer gets a StatsPush.
+                match args[i + 1].parse::<u64>() {
+                    Ok(n) if n >= 1 => tick = std::time::Duration::from_millis(n),
+                    _ => {
+                        iso4_core::log!(
+                            "[iso4-v8] --tick-ms must be an integer of at least 1, got {:?}",
                             args[i + 1]
                         );
                         std::process::exit(1);
@@ -325,6 +355,9 @@ fn parse_args() -> Args {
         cores,
         max_waiting,
         node_pid,
-        child: ipc::ChildFacts { id, kind, key },
+        dispatch: Dispatch {
+            child: Arc::new(ipc::ChildFacts { id, kind, key }),
+            tick,
+        },
     }
 }

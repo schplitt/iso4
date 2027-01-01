@@ -108,13 +108,13 @@ fn read_frame(stream: &mut UnixStream) -> Vec<u8> {
     body
 }
 
-/// The handshake from `closed_stderr.rs`: the version, role node, no
+/// The handshake from `closed_stderr.rs`: the version, the role, no
 /// incarnation, a format-15 null probe, a 16-byte token. Returns the `Hello` frame body.
-fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
+fn authenticate_as(stream: &mut UnixStream, role: u8) -> Vec<u8> {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut auth = (VERSION.len() as u32).to_be_bytes().to_vec();
     auth.extend_from_slice(VERSION.as_bytes());
-    auth.push(0);
+    auth.push(role);
     auth.push(0);
     auth.extend_from_slice(&3u32.to_be_bytes());
     auth.extend_from_slice(&[0xFF, 0x0F, 0x30]);
@@ -124,6 +124,33 @@ fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
     let hello = read_frame(stream);
     assert_eq!(hello[..2], [0x05, 0], "Hello, status ok");
     hello
+}
+
+fn authenticate(stream: &mut UnixStream) -> Vec<u8> {
+    authenticate_as(stream, 0)
+}
+
+/// Greets as a supervisor; returns after the first `StatsPush`.
+fn authenticate_supervisor(stream: &mut UnixStream) {
+    authenticate_as(stream, 1);
+    assert_eq!(read_frame(stream)[0], 0x0E, "the first StatsPush");
+}
+
+/// The pusher thread works under the child's OS sandbox too.
+#[test]
+fn a_real_child_keeps_pushing_its_stats() {
+    let (spawned, node) = spawn(&["--tick-ms", "1000"]);
+    drop(node);
+    // Taken before the first push, so a slow reader never shortens the time.
+    let start = Instant::now();
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    for _ in 0..2 {
+        assert_eq!(read_frame(&mut sup)[0], 0x0E, "a StatsPush every tick");
+    }
+    // Two ticks since the first push; with the option lost, 0.5 s.
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(2), "{took:?}");
 }
 
 /// A `Run` frame (run id 1) with no key or filename, default limits but
@@ -196,6 +223,8 @@ fn bad_flag_values_are_fatal() {
         ("--cores", "x"),
         ("--max-waiting", "0"),
         ("--max-waiting", "x"),
+        ("--tick-ms", "0"),
+        ("--tick-ms", "x"),
         ("--node-pid", "x"),
         ("--key", ""),
         ("--key", long_key.as_str()),
@@ -209,6 +238,20 @@ fn bad_flag_values_are_fatal() {
         assert_eq!(out.status.code(), Some(1), "{flag} {value}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(&format!("{flag} must be")), "{stderr}");
+    }
+}
+
+#[test]
+fn tick_ms_takes_exactly_one_value() {
+    for (args, unknown) in [
+        (&["--socket", "/unused/sock", "--tick-ms"][..], "--tick-ms"),
+        (&["--tick-ms", "400", "--nope"][..], "--nope"),
+    ] {
+        let out = run_to_exit(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = format!("unknown argument: {unknown}\n");
+        assert!(stderr.contains(&expected), "{stderr}");
     }
 }
 
