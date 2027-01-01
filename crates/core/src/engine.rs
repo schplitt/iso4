@@ -497,6 +497,13 @@ impl Engine {
         self.warm.load()
     }
 
+    /// The runs in flight, background work included.
+    /// For the server crate; not a stable API.
+    #[doc(hidden)]
+    pub fn running(&self) -> usize {
+        self.warm.running()
+    }
+
     /// The container limit, host reserve and admission line in force.
     pub fn capacity(&self) -> Capacity {
         let limit = container::limit_info();
@@ -613,17 +620,20 @@ impl Engine {
     }
 
     /// Forget a prefix and drop its idle instances. Busy instances finish
-    /// their runs and are dropped instead of pooled.
-    pub fn dispose_prefix(&self, prefix_id: &str) {
+    /// their runs and are dropped instead of pooled; returns how many, and
+    /// the runs on them.
+    pub fn dispose_prefix(&self, prefix_id: &str) -> (usize, usize) {
         // The store lock spans the warm dispose so it is atomic with a
         // concurrent release's aliveness check (lock order prefixes → warm).
-        let existed = {
+        let (existed, busy) = {
             let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
             let existed = store.remove(prefix_id).is_some();
-            self.warm.dispose_prefix(prefix_id);
-            existed
+            (existed, self.warm.dispose_prefix(prefix_id))
         };
-        crate::log!("[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (existed={existed})");
+        crate::log!(
+            "[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (existed={existed}, busy={busy:?})"
+        );
+        busy
     }
 
     /// Observe retirement before the prefix store unlocks (session tests).
@@ -1059,7 +1069,7 @@ fn is_alias(entry: &PrefixEntry, alias: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{channel_link, Addr, Inbound, NoopObserver};
+    use crate::link::{channel_link, Addr, HostLink, Inbound, LinkError, NoopObserver};
 
     #[test]
     fn the_keeper_isolate_is_on_by_default() {
@@ -1118,6 +1128,127 @@ mod tests {
             other => panic!("expected a failure Result, got {other:?}"),
         }
         assert!(host.try_recv().is_err(), "exactly one answer");
+    }
+
+    /// Notes what a run tells its link, in order.
+    struct NotingLink(crossbeam_channel::Sender<&'static str>);
+
+    impl HostLink for NotingLink {
+        fn send(&self, _to: Addr, msg: Outbound) -> Result<(), LinkError> {
+            let _ = self.0.send(match msg {
+                Outbound::Result { .. } => "Result",
+                Outbound::RunComplete { .. } => "RunComplete",
+                Outbound::BridgeCall { .. } => "BridgeCall",
+                _ => "other",
+            });
+            Ok(())
+        }
+
+        fn finished(&self, _to: Addr) {
+            let _ = self.0.send("finished");
+        }
+
+        fn answered(&self, _to: Addr) {
+            let _ = self.0.send("answered");
+        }
+    }
+
+    #[test]
+    fn a_run_is_answered_once_after_its_completion() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::new(0, 0));
+        let (tx, notes) = crossbeam_channel::unbounded();
+        let caller = Caller {
+            link: Arc::new(NotingLink(tx)),
+            observer: Arc::new(NoopObserver),
+            call_ids: Arc::new(AtomicU32::new(0)),
+            brand_key: String::new(),
+        };
+        let heard = |wanted: &[&str]| {
+            for want in wanted {
+                let note = notes.recv_timeout(std::time::Duration::from_secs(30));
+                assert_eq!(note.expect("a note"), *want);
+            }
+        };
+        let code = "export const f = () => 1; \
+                    export const g = () => { waitUntil(new Promise((r) => setTimeout(r, 20))); return 1 }; \
+                    export const h = () => tool()";
+        let prepared = engine.prepare(
+            "p".to_string(),
+            code.to_string(),
+            None,
+            types::HeapLimits::default(),
+            vec![types::HostGlobalDef::bridge("tool")],
+            Vec::new(),
+            [0; 16],
+        );
+        prepared.expect("stored");
+        let mut calls = 0;
+        let mut call = |export: &str| {
+            calls += 1;
+            let req = types::PrefixRunRequest {
+                run_id: calls,
+                prefix_id: "p".to_string(),
+                hash: [0; 16],
+                limits: types::RunLimits::default(),
+                globals: vec![types::HostGlobalDef::bridge("tool")],
+                import_rebinds: Vec::new(),
+                call: types::CallSpec {
+                    export_path: export.to_string(),
+                    args_blob: crate::testval::to_blob(&crate::testval::TestValue::Array(
+                        Vec::new(),
+                    )),
+                },
+            };
+            let mut handle = None;
+            engine
+                .prefix_run(req, &caller, &mut |h| handle = Some(h))
+                .expect("admitted");
+            handle.expect("registered")
+        };
+        call("f");
+        heard(&["finished", "Result", "answered"]);
+        call("g");
+        heard(&["Result", "finished", "RunComplete", "answered"]);
+        let parked = call("h");
+        heard(&["BridgeCall"]);
+        parked.deliver(Inbound::ConnectionLost { detail: None });
+        heard(&["finished", "Result", "answered"]);
+
+        for lost in [false, true] {
+            let req = types::RunRequest {
+                run_id: 9,
+                code: if lost {
+                    "await tool()"
+                } else {
+                    "export default 1"
+                }
+                .to_string(),
+                filename: None,
+                heap: types::HeapLimits::default(),
+                limits: types::RunLimits::default(),
+                globals: vec![types::HostGlobalDef::bridge("tool")],
+                imports: Vec::new(),
+                call: None,
+            };
+            let mut handle = None;
+            engine
+                .run(req, &caller, &mut |h| handle = Some(h))
+                .expect("admitted");
+            if lost {
+                heard(&["BridgeCall"]);
+                let handle = handle.expect("registered");
+                handle.deliver(Inbound::ConnectionLost { detail: None });
+            }
+            heard(&["finished", "Result", "answered"]);
+        }
+        // The engine still holds the link while a run is taken down.
+        drop((parked, caller));
+        assert_eq!(
+            notes.recv_timeout(std::time::Duration::from_secs(30)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+            "nothing follows"
+        );
     }
 
     #[test]

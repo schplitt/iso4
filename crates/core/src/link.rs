@@ -118,6 +118,10 @@ pub trait HostLink: Send + Sync {
     /// A started run at `to` is over: called once, before its final message.
     /// A frontend drops its routing state for the run here.
     fn finished(&self, _to: Addr) {}
+
+    /// The run's completion went to `send`: called once, after `finished`.
+    /// Only a late `StreamCancel` or `StreamEnd` can follow.
+    fn answered(&self, _to: Addr) {}
 }
 
 /// Which console stream a line went to.

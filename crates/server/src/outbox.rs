@@ -53,6 +53,7 @@ impl OutFrame {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 struct OutboxState {
     queue: std::collections::VecDeque<OutFrame>,
     /// Bytes queued: payload bytes for whole frames (their 5 envelope bytes
@@ -73,6 +74,38 @@ struct OutboxState {
     /// framing integrity; queue order still decides frame order (inline is
     /// only taken when the queue is empty, so nothing is bypassed).
     writing: bool,
+    /// Frames taken for writing so far, and those fully written. Frames go
+    /// out in the order they were taken.
+    accepted: u64,
+    written: u64,
+    /// Runs without their `run_answered` yet, which follows the completion.
+    open_runs: usize,
+}
+
+impl OutboxState {
+    /// Nothing was left to write, and nothing was written, for
+    /// [`OUTBOX_STALL_TIMEOUT`] since the drain. `idle` keeps the frames
+    /// written when that began, and the time.
+    fn idle_too_long(
+        &self,
+        idle: &mut Option<(u64, std::time::Instant)>,
+        drained: bool,
+        now: std::time::Instant,
+    ) -> bool {
+        if !drained || self.written != self.accepted {
+            *idle = None;
+            return false;
+        }
+        match *idle {
+            Some((written, since)) if written == self.written => {
+                now.duration_since(since) >= OUTBOX_STALL_TIMEOUT
+            }
+            _ => {
+                *idle = Some((self.written, now));
+                false
+            }
+        }
+    }
 }
 
 struct OutboxShared {
@@ -86,6 +119,16 @@ struct OutboxShared {
     /// For unblocking both socket halves when the outbox dies: the writer
     /// may be parked in `write_all` and the session demux in its read.
     stream: UnixStream,
+    /// The frame counts a thread found not written yet in
+    /// [`Outbox::wait_written`].
+    #[cfg(test)]
+    waits: Mutex<std::collections::HashSet<u64>>,
+    /// `flush_runs` found a run without its `run_answered`.
+    #[cfg(test)]
+    awaits_runs: std::sync::atomic::AtomicBool,
+    /// While set, senders of a `Result` wait here; how many do.
+    #[cfg(test)]
+    results_held: Mutex<Option<usize>>,
 }
 
 impl OutboxShared {
@@ -94,7 +137,10 @@ impl OutboxShared {
     fn kill(&self, state: &mut OutboxState, reason: String) {
         if state.dead.is_none() {
             state.dead = Some(reason);
-            self.stream.shutdown(std::net::Shutdown::Both).ok();
+            // One by one: macOS refuses `Both` once the peer ended its sending side.
+            for half in [std::net::Shutdown::Write, std::net::Shutdown::Read] {
+                self.stream.shutdown(half).ok();
+            }
         }
         self.not_full.notify_all();
         self.not_empty.notify_all();
@@ -169,16 +215,112 @@ impl Outbox {
                 dead: None,
                 producers: 1,
                 writing: false,
+                accepted: 0,
+                written: 0,
+                open_runs: 0,
             }),
             not_full: std::sync::Condvar::new(),
             not_empty: std::sync::Condvar::new(),
             stream: stream.try_clone()?,
+            #[cfg(test)]
+            waits: Mutex::default(),
+            #[cfg(test)]
+            awaits_runs: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            results_held: Mutex::new(None),
         });
         let writer_inner = Arc::clone(&inner);
         std::thread::Builder::new()
             .name("iso4-conn-writer".to_string())
             .spawn(move || writer_loop(writer_stream, &writer_inner))?;
         Ok(Outbox { inner })
+    }
+
+    /// Wait until the frames accepted before this call are written or the
+    /// connection is dead; the writer's stall bound ends a peer that stops reading.
+    pub(crate) fn flush(&self) {
+        self.wait_written(self.accepted());
+    }
+
+    pub(crate) fn run_began(&self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.open_runs += 1;
+    }
+
+    /// The run's completion was sent, or could not be.
+    pub(crate) fn run_answered(&self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.open_runs -= 1;
+    }
+
+    /// Wait for the `run_answered` of every run too, then `flush`. A
+    /// `drained` child has no run in flight, only completions on their way
+    /// here: if the wait goes on for [`OUTBOX_STALL_TIMEOUT`] with nothing
+    /// left to write, the connection is ended.
+    pub(crate) fn flush_runs(&self, drained: impl Fn() -> bool) {
+        let mut idle = None;
+        loop {
+            let drained = drained();
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.open_runs == 0 || state.dead.is_some() {
+                break;
+            }
+            if state.idle_too_long(&mut idle, drained, std::time::Instant::now()) {
+                // Under the lock: a frame sent now fails, none is lost silently.
+                let reason = "timed out waiting for a run's end after the drain".to_string();
+                iso4_core::log!("[iso4-v8] {reason} — closing");
+                self.inner.kill(&mut state, reason);
+                break;
+            }
+            drop(state);
+            #[cfg(test)]
+            self.inner
+                .awaits_runs
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        self.flush();
+    }
+
+    /// `send_frame`, then wait as `flush` does, but not for frames accepted
+    /// after this one.
+    pub(crate) fn send_and_wait(
+        &self,
+        message_type: RustToTsMessageType,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+    ) -> io::Result<()> {
+        let accepted = self.enqueue(message_type, head, tail)?;
+        self.wait_written(accepted);
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.written >= accepted {
+            return Ok(());
+        }
+        let reason = state.dead.clone().unwrap_or_default();
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, reason))
+    }
+
+    fn wait_written(&self, accepted: u64) {
+        while !self.written(accepted) {
+            #[cfg(test)]
+            self.inner
+                .waits
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(accepted);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn accepted(&self) -> u64 {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.accepted
+    }
+
+    /// The first `accepted` frames are out, or never will be.
+    fn written(&self, accepted: u64) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.dead.is_some() || state.written >= accepted
     }
 
     /// Enqueue one frame. Fails synchronously with `InvalidInput` when the
@@ -192,6 +334,23 @@ impl Outbox {
         head: Vec<u8>,
         tail: Vec<u8>,
     ) -> io::Result<()> {
+        #[cfg(test)]
+        if matches!(
+            message_type,
+            RustToTsMessageType::Result | RustToTsMessageType::RunComplete
+        ) {
+            self.inner.pass_result();
+        }
+        self.enqueue(message_type, head, tail).map(|_| ())
+    }
+
+    /// `send_frame`, returning the frame's place in the count of accepted ones.
+    fn enqueue(
+        &self,
+        message_type: RustToTsMessageType,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+    ) -> io::Result<u64> {
         // The same ceiling check the direct writer does, kept synchronous so
         // callers can react (the link reports it as `TooLarge` and the
         // sender substitutes a minimal Result).
@@ -224,6 +383,8 @@ impl Outbox {
             // dominates short calls).
             if state.queue.is_empty() && !state.writing {
                 state.writing = true;
+                state.accepted += 1;
+                let accepted = state.accepted;
                 drop(state);
                 let mut envelope = [0u8; 5];
                 envelope[..4].copy_from_slice(&payload_len.to_be_bytes());
@@ -238,12 +399,13 @@ impl Outbox {
                 state.writing = false;
                 match outcome {
                     Ok(true) => {
+                        state.written += 1;
                         // Done. Anything enqueued while we held the token
                         // is the writer thread's to drain.
                         if !state.queue.is_empty() {
                             self.inner.not_empty.notify_one();
                         }
-                        return Ok(());
+                        return Ok(accepted);
                     }
                     Ok(false) => {
                         // Jammed mid-frame: the unwritten remainder goes to
@@ -254,7 +416,7 @@ impl Outbox {
                         state.bytes += remainder.len();
                         state.queue.push_front(OutFrame::Remainder(remainder));
                         self.inner.not_empty.notify_one();
-                        return Ok(());
+                        return Ok(accepted);
                     }
                     Err(e) => {
                         let reason = format!("socket write failed: {e}");
@@ -275,8 +437,9 @@ impl Outbox {
                     tail,
                 });
                 state.bytes += len;
+                state.accepted += 1;
                 self.inner.not_empty.notify_one();
-                return Ok(());
+                return Ok(state.accepted);
             }
             let (guard, wait) = self
                 .inner
@@ -462,6 +625,7 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
         state.writing = false;
         match result {
             Ok(()) => {
+                state.written += 1;
                 // Wake an inline producer? None ever waits on the token —
                 // they enqueue instead. Nothing to notify beyond capacity.
                 drop(state);
@@ -474,10 +638,214 @@ fn writer_loop(mut stream: UnixStream, inner: &OutboxShared) {
     }
 }
 
+/// Lets a test stop the writer of a session's outbox without keeping the
+/// connection open.
+#[cfg(test)]
+pub(crate) struct Watch(std::sync::Weak<OutboxShared>);
+
+/// Nothing goes out while this lives: frames queue, and no stall clock runs.
+/// Dropped by a failed check too, or the writer thread would stay parked.
+#[cfg(test)]
+pub(crate) struct WriterHeld(Arc<OutboxShared>);
+
+/// A run stands right before its `Result` while this lives.
+#[cfg(test)]
+pub(crate) struct ResultsHeld(Arc<OutboxShared>);
+
+#[cfg(test)]
+pub(crate) struct StuckRun(Arc<OutboxShared>);
+
+#[cfg(test)]
+mod held {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    impl Outbox {
+        pub(crate) fn watch(&self) -> Watch {
+            Watch(Arc::downgrade(&self.inner))
+        }
+    }
+
+    impl Watch {
+        /// Count a run that never completes.
+        pub(crate) fn stuck_run(&self) -> StuckRun {
+            let inner = self.0.upgrade().expect("the connection is open");
+            inner.state.lock().unwrap().open_runs += 1;
+            StuckRun(inner)
+        }
+
+        /// Hold each `Result` or `RunComplete` before it queues.
+        pub(crate) fn hold_results(&self) -> ResultsHeld {
+            let inner = self.0.upgrade().expect("the connection is open");
+            *inner.results_held.lock().unwrap() = Some(0);
+            ResultsHeld(inner)
+        }
+
+        /// Stop the writer once everything sent so far is out.
+        pub(crate) fn hold(&self) -> WriterHeld {
+            let inner = self.0.upgrade().expect("the connection is open");
+            let deadline = Instant::now() + SOON;
+            loop {
+                let mut state = inner.state.lock().unwrap();
+                assert!(state.dead.is_none(), "{:?}", state.dead);
+                if !state.writing && state.queue.is_empty() {
+                    state.writing = true;
+                    drop(state);
+                    return WriterHeld(inner);
+                }
+                drop(state);
+                assert!(Instant::now() < deadline, "the queue never emptied");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        let deadline = Instant::now() + SOON;
+        while !holds() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    impl OutboxShared {
+        pub(super) fn pass_result(&self) {
+            if let Some(waiting) = self.results_held.lock().unwrap().as_mut() {
+                *waiting += 1;
+            }
+            until("the Results are held too long", || {
+                self.results_held.lock().unwrap().is_none()
+            });
+        }
+    }
+
+    impl ResultsHeld {
+        /// Return once a run is about to send its `Result`.
+        pub(crate) fn until_one_waits(&self) {
+            until("no run ended", || {
+                self.0.results_held.lock().unwrap().is_some_and(|n| n > 0)
+            });
+        }
+
+        /// Return once the ending session found that `Result` missing.
+        pub(crate) fn until_missed(&self) {
+            until("the session does not wait for the Result", || {
+                assert!(
+                    self.0.waits.lock().unwrap().is_empty(),
+                    "the session started flushing before the Result was queued"
+                );
+                self.0.awaits_runs.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        }
+    }
+
+    impl Drop for ResultsHeld {
+        fn drop(&mut self) {
+            *self
+                .0
+                .results_held
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
+    impl StuckRun {
+        /// Why the connection was ended, once it was.
+        pub(crate) fn end_reason(&self) -> String {
+            let mut reason = None;
+            until("the connection is not ended", || {
+                reason = self.0.state.lock().unwrap().dead.clone();
+                reason.is_some()
+            });
+            reason.unwrap()
+        }
+    }
+
+    impl WriterHeld {
+        /// Frames accepted and frames written so far.
+        pub(crate) fn counts(&self) -> (u64, u64) {
+            let state = self.0.state.lock().unwrap();
+            (state.accepted, state.written)
+        }
+
+        /// Return once a thread waits, after a look, until `accepted` frames
+        /// are written.
+        pub(crate) fn until_awaited(&self, accepted: u64) {
+            self.until_awaited_while(accepted, || {});
+        }
+
+        pub(crate) fn until_awaited_while(&self, accepted: u64, check: impl Fn()) {
+            let deadline = Instant::now() + SOON;
+            while !self.0.waits.lock().unwrap().contains(&accepted) {
+                check();
+                assert!(
+                    Instant::now() < deadline,
+                    "nobody waits for frame {accepted}, only for {:?} of {:?}",
+                    self.0.waits.lock().unwrap(),
+                    self.counts()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Return the position of the held reply once a later tick has queued.
+        pub(crate) fn until_drain_followed_by_push(&self) -> u64 {
+            let mut answer = 0;
+            until("no push behind the drain reply", || {
+                let state = self.0.state.lock().unwrap();
+                answer = 0;
+                for (index, frame) in state.queue.iter().enumerate() {
+                    if let OutFrame::Frame { message_type, .. } = frame {
+                        match message_type {
+                            RustToTsMessageType::DrainResult => {
+                                answer = state.written + index as u64 + 1
+                            }
+                            RustToTsMessageType::StatsPush if answer > 0 => return true,
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            });
+            answer
+        }
+
+        /// Write the oldest queued frame in the writer's place.
+        pub(crate) fn write_one(&self) {
+            let mut state = self.0.state.lock().unwrap();
+            let Some(OutFrame::Frame {
+                message_type,
+                head,
+                tail,
+            }) = state.queue.pop_front()
+            else {
+                panic!("no whole frame is queued");
+            };
+            state.bytes -= head.len() + tail.len();
+            let payload = [head, tail].concat();
+            iso4_wire::frame::write_rust_to_ts_frame(&mut &self.0.stream, message_type, &payload)
+                .unwrap();
+            state.written += 1;
+        }
+    }
+
+    impl Drop for WriterHeld {
+        fn drop(&mut self) {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.writing = false;
+            self.0.not_empty.notify_all();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use iso4_wire::frame::read_rust_to_ts_frame;
+
+    const SOON: std::time::Duration = std::time::Duration::from_secs(20);
 
     #[test]
     fn outbox_writes_frames_in_queue_order_and_drains_on_last_drop() {
@@ -497,6 +865,227 @@ mod tests {
         // Last producer gone and queue drained: the writer exits and the
         // runtime side of the socket closes.
         assert!(read_rust_to_ts_frame(&mut host).is_err());
+    }
+
+    #[test]
+    fn a_connection_is_idle_too_long_only_drained_and_without_any_write() {
+        let start = std::time::Instant::now();
+        let after = |quarters| start + OUTBOX_STALL_TIMEOUT * quarters / 4;
+        let mut idle = None;
+        // Quarters of the limit, drained, accepted, written, too long.
+        for (time, drained, accepted, written, too_long) in [
+            (0, false, 0, 0, false),
+            (8, false, 0, 0, false),
+            (9, true, 0, 0, false),
+            (12, true, 0, 0, false),
+            // Written between two looks.
+            (13, true, 1, 1, false),
+            (16, true, 1, 1, false),
+            // A slow write.
+            (17, true, 2, 1, false),
+            (30, true, 2, 1, false),
+            (31, true, 2, 2, false),
+            (34, true, 2, 2, false),
+            (35, true, 2, 2, true),
+        ] {
+            let state = OutboxState {
+                accepted,
+                written,
+                ..OutboxState::default()
+            };
+            let is = state.idle_too_long(&mut idle, drained, after(time));
+            assert_eq!(is, too_long, "at {time}");
+        }
+    }
+
+    /// Runs `flush_runs` on a thread. The first receiver gets the time of each look,
+    /// the second of the end.
+    fn flushing_runs(
+        sink: &Outbox,
+        drained: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> (
+        std::sync::mpsc::Receiver<std::time::Instant>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (look_tx, looks) = std::sync::mpsc::channel();
+        let (end_tx, end) = std::sync::mpsc::channel();
+        let (sink, drained) = (sink.clone(), Arc::clone(drained));
+        std::thread::spawn(move || {
+            sink.flush_runs(|| {
+                // A failed test must not leave this thread looking for ever.
+                look_tx.send(std::time::Instant::now()).is_err()
+                    || drained.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            let _ = end_tx.send(());
+        });
+        (looks, end)
+    }
+
+    /// Return once a look later than the limit after the first one is over.
+    fn look_past_the_limit(looks: &std::sync::mpsc::Receiver<std::time::Instant>) {
+        let next = || looks.recv_timeout(SOON).expect("it looks again");
+        // The second look proves that the first one is over.
+        next();
+        let first = next();
+        while next() - first < OUTBOX_STALL_TIMEOUT * 3 / 2 {}
+        next();
+    }
+
+    #[test]
+    fn a_run_without_a_completion_ends_the_connection_only_once_drained() {
+        let (_host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        sink.run_began();
+        sink.run_began();
+        let drained = Arc::default();
+        let (looks, end) = flushing_runs(&sink, &drained);
+        sink.run_answered();
+        look_past_the_limit(&looks);
+        assert!(sink.inner.state.lock().unwrap().dead.is_none());
+        drained.store(true, std::sync::atomic::Ordering::SeqCst);
+        end.recv_timeout(SOON).expect("the wait ends");
+        let late = sink.send_frame(RustToTsMessageType::Log, vec![1], Vec::new());
+        assert!(late.unwrap_err().to_string().contains("timed out waiting"));
+    }
+
+    #[test]
+    fn a_dead_connection_waits_for_no_run() {
+        let (_host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        sink.run_began();
+        let (looks, end) = flushing_runs(&sink, &Arc::default());
+        looks.recv_timeout(SOON).expect("it looks");
+        let mut state = sink.inner.state.lock().unwrap();
+        sink.inner.kill(&mut state, "on purpose".to_string());
+        drop(state);
+        end.recv_timeout(SOON).expect("the wait ends");
+    }
+
+    #[test]
+    fn a_completion_queued_behind_a_blocked_write_still_goes_out() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(SOON)).unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        let writer = sink.watch().hold();
+        let log = |n: u8| {
+            sink.send_frame(RustToTsMessageType::Log, vec![n], Vec::new())
+                .unwrap();
+        };
+        sink.run_began();
+        log(1);
+        let (looks, end) = flushing_runs(&sink, &Arc::new(true.into()));
+        look_past_the_limit(&looks);
+        log(2);
+        sink.run_answered();
+        writer.until_awaited(2);
+        drop(writer);
+        for n in [1, 2] {
+            assert_eq!(read_rust_to_ts_frame(&mut host).unwrap().payload, [n]);
+        }
+        end.recv_timeout(SOON).expect("the flush ends");
+        assert!(sink.inner.state.lock().unwrap().dead.is_none());
+    }
+
+    #[test]
+    fn queued_frame_counts_track_the_real_writer() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(SOON)).unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        let writer = sink.watch().hold();
+        sink.send_frame(RustToTsMessageType::Log, vec![1], vec![2])
+            .unwrap();
+        assert_eq!(writer.counts(), (1, 0));
+        assert_eq!(sink.accepted(), 1);
+        assert!(!sink.written(1), "the frame is still queued");
+        drop(writer);
+
+        let frame = read_rust_to_ts_frame(&mut host).unwrap();
+        assert_eq!(frame.message_type, RustToTsMessageType::Log);
+        assert_eq!(frame.payload, [1, 2]);
+        let idle = sink.watch().hold();
+        assert_eq!(idle.counts(), (1, 1), "the writer delivered the frame");
+        assert!(sink.written(1), "the last frame is out");
+        assert!(sink.written(0), "earlier frames are out too");
+        assert!(!sink.written(2), "the next frame is pending");
+        sink.inner
+            .kill(&mut sink.inner.state.lock().unwrap(), "closed".into());
+        assert!(sink.written(2), "a dead connection ends the wait");
+    }
+
+    #[test]
+    fn a_flush_waits_for_the_frames_before_it_only() {
+        let (mut host, runtime) = UnixStream::pair().unwrap();
+        host.set_read_timeout(Some(SOON)).unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        let writer = sink.watch().hold();
+        let log = |n: u8| {
+            sink.send_frame(RustToTsMessageType::Log, vec![n], Vec::new())
+                .unwrap();
+        };
+        log(1);
+        let (flushed_tx, flushed) = std::sync::mpsc::channel();
+        let flusher = sink.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                flusher.flush();
+                let written = flusher.inner.state.lock().unwrap().written;
+                let _ = flushed_tx.send(written);
+            }
+        });
+        writer.until_awaited_while(1, || {
+            assert_eq!(
+                flushed.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty),
+                "flush returned with the first frame held"
+            );
+        });
+        log(2);
+        assert_eq!(writer.counts(), (2, 0));
+        assert!(!sink.written(1), "the first is not out");
+
+        writer.write_one();
+        assert_eq!(read_rust_to_ts_frame(&mut host).unwrap().payload, [1]);
+        let written = flushed.recv_timeout(SOON).expect("the first flush ends");
+        assert_eq!(written, 1, "ended once the first was out");
+        assert_eq!(writer.counts(), (2, 1), "the second still waits");
+        assert!(!sink.written(2));
+
+        writer.until_awaited(2);
+        drop(writer);
+        assert_eq!(read_rust_to_ts_frame(&mut host).unwrap().payload, [2]);
+        let written = flushed.recv_timeout(SOON).expect("the second flush ends");
+        assert_eq!(written, 2);
+        let state = sink.inner.state.lock().unwrap();
+        assert_eq!((state.written, &state.dead), (2, &None));
+    }
+
+    #[test]
+    fn waiting_for_a_frame_the_lost_connection_never_took_fails() {
+        let (host, runtime) = UnixStream::pair().unwrap();
+        let sink = Outbox::spawn(&runtime).unwrap();
+        let writer = sink.watch().hold();
+        let (outcome_tx, outcome) = std::sync::mpsc::channel();
+        let waiting = sink.clone();
+        std::thread::spawn(move || {
+            let sent = waiting.send_and_wait(RustToTsMessageType::Log, vec![1], Vec::new());
+            let _ = outcome_tx.send(sent);
+        });
+        // Accepted before the connection is lost.
+        writer.until_awaited_while(1, || {
+            assert!(
+                matches!(
+                    outcome.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ),
+                "send_and_wait returned with the writer held"
+            );
+        });
+        drop(host);
+        drop(writer);
+        let sent = outcome.recv_timeout(SOON).expect("the wait ends");
+        assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let state = sink.inner.state.lock().unwrap();
+        assert_eq!((state.accepted, state.written), (1, 0));
     }
 
     #[test]

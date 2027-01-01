@@ -1081,15 +1081,17 @@ impl WarmRegistry {
     /// Mark every instance of a disposed prefix dead: idle ones drop now,
     /// busy ones once their runs release; the entry (stats included) goes
     /// with the last of them.
-    pub fn dispose_prefix(&self, prefix_id: &str) {
+    /// Returns the instances left finishing runs, and those runs.
+    pub fn dispose_prefix(&self, prefix_id: &str) -> (usize, usize) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let inner = &mut *guard;
         let Some(entry) = inner.prefixes.get_mut(prefix_id) else {
-            return;
+            return (0, 0);
         };
-        let mut dropped = 0;
+        let (mut dropped, mut running) = (0, 0);
         entry.instances.retain_mut(|inst| {
             inst.dead = true;
+            running += inst.in_flight;
             if inst.in_flight == 0 {
                 dropped += 1;
                 false // handle drops → the instance is disposed
@@ -1099,9 +1101,18 @@ impl WarmRegistry {
         });
         inner.total = inner.total.saturating_sub(dropped);
         inner.idle_total = inner.idle_total.saturating_sub(dropped);
+        let busy = (entry.instances.len(), running);
         if entry.instances.is_empty() {
             inner.prefixes.remove(prefix_id);
         }
+        busy
+    }
+
+    /// The `running` of [`Self::load`] alone.
+    pub fn running(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let instances = inner.prefixes.values().flat_map(|e| &e.instances);
+        inner.oneoff_running + instances.map(|i| i.in_flight).sum::<usize>()
     }
 
     /// The registry's part of a `StatsPush`. No holder keeps the lock across
@@ -2393,6 +2404,29 @@ mod tests {
     }
 
     #[test]
+    fn calls_on_one_instance_count_one_by_one() {
+        let registry = WarmRegistry::new(0, 0);
+        let first = att(acquire(&registry, "p", TEST_CAP));
+        let second = att(acquire(&registry, "p", TEST_CAP));
+        assert_eq!(
+            second.id, first.id,
+            "a waiting instance takes the next call"
+        );
+        registry.reserve_oneoff(0).unwrap();
+        let load = registry.load();
+        assert_eq!((load.instances, load.running), (2, 3));
+        assert_eq!(registry.running(), 3);
+        assert_eq!(registry.dispose_prefix("p"), (1, 2));
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        assert_eq!(registry.running(), 2);
+        assert_eq!(registry.dispose_prefix("p"), (1, 1));
+        registry.release("p", first.id, false, 0, 0.0, 0.0, true);
+        assert_eq!(registry.dispose_prefix("p"), (0, 0));
+        registry.release_oneoff(0, false, 0.0, 0.0);
+        assert_eq!(registry.running(), 0);
+    }
+
+    #[test]
     fn the_load_agrees_with_the_stats_and_names_the_largest_live_cap() {
         let registry = WarmRegistry::new(0, 0);
         registry.inner.lock().unwrap().cores = 4;
@@ -2436,6 +2470,7 @@ mod tests {
         assert_eq!(load.rss_bytes, stats.rss_bytes);
         assert_eq!(load.idle_bytes, stats.idle_memory_bytes);
         assert_eq!(load.running, stats.oneoff_running + stats.warm_runs);
+        assert_eq!(load.running, registry.running());
         assert_eq!(
             load.instances,
             stats.oneoff_running + stats.warm_busy + stats.warm_idle

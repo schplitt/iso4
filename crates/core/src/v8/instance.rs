@@ -189,8 +189,11 @@ pub fn finish_run(
         link.finished(Addr::Run(run_id));
     }
     release();
-    if let (Some(link), Some(msg)) = (link, msg) {
-        send_completion(link, run_id, msg);
+    if let Some(link) = link {
+        if let Some(msg) = msg {
+            send_completion(link, run_id, msg);
+        }
+        link.answered(Addr::Run(run_id));
     }
 }
 
