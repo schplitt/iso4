@@ -11,7 +11,7 @@ use crate::v8::runloop::{
     capped_grace_error, finish_post_phase, finish_turn, finished, BudgetEpoch, RunFacts, RunPhase,
     RunState, ScanOutcome, TurnGuard,
 };
-use crate::v8::runtable::{attributed_token_and_state, install_cped_rider, slot_table};
+use crate::v8::runtable::{attributed_token_and_state, install_cped_rider, slot_table, Asked};
 use crate::v8::RunError;
 
 /// Cap on pending timers per run (workerd's number). The entries live
@@ -31,9 +31,53 @@ struct TimerEntry {
     /// What the clock advances to at fire (frozen-at-registration + delay):
     /// the callback sees the scheduled time, never real wall (S0 freeze).
     virtual_ms: f64,
+    due: Due,
     /// Creation order; also tells a live `order` key from one an id wrap
     /// overwrote.
     seq: u64,
+}
+
+/// Where a timer's delay ends beside its real deadline.
+#[derive(Clone, Copy)]
+pub(super) struct Due {
+    /// The clock it was set from plus its delay, also when that has passed.
+    scheduled: std::time::Instant,
+    /// The same in the run's counted time, and when it comes due there: not
+    /// before it was set. `None` when the start turn set it.
+    counted: Option<(Duration, Duration)>,
+}
+
+impl Due {
+    /// For a timer set at `now` with the clock at `clock`.
+    /// `fired`: the counted time the timer whose turn this is left.
+    pub(super) fn new(
+        now: std::time::Instant,
+        clock: std::time::Instant,
+        delay: Duration,
+        asked: Option<Asked>,
+        fired: Option<Duration>,
+    ) -> Self {
+        Self {
+            scheduled: clock + delay,
+            counted: asked.map(|asked| {
+                // Another run of the instance may have moved the clock past the
+                // fired timer: the later of the two counts more of the wait.
+                let clock = asked.counted_at(clock).max(fired.unwrap_or_default());
+                let scheduled = clock + delay;
+                (scheduled, scheduled.max(asked.counted_at(now)))
+            }),
+        }
+    }
+}
+
+impl TimerEntry {
+    /// The counted time the clock stands at in this timer's turn, just begun.
+    fn fired(&self, rs: &RunState) -> Duration {
+        let real = rs.counted_in_turn(self.due.scheduled);
+        self.due
+            .counted
+            .map_or(real, |(scheduled, _)| real.min(scheduled))
+    }
 }
 
 /// A run's pending timers: id map + fire-order set (`virtual_ms`, then
@@ -52,16 +96,78 @@ impl TimerTable {
         Box::new(RefCell::new(Self::default()))
     }
 
-    /// The deadline of the next timer to fire, discarding keys an id wrap
-    /// left behind (the `seq` match).
-    pub(super) fn peek_deadline(&mut self) -> Option<std::time::Instant> {
+    /// The deadline of the next timer to fire and when it is due in counted
+    /// time, discarding keys an id wrap left behind (the `seq` match).
+    pub(super) fn peek_deadline(&mut self) -> Option<(std::time::Instant, Option<Duration>)> {
         loop {
             let (_, seq, id) = *self.order.first()?;
             if let Some(e) = self.entries.get(&id).filter(|e| e.seq == seq) {
-                return Some(e.deadline);
+                return Some((e.deadline, e.due.counted.map(|(_, due)| due)));
             }
             self.order.pop_first();
         }
+    }
+
+    /// Arm the only timer, due at `deadline`, asked for in the turn `asked`.
+    #[cfg(test)]
+    pub(super) fn arm_at(
+        &mut self,
+        scope: &mut v8::PinScope,
+        deadline: std::time::Instant,
+        asked: Option<Asked>,
+    ) {
+        self.set_at(scope, (deadline, deadline), Duration::ZERO, asked, None);
+    }
+
+    /// Arm the only timer as `setTimeout` does with the time and the clock
+    /// at `now`; `asked` and `fired` belong to the turn it is set in.
+    #[cfg(test)]
+    pub(super) fn set_at(
+        &mut self,
+        scope: &mut v8::PinScope,
+        now: (std::time::Instant, std::time::Instant),
+        delay: Duration,
+        asked: Option<Asked>,
+        fired: Option<Duration>,
+    ) {
+        *self = Self::default();
+        self.add_at(scope, now, delay, asked, fired, 0);
+    }
+
+    /// The same for one more timer, whose turn sets the clock to `virtual_ms`.
+    /// Returns its number.
+    #[cfg(test)]
+    pub(super) fn add_at(
+        &mut self,
+        scope: &mut v8::PinScope,
+        (now, clock): (std::time::Instant, std::time::Instant),
+        delay: Duration,
+        asked: Option<Asked>,
+        fired: Option<Duration>,
+        virtual_ms: u64,
+    ) -> u32 {
+        let callback = v8::Function::new(scope, clear_timeout_callback).expect("function");
+        let entry = TimerEntry {
+            callback: v8::Global::new(scope, callback),
+            args: Vec::new(),
+            deadline: now.max(clock + delay),
+            virtual_ms: virtual_ms as f64,
+            due: Due::new(now, clock, delay, asked, fired),
+            seq: self.next_seq,
+        };
+        self.last_id += 1;
+        self.entries.insert(self.last_id, entry);
+        self.order.insert((virtual_ms, self.next_seq, self.last_id));
+        self.next_seq += 1;
+        self.last_id
+    }
+
+    /// Take the earliest timer out: its number, and the counted time its
+    /// turn's clock stands at.
+    #[cfg(test)]
+    pub(super) fn fire(&mut self, rs: &RunState) -> (u32, Duration) {
+        let id = self.order.first().expect("an armed timer").2;
+        (id, self.pop_earliest().expect("an armed timer").fired(rs))
     }
 
     /// Remove and return the earliest pending timer (a fire).
@@ -89,6 +195,7 @@ pub(super) fn timer_turn(
         return ScanOutcome::Continue; // cleared in the meantime
     };
     let in_grace = matches!(rs.phase, RunPhase::Grace(_));
+    rs.set_fired(entry.fired(rs));
 
     // The callback is guest JS billed to the run that armed the timer.
     let _turn = TurnGuard::begin(facts.guard, rs);
@@ -211,10 +318,17 @@ pub(crate) fn set_timeout_callback(
     let frozen = crate::webtypes::frozen_now_ms(scope).unwrap_or(wall);
     let virtual_ms = frozen + delay;
     let lead = (virtual_ms - wall).max(0.0);
-    let deadline = std::time::Instant::now() + Duration::from_millis(lead as u64);
+    let now = std::time::Instant::now();
+    let deadline = now + Duration::from_millis(lead as u64);
+    // The instant the clock stands at, ahead of `now` if the system's was set back.
+    let clock = now
+        .checked_sub(Duration::from_millis((wall - frozen).max(0.0) as u64))
+        .unwrap_or(now)
+        + Duration::from_millis((frozen - wall).max(0.0) as u64);
 
     // SAFETY: entry pointers are valid for the remainder of the turn.
-    let mut timers = unsafe { &*state }.timers.borrow_mut();
+    let state = unsafe { &*state };
+    let mut timers = state.timers.borrow_mut();
     if timers.entries.len() >= MAX_PENDING_TIMERS {
         drop(timers);
         throw_v8_error(
@@ -234,6 +348,13 @@ pub(crate) fn set_timeout_callback(
             args: extra,
             deadline,
             virtual_ms,
+            due: Due::new(
+                now,
+                clock,
+                Duration::from_millis(delay as u64),
+                state.asking.get(),
+                state.fired.get(),
+            ),
             seq,
         },
     );
@@ -420,6 +541,40 @@ mod tests {
              export default String(seen.length === 5000 && seen.every((v, i) => v === i))",
         );
         assert_eq!(get_default(&out).as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn a_timer_counts_only_the_delay_left_on_a_lagging_clock() {
+        init_platform();
+        let table = RunTable::boxed();
+        let token = alloc_run_token();
+        table.runs.borrow_mut().insert(
+            token,
+            RunCallState::new(0, 0, Arc::new(NoopObserver), Addr::Run(0)),
+        );
+        let mut isolate = v8::Isolate::new(crate::snapshot::create_params());
+        table.current_token.set(token);
+        {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            crate::snapshot::boot_context(scope, &*table).expect("boot");
+            crate::webtypes::lag_frozen_clock(scope, 60_000.0);
+            let asked = Asked {
+                began: std::time::Instant::now(),
+                counted: Duration::from_secs(3_600),
+            };
+            table.runs.borrow()[&token].asking.set(Some(asked));
+            let src = v8::String::new(scope, "setTimeout(() => {}, 600000)").unwrap();
+            v8::Script::compile(scope, src, None)
+                .unwrap()
+                .run(scope)
+                .unwrap();
+            let runs = table.runs.borrow();
+            let (deadline, counted) = runs[&token].timers.borrow_mut().peek_deadline().unwrap();
+            assert_eq!(counted, Some(asked.counted_at(deadline)));
+        }
+        table.runs.borrow_mut().clear();
     }
 
     #[test]

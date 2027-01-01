@@ -25,9 +25,9 @@ use crate::v8::isolate::{
     LogBuffers, ReasonCell, SharedCore, TerminationReason,
 };
 use crate::v8::runloop::{
-    begin_call, boundary_close, boundary_deadline, conclude_grace_wall, counted_wall_ms,
-    earliest_timer, end_turn, enter_turn, grace_wall_instant, handle_loop_event, instance_tainted,
-    leave_turn, next_deadline, queued_failure, stream_idle_turn, wall_before_event, CallPhaseCtx,
+    begin_call, boundary_close, boundary_deadline, conclude_grace_wall, counted_wall_ms, end_turn,
+    enter_turn, free_core_arrival, handle_loop_event, instance_tainted, leave_turn, next_deadline,
+    queued_failure, stream_idle_turn, timer_to_fire, wall_before_event, wall_instant, CallPhaseCtx,
     LoopEvent, RunEntry, RunFacts, RunPhase, RunState, ScanOutcome, Step, TablePtr,
 };
 use crate::v8::runtable::RunCallState;
@@ -353,7 +353,8 @@ fn drain_touched_timers(table: &RunTable, live: &[LiveRun], deadlines: &mut Dead
 /// before it has been delivered — a settling frame that reached the demux
 /// in time is never beaten by the deadline just because the loop was busy —
 /// while events arriving after the deadline cannot delay it. The idle path
-/// (empty channel) passes `now`: nothing arrived-but-undelivered exists.
+/// (empty channel) passes an instant before it read the channel: nothing
+/// that arrived by then is undelivered.
 #[must_use]
 fn sweep_expired_deadlines(
     t: &mut Turn<'_>,
@@ -372,11 +373,11 @@ fn sweep_expired_deadlines(
             .expect("peek_valid_deadline checked liveness");
         // Which deadline surfaced: the run's earliest timer, or its
         // phase boundary.
-        if earliest_timer(&live[idx].rs) == Some(at) {
+        if let Some(free) = timer_to_fire(&live[idx].rs, at) {
             let mut l = live.swap_remove(idx);
             note_turn_owner(t, &l.job);
-            // The wait ended at the timer's due instant, not its late fire.
-            enter_turn(&mut l.rs, at);
+            // The wait ended where the timer comes due on a free core.
+            enter_turn(&mut l.rs, free);
             let outcome = {
                 let facts = RunFacts {
                     call: Some(&l.job.call),
@@ -417,7 +418,7 @@ fn sweep_expired_deadlines(
         if matches!(l.rs.phase, RunPhase::Grace(_)) {
             let now = std::time::Instant::now();
             // Whichever is due first; the idle allowance on a tie.
-            let wall = grace_wall_instant(&l.rs).filter(|b| *b <= now);
+            let wall = wall_instant(&l.rs).filter(|b| *b <= now);
             if let Some(d) =
                 out_idle_deadline(&l.rs).filter(|d| *d <= now && wall.is_none_or(|b| *d <= b))
             {
@@ -487,7 +488,8 @@ fn sweep_expired_deadlines(
         }
         // Counted wall reaches its cap exactly at the boundary instant.
         note_turn_owner(t, &l.job);
-        enter_turn(&mut l.rs, at);
+        let b = wall_instant(&l.rs).unwrap_or(at);
+        enter_turn(&mut l.rs, b);
         let result = boundary_deadline(&mut l.rs);
         conclude_run(t.isolate, t.run_table, l, result, false);
     }
@@ -587,7 +589,15 @@ impl WarmBody {
                 l.rs.token == token && !l.answered && !matches!(l.rs.phase, RunPhase::Grace(_))
             })
         };
-        for (token, error, at, first) in self.events.take_before_end(answerable) {
+        let arrival = |routed: &RoutedEvent| {
+            let l = serving.live.iter().find(|l| l.rs.token == routed.token);
+            (
+                routed.at,
+                l.map_or(routed.at, |l| free_core_arrival(&l.rs, routed)),
+            )
+        };
+        let ended = self.events.take_before_end(answerable, arrival);
+        for (token, error, at, first) in ended {
             let l = serving
                 .live
                 .iter_mut()
@@ -644,8 +654,10 @@ impl WarmBody {
                 if serving.live.is_empty() && serving.retired {
                     return Step::Done;
                 }
+                // Before the read: what arrives after it cannot lose to a deadline.
+                let cutoff = std::time::Instant::now();
                 let received = self.events.try_recv();
-                serving.turn(received, &self.events, &self.prefix, &self.load)
+                serving.turn(received, cutoff, &self.events, &self.prefix, &self.load)
             }
         }
     }
@@ -745,19 +757,20 @@ impl WarmBody {
             event: RunEvent::Job(first_job),
             at,
         };
-        let step = serving.turn(Ok(routed), &self.events, &self.prefix, &self.load);
+        let step = serving.turn(Ok(routed), at, &self.events, &self.prefix, &self.load);
         self.stage = Stage::Serving(serving);
         step
     }
 }
 
 impl Serving {
-    /// One turn under the isolate's lock: serve `received`, or a due deadline
-    /// or idle settle when the channel was empty. `Park` carries the next
-    /// time-based wake.
+    /// One turn under the isolate's lock: serve `received`, or a deadline due
+    /// by `cutoff` or the idle settle when the channel was empty. `Park`
+    /// carries the next time-based wake.
     fn turn(
         &mut self,
         received: Result<RoutedEvent, crossbeam_channel::TryRecvError>,
+        cutoff: std::time::Instant,
         events: &WarmEvents,
         prefix: &PrefixData,
         load: &InstanceLoad,
@@ -793,7 +806,7 @@ impl Serving {
             };
             t.oom.set_run(OomRun::None);
             let done = serve_message(
-                &mut t, live, deadlines, events, prefix, load, received, retired, settled,
+                &mut t, live, deadlines, events, prefix, load, received, cutoff, retired, settled,
                 *idle_from,
             );
             // After the replies: the cache then holds the code the calls compiled.
@@ -842,10 +855,10 @@ impl Serving {
 /// Deadlines fire in ARRIVAL order, not processing order (see
 /// [`sweep_expired_deadlines`]): each delivered event first concludes the
 /// deadlines that expired before it arrived, and an empty channel concludes
-/// everything expired as of now. The demux enqueues a run's job before it
-/// can route any of that run's frames, so channel FIFO guarantees a run is
-/// live before its events are delivered: an event whose token is not live
-/// is LATE (its run concluded), never early.
+/// everything expired before it was read. The demux enqueues a run's job
+/// before it can route any of that run's frames, so channel FIFO guarantees a
+/// run is live before its events are delivered: an event whose token is not
+/// live is LATE (its run concluded), never early.
 ///
 /// On the taint path — a turn interrupted mid-JS — the turn owner fails with
 /// its classified error if it was still working on its result, and every other
@@ -863,6 +876,7 @@ fn serve_message(
     prefix: &PrefixData,
     load: &InstanceLoad,
     received: Result<RoutedEvent, crossbeam_channel::TryRecvError>,
+    cutoff: std::time::Instant,
     retired: &mut bool,
     settled: &mut bool,
     idle_from: std::time::Instant,
@@ -889,9 +903,9 @@ fn serve_message(
             load.publish_settled_memory(memory_reading(t.isolate).memory);
         }
         Err(crossbeam_channel::TryRecvError::Empty) => {
-            // The channel is empty, so nothing arrived-but-undelivered can
-            // beat a due deadline.
-            if sweep_expired_deadlines(t, live, deadlines, std::time::Instant::now()) {
+            // The channel was empty after `cutoff`, so nothing
+            // arrived-but-undelivered can beat a deadline due by then.
+            if sweep_expired_deadlines(t, live, deadlines, cutoff) {
                 taint_sweep(t, live, events);
                 return true;
             }
@@ -938,7 +952,8 @@ fn serve_message(
                 return true;
             }
         }
-        Ok(RoutedEvent { token, event, at }) => {
+        Ok(routed) => {
+            let (token, at) = (routed.token, routed.at);
             // Deadlines that expired BEFORE this event arrived precede
             // it; anything later must not delay it (or be delayed by
             // it).
@@ -951,7 +966,7 @@ fn serve_message(
                 // LATE by construction: the run concluded while the
                 // event sat in the queue. Discard like the demux's own
                 // late-frame rule, but loudly.
-                match &event {
+                match &routed.event {
                     RunEvent::Host(msg) => {
                         crate::log!("[iso4-v8] discarding late {msg} (run already concluded)")
                     }
@@ -966,7 +981,8 @@ fn serve_message(
                 conclude_run(t.isolate, t.run_table, l, Err(failure), false);
                 return false;
             }
-            let event = match event {
+            let free = free_core_arrival(&l.rs, &routed);
+            let event = match routed.event {
                 RunEvent::Host(Inbound::ConnectionLost { detail }) => {
                     LoopEvent::SourceClosed(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -981,7 +997,7 @@ fn serve_message(
             // turn (settle → grace, a timer armed/fired/cleared)
             // re-queues below. Captured before the wait is folded.
             let queued_deadline = next_deadline(&l.rs);
-            if let Some(b) = wall_before_event(&l.rs, at) {
+            if let Some(b) = wall_before_event(&l.rs, at, free) {
                 // Counted wall reaches its cap before this event arrived.
                 enter_turn(&mut l.rs, b);
                 let concluded = if matches!(l.rs.phase, RunPhase::Grace(_)) {
@@ -998,7 +1014,7 @@ fn serve_message(
             }
             // The wait ended when the event ARRIVED; the delivery lag
             // (a wait for a core included) was the loop's, not this run's.
-            enter_turn(&mut l.rs, at);
+            enter_turn(&mut l.rs, free);
             let outcome = {
                 let facts = RunFacts {
                     call: Some(&l.job.call),
@@ -1295,6 +1311,9 @@ mod tests {
             code: "export async function slow() {
                        await new Promise(resolve => setTimeout(resolve, 60000));
                    }
+                   export async function soon() {
+                       await new Promise(resolve => setTimeout(resolve, 5));
+                   }
                    export function fast() { return 1 }"
                 .to_string(),
             filename: None,
@@ -1335,7 +1354,7 @@ mod tests {
         let (_sender, receiver) = crossbeam_channel::unbounded();
         let events = WarmEvents::new(receiver);
         let load = InstanceLoad::new();
-        let mut turn = |event| serving.turn(Ok(event), &events, &prefix, &load);
+        let mut turn = |event| serving.turn(Ok(event), now, &events, &prefix, &load);
         let late = || RunEvent::Host(Inbound::ConnectionLost { detail: None });
 
         // A busy turn with no live or concluded call exercises call_concluded.
@@ -1381,12 +1400,31 @@ mod tests {
         assert_eq!(testval::from_blob(&fast.exports), TestValue::Number(1.0));
         assert!(prefix.code_cache.get().is_none());
 
+        // Overdue, but after the cutoff: an answer may have come since the read.
+        let Step::Park(Some(soon)) = turn(job("soon")) else {
+            panic!("the soon call should be waiting for its timer");
+        };
+        std::thread::sleep(soon.saturating_duration_since(std::time::Instant::now()));
+        let empty = || Err(crossbeam_channel::TryRecvError::Empty);
+        let before = soon - Duration::from_nanos(1);
+        let step = serving.turn(empty(), before, &events, &prefix, &load);
+        assert!(matches!(step, Step::Park(Some(at)) if at == soon));
+        assert!(done_rx.try_recv().is_err(), "fired past the cutoff");
+        let _ = serving.turn(empty(), soon, &events, &prefix, &load);
+        assert!(done_rx
+            .try_recv()
+            .expect("soon call concluded")
+            .result
+            .is_ok());
+        assert!(prefix.code_cache.get().is_none());
+
         // The arrival stamp makes the timer due without a real-time wait.
-        let _ = turn(RoutedEvent {
+        let last = RoutedEvent {
             token: 0,
             event: late(),
             at: due,
-        });
+        };
+        let _ = serving.turn(Ok(last), due, &events, &prefix, &load);
         assert!(done_rx
             .try_recv()
             .expect("slow call concluded")

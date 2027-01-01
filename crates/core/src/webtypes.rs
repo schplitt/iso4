@@ -238,6 +238,12 @@ pub fn frozen_now_ms(scope: &mut v8::PinScope) -> Option<f64> {
     scope.get_slot::<FrozenClock>().map(|clock| clock.now.get())
 }
 
+#[cfg(test)]
+pub(crate) fn lag_frozen_clock(scope: &mut v8::PinScope, lag_ms: f64) {
+    let clock = scope.get_slot::<FrozenClock>().expect("installed clock");
+    clock.now.set(wall_now_ms() - lag_ms);
+}
+
 /// Advance the current isolate's frozen clock to `max(current, target_ms)`
 /// — the timer-turn advance: a firing timer moves the clock to its
 /// SCHEDULED time, never the real wall (which would undo the S0 freeze).

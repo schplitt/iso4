@@ -363,7 +363,7 @@ fn ms_between(from: Instant, to: Instant) -> f64 {
 pub(crate) struct Sent {
     messages: Mutex<Vec<Instant>>,
     reads: Mutex<Vec<ClockRead>>,
-    gate: Mutex<Option<(usize, crossbeam_channel::Receiver<()>)>>,
+    gates: Mutex<Vec<(usize, crossbeam_channel::Receiver<()>)>>,
     /// The end of [`Self::block_at`] never came.
     gate_expired: AtomicBool,
 }
@@ -426,7 +426,7 @@ impl Sent {
     /// is dropped, for a minute at most.
     pub(crate) fn block_at(&self, n: usize) -> crossbeam_channel::Sender<()> {
         let (go, gate) = crossbeam_channel::bounded(0);
-        *self.gate.lock().unwrap() = Some((n, gate));
+        self.gates.lock().unwrap().push((n, gate));
         go
     }
 
@@ -572,7 +572,10 @@ impl HostLink for StampedLink {
         let n = messages.len() - 1;
         drop(messages);
         let sent = self.link.send(to, msg);
-        let gate = self.sent.gate.lock().unwrap().take_if(|gate| gate.0 == n);
+        let mut gates = self.sent.gates.lock().unwrap();
+        let gate = gates.iter().position(|gate| gate.0 == n);
+        let gate = gate.map(|at| gates.remove(at));
+        drop(gates);
         if let Some((_, gate)) = gate {
             let end = gate.recv_timeout(Duration::from_secs(60));
             let expired = end == Err(crossbeam_channel::RecvTimeoutError::Timeout);
