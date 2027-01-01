@@ -76,6 +76,7 @@ the handshake hard-fails otherwise.
 | `0x0C` | `StreamCancel`   | `StreamCancelPayload`   | the host cancelled an outbound streamed body (§5.5); no reply                                                                                                     |
 | `0x0D` | `Close`          | empty                   | orderly close: the host is done with the connection; no reply, Rust ends the session (§6)                                                                         |
 | `0x0E` | `ListPrefixes`   | `ListPrefixesPayload`   | exactly one `ListPrefixesResult`; supervisor role only, a `node` peer gets a refusal and the connection stays (§5.10)                                             |
+| `0x10` | `Revoke`         | `RevokePayload`         | no reply, supervisor role only, ignored from a `node` peer (§5.12)                                                                                                |
 
 ### 2.2 Rust → TS
 
@@ -1388,6 +1389,25 @@ nothing may decide from it. `turns` and the numbers are the part for
 programs. A reader accepts any UTF-8 text of at most 256 bytes; a longer
 one, or anything after it, is a malformed payload.
 
+### 5.12 Revoke payload
+
+| Field  | Encoding   | Notes                                       |
+| ------ | ---------- | ------------------------------------------- |
+| `id`   | `PrefixId` | The prefix to drop.                         |
+| `hash` | 16 bytes   | Dropped only if the prefix holds this hash. |
+
+A supervisor can drop a ready or broken prefix as with `DisposePrefix`
+(§5.3). Calls already admitted finish. Later calls get `ERR_PREFIX_UNKNOWN`
+until the prefix is prepared again. An unknown id or a different hash
+changes nothing.
+
+There is no reply. The runtime handles control frames on one connection
+in order, so a later `ListPrefixes` on that connection reflects the change.
+If a higher incarnation has already replaced the supervisor (§5.1), even
+a `Revoke` read before the replacement has no effect. The runtime logs and
+ignores a valid `Revoke` from a `node` peer. A malformed payload closes
+the connection for either role.
+
 ---
 
 ## 6. Session lifecycle
@@ -1477,7 +1497,7 @@ warm-up budget, never billed to the triggering run); later runs reuse it and
 skip isolate boot and prefix evaluation entirely. This is invisible on the
 wire — the frames are identical warm or cold; only `memoryBytes` on the
 Result reflects it. Instances are discarded on taint (any fired guard, a hard abort's
-mid-turn kill, fatal bridge error), on `DisposePrefix`, and by scored eviction
+mid-turn kill, fatal bridge error), on `DisposePrefix` or `Revoke`, and by scored eviction
 under memory pressure: there is no instance-count cap, only the RSS mark
 (`--warm-budget-bytes`). At/above the mark the runtime evicts idle
 instances by `memoryBytes × idleTime` and stops admitting new warmth until RSS
@@ -1537,8 +1557,8 @@ by the runtime alone, on `Precompile`; the host throws it from `prepare()`.
 | `ERR_WARMUP_LIMIT`                    | Prefix evaluation (plus the per-instance runtime installs) exceeded its fixed warm-up budget (1 s wall / 1 s CPU, not configurable — Cloudflare's script-startup model). Isolate boot itself precedes the budget. Enforced at instance cold start and reported on the `PrefixRun` that paid for it. Move expensive setup into the handler (lazy init on first call).                                                                                                                                                                                                                                                                                                                             |
 | `ERR_PREFIX_DISPOSED`                 | **Host-detected, never sent by the runtime.** The prefix handle was disposed. The runtime answers a prefix it does not hold with `ERR_PREFIX_UNKNOWN`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `ERR_PREFIX_ID_TAKEN`                 | `Precompile` named an id the runtime holds with another `hash` (`prefix id "<id>" is held with other code`) or other heap lines (`... is held with other memory limits (held: memoryMb 64, asked: memoryMb 128)`, naming `hardMemoryMb` too when it differs). Sent on `PrecompileResult`; the held prefix stays. The host throws it from `prepare()`.                                                                                                                                                                                                                                                                                                                                            |
-| `ERR_PREFIX_UNKNOWN`                  | `PrefixRun` named a prefix id the runtime does not hold with this `hash`: never prepared there, disposed, or prepared with other code. Nothing ran, telemetry is zero. A failed result, not a setup error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `ERR_PREFIX_BROKEN`                   | The prefix is broken: an earlier cold start failed with one of the prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), the runtime dropped the source and kept the failure, and this `PrefixRun` was refused without booting an isolate. Carries that failure as `cause`. The run that paid for the cold start got the failure itself, with `stage = 1`. Load-dependent cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`) never break a prefix. Cleared by `DisposePrefix`, or by a `Precompile` of the held id with the same `hash` and heap lines, which rebuilds it as a fresh prefix. |
+| `ERR_PREFIX_UNKNOWN`                  | `PrefixRun` named a prefix id the runtime does not hold with this `hash`: never prepared there, disposed, revoked, or prepared with other code. Nothing ran, telemetry is zero. A failed result, not a setup error.                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `ERR_PREFIX_BROKEN`                   | The prefix is broken: an earlier cold start failed with one of the prefix's own, repeatable errors (`ERR_USER_CODE`, `ERR_MODULE_NOT_FOUND`, `ERR_IMPORT`, `ERR_PREFIX_BRIDGE_CALL`, `ERR_PREFIX_DID_NOT_SETTLE`), the runtime dropped the source and kept the failure, and this `PrefixRun` was refused without booting an isolate. Carries that failure as `cause`. The run that paid for the cold start got the failure itself, with `stage = 1`. Load-dependent cold-start failures (`ERR_WARMUP_LIMIT`, `ERR_MEMORY_LIMIT`) never break a prefix. Cleared by `DisposePrefix`, `Revoke`, or a `Precompile` of the same id with matching `hash` and heap lines, which creates a fresh prefix. |
 | `ERR_INSTANCE_RESET`                  | The run was an innocent victim: a co-resident run on the same shared instance was interrupted mid-execution (a CPU/memory/wall guard fired, a forced abort landed on running code, or it called dynamic `import()`, cause `unsupported`), so the instance could no longer be trusted and each other run on it without a result yet failed. A run whose Result is already out keeps it; only its background work ends. Carries `ResetInfo` (§5.6): the cause class and the culprit's wire run id (`0` when the instance retired while idle, with no run to blame). Telemetry fields are this run's real partial values. Never retried automatically — the victim may have had side effects.       |
 | `ERR_PROTOCOL_DESYNC`                 | **Host-detected, never sent by the runtime.** The host read a `Result` whose `runId` is not the one it sent, or a frame with no place in the run protocol, so the two sides lost frame alignment. The displaced run never reached an isolate: telemetry is zero rather than partial, and the connection is destroyed rather than reused. See §5.7.                                                                                                                                                                                                                                                                                                                                               |
 | `ERR_CAPACITY_MEMORY`                 | The memory admission refused the run: it needed a NEW isolate and the runtime process's RSS plus the run's own hard line (band included) would cross the admission line (90% of container limit − host reserve) — or the run is uncapped (`memoryMb: 0`) while usage is at/above the budget. Nothing ran, telemetry is zero; retry when memory frees. Also refused: joining a warm instance that already serves runs while usage is at/above the budget. Reuse of an idle warm instance is never refused for memory.                                                                                                                                                                             |

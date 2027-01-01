@@ -282,6 +282,15 @@ struct ConnTable {
     highest_incarnation: Option<u64>,
 }
 
+impl ConnTable {
+    /// Whether a higher incarnation replaced the supervisor on connection `id`.
+    fn is_replaced(&self, id: u64) -> bool {
+        self.open
+            .get(&id)
+            .is_none_or(|c| c.incarnation.is_some() && c.incarnation < self.highest_incarnation)
+    }
+}
+
 struct OpenConn {
     role: ipc::PeerRole,
     incarnation: Option<u64>,
@@ -344,6 +353,14 @@ impl Connections {
             conns: Arc::clone(self),
             id,
         })
+    }
+
+    /// Revoke for the supervisor on connection `id`, unless it is replaced.
+    fn revoke(&self, id: u64, engine: &Engine, prefix_id: &str, hash: &[u8; 16]) {
+        let table = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let revoked = !table.is_replaced(id) && engine.revoke_prefix(prefix_id, hash);
+        drop(table);
+        iso4_core::log!("[iso4-v8] Revoke prefix_id={prefix_id:?} (revoked={revoked})");
     }
 }
 
@@ -605,7 +622,7 @@ pub fn handle_client(
         },
         _ => None,
     };
-    let _registered = match conns.admit(auth.role, auth.incarnation, socket) {
+    let registered = match conns.admit(auth.role, auth.incarnation, socket) {
         Ok(r) => r,
         Err(highest) => {
             let message = format!(
@@ -641,7 +658,7 @@ pub fn handle_client(
     // channel; runs execute on the core loop threads and write their
     // outbound frames through ONE serialized writer, so frames from
     // concurrent runs never interleave mid-frame. Control frames
-    // (Precompile, DisposePrefix, Stats, ListPrefixes) are handled inline here.
+    // (Precompile, DisposePrefix, Stats, ListPrefixes, Revoke) are handled inline here.
     let outbox = match Outbox::spawn(&stream) {
         Ok(o) => o,
         Err(e) => {
@@ -811,6 +828,19 @@ pub fn handle_client(
                     }
                 }
             }
+            ipc::TsToRustMessageType::Revoke => match ipc::parse_revoke_payload(&frame.payload) {
+                Ok((prefix_id, hash)) => {
+                    if auth.role == ipc::PeerRole::Supervisor {
+                        conns.revoke(registered.id, &engine, &prefix_id, &hash);
+                    } else {
+                        iso4_core::log!("[iso4-v8] Revoke needs the supervisor role — ignored");
+                    }
+                }
+                Err(e) => {
+                    iso4_core::log!("[iso4-v8] malformed Revoke payload: {e} — closing");
+                    break;
+                }
+            },
             ipc::TsToRustMessageType::Stats => {
                 // Capacity/usage snapshot. Sent by the host's dedicated
                 // control connection, so it never queues behind runs; the
@@ -1954,6 +1984,128 @@ mod tests {
         .unwrap();
         done.recv_timeout(Duration::from_secs(5))
             .expect("a malformed ListPrefixes did not close the connection");
+    }
+
+    #[test]
+    fn a_replaced_supervisor_cannot_revoke() {
+        let mut engine = iso4_core::testing::engine(0, 0);
+        let conns = Arc::new(Connections::default());
+        let admit = |n| {
+            conns
+                .admit(ipc::PeerRole::Supervisor, n, None)
+                .unwrap_or_else(|_| panic!("incarnation {n:?} is admitted"))
+        };
+        let old = admit(Some(1));
+        let unfenced = admit(None);
+        let code = "export const f = () => 1";
+        let pre = ipc::parse_precompile_payload(&precompile_payload(1, "p", code)).unwrap();
+        let hash = pre.hash;
+        engine
+            .prepare(
+                pre.id,
+                pre.code,
+                pre.filename,
+                pre.heap,
+                pre.globals,
+                pre.imports,
+                pre.hash,
+            )
+            .expect("stored");
+        let new = admit(Some(2));
+        let _equal = admit(Some(2));
+        assert!(!conns.0.lock().unwrap().is_replaced(unfenced.id));
+
+        conns.revoke(old.id, &engine, "p", &hash);
+        assert_eq!(engine.list_prefixes().len(), 1);
+        // Only this thread uses the table, so contention proves Revoke still holds it.
+        let observed = Arc::clone(&conns);
+        let (retired, lock_held) = crossbeam_channel::bounded(1);
+        engine.on_revoke(move || {
+            let held = matches!(
+                observed.0.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            retired.try_send(held).unwrap();
+        });
+        conns.revoke(new.id, &engine, "p", &hash);
+        assert_eq!(
+            lock_held.try_recv(),
+            Ok(true),
+            "table held through retirement"
+        );
+        assert!(engine.list_prefixes().is_empty());
+    }
+
+    #[test]
+    fn a_malformed_revoke_closes_either_peers_connection() {
+        for role in [ipc::PeerRole::Node, ipc::PeerRole::Supervisor] {
+            let (mut host, done) = open_session_as(role, None);
+            let mut payload = ipc::encode_revoke_payload("p", &[0; 16]);
+            payload.push(0);
+            send(&mut host, ipc::TsToRustMessageType::Revoke, &payload);
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("malformed Revoke closes the connection");
+        }
+    }
+
+    #[test]
+    fn a_revoke_drops_the_prefix_and_its_instance_only_with_its_hash() {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let mut host = pushing_supervisor(Arc::clone(&engine), ONE_PUSH);
+        next_push(&mut host);
+        let pre = precompile_payload(1, "p", "export const f = () => 1");
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        assert_eq!(read_success_result(&mut host).0, 1);
+
+        let mut revoke = |hash: &[u8; 16]| {
+            send(
+                &mut host,
+                ipc::TsToRustMessageType::Revoke,
+                &ipc::encode_revoke_payload("p", hash),
+            );
+            // Frames are handled in order, so the list shows the revoke done.
+            (list_prefixes(&mut host, 2).len(), engine.stats().warm_idle)
+        };
+        for at in 0..hash.len() {
+            let mut other = hash;
+            other[at] ^= 1;
+            assert_eq!(revoke(&other), (1, 1), "byte {at} differs");
+        }
+        assert_eq!(revoke(&hash), (0, 0));
+
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(2, "p", hash),
+        );
+        let (run_id, ok, text) = read_result(&mut host);
+        assert_eq!((run_id, ok), (2, false));
+        assert!(text.contains("ERR_PREFIX_UNKNOWN"), "{text}");
+    }
+
+    #[test]
+    fn a_node_peers_revoke_is_ignored() {
+        let (mut host, _done) = open_session();
+        let pre = precompile_payload(1, "p", "export const f = () => 1");
+        let hash = hash_of(&pre);
+        ask(&mut host, ipc::TsToRustMessageType::Precompile, pre);
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::Revoke,
+            &ipc::encode_revoke_payload("p", &hash),
+        );
+        send(
+            &mut host,
+            ipc::TsToRustMessageType::PrefixRun,
+            &prefix_run_payload(1, "p", hash),
+        );
+        assert_eq!(read_success_result(&mut host).0, 1);
     }
 
     /// Child key, frame key, and the refusal text after "<what> carries ".
