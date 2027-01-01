@@ -51,6 +51,8 @@ import { OutboundStreamRegistry, brandKeyForToken } from './web-codec.js'
 
 export interface RuntimeIpcClientOptions {
   socketPath: string
+  canReconnect?: () => boolean
+  isDisposed?: () => boolean
   /**
    * The sandbox's random descriptor token (16 bytes), sent in the
    * `Authenticate` frame. The runtime rehydrates only host-type descriptors
@@ -262,6 +264,7 @@ export class RuntimeIpcClient {
    * the connection registry checks `usable` and drops it instead.
    */
   private broken = false
+  private socketEndError: Error | undefined
 
   /**
    * Runs in flight on this connection, keyed by run id — the router's only
@@ -350,11 +353,13 @@ export class RuntimeIpcClient {
     })
     socket.once('end', () => {
       this.broken = true
-      this.reader.close(new Error('socket ended'))
+      this.socketEndError ??= new Error('socket ended')
+      this.reader.close(this.socketEndError)
     })
     socket.once('close', () => {
       this.broken = true
-      this.reader.close(new Error('socket closed'))
+      this.socketEndError ??= new Error('socket closed')
+      this.reader.close(this.socketEndError)
     })
   }
 
@@ -391,34 +396,66 @@ export class RuntimeIpcClient {
    * @param options
    */
   static async connect(options: RuntimeIpcClientOptions): Promise<RuntimeIpcClient> {
-    const socket = await connectSocket(options.socketPath)
-    const client = new RuntimeIpcClient(socket, brandKeyForToken(options.descriptorToken))
-    client.onSlotAllowance = options.onSlotAllowance
-    if (options.runIds)
-      client.runIds = options.runIds
+    let firstFailure: Error | undefined
+    for (;;) {
+      let socket: Socket
+      try {
+        socket = await connectSocket(options.socketPath)
+      } catch (error) {
+        // A disappearing listener must not restart startup's socket polling.
+        const code = (error as { code?: string }).code
+        if (firstFailure && (code === 'ENOENT' || code === 'ECONNREFUSED'))
+          throw firstFailure
+        throw error
+      }
+      const client = new RuntimeIpcClient(socket, brandKeyForToken(options.descriptorToken))
+      client.onSlotAllowance = options.onSlotAllowance
+      if (options.runIds)
+        client.runIds = options.runIds
 
-    try {
-      await client.write(
-        encodeTsToRustFrame(
-          TsToRustMessageTypes.Authenticate,
-          encodeAuthenticatePayload({
-            version: VERSION,
-            role: PeerRole.Node,
-            probe: serializationProbe(),
-            descriptorToken: options.descriptorToken,
-          }),
-        ),
-      )
-      await client.awaitHello()
-    } catch (error) {
-      // A failed handshake is not an orderly close: end without `Close`.
-      client.broken = true
-      await client.dispose()
-      throw error
+      try {
+        await client.write(
+          encodeTsToRustFrame(
+            TsToRustMessageTypes.Authenticate,
+            encodeAuthenticatePayload({
+              version: VERSION,
+              role: PeerRole.Node,
+              probe: serializationProbe(),
+              descriptorToken: options.descriptorToken,
+            }),
+          ),
+        )
+        await client.awaitHello()
+      } catch (error) {
+        // A failed handshake is not an orderly close: end without `Close`.
+        client.broken = true
+        await client.dispose()
+        const code = (error as { code?: string })?.code
+        const ended = client.socketEndError !== undefined && error === client.socketEndError
+        if (!ended && code !== 'EPIPE' && code !== 'ECONNRESET')
+          throw error
+        if (firstFailure) {
+          if (options.isDisposed?.())
+            throw error
+          const failure = new HandshakeError(
+            'On both attempts, the sandbox process closed the connection before the handshake finished. '
+            + 'This Node program was likely busy for more than 2 seconds.',
+          )
+          failure.cause = firstFailure
+          throw failure
+        }
+
+        if (options.canReconnect?.() === false)
+          throw error
+
+        // Only Authenticate has been sent. A fresh socket cannot replay a run.
+        firstFailure = error as Error
+        continue
+      }
+
+      client.routeFrames()
+      return client
     }
-
-    client.routeFrames()
-    return client
   }
 
   /**

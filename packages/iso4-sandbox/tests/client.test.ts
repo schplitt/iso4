@@ -1,3 +1,9 @@
+import type { ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { setImmediate } from 'node:timers/promises'
+import { channel } from 'node:diagnostics_channel'
+import process from 'node:process'
+import { createSandbox } from '../src/index.js'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -171,6 +177,28 @@ async function framesUntilEnd(socket: Socket, reader: FrameReader): Promise<numb
 }
 
 describe('RuntimeIpcClient', () => {
+  test('connect sends Authenticate and waits for Hello on the first socket', async () => {
+    const reader = new FrameReader()
+    let peer: Socket | undefined
+    const socketPath = await listen((socket) => {
+      peer = socket
+      socket.on('data', (chunk) => reader.push(chunk))
+    })
+    const connected = RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    try {
+      const first = await Promise.race([reader.readFrame(), connected.then(() => null)])
+      expect(first?.messageType).toBe(TsToRustMessageTypes.Authenticate)
+      expect(handled).toHaveLength(1)
+      expect(await Promise.race([connected, setImmediate('pending')])).toBe('pending')
+      if (peer)
+        writeHello(peer)
+      await connected
+    } finally {
+      peer?.destroy()
+      await connected.then((client) => client.dispose(), () => {})
+    }
+  })
+
   test('connects, authenticates, sends Run, and receives Result', async () => {
     const socketPath = await listen(async (socket) => {
       const reader = new FrameReader()
@@ -439,6 +467,191 @@ describe('RuntimeIpcClient', () => {
     await client.dispose()
   })
 
+  test('a hangup after Hello rejects a pending run with a plain Error', async () => {
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      await reader.readFrame() // Authenticate
+      writeHello(socket)
+      expect((await reader.readFrame()).messageType).toBe(TsToRustMessageTypes.Run)
+      socket.end()
+    })
+
+    const client = await RuntimeIpcClient.connect({ socketPath, descriptorToken })
+    try {
+      const error = await client.runRawCode('export default 1').catch((e: unknown) => e)
+      expect(error).toHaveProperty('message', 'socket ended')
+      expect((error as Error).constructor).toBe(Error)
+      expect(handled).toHaveLength(1)
+    } finally {
+      await client.dispose()
+    }
+  })
+
+  test('two peer hangups before Hello report the first failure', async () => {
+    const socketPath = await listen((socket) => {
+      socket.once('data', () => {
+        if (handled.length === 2)
+          server?.close()
+        socket.end()
+      })
+    })
+    const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+    expect(handled).toHaveLength(2)
+    expect(error).toBeInstanceOf(HandshakeError)
+    expect(error).toMatchObject({
+      message: expect.stringMatching(/sandbox process closed the connection before the handshake.*Node.*busy.*2 seconds/),
+      cause: expect.objectContaining({ message: 'socket ended' }),
+    })
+  })
+
+  test('a reset followed by EOF keeps the first socket error as cause', async () => {
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+    const clients = channel('net.client.socket')
+    let first: Socket | undefined
+    function capture(message: unknown): void {
+      first ??= (message as { socket: Socket }).socket
+    }
+    const socketPath = await listen(async (socket) => {
+      await once(socket, 'data')
+      if (handled.length === 1)
+        first?.destroy(reset)
+      socket.end()
+    })
+    clients.subscribe(capture)
+    try {
+      const error = await RuntimeIpcClient.connect({ socketPath, descriptorToken }).catch((e: unknown) => e)
+      expect(handled).toHaveLength(2)
+      expect((error as Error).cause).toBe(reset)
+    } finally {
+      clients.unsubscribe(capture)
+    }
+  })
+
+  test('losing the listener after a hangup preserves the failure instead of restarting startup polling', async () => {
+    const socketPath = await listen((socket) => {
+      socket.once('data', () => {
+        server?.close()
+        socket.end()
+      })
+    })
+    await expect(RuntimeIpcClient.connect({ socketPath, descriptorToken })).rejects.toThrow('socket ended')
+    expect(handled).toHaveLength(1)
+  })
+
+  test('a Hello timeout gets no second connection', async () => {
+    const socketPath = await listen((socket) => {
+      socket.resume()
+    })
+    await expect(RuntimeIpcClient.connect({ socketPath, descriptorToken })).rejects.toThrow(/within 5000ms/)
+    expect(handled).toHaveLength(1)
+  }, 15_000)
+
+  test.each(['dispose', 'exit', 'listener loss before exit'])('a hangup after %s gets no second accepted connection', async (end) => {
+    const sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    const { proc, exitHook } = sandbox as unknown as { proc: ChildProcess, exitHook: () => void }
+    let closing: Promise<void> | undefined
+    let sent: Promise<number[]> | undefined
+    // Control listener loss and child exit independently of each other.
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      const first = await reader.readFrame()
+      sent = framesUntilEnd(socket, reader).then((rest) => [first.messageType, ...rest])
+      if (end === 'dispose') {
+        closing = sandbox.dispose()
+      } else if (end === 'listener loss before exit') {
+        server?.close()
+      } else if (proc.signalCode === null) {
+        const exited = once(proc, 'exit')
+        proc.kill()
+        await exited
+      }
+      socket.end()
+    })
+    const connect = RuntimeIpcClient.connect
+    const spy = vi.spyOn(RuntimeIpcClient, 'connect').mockImplementation((options) => connect({ ...options, socketPath }))
+    const clients = channel('net.client.socket')
+    const dial = vi.fn()
+    clients.subscribe(dial)
+    try {
+      await expect(sandbox.run({ code: 'export default 1' })).rejects.toThrow('socket ended')
+      expect(dial).toHaveBeenCalledTimes(end === 'listener loss before exit' ? 2 : 1)
+      expect(handled).toHaveLength(1)
+      expect(await sent).toEqual([TsToRustMessageTypes.Authenticate])
+      if (end === 'listener loss before exit') {
+        expect(sandbox.alive).toBe(true)
+        const exited = once(proc, 'exit')
+        proc.kill()
+        await exited
+      }
+      expect(sandbox.alive).toBe(false)
+    } finally {
+      clients.unsubscribe(dial)
+      spy.mockRestore()
+      await closing
+      await sandbox.dispose()
+      if (end !== 'dispose') {
+        process.removeListener('exit', exitHook)
+        exitHook()
+      }
+    }
+  })
+
+  test.each(['exit', 'dispose'])('a connected retry hangs up after %s', async (end) => {
+    const sandbox = await createSandbox({ maxConcurrentRuns: 1 })
+    const { proc, exitHook } = sandbox as unknown as { proc: ChildProcess, exitHook: () => void }
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
+    const sent: Promise<number[]>[] = []
+    let closing: Promise<void> | undefined
+    const clients = channel('net.client.socket')
+    const dials: Socket[] = []
+    function dial(message: unknown): void {
+      dials.push((message as { socket: Socket }).socket)
+    }
+    const socketPath = await listen(async (socket) => {
+      const reader = new FrameReader()
+      socket.on('data', (chunk) => reader.push(chunk))
+      const first = await reader.readFrame()
+      sent.push(framesUntilEnd(socket, reader).then((rest) => [first.messageType, ...rest]))
+      if (handled.length === 1) {
+        dials[0]!.destroy(reset)
+      } else if (end === 'dispose') {
+        closing = sandbox.dispose()
+      } else if (proc.signalCode === null) {
+        const exited = once(proc, 'exit')
+        proc.kill()
+        await exited
+      }
+      socket.end()
+    })
+    const connect = RuntimeIpcClient.connect
+    const spy = vi.spyOn(RuntimeIpcClient, 'connect').mockImplementation((options) => connect({ ...options, socketPath }))
+    clients.subscribe(dial)
+    try {
+      const error = await sandbox.run({ code: 'export default 1' }).catch((e: unknown) => e)
+      expect(dials).toHaveLength(2)
+      expect(handled).toHaveLength(2)
+      expect(await Promise.all(sent)).toEqual([[TsToRustMessageTypes.Authenticate], [TsToRustMessageTypes.Authenticate]])
+      expect(sandbox.alive).toBe(false)
+      if (end === 'exit') {
+        expect(error).toBeInstanceOf(HandshakeError)
+        expect((error as Error).cause).toBe(reset)
+      } else {
+        expect(error).toMatchObject({ message: 'socket ended' })
+      }
+    } finally {
+      clients.unsubscribe(dial)
+      spy.mockRestore()
+      await closing
+      await sandbox.dispose()
+      if (end === 'exit') {
+        process.removeListener('exit', exitHook)
+        exitHook()
+      }
+    }
+  })
+
   test('rejects when the runtime reports a handshake error status', async () => {
     const socketPath = await listen(async (socket) => {
       const reader = new FrameReader()
@@ -462,6 +675,7 @@ describe('RuntimeIpcClient', () => {
     await expect(
       RuntimeIpcClient.connect({ socketPath, descriptorToken }),
     ).rejects.toThrow(/V8 serialization format mismatch/)
+    expect(handled).toHaveLength(1)
   })
 
   test('a version mismatch rejects with ERR_VERSION_MISMATCH naming both versions', async () => {
@@ -484,6 +698,7 @@ describe('RuntimeIpcClient', () => {
     expect((error as HandshakeError).code).toBe('ERR_VERSION_MISMATCH')
     expect((error as Error).message).toContain(`@iso4/sandbox is ${VERSION}`)
     expect((error as Error).message).toContain('the iso4-v8 binary is 9.9.9')
+    expect(handled).toHaveLength(1)
   })
 
   test('rejects when the runtime probe cannot be deserialized here', async () => {
@@ -512,6 +727,7 @@ describe('RuntimeIpcClient', () => {
     await expect(
       RuntimeIpcClient.connect({ socketPath, descriptorToken }),
     ).rejects.toThrow(/V8 serialization format mismatch/)
+    expect(handled).toHaveLength(1)
   })
 
   test('a Hello in the pre-facts layout rejects as a HandshakeError naming the remedy', async () => {
@@ -534,6 +750,7 @@ describe('RuntimeIpcClient', () => {
     expect(error).toBeInstanceOf(HandshakeError)
     expect((error as Error).message).toMatch(/does not match this host's layout \(.+\)/)
     expect((error as Error).message).toMatch(/Update @iso4\/sandbox and @iso4\/v8-\* together/)
+    expect(handled).toHaveLength(1)
   })
 
   test('rejects when the first runtime frame is not a Hello', async () => {
@@ -549,6 +766,7 @@ describe('RuntimeIpcClient', () => {
     await expect(
       RuntimeIpcClient.connect({ socketPath, descriptorToken }),
     ).rejects.toThrow(/expected a Hello frame/)
+    expect(handled).toHaveLength(1)
   })
 
   test('a failed handshake ends the connection without Close', async () => {

@@ -575,6 +575,11 @@ reports the live count as `openConnections`. Five concurrent
 `prefix.call()` calls each get their own run slot and execute in
 parallel.
 
+If Node is busy for more than two seconds, the subprocess can close a new
+connection before Node sends its first message. The host tries to reconnect
+once before sending any guest code, unless the sandbox has been disposed of
+or Node has already observed the subprocess exit. It never retries a run.
+
 ## License
 
 MIT
