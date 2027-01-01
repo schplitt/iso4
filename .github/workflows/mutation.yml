@@ -95,6 +95,14 @@ jobs:
       matrix:
         job: ${{ fromJSON(needs.rust-plan.outputs.jobs) }}
     steps:
+      # What the summary says unless the run gets to write its own.
+      - name: Prepare for a failed step
+        env:
+          JOB: ${{ matrix.job }}
+        run: |
+          mkdir "$RUNNER_TEMP/mutation"
+          echo '{"results":{},"stopped":false,"broken":"a step failed before its run could write a result, the log of the job shows which"}' > "$RUNNER_TEMP/mutation/job-$JOB.json"
+
       # The setup counts too. The last of the 40 minutes is for stopping, the job's other 5 are for the upload.
       - name: Set the deadline
         run: echo "DEADLINE=$(( $(date +%s) + 39 * 60 ))" >> "$GITHUB_ENV"
@@ -129,11 +137,21 @@ jobs:
           name: mutation-rust-plan
           path: ${{ runner.temp }}/mutation
 
-      # Tests that start the program get the one cargo builds from the changed code.
+      # Tests that start the program get the one cargo builds from the changed code. The script caps the memory of each
+      # test program in this group. It may only move them there from inside the group, so this shell goes in first.
+      # Without MEMORY_GROUP the script breaks and the summary says why.
       - name: Run
         env:
           JOB: ${{ matrix.job }}
-        run: node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" "$JOB" "$DEADLINE"
+          MEMORY_GROUP: /sys/fs/cgroup/mutation
+        run: |
+          {
+            sudo mkdir -p "$MEMORY_GROUP/run" &&
+              echo +memory | sudo tee /sys/fs/cgroup/cgroup.subtree_control "$MEMORY_GROUP/cgroup.subtree_control" &&
+              sudo chown -R "$(id -u)" "$MEMORY_GROUP" &&
+              echo $$ | sudo tee "$MEMORY_GROUP/run/cgroup.procs"
+          } || MEMORY_GROUP=
+          node scripts/mutation-rust.ts run "$RUNNER_TEMP/mutation" "$JOB" "$DEADLINE"
 
       # Also after a broken run, which says why in there.
       - name: Keep the results
