@@ -310,6 +310,8 @@ pub struct PrefixInfo {
 /// starts its runs from one thread.
 pub struct Engine {
     prefixes: Mutex<HashMap<String, PrefixEntry>>,
+    #[cfg(feature = "test-support")]
+    after_revoke: Option<Box<dyn Fn() + Send + Sync>>,
     /// Numeric prefix aliases for the crash line; ids come from the host.
     next_alias: AtomicU64,
     /// Every prefix run is served by a resident instance from here; one-off
@@ -471,6 +473,8 @@ impl Engine {
     pub(crate) fn new(warm_budget_bytes: u64, hard_line_bytes: u64) -> Self {
         Self {
             prefixes: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            after_revoke: None,
             next_alias: AtomicU64::new(0),
             warm: warm::WarmRegistry::new(warm_budget_bytes, hard_line_bytes),
             admission_line_bytes: hard_line_bytes,
@@ -620,6 +624,33 @@ impl Engine {
             existed
         };
         crate::log!("[iso4-v8] DisposePrefix prefix_id={prefix_id:?} (existed={existed})");
+    }
+
+    /// Observe retirement before the prefix store unlocks (session tests).
+    #[cfg(feature = "test-support")]
+    pub fn on_revoke(&mut self, observe: impl Fn() + Send + Sync + 'static) {
+        self.after_revoke = Some(Box::new(observe));
+    }
+
+    /// Forget `prefix_id` if it holds `hash`, as `dispose_prefix` does:
+    /// calls already admitted finish, later ones get `ERR_PREFIX_UNKNOWN`.
+    /// Returns whether it did.
+    pub fn revoke_prefix(&self, prefix_id: &str, hash: &[u8; 16]) -> bool {
+        let mut store = self.prefixes.lock().unwrap_or_else(|p| p.into_inner());
+        let held = match store.get(prefix_id) {
+            Some(PrefixEntry::Ready(data)) => data.hash == *hash,
+            Some(PrefixEntry::Broken { hash: h, .. }) => h == hash,
+            None => false,
+        };
+        if held {
+            store.remove(prefix_id);
+            self.warm.dispose_prefix(prefix_id);
+            #[cfg(feature = "test-support")]
+            if let Some(observe) = &self.after_revoke {
+                observe();
+            }
+        }
+        held
     }
 
     pub fn stats(&self) -> warm::RegistryStats {
@@ -1349,6 +1380,29 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_prefix_is_revoked_only_with_its_hash() {
+        let engine = Engine::new(0, 0);
+        let hash: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let cause = Refusal::Internal("cold start".to_string()).to_payload();
+        engine.prefixes.lock().unwrap().insert(
+            "p".to_string(),
+            PrefixEntry::Broken {
+                hash,
+                heap: types::HeapLimits::default(),
+                cause: Arc::new(cause),
+            },
+        );
+        for at in 0..hash.len() {
+            let mut other = hash;
+            other[at] ^= 1;
+            assert!(!engine.revoke_prefix("p", &other), "byte {at} differs");
+            assert_eq!(engine.list_prefixes().len(), 1);
+        }
+        assert!(engine.revoke_prefix("p", &hash));
+        assert!(engine.list_prefixes().is_empty());
+    }
+
+    #[test]
     fn list_prefixes_reports_the_store_sorted_by_id() {
         let engine = Engine::new(0, 0);
         assert!(engine.list_prefixes().is_empty());
@@ -1497,6 +1551,42 @@ mod tests {
             ))),
         });
         assert_eq!(result_code(host), None);
+    }
+
+    #[test]
+    fn a_revoked_call_finishes_without_rejoining_a_reprepared_prefix() {
+        crate::v8::init_platform();
+        let engine = Arc::new(Engine::new(0, 0));
+        let prepare = || {
+            engine
+                .prepare(
+                    "p".to_string(),
+                    "export const wait = () => tool()".to_string(),
+                    None,
+                    types::HeapLimits::default(),
+                    vec![types::HostGlobalDef::bridge("tool")],
+                    Vec::new(),
+                    [0; 16],
+                )
+                .expect("stored");
+        };
+        prepare();
+        let (old, host) = prefix_call(&engine, 1).expect("admitted");
+        let call_id = call_id(&host);
+        assert!(engine.revoke_prefix("p", &[0; 16]));
+        assert!(!engine.revoke_prefix("p", &[0; 16]));
+        prepare();
+        old.deliver(Inbound::BridgeResponse {
+            call_id,
+            result: Ok(Some(crate::testval::to_blob(
+                &crate::testval::TestValue::Number(1.0),
+            ))),
+        });
+        assert_eq!(result_code(&host), None);
+        assert_eq!(engine.stats().warm_idle, 0);
+        let (new, host) = prefix_call(&engine, 2).expect("replacement still held");
+        answer(&new, &host);
+        assert_eq!(engine.stats().warm_idle, 1);
     }
 
     #[test]

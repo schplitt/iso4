@@ -72,6 +72,8 @@ pub enum TsToRustMessageType {
     /// Ask for the stored prefixes; supervisor role only. Answered with
     /// `ListPrefixesResult`.
     ListPrefixes = 0x0E,
+    /// Drop a prefix if it holds this hash; supervisor role only. No answer.
+    Revoke = 0x10,
 }
 
 /// Message types sent from Rust to the TypeScript host.
@@ -916,6 +918,21 @@ fn parse_code_fields(
 /// The longest key a frame or `--key` may carry, in UTF-8 bytes.
 pub const MAX_KEY_BYTES: usize = 200;
 
+/// Read a `PrefixId`: 1..=200 bytes.
+fn read_prefix_id(r: &mut PayloadReader) -> io::Result<String> {
+    let id = r.read_string()?;
+    if id.is_empty() || id.len() > MAX_PREFIX_ID_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "prefix id must be 1..={MAX_PREFIX_ID_BYTES} bytes, got {}",
+                id.len()
+            ),
+        ));
+    }
+    Ok(id)
+}
+
 /// Read an `Optional<String>` key; present means 1..=200 bytes.
 fn read_key(r: &mut PayloadReader) -> io::Result<Option<String>> {
     let key = r.read_optional_string()?;
@@ -999,16 +1016,7 @@ pub fn parse_precompile_payload(payload: &[u8]) -> io::Result<PrecompilePayload>
     let mut r = PayloadReader::new(payload);
     let request_id = r.read_u32()?;
     let hash = r.read_hash()?;
-    let id = r.read_string()?;
-    if id.is_empty() || id.len() > MAX_PREFIX_ID_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "prefix id must be 1..={MAX_PREFIX_ID_BYTES} bytes, got {}",
-                id.len()
-            ),
-        ));
-    }
+    let id = read_prefix_id(&mut r)?;
     let key = read_key(&mut r)?;
     let code_start = r.offset;
     let code = r.read_string()?;
@@ -1077,6 +1085,23 @@ pub fn parse_list_prefixes_payload(payload: &[u8]) -> io::Result<u32> {
     let request_id = r.read_u32()?;
     r.assert_done()?;
     Ok(request_id)
+}
+
+/// Parse the payload bytes of a `Revoke` frame: `PrefixId id, hash (16 bytes)`.
+pub fn parse_revoke_payload(payload: &[u8]) -> io::Result<(String, [u8; 16])> {
+    let mut r = PayloadReader::new(payload);
+    let id = read_prefix_id(&mut r)?;
+    let hash = r.read_hash()?;
+    r.assert_done()?;
+    Ok((id, hash))
+}
+
+/// Encode a `Revoke` payload (the supervisor's side).
+pub fn encode_revoke_payload(id: &str, hash: &[u8; 16]) -> Vec<u8> {
+    let mut out = (id.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(id.as_bytes());
+    out.extend_from_slice(hash);
+    out
 }
 
 /// Parse the payload bytes of a `Terminate` frame:
@@ -1372,6 +1397,7 @@ pub fn parse_ts_to_rust_message_type(byte: u8) -> io::Result<TsToRustMessageType
         0x0C => Ok(TsToRustMessageType::StreamCancel),
         0x0D => Ok(TsToRustMessageType::Close),
         0x0E => Ok(TsToRustMessageType::ListPrefixes),
+        0x10 => Ok(TsToRustMessageType::Revoke),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unknown TS->Rust message type: {byte:#04x}"),
@@ -2829,6 +2855,33 @@ mod tests {
         assert_eq!(
             parse_run_payload(&bytes).unwrap_err().kind(),
             io::ErrorKind::InvalidData,
+        );
+    }
+
+    #[test]
+    fn revoke_bytes_match_protocol_spec() {
+        let hash: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let mut bytes = vec![0, 0, 0, 2, b'p', b'q'];
+        bytes.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        assert_eq!(encode_revoke_payload("pq", &hash), bytes);
+        assert_eq!(
+            parse_revoke_payload(&bytes).unwrap(),
+            ("pq".to_string(), hash)
+        );
+        assert!(parse_revoke_payload(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(parse_revoke_payload(&bytes).is_err());
+        for (len, taken) in [(0, false), (200, true), (201, false)] {
+            let revoke = encode_revoke_payload(&"p".repeat(len), &hash);
+            assert_eq!(parse_revoke_payload(&revoke).is_ok(), taken, "{len} bytes");
+        }
+
+        bytes.pop();
+        bytes[4] = 0xff;
+        assert!(parse_revoke_payload(&bytes).is_err());
+        assert_eq!(
+            parse_ts_to_rust_message_type(0x10).unwrap(),
+            TsToRustMessageType::Revoke
         );
     }
 

@@ -1520,9 +1520,10 @@ direction. Both tables start at `0x01`.
 | `0x08` | `Stats`          | Ask for a registry snapshot (empty payload)                            |
 | `0x0D` | `Close`          | Orderly close of the connection (empty payload; no reply)              |
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
+| `0x10` | `Revoke`         | Drop a prefix if its hash matches. Supervisor role only. No reply.     |
 
-`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
-TS → Rust byte: `0x0F`.
+`0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). The TS → Rust
+byte `0x0F` is planned for `Drain` and remains unassigned.
 
 **Rust → TS**
 
@@ -3352,7 +3353,9 @@ child from a busy one; the text is for people only. The push has its own thread 
   - a spawn freeze when that room is zero.
 - **On the wire,** separately, the child already accepts a `supervisor`
   handshake role with an `incarnation` fence and answers `ListPrefixes`
-  (`docs/protocol.md` §5.1 and §5.10).
+  (`docs/protocol.md` §5.1 and §5.10). A supervisor can also revoke a
+  ready or broken prefix by id and hash (§5.12). Admitted calls finish.
+  Later calls get `ERR_PREFIX_UNKNOWN` until the prefix is prepared again.
 
 ---
 
