@@ -294,34 +294,39 @@ describe('memory budget → live-isolate cap', () => {
     }
   })
 
-  test('explicit knobs that outrun the memory budget warn instead of throwing', async () => {
+  test.each([
+    { gib: 8, warning: 'over the 256 MB memory budget' },
+    { gib: 4, warning: 'over the runtime\'s 3571 MB admission line — runs that need a new isolate fail with ERR_CAPACITY_MEMORY' },
+  ])('explicit knobs that outrun the memory budget warn instead of throwing ($gib GiB)', async ({ gib, warning }) => {
+    const bytes = gib * 1024 ** 3
+    const options = { hostReserveMb: 128, memoryMb: 512, memoryBudgetMb: 256 }
     const lines: string[] = []
-    const stderr = vi
-      .spyOn(process.stderr, 'write')
-      .mockImplementation((chunk: string | Uint8Array) => {
+    try {
+      using constrained = vi.spyOn(process, 'constrainedMemory')
+      using total = vi.spyOn(os, 'totalmem')
+      using stderr = vi.spyOn(process.stderr, 'write')
+      constrained.mockReturnValue(bytes)
+      total.mockReturnValue(bytes)
+      syncBuiltinESMExports()
+      stderr.mockImplementation((chunk: string | Uint8Array) => {
         lines.push(String(chunk))
         return true
       })
-    try {
-      // 8 slots × the 576 MB ceiling of memoryMb 512 is 18× the budget.
-      await using loud = await createSandbox({
-        maxConcurrentRuns: 8,
-        memoryMb: 512,
-        memoryBudgetMb: 256,
-      })
-      expect(lines.join('')).toMatch(
-        /maxConcurrentRuns 8 × a 576 MB heap ceiling = 4608 MB, over the 256 MB memory budget/,
-      )
+
+      // 4608 MiB exceeds the budget on both hosts but only crosses admission on 4 GiB.
+      await using loud = await createSandbox({ ...options, maxConcurrentRuns: 8 })
+      const warnings = lines.filter((line) => line.includes('maxConcurrentRuns'))
+      expect(warnings).toEqual([
+        expect.stringContaining(`maxConcurrentRuns 8 × a 576 MB heap ceiling = 4608 MB, ${warning}`),
+      ])
       expect((await loud.stats()).budgetBytes).toBe(256 * 1024 * 1024)
 
-      // The DEFAULT slot count never warns: it is already the most the
-      // budget allows (1 here), so there is no contradiction to report.
       lines.length = 0
-      await using quiet = await createSandbox({ memoryMb: 512, memoryBudgetMb: 256 })
+      await using quiet = await createSandbox(options)
       expect(lines.join('')).not.toMatch(/maxConcurrentRuns/)
       expect((await quiet.stats()).budgetBytes).toBe(256 * 1024 * 1024)
     } finally {
-      stderr.mockRestore()
+      syncBuiltinESMExports()
     }
   })
 })
