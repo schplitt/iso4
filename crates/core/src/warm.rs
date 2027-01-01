@@ -1075,33 +1075,38 @@ impl WarmRegistry {
         let mut warm_runs = 0;
         let mut warm_idle = 0;
         let mut idle_memory_bytes = 0u64;
-        let mut per_prefix: Vec<(String, usize, usize)> = inner
-            .prefixes
-            .iter()
-            .filter(|(_, entry)| !entry.instances.is_empty())
-            .map(|(id, entry)| {
-                let busy = entry.instances.iter().filter(|i| i.in_flight > 0).count();
-                let idle = entry
-                    .instances
-                    .iter()
-                    .filter(|i| i.in_flight == 0 && !i.dead)
-                    .count();
+        let mut retired_idle = 0;
+        let mut per_prefix = Vec::new();
+        for (id, entry) in &inner.prefixes {
+            let mut busy = 0;
+            let mut idle = 0;
+            let mut present = false;
+            for inst in &entry.instances {
+                // Leave retired idle instances in the ledger for the next pressure pass.
+                if inst.in_flight == 0 && inst.handle.load.is_retired() {
+                    retired_idle += usize::from(!inst.dead);
+                    continue;
+                }
+                present = true;
+                if inst.in_flight > 0 {
+                    busy += 1;
+                    warm_runs += inst.in_flight;
+                } else if !inst.dead {
+                    idle += 1;
+                    idle_memory_bytes += inst.handle.idle_memory_bytes();
+                }
+            }
+            if present {
                 warm_busy += busy;
                 warm_idle += idle;
-                warm_runs += entry.instances.iter().map(|i| i.in_flight).sum::<usize>();
-                idle_memory_bytes += entry
-                    .instances
-                    .iter()
-                    .filter(|i| i.in_flight == 0 && !i.dead)
-                    .map(|i| i.handle.idle_memory_bytes())
-                    .sum::<u64>();
-                (id.clone(), idle, busy)
-            })
-            .collect();
+                per_prefix.push((id.clone(), idle, busy));
+            }
+        }
         // HashMap iteration order is arbitrary; stable output for tests/logs.
         per_prefix.sort_by(|a, b| a.0.cmp(&b.0));
         debug_assert_eq!(
-            warm_idle, inner.idle_total,
+            warm_idle + retired_idle,
+            inner.idle_total,
             "maintained idle_total drifted from the recomputed sum"
         );
         RegistryStats {
@@ -2157,6 +2162,38 @@ mod tests {
     }
 
     #[test]
+    fn stats_preserve_pressure_victim_and_live_reuse() {
+        for reads in 0..=2 {
+            let registry = WarmRegistry::new(100 * TEST_MB, 0);
+            registry.set_usage_for_test(50 * TEST_MB);
+            let gone = att(acquire(&registry, "gone", TEST_CAP));
+            let live = att(acquire(&registry, "live", TEST_CAP));
+            registry.release("gone", gone.id, false, 64 * TEST_MB, 0.0, 0.0, true);
+            registry.release("live", live.id, false, TEST_MB, 0.0, 0.0, true);
+            {
+                let mut inner = registry.inner.lock().unwrap();
+                let retired = &mut inner.prefixes.get_mut("gone").unwrap().instances[0];
+                retired.handle.last_used -= std::time::Duration::from_secs(1);
+                retired.handle.load.mark_retired();
+            }
+
+            registry.set_usage_for_test(100 * TEST_MB);
+            for _ in 0..reads {
+                registry.stats();
+            }
+            // One eviction at the mark. Flat RSS prevents another on release or acquire.
+            registry.reserve_oneoff(TEST_CAP).unwrap();
+            {
+                let inner = registry.inner.lock().unwrap();
+                assert!(inner.prefixes["gone"].instances.is_empty());
+                assert_eq!(inner.prefixes["live"].instances.len(), 1, "reads = {reads}");
+            }
+            registry.release_oneoff(false, 0.0, 0.0);
+            assert_eq!(att(acquire(&registry, "live", TEST_CAP)).id, live.id);
+        }
+    }
+
+    #[test]
     fn shedding_evicts_the_highest_scored_victim() {
         // Budget 100 MB = the mark; release line 80 MB. Two idle instances:
         // "big" released later with a 1 GB heap claim, "small" earlier with
@@ -2435,6 +2472,45 @@ mod tests {
     }
 
     #[test]
+    fn stats_drop_only_retired_idle_instances_on_first_read() {
+        let registry = WarmRegistry::new(0, 0);
+        let gone = att(acquire(&registry, "gone", TEST_CAP));
+        let live = att(acquire(&registry, "live", TEST_CAP));
+        let busy = att(acquire(&registry, "busy", TEST_CAP));
+        registry.release("gone", gone.id, false, 1_000, 0.0, 0.0, true);
+        registry.release("live", live.id, false, 2_000, 0.0, 0.0, true);
+        let before = registry.stats();
+        assert_eq!((before.warm_idle, before.idle_memory_bytes), (2, 3_000));
+        {
+            let inner = registry.inner.lock().unwrap();
+            for prefix in ["gone", "busy"] {
+                inner.prefixes[prefix].instances[0]
+                    .handle
+                    .load
+                    .mark_retired();
+            }
+        }
+
+        for _ in 0..2 {
+            let stats = registry.stats();
+            assert_eq!((stats.warm_idle, stats.idle_memory_bytes), (1, 2_000));
+            assert_eq!(
+                (stats.warm_busy, stats.warm_runs, stats.oneoff_running),
+                (1, 1, 0)
+            );
+            assert_eq!(
+                stats.per_prefix,
+                vec![("busy".to_string(), 0, 1), ("live".to_string(), 1, 0)]
+            );
+            assert!(!stats.under_pressure);
+            let inner = registry.inner.lock().unwrap();
+            assert_eq!((inner.total, inner.idle_total), (3, 2));
+            assert_eq!(inner.prefixes["gone"].instances[0].id, gone.id);
+        }
+        registry.release("busy", busy.id, true, 0, 0.0, 0.0, true);
+    }
+
+    #[test]
     fn an_instance_retired_while_idle_is_not_reused() {
         let registry = WarmRegistry::new(0, 0);
         let a = att(acquire(&registry, "p0", TEST_CAP));
@@ -2445,6 +2521,10 @@ mod tests {
             .mark_retired();
         let b = att(acquire(&registry, "p0", TEST_CAP));
         assert_ne!(b.id, a.id, "a retired instance must not serve again");
+        {
+            let inner = registry.inner.lock().unwrap();
+            assert_eq!((inner.total, inner.idle_total), (1, 0));
+        }
         assert_eq!(registry.stats().warm_idle, 0);
         assert_eq!(registry.inner.lock().unwrap().total, 1);
     }
