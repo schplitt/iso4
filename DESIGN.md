@@ -1522,6 +1522,7 @@ direction. Both tables start at `0x01`.
 | `0x0E` | `ListPrefixes`   | Ask which prefixes the child holds; supervisor role only               |
 | `0x0F` | `Drain`          | If no run is in flight, take no new ones and exit once every `drained` answer is out, or its connection failed, and no Node connection is left; supervisor role only, answered drained or busy; a Node peer is refused |
 | `0x10` | `Revoke`         | Drop a prefix if it holds this hash; supervisor role only, no reply    |
+| `0x13` | `Shed`           | Free this much by dropping idle instances (§17); supervisor role only, no reply |
 
 `0x09`–`0x0C` are the streaming frames (`docs/protocol.md` §2.1). Next free
 TS → Rust byte: `0x11`.
@@ -3387,6 +3388,11 @@ child from a busy one; the text is for people only. The push has its own thread 
   (§5.3 and §5.12). A busy drain changes nothing. A drained child refuses
   fresh runs and exits after all drained replies are written or fail and
   the last Node connection ends.
+- **A supervisor can ask a child to free idle memory** with `Shed`
+  (docs/protocol.md §5.13). The child uses the eviction order of §13.2.1
+  and counts the bytes it reports as idle. Runs, prepared prefixes,
+  admission and drain state stay unchanged. The pool does not send this
+  request yet.
 
 ---
 

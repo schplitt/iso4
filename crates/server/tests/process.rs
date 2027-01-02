@@ -579,3 +579,140 @@ fn a_crash_file_that_cannot_open_leaves_stderr() {
         "{stderr}"
     );
 }
+
+#[test]
+fn a_child_gives_back_idle_instances_and_serves_on() {
+    use iso4_core::testing::testval::{self, TestValue};
+    use iso4_wire::frame::{
+        self as wire, RustToTsMessageType as FromChild, TsToRustMessageType as ToChild,
+    };
+
+    fn text(out: &mut Vec<u8>, value: &str) {
+        out.extend((value.len() as u32).to_be_bytes());
+        out.extend(value.as_bytes());
+    }
+
+    fn result(node: &mut UnixStream) -> (u32, TestValue) {
+        let reply = wire::read_rust_to_ts_frame(node).unwrap();
+        assert_eq!(reply.message_type, FromChild::Result);
+        let p = reply.payload;
+        let id = u32::from_be_bytes(p[..4].try_into().unwrap());
+        assert_eq!(
+            p[8..10],
+            [1, 1],
+            "run {id}: {}",
+            String::from_utf8_lossy(&p)
+        );
+        let len = u32::from_be_bytes(p[10..14].try_into().unwrap()) as usize;
+        (id, testval::from_blob(&p[14..14 + len]))
+    }
+
+    fn wait_for_push(sup: &mut UnixStream, done: impl Fn(&wire::StatsPush) -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let reply = wire::read_rust_to_ts_frame(sup).unwrap();
+            assert_eq!(
+                reply.message_type,
+                FromChild::StatsPush,
+                "Shed has no reply"
+            );
+            let push = wire::parse_stats_push_payload(&reply.payload).unwrap();
+            if done(&push) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{push:?}");
+        }
+    }
+
+    // One core caps each prefix at one instance, even during a timer turn.
+    let (spawned, mut node) = spawn(&["--cores", "1", "--tick-ms", "50"]);
+    authenticate(&mut node);
+    let mut sup = UnixStream::connect(&spawned.socket).unwrap();
+    authenticate_supervisor(&mut sup);
+    iso4_core::testing::init_platform();
+    let mut code = Vec::new();
+    text(
+        &mut code,
+        "let calls = 0;
+        export function f() { return ++calls }
+        export async function pair() {
+            const n = ++calls
+            while (calls < 2) await new Promise(done => setTimeout(done, 5))
+            return n
+        }",
+    );
+    code.push(0); // no filename
+    let shape = [0; 8];
+    let hash = wire::prefix_hash(&code, &shape);
+    let idle = ["a", "b", "c"];
+    for id in ["a", "b", "c", "busy"] {
+        let mut p = 1u32.to_be_bytes().to_vec();
+        p.extend(hash);
+        text(&mut p, id);
+        p.push(0); // no key
+        p.extend(&code);
+        p.extend([0; 2]); // default heap
+        p.extend(shape);
+        wire::write_ts_to_rust_frame(&mut node, ToChild::Precompile, &p).unwrap();
+        let reply = wire::read_rust_to_ts_frame(&mut node).unwrap();
+        assert_eq!(reply.message_type, FromChild::PrecompileResult);
+        assert_eq!(reply.payload, [0, 0, 0, 1, 1, 0]);
+    }
+
+    let args = testval::to_blob(&TestValue::Array(Vec::new()));
+    let call = |node: &mut UnixStream, run: u32, id: &str, export: &str| {
+        let mut p = run.to_be_bytes().to_vec();
+        text(&mut p, id);
+        p.extend(hash);
+        p.extend([0; 16]); // default limits, no rebindings
+        text(&mut p, export);
+        p.extend((args.len() as u32).to_be_bytes());
+        p.extend(&args);
+        wire::write_ts_to_rust_frame(node, ToChild::PrefixRun, &p).unwrap();
+    };
+    let warm_up = |node: &mut UnixStream| {
+        for id in idle {
+            call(node, 1, id, "f");
+            assert_eq!(result(node), (1, TestValue::Number(1.0)));
+        }
+    };
+    let shed = |stream: &mut UnixStream, bytes| {
+        wire::write_ts_to_rust_frame(stream, ToChild::Shed, &wire::encode_shed_payload(bytes))
+            .unwrap();
+    };
+
+    warm_up(&mut node);
+    call(&mut node, 2, "busy", "pair");
+    wait_for_push(&mut sup, |p| (p.instances, p.running) == (4, 1));
+    shed(&mut sup, 0);
+    // Discard pushes queued before the supervisor processed the zero request.
+    wire::write_ts_to_rust_frame(&mut sup, ToChild::Stats, &[]).unwrap();
+    let stats = after_pushes(&mut sup);
+    assert_eq!(stats[0], FromChild::StatsResult as u8);
+    assert_eq!(stats[13..17], 3u32.to_be_bytes(), "three warm idle");
+    shed(&mut node, u64::MAX);
+    call(&mut node, 1, "a", "f");
+    assert_eq!(result(&mut node), (1, TestValue::Number(2.0)));
+    for _ in 0..3 {
+        wait_for_push(&mut sup, |p| {
+            assert_eq!(p.instances, 4);
+            true
+        });
+    }
+    shed(&mut sup, 1);
+    wait_for_push(&mut sup, |p| (p.instances, p.running) == (3, 1));
+    shed(&mut sup, u64::MAX);
+    wait_for_push(&mut sup, |p| {
+        (p.instances, p.running, p.idle_bytes) == (1, 1, 0)
+    });
+
+    call(&mut node, 3, "busy", "pair");
+    let mut pair = [result(&mut node), result(&mut node)];
+    pair.sort_by_key(|r| r.0);
+    assert_eq!(
+        pair,
+        [(2, TestValue::Number(1.0)), (3, TestValue::Number(2.0))]
+    );
+    warm_up(&mut node);
+    wait_for_push(&mut sup, |p| (p.instances, p.running) == (4, 0));
+}

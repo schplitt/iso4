@@ -73,7 +73,7 @@ impl InstanceLoad {
             .is_some()
     }
 
-    pub(super) fn publish_settled_memory(&self, bytes: u64) {
+    pub(crate) fn publish_settled_memory(&self, bytes: u64) {
         self.settled_memory_bytes
             .store(bytes, std::sync::atomic::Ordering::Release);
     }

@@ -114,11 +114,8 @@ impl InstanceHandle {
         self.msgs.clone()
     }
 
-    /// What this instance still holds while idle, for `stats()` only: the
-    /// settle GC's reading once it has run, else the last call's. Eviction
-    /// deliberately does NOT read this — it must compare all candidates on
-    /// the same basis, and only instances past the settle threshold have a
-    /// collected one.
+    /// Stats and Shed count settled bytes when available. Scoring always
+    /// uses the last call's reading so it compares like with like.
     fn idle_memory_bytes(&self) -> u64 {
         match self.load.settled_memory_bytes() {
             0 => self.memory_bytes,
@@ -538,6 +535,21 @@ impl RegistryInner {
         SLOT_ALLOWANCE.store(slots, Ordering::Relaxed);
     }
 
+    /// Forget the instances that retired themselves while idle, so no count
+    /// or reading includes them.
+    fn drop_retired(&mut self) {
+        let mut gone = 0;
+        for entry in self.prefixes.values_mut() {
+            let held = entry.instances.len();
+            entry
+                .instances
+                .retain(|i| !(i.in_flight == 0 && i.handle.load.is_retired()));
+            gone += held - entry.instances.len();
+        }
+        self.total = self.total.saturating_sub(gone);
+        self.idle_total = self.idle_total.saturating_sub(gone);
+    }
+
     /// Fold one RSS sample through the watermark policy and perform the
     /// verdict: update the latch, shed the pass's worth of victims, record
     /// the pass for the futility check. Returns whether a NEW instance may
@@ -566,7 +578,7 @@ impl RegistryInner {
         if verdict.evict > 0 {
             let now = Instant::now();
             let mut dropped = 0;
-            while dropped < verdict.evict && evict_scored(self, now) {
+            while dropped < verdict.evict && evict_scored(self, now).is_some() {
                 dropped += 1;
             }
             if dropped > 0 {
@@ -1115,6 +1127,26 @@ impl WarmRegistry {
         inner.oneoff_running + instances.map(|i| i.in_flight).sum::<usize>()
     }
 
+    /// Drops idle instances, in the order of the pressure pass, until what they
+    /// held by [`ChildLoad::idle_bytes`] reaches `target_bytes`, none is left, or
+    /// `stop`, called unlocked before each drop, says so. At most as many as were
+    /// idle when it began. Runs and the instances serving them stay.
+    pub fn shed(&self, target_bytes: u64, mut stop: impl FnMut() -> bool) {
+        let mut remaining = None;
+        let mut freed = 0u64;
+        // Check the supervisor unlocked before each eviction, including the first.
+        while freed < target_bytes && remaining != Some(0) && !stop() {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.drop_retired();
+            let limit = remaining.get_or_insert(inner.idle_total);
+            let Some(bytes) = evict_scored(&mut inner, Instant::now()) else {
+                return;
+            };
+            *limit -= 1;
+            freed = freed.saturating_add(bytes);
+        }
+    }
+
     /// The registry's part of a `StatsPush`. No holder keeps the lock across
     /// guest code, so a busy loop thread cannot stall it.
     pub fn load(&self) -> ChildLoad {
@@ -1209,11 +1241,9 @@ fn attachment(inst: &Instance) -> AttachedInstance {
 
 /// Drop the highest-scored idle instance across ALL prefixes:
 /// `memory × idleTime^1.2`, ties to the longest-idle — `policy::pick_victim`
-/// decides, this function only gathers facts and performs. Returns false
-/// when nothing is idle. The single victim-picking path: every eviction
-/// (shed passes today, anything later) comes through here, so policies
-/// can never disagree about what may be taken.
-fn evict_scored(inner: &mut RegistryInner, now: Instant) -> bool {
+/// decides for both pressure passes and supervisor requests. Returns idle
+/// bytes (zero if retired), or `None` when nothing is idle.
+fn evict_scored(inner: &mut RegistryInner, now: Instant) -> Option<u64> {
     let mut facts: Vec<policy::VictimFact> = Vec::with_capacity(inner.idle_total);
     let mut locations: Vec<(&String, u64)> = Vec::with_capacity(inner.idle_total);
     for (prefix_id, entry) in &inner.prefixes {
@@ -1229,20 +1259,29 @@ fn evict_scored(inner: &mut RegistryInner, now: Instant) -> bool {
             locations.push((prefix_id, inst.id));
         }
     }
-    let Some(pick) = policy::pick_victim(&facts, now) else {
-        return false;
-    };
+    let pick = policy::pick_victim(&facts, now)?;
     let (prefix_id, instance_id) = (locations[pick].0.clone(), locations[pick].1);
     let entry = inner
         .prefixes
         .get_mut(&prefix_id)
         .expect("victim key came from the map");
-    entry.instances.retain(|i| i.id != instance_id);
+    let mut held = 0;
+    entry.instances.retain(|i| {
+        let victim = i.id == instance_id;
+        if victim {
+            let bytes = i.handle.idle_memory_bytes();
+            // Idle settle can retire the victim after the registry's cleanup.
+            if !i.handle.load.is_retired() {
+                held = bytes;
+            }
+        }
+        !victim
+    });
     // The entry stays even at zero instances: its demand stats outlive
     // eviction by design (they die at dispose).
     inner.total = inner.total.saturating_sub(1);
     inner.idle_total = inner.idle_total.saturating_sub(1);
-    true
+    Some(held)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -2309,6 +2348,187 @@ mod tests {
         registry.release_oneoff(TEST_CAP, false, 0.0, 0.0);
         assert!(!registry.stats().under_pressure);
         assert!(!registry.load().under_pressure);
+    }
+
+    /// Three idle instances, "big" (4 MB) before "mid" (2) before "small" (1) in
+    /// the order of eviction, and a run on "busy", whose instance (its id comes
+    /// back) would go first if it were idle.
+    fn three_idle_and_one_busy() -> (WarmRegistry, u64) {
+        let registry = WarmRegistry::new(0, 0);
+        // Idle for so long that the time between the releases does not count.
+        let used = Instant::now() - Duration::from_secs(60);
+        for (prefix, mb) in [("small", 1), ("big", 4), ("mid", 2)] {
+            let a = att(acquire(&registry, prefix, TEST_CAP));
+            registry.release(prefix, a.id, false, mb * TEST_MB, 0.0, 0.0, true);
+            let mut inner = registry.inner.lock().unwrap();
+            let entry = inner.prefixes.get_mut(prefix).unwrap();
+            entry.instances[0].handle.last_used = used;
+        }
+        let busy = att(acquire(&registry, "busy", TEST_CAP)).id;
+        let mut inner = registry.inner.lock().unwrap();
+        let entry = inner.prefixes.get_mut("busy").unwrap();
+        entry.instances[0].handle.memory_bytes = 8 * TEST_MB;
+        entry.instances[0].handle.last_used = used;
+        drop(inner);
+        (registry, busy)
+    }
+
+    #[test]
+    fn a_shed_drops_idle_instances_by_score_until_the_target_and_no_busy_one() {
+        for (target, left) in [
+            (0, &["big", "mid", "small"][..]),
+            (1, &["mid", "small"]),
+            (4 * TEST_MB, &["mid", "small"]),
+            (4 * TEST_MB + 1, &["small"]),
+            (6 * TEST_MB, &["small"]),
+            (6 * TEST_MB + 1, &[]),
+            (u64::MAX, &[]),
+        ] {
+            let (registry, busy) = three_idle_and_one_busy();
+            registry.shed(target, || false);
+            let stats = registry.stats();
+            let idle = stats.per_prefix.iter().filter(|(_, idle, _)| *idle > 0);
+            let idle: Vec<&str> = idle.map(|(id, ..)| id.as_str()).collect();
+            assert_eq!(idle, left, "{target}");
+            assert_eq!((stats.warm_idle, stats.warm_runs), (left.len(), 1));
+            assert_eq!(registry.load().instances, left.len() + 1);
+            assert_eq!(registry.load().idle_bytes, stats.idle_memory_bytes);
+            // The run's instance goes on, also for the next one.
+            registry.release("busy", busy, false, TEST_MB, 0.0, 0.0, true);
+            assert_eq!(att(acquire(&registry, "busy", TEST_CAP)).id, busy);
+        }
+    }
+
+    fn retire(registry: &WarmRegistry, prefix: &str) {
+        registry.inner.lock().unwrap().prefixes[prefix].instances[0]
+            .handle
+            .load
+            .mark_retired();
+    }
+
+    #[test]
+    fn a_shed_scores_last_call_bytes_but_credits_settled_bytes() {
+        for (target, left) in [(TEST_MB, &["mid", "small"][..]), (TEST_MB + 1, &["small"])] {
+            let (registry, _) = three_idle_and_one_busy();
+            registry.inner.lock().unwrap().prefixes["big"].instances[0]
+                .handle
+                .load
+                .publish_settled_memory(TEST_MB);
+            assert_eq!(registry.load().idle_bytes, 4 * TEST_MB);
+            registry.shed(target, || false);
+            let stats = registry.stats();
+            let idle = stats.per_prefix.iter().filter(|(_, idle, _)| *idle > 0);
+            assert_eq!(idle.map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), left);
+        }
+    }
+
+    #[test]
+    fn a_shed_credits_nothing_when_the_victim_retires_after_cleanup() {
+        let (registry, _) = three_idle_and_one_busy();
+        let mut inner = registry.inner.lock().unwrap();
+        inner.drop_retired();
+        // Idle settle can retire the victim without taking the registry lock.
+        inner.prefixes["big"].instances[0]
+            .handle
+            .load
+            .mark_retired();
+        assert_eq!(evict_scored(&mut inner, Instant::now()), Some(0));
+        assert!(inner.prefixes["big"].instances.is_empty());
+        assert_eq!(inner.idle_total, 2);
+    }
+
+    #[test]
+    fn a_shed_does_not_count_an_instance_that_retired_itself() {
+        let (registry, _) = three_idle_and_one_busy();
+        retire(&registry, "big");
+        registry.shed(2 * TEST_MB, || false);
+        let stats = registry.stats();
+        assert_eq!((stats.warm_idle, stats.idle_memory_bytes), (1, TEST_MB));
+
+        // Also when that happens after the first drop, here of "big".
+        let (registry, _) = three_idle_and_one_busy();
+        let mut dropped = 0;
+        registry.shed(5 * TEST_MB, || {
+            if dropped == 1 {
+                retire(&registry, "mid");
+            }
+            dropped += 1;
+            false
+        });
+        assert_eq!(registry.stats().warm_idle, 0, "small had to go as well");
+    }
+
+    #[test]
+    fn a_shed_keeps_a_retired_instance_while_its_run_is_active() {
+        let (registry, busy) = three_idle_and_one_busy();
+        retire(&registry, "busy");
+        registry.shed(1, || false);
+        assert_eq!(registry.load().running, 1);
+        assert_eq!(registry.stats().warm_idle, 2);
+        registry.release("busy", busy, false, TEST_MB, 0.0, 0.0, true);
+        assert_eq!(registry.load().running, 0);
+    }
+
+    #[test]
+    fn a_shed_excludes_retired_idle_instances_from_its_initial_limit() {
+        let (registry, busy) = three_idle_and_one_busy();
+        retire(&registry, "small");
+        let mut asked = 0;
+        registry.shed(u64::MAX, || {
+            asked += 1;
+            if asked == 2 {
+                registry.release("busy", busy, false, TEST_MB, 0.0, 0.0, true);
+                // Score the newly idle instance between "mid" and the retired "small".
+                let mut inner = registry.inner.lock().unwrap();
+                let used = inner.prefixes["mid"].instances[0].handle.last_used;
+                inner.prefixes.get_mut("busy").unwrap().instances[0]
+                    .handle
+                    .last_used = used - Duration::from_secs(1);
+            }
+            false
+        });
+        assert_eq!(registry.stats().warm_idle, 1);
+    }
+
+    #[test]
+    fn a_shed_that_is_stopped_drops_no_more() {
+        let (registry, _) = three_idle_and_one_busy();
+        let mut asked = 0;
+        registry.shed(u64::MAX, || {
+            asked += 1;
+            asked > 1
+        });
+        assert_eq!(registry.stats().warm_idle, 2);
+    }
+
+    #[test]
+    fn a_shed_stops_at_the_initial_idle_count() {
+        let (registry, busy) = three_idle_and_one_busy();
+        let mut asked = 0;
+        registry.shed(u64::MAX, || {
+            asked += 1;
+            if asked == 2 {
+                registry.release("busy", busy, false, TEST_MB, 0.0, 0.0, true);
+            }
+            false
+        });
+        assert_eq!(registry.stats().warm_idle, 1);
+    }
+
+    #[test]
+    fn a_shed_stopped_before_the_first_drop_leaves_the_ledger_alone() {
+        let (registry, _) = three_idle_and_one_busy();
+        retire(&registry, "big");
+        registry.shed(u64::MAX, || true);
+        assert_eq!(registry.inner.lock().unwrap().idle_total, 3);
+    }
+
+    #[test]
+    fn a_shed_of_nothing_does_not_go_through_the_registry() {
+        let (registry, _) = three_idle_and_one_busy();
+        retire(&registry, "big");
+        registry.shed(0, || panic!("nothing to drop"));
+        assert_eq!(registry.inner.lock().unwrap().idle_total, 3);
     }
 
     #[test]
