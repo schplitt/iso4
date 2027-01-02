@@ -126,6 +126,7 @@ iso4/                              ← workspace root
     pool/                          ← iso4-pool (lib, no V8): the pool supervisor's logic
       src/
         lib.rs                     ← the export list
+        container.rs               ← the container's memory limit and use: its cgroup files (v2, v1), else the machine's total
         decider.rs                 ← the pod memory decider, sans IO: stats in; grants, sheds, spawn freeze out
         layout.rs                  ← the pool directory: incarnation file, one `<inc>.<n>/` per child (sock, crash)
     storage/                       ← iso4-storage (lib, no SQLite, no V8): the files of databases, the check of every save

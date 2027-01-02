@@ -136,16 +136,16 @@ fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
 
     /// A fresh empty directory, removed on drop. A name left by an earlier
     /// run (a reused pid) is skipped, never cleaned.
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(pub(crate) PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let mut n = 0u32;
             loop {
                 let dir = std::env::temp_dir()
