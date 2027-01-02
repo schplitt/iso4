@@ -1080,6 +1080,8 @@ mod tests {
                 "send_and_wait returned with the writer held"
             );
         });
+        // A forked child can still hold a copy of the peer.
+        host.shutdown(std::net::Shutdown::Both).unwrap();
         drop(host);
         drop(writer);
         let sent = outcome.recv_timeout(SOON).expect("the wait ends");
