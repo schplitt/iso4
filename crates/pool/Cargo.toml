@@ -11,5 +11,8 @@ name = "iso4_pool"
 path = "src/lib.rs"
 bench = false
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

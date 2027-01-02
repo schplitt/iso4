@@ -3319,8 +3319,9 @@ if (!check.ok && check.error.stage === 'prefix') throw new Error(`broken prefix:
 ## 17. Pool supervisor (`iso4-pool`)
 
 `iso4-pool` is a library without V8 for a future supervisor of several
-`iso4-v8` children; no supervisor process ships yet. What it holds today
-are the pool directory helpers and the memory decider. Each child pushes
+`iso4-v8` children; no supervisor process ships yet. It holds the pool
+directory helpers, a container memory reader and the memory decider.
+The runtime uses neither the reader nor the decider yet. Each child pushes
 a `StatsPush` to its supervisor peers every tick (`--tick-ms`,
 `docs/protocol.md` §5.11): its RSS, the bytes its idle instances hold, the
 largest memory cap of the isolates it holds, their count, its run count, and the
@@ -3341,6 +3342,28 @@ child from a busy one; the text is for people only. The push has its own thread 
 - **No torn files.** The `incarnation` file is written to a temporary
   file, synced, renamed into place, and the directory synced, so a crash
   leaves the old contents or the new.
+- **The container's memory is read from its cgroup,** limit and use anew at
+  each reading, since a container can be resized while it runs. On v2 that is
+  the process's own group (`/proc/self/cgroup`), or the root of
+  `/sys/fs/cgroup` if the own group has no limit; then v1. On v1 only the root
+  of the memory mount is read. If the own group cannot be found out, there is
+  no reading, rather than one without its limit. A limit set only on a group
+  between those two is not seen, nor is a tighter one above an own group that
+  has a limit. The limit is capped by the machine's total, and the line is 90%
+  of it, without a host reserve: the use already counts the host. The use is
+  what the kernel counts, minus the inactive file cache, which the kernel drops
+  when it needs room. It is an estimate: the kernel's cache numbers can lag by
+  about 0.5 MiB per CPU of the machine. It is read before and after the cache
+  numbers, and the larger value counts, so that cache that comes in between
+  does not hide other use. If more could be dropped than is used, the numbers
+  do not fit together, and the whole use counts. Data not yet written to disk
+  still counts, and so does shared memory (tmpfs), which the kernel does not
+  list as file cache there. File cache that is read repeatedly (the active
+  list) counts too. If the limit is there and any part of the use cannot be
+  read, the reading fails; no other number takes its place. Without a container
+  limit the use is the sum of the RSS the children report, against the
+  machine's total. That counts shared pages once per child and leaves out the
+  host and everything else on the machine.
 - **Memory decider, without I/O.** Input: each child's stats (RSS, idle
   bytes it could evict, its largest per-isolate cap) and one reading of the
   container's working set against the admission line. The room it hands
