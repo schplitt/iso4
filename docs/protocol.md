@@ -78,6 +78,7 @@ the handshake hard-fails otherwise.
 | `0x0E` | `ListPrefixes`   | `ListPrefixesPayload`   | exactly one `ListPrefixesResult`; supervisor role only, a `node` peer gets a refusal and the connection stays (§5.10)                                             |
 | `0x0F` | `Drain`          | `DrainPayload`          | one `DrainResult`, none if the connection ends first; a `node` peer gets `refused` and the connection stays (§5.12)                                               |
 | `0x10` | `Revoke`         | `RevokePayload`         | no reply, supervisor role only, ignored from a `node` peer (§5.12)                                                                                                |
+| `0x13` | `Shed`           | `ShedPayload`           | no reply; supervisor role only, ignored from a `node` peer (§5.13)                                                                                                |
 
 ### 2.2 Rust → TS
 
@@ -1485,6 +1486,32 @@ If a higher incarnation has already replaced the supervisor (§5.1), even
 a `Revoke` read before the replacement has no effect. The runtime logs and
 ignores a valid `Revoke` from a `node` peer. A malformed payload closes
 the connection for either role.
+
+### 5.13 Shed payload
+
+A `supervisor` peer (§5.1) asks the runtime to give memory back.
+`ShedPayload`:
+
+| Field         | Encoding | Notes                                                             |
+| ------------- | -------- | ----------------------------------------------------------------- |
+| `targetBytes` | `u64`    | How much to free, counted as in `idleBytes` (§5.11). 0 = nothing. |
+
+The runtime drops idle warm instances, in the order in which it drops them at
+its own memory budget, until those dropped held `targetBytes` together or none
+is idle, but at most as many as were idle when it began. An instance with a
+run in flight stays, and so does every prefix: a later call starts a new
+instance.
+
+There is no answer. The instances are gone from the counts of a `StatsPush`
+whose values were read after the last drop; their memory leaves `rssBytes`
+once their isolates are disposed, which can be a push or more later, and by
+another amount than was counted.
+
+A `node` peer's `Shed` is logged and ignored. A malformed one closes the
+connection of either peer, and so does one that arrives from a supervisor that a
+higher incarnation has already replaced; neither changes anything. If the
+supervisor is replaced while the runtime drops instances for it, at most the drop
+already under way finishes; then the runtime stops and closes its connection.
 
 ---
 

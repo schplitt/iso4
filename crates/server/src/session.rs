@@ -279,6 +279,8 @@ pub struct Connections {
     /// The send queue of every connection, in the order they opened.
     #[cfg(test)]
     outboxes: Mutex<Vec<crate::outbox::Watch>>,
+    #[cfg(test)]
+    before_shed_check: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 #[derive(Default)]
@@ -434,6 +436,22 @@ impl Connections {
         table.drain_answers -= 1;
         table.exit_armed = true;
         table.exit_if_idle();
+    }
+
+    /// Drop idle instances for the supervisor on connection `id`, until it is
+    /// replaced; false if it is.
+    fn shed(&self, id: u64, engine: &Engine, target_bytes: u64) -> bool {
+        // Not held over the drops: they can be many, and new connections need it.
+        let replaced = || {
+            #[cfg(test)]
+            if let Some(hook) = self.before_shed_check.lock().unwrap().as_mut() {
+                hook();
+            }
+            let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
+            table.is_replaced(id)
+        };
+        engine.shed(target_bytes, replaced);
+        !replaced()
     }
 
     /// Revoke for the supervisor on connection `id`, unless it is replaced.
@@ -997,6 +1015,21 @@ pub fn handle_client(
                 }
                 Err(e) => {
                     iso4_core::log!("[iso4-v8] malformed Revoke payload: {e} — closing");
+                    break;
+                }
+            },
+            ipc::TsToRustMessageType::Shed => match ipc::parse_shed_payload(&frame.payload) {
+                Ok(_) if auth.role != ipc::PeerRole::Supervisor => {
+                    iso4_core::log!("[iso4-v8] Shed needs the supervisor role — ignored");
+                }
+                Ok(target_bytes) => {
+                    if !conns.shed(registered.id, &engine, target_bytes) {
+                        iso4_core::log!("[iso4-v8] Shed from a replaced supervisor — closing");
+                        break;
+                    }
+                }
+                Err(e) => {
+                    iso4_core::log!("[iso4-v8] malformed Shed payload: {e} — closing");
                     break;
                 }
             },
@@ -3261,6 +3294,133 @@ mod tests {
         assert_eq!(complete.payload[..4], 1u32.to_be_bytes());
         // A warm call is counted out before its completion, so no second try.
         assert_eq!(drain(&mut host, 2), ipc::DrainStatus::Drained);
+    }
+
+    fn warm_for_shed(ids: &[&str]) -> (Arc<Engine>, Arc<Connections>, UnixStream) {
+        let engine = Arc::new(iso4_core::testing::engine(0, 0));
+        let conns = Arc::new(Connections::default());
+        let (mut node, runtime) = greeted_pair(&authenticate(host_probe()));
+        let of_session = (Arc::clone(&engine), Arc::clone(&conns));
+        std::thread::spawn(move || {
+            let (engine, conns) = of_session;
+            handle_client(runtime, engine, facts(None), conns, DEFAULT_TICK);
+        });
+        let hello = read_frame(&mut node).unwrap();
+        assert_eq!(hello.message_type, ipc::RustToTsMessageType::Hello);
+        for id in ids {
+            let pre = precompile_payload(1, id, "export const f = () => 1");
+            let hash = hash_of(&pre);
+            ask(&mut node, ipc::TsToRustMessageType::Precompile, pre);
+            send(
+                &mut node,
+                ipc::TsToRustMessageType::PrefixRun,
+                &prefix_run_payload(1, id, hash),
+            );
+            assert_eq!(read_success_result(&mut node).0, 1);
+        }
+        assert_eq!(engine.stats().warm_idle, ids.len());
+        (engine, conns, node)
+    }
+
+    #[test]
+    fn a_shed_drops_idle_instances_but_not_for_a_replaced_supervisor() {
+        let (engine, conns, _node) = warm_for_shed(&["p"]);
+        let admit = |n| {
+            conns
+                .admit(ipc::PeerRole::Supervisor, Some(n), None)
+                .unwrap_or_else(|_| panic!("incarnation {n} is admitted"))
+        };
+        let (old, new) = (admit(1), admit(2));
+        assert!(!conns.shed(old.id, &engine, 0));
+        assert!(!conns.shed(old.id, &engine, u64::MAX));
+        assert_eq!(engine.stats().warm_idle, 1);
+        assert!(conns.shed(new.id, &engine, 0));
+        assert_eq!(engine.stats().warm_idle, 1);
+        assert!(conns.shed(new.id, &engine, 1));
+        assert_eq!(engine.stats().warm_idle, 0);
+    }
+
+    #[test]
+    fn a_shed_closes_a_supervisor_replaced_before_or_between_drops() {
+        for drops in [0, 1] {
+            let (engine, conns, _node) = warm_for_shed(&["p", "q"]);
+            let (mut host, runtime) = greeted_pair(&authenticate_full(
+                ipc::VERSION,
+                ipc::PeerRole::Supervisor,
+                Some(1),
+                host_probe(),
+            ));
+            let session = {
+                let (engine, conns) = (Arc::clone(&engine), Arc::clone(&conns));
+                std::thread::spawn(move || {
+                    handle_client(runtime, engine, facts(None), conns, ONE_PUSH);
+                })
+            };
+            assert_eq!(
+                read_frame(&mut host).unwrap().message_type,
+                ipc::RustToTsMessageType::Hello
+            );
+            assert_eq!(
+                read_frame(&mut host).unwrap().message_type,
+                ipc::RustToTsMessageType::StatsPush
+            );
+
+            // Only dispatch can end this session: admission has no socket to shut down.
+            {
+                let mut table = conns.table.lock().unwrap();
+                let old = table
+                    .open
+                    .values_mut()
+                    .find(|c| c.incarnation == Some(1))
+                    .unwrap();
+                assert!(old.socket.take().is_some());
+            }
+            let weak = Arc::downgrade(&conns);
+            let replace = move || {
+                let conns = weak.upgrade().unwrap();
+                let _new = conns
+                    .admit(ipc::PeerRole::Supervisor, Some(2), None)
+                    .unwrap_or_else(|_| panic!("the higher incarnation is admitted"));
+            };
+            if drops == 0 {
+                replace();
+            } else {
+                let mut checks = 0;
+                *conns.before_shed_check.lock().unwrap() = Some(Box::new(move || {
+                    checks += 1;
+                    if checks == 2 {
+                        replace();
+                    }
+                }));
+            }
+
+            send(
+                &mut host,
+                ipc::TsToRustMessageType::Shed,
+                &ipc::encode_shed_payload(u64::MAX),
+            );
+            assert_eq!(
+                read_frame(&mut host).unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            session.join().unwrap();
+            assert_eq!(conns.table.lock().unwrap().highest_incarnation, Some(2));
+            assert_eq!(engine.stats().warm_idle, 2 - drops);
+        }
+    }
+
+    #[test]
+    fn a_malformed_shed_closes_the_connection_of_either_peer() {
+        for role in [ipc::PeerRole::Supervisor, ipc::PeerRole::Node] {
+            for length in [7, 9] {
+                let (mut host, done) = open_session_as(role, None);
+                // Answered, so the close below is the payload's.
+                drain(&mut host, 1);
+                send(&mut host, ipc::TsToRustMessageType::Shed, &vec![0; length]);
+                done.recv_timeout(Duration::from_secs(5))
+                    .expect("a malformed Shed did not close the connection");
+            }
+        }
     }
 
     #[test]
